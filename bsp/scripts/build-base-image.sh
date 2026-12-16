@@ -522,11 +522,15 @@ S2_OVL_PYEOF
   mv -f "$tmp_out" "$out_path"
 }
 
-# Reproducible Stage 1 (#38) minimal `slot-initramfs.cpio.{zst,gz,}` builder:
-# Bundles static ARMv7 `/bin/busybox` (+ applets), minimal `bsp/mazda-gen1/init/slot-init` (`/init`),
-# and early-probe `/lib/firmware/**` (WL1285Q Wi-Fi/BT, CODA960 VPU, SDMA, regulatory.db) so built-in
-# Linux 7.3.7 drivers NEVER hit `-ENOENT` during `request_firmware()` before `switch_root`!
-# Fails closed if busybox is dynamically linked or ANY required early-probe firmware blob is absent.
+# Reproducible Stage 1 (#38) minimal `slot-initramfs.cpio.{lz4,zst,gz,}` builder:
+# Supports TWO modes (auto-detected from `--slot-init`):
+#   1. Static ARMv7 ELF (`bsp/mazda-gen1/init/slot-init-c/slot-init.c` compiled freestanding ~8.5 KiB):
+#      omits 1.28 MiB `/bin/busybox` + userspace-only `wl128x-fw-5-sr.bin`, packing ONLY `/init`
+#      and the true early-probe `/lib/firmware/**` blobs (SDMA, CODA960 VPU, regulatory.db,
+#      WL1285Q NVS + BT `.bts`) into a ~145 KiB `.cpio.lz4` (~5 ms Stage 1 read, ~2.5 ms unpack).
+#   2. Legacy POSIX shell script (`bsp/mazda-gen1/init/slot-init`):
+#      bundles static ARMv7 `/bin/busybox` (+ applets) and full `/lib/firmware/**`.
+# Fails closed if any static ELF is dynamically linked or ANY required early-probe firmware is absent.
 build_slot_initramfs_cpio() {
   local base_src="$1"
   local busybox_bin="$2"
@@ -540,12 +544,23 @@ build_slot_initramfs_cpio() {
     return 1
   fi
   if [ ! -f "$slot_init" ] || [ -L "$slot_init" ]; then
-    echo "ERROR: non-symlink slot-init script missing at ${slot_init}" >&2
+    echo "ERROR: non-symlink slot-init missing at ${slot_init}" >&2
     return 1
   fi
-  if [ -z "$base_src" ] && { [ -z "$busybox_bin" ] || [ -z "$fw_dir" ]; }; then
-    echo "ERROR: --emit-slot-initramfs requires --base-initramfs/--initramfs OR both --busybox-bin and --firmware-dir" >&2
-    return 1
+  local slot_init_is_elf=0
+  if [ "$(head -c 4 "$slot_init" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+    slot_init_is_elf=1
+  fi
+  if [ -z "$base_src" ]; then
+    if [ "$slot_init_is_elf" -eq 1 ]; then
+      if [ -z "$fw_dir" ]; then
+        echo "ERROR: --emit-slot-initramfs with static ELF --slot-init requires --base-initramfs/--initramfs OR --firmware-dir" >&2
+        return 1
+      fi
+    elif [ -z "$busybox_bin" ] || [ -z "$fw_dir" ]; then
+      echo "ERROR: --emit-slot-initramfs requires --base-initramfs/--initramfs OR both --busybox-bin and --firmware-dir" >&2
+      return 1
+    fi
   fi
   if [ -n "$base_src" ] && { [ ! -f "$base_src" ] || [ -L "$base_src" ]; }; then
     echo "ERROR: non-symlink --base-initramfs missing at ${base_src}" >&2
@@ -679,6 +694,10 @@ def iter_cpio_members(raw: bytes):
             if consumed <= 0:
                 raise ValueError(f"gzip parser made no progress at offset {pos}")
             pos += consumed
+        elif raw[pos:pos + 4] == b"\x02\x21\x4c\x18":
+            proc = subprocess.run(["lz4", "-dc"], input=raw[pos:], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            yield proc.stdout
+            break
         elif raw[pos:pos + 6] in (b"070701", b"070702"):
             yield raw[pos:]
             break
@@ -736,7 +755,7 @@ if base_src:
     with open(base_src, "rb") as fh:
         raw_src = fh.read()
     is_tar = base_src.endswith((".tar", ".tar.gz", ".tgz", ".tar.zst"))
-    if not is_tar and raw_src[:6] not in (b"070701", b"070702") and raw_src[:4] != b"\x28\xb5\x2f\xfd" and raw_src[:2] != b"\x1f\x8b":
+    if not is_tar and raw_src[:6] not in (b"070701", b"070702") and raw_src[:4] not in (b"\x28\xb5\x2f\xfd", b"\x02\x21\x4c\x18") and raw_src[:2] != b"\x1f\x8b":
         is_tar = True
     if not is_tar:
         for chunk in iter_cpio_members(raw_src):
@@ -784,19 +803,31 @@ if fw_dir:
                     files[rel] = (0o644, fh.read())
                     symlinks.pop(rel, None)
 
-if "bin/busybox" not in files or not files["bin/busybox"][1]:
-    raise SystemExit("ERROR: slot-initramfs missing static /bin/busybox")
-verify_static_arm32_elf(files["bin/busybox"][1], "bin/busybox")
-files["bin/busybox"] = (0o755, files["bin/busybox"][1])
-
-# Ensure core applets exist as busybox symlinks even when building from --busybox-bin
-for app in DEFAULT_BB_APPLETS:
-    symlinks.setdefault(f"bin/{app}", "busybox")
-
 with open(slot_init_p, "rb") as fh:
     init_bytes = fh.read()
 if not init_bytes:
-    raise SystemExit("ERROR: slot-init script is empty")
+    raise SystemExit("ERROR: slot-init is empty")
+init_is_elf = init_bytes[:4] == b"\x7fELF"
+if init_is_elf:
+    verify_static_arm32_elf(init_bytes, "init")
+    # Static C `/init` requires zero busybox and zero userspace-only Wi-Fi FW
+    # (`wl128x-fw-5-sr.bin` loads from mounted p4 when hostapd opens wlan0).
+    for k in [k for k in list(files.keys()) if k == "bin/busybox" or k.startswith("bin/")]:
+        files.pop(k, None)
+    for k in [k for k in list(symlinks.keys()) if k.startswith("bin/")]:
+        symlinks.pop(k, None)
+    files.pop("lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin", None)
+    symlinks.pop("lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin", None)
+else:
+    if "bin/busybox" not in files or not files["bin/busybox"][1]:
+        raise SystemExit("ERROR: slot-initramfs missing static /bin/busybox")
+    verify_static_arm32_elf(files["bin/busybox"][1], "bin/busybox")
+    files["bin/busybox"] = (0o755, files["bin/busybox"][1])
+
+    # Ensure core applets exist as busybox symlinks even when building from --busybox-bin
+    for app in DEFAULT_BB_APPLETS:
+        symlinks.setdefault(f"bin/{app}", "busybox")
+
 files["init"] = (0o755, init_bytes)
 
 # Guarantee both `vpu_fw_imx6q.bin` and `v4l-coda960-imx6q.bin` resolve if either is supplied
@@ -848,11 +879,12 @@ for sym_rel, sym_tgt in sorted(symlinks.items()):
 
 REQUIRED_FW = (
     "lib/firmware/ti-connectivity/wl128x-nvs.bin",
-    "lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin",
     "lib/firmware/ti-connectivity/TIInit_10.6.15.bts",
     "lib/firmware/v4l-coda960-imx6q.bin",
     "lib/firmware/regulatory.db",
 )
+if not init_is_elf:
+    REQUIRED_FW = REQUIRED_FW + ("lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin",)
 missing_fw = []
 for req in REQUIRED_FW:
     tgt, blob = resolve_in_archive(req, required_prefix="lib/firmware/")
@@ -917,6 +949,16 @@ print(f"SLOT_INITRAMFS_RAW_OK: raw_cpio={len(buf)} fw_files={fw_count} fw_symlin
 SLOT_IR_PYEOF
 
   case "$out_path" in
+    *.cpio.lz4)
+      if ! command -v lz4 >/dev/null 2>&1; then
+        rm -f "$tmp_raw"
+        echo "ERROR: lz4 required to emit ${out_path}" >&2
+        return 1
+      fi
+      # Linux CONFIG_RD_LZ4 requires legacy LZ4 framing (`-l`, magic 02 21 4c 18)
+      lz4 -l -9 -q -f "$tmp_raw" "$tmp_out"
+      rm -f "$tmp_raw"
+      ;;
     *.cpio.zst)
       if ! command -v zstd >/dev/null 2>&1; then
         rm -f "$tmp_raw"
@@ -1476,8 +1518,13 @@ A2_ELF_PYEOF
     "bsp/mazda-gen1/patches/0016-dma-imx-sdma-reset-on-init-for-kexec.patch" \
     "bsp/mazda-gen1/patches/0017-bluetooth-hci-sync-ti-wl1285-disable-le.patch" \
     "bsp/mazda-gen1/patches/0018-wifi-wlcore-mac80211-strip-ext-capa-ap-ies.patch" \
+    "bsp/mazda-gen1/patches/0019-usb-ehci-async-probe-and-skip-companion-rwsem.patch" \
+    "bsp/mazda-gen1/patches/0020-wifi-wlcore-sdio-skip-redundant-hw-reset.patch" \
+    "bsp/mazda-gen1/patches/0021-arm-compressed-decompress-O3.patch" \
+    "bsp/mazda-gen1/patches/0022-spi-imx-silence-expected-pio-enodev-dma.patch" \
     "bsp/mazda-gen1/init/init" \
     "bsp/mazda-gen1/init/lib-boot-fast.sh" \
+    "bsp/mazda-gen1/init/slot-init-c/slot-init.c" \
     "bsp/mazda-gen1/init/lib-runtime.sh" \
     "bsp/mazda-gen1/init/udhcpd-lease-sync.sh" \
     "bsp/mazda-gen1/init/supervise.sh" \
@@ -1513,7 +1560,11 @@ A2_ELF_PYEOF
       0015-clk-imx6q-preserve-live-lvds-pll5.patch|\
       0016-dma-imx-sdma-reset-on-init-for-kexec.patch|\
       0017-bluetooth-hci-sync-ti-wl1285-disable-le.patch|\
-      0018-wifi-wlcore-mac80211-strip-ext-capa-ap-ies.patch) ;;
+      0018-wifi-wlcore-mac80211-strip-ext-capa-ap-ies.patch|\
+      0019-usb-ehci-async-probe-and-skip-companion-rwsem.patch|\
+      0020-wifi-wlcore-sdio-skip-redundant-hw-reset.patch|\
+      0021-arm-compressed-decompress-O3.patch|\
+      0022-spi-imx-silence-expected-pio-enodev-dma.patch) ;;
       *) report_miss "unregistered kernel patch in bsp/mazda-gen1/patches/: $pbase" ;;
     esac
   done
@@ -2990,6 +3041,10 @@ KERNEL_PATCHES=(
   /gl/bsp/mazda-gen1/patches/0016-dma-imx-sdma-reset-on-init-for-kexec.patch
   /gl/bsp/mazda-gen1/patches/0017-bluetooth-hci-sync-ti-wl1285-disable-le.patch
   /gl/bsp/mazda-gen1/patches/0018-wifi-wlcore-mac80211-strip-ext-capa-ap-ies.patch
+  /gl/bsp/mazda-gen1/patches/0019-usb-ehci-async-probe-and-skip-companion-rwsem.patch
+  /gl/bsp/mazda-gen1/patches/0020-wifi-wlcore-sdio-skip-redundant-hw-reset.patch
+  /gl/bsp/mazda-gen1/patches/0021-arm-compressed-decompress-O3.patch
+  /gl/bsp/mazda-gen1/patches/0022-spi-imx-silence-expected-pio-enodev-dma.patch
 )
 for pf in /gl/bsp/mazda-gen1/patches/*.patch; do
   [ -e "$pf" ] || continue
@@ -3018,9 +3073,9 @@ grep -Fq "bool reenable_rx = false;" drivers/tty/serial/imx.c && grep -Fq "ucr2 
 grep -Fq "old_state->dst.x1 != dst->x1 || old_state->dst.y1 != dst->y1" drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c && grep -Fq "old_state->normalized_zpos != new_state->normalized_zpos" drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c || { echo "PATCH_GATE_VIOLATION: 0003 ipuv3-plane DP SRM skip marker missing!" >&2; exit 1; }
 grep -Fq "wlvif->beacon_int != bss_conf->beacon_int" drivers/net/wireless/ti/wlcore/main.c || { echo "PATCH_GATE_VIOLATION: 0004 wlcore beacon_int sync marker missing!" >&2; exit 1; }
 grep -Fq "usleep_range(5000, 10000);" drivers/net/wireless/ti/wl12xx/main.c || { echo "PATCH_GATE_VIOLATION: 0005 wl12xx/main.c marker missing!" >&2; exit 1; }
-grep -Fq "#define WL1271_POWER_ON_SLEEP 80" drivers/net/wireless/ti/wlcore/wlcore_i.h || { echo "PATCH_GATE_VIOLATION: 0005 wlcore_i.h marker missing!" >&2; exit 1; }
+grep -Fq "#define WL1271_PRE_POWER_ON_SLEEP 5" drivers/net/wireless/ti/wlcore/wlcore_i.h && grep -Fq "#define WL1271_POWER_ON_SLEEP 10" drivers/net/wireless/ti/wlcore/wlcore_i.h || { echo "PATCH_GATE_VIOLATION: 0005 wlcore_i.h marker missing!" >&2; exit 1; }
 grep -Eq "cmp[[:space:]]+r0,[[:space:]]*#0x38000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0006 head.S 0x38000000 marker missing!" >&2; exit 1; }
-grep -Fq "ll_write_bdaddr_raw" drivers/bluetooth/hci_ll.c && grep -Fq "msleep(50);" drivers/bluetooth/hci_ll.c && grep -Fq "mdelay(150);" drivers/bluetooth/hci_ll.c || { echo "PATCH_GATE_VIOLATION: 0008 hci_ll.c fast-baud/reset/bdaddr marker missing!" >&2; exit 1; }
+grep -Fq "ll_write_bdaddr_raw" drivers/bluetooth/hci_ll.c && grep -Fq "local-bd-address" drivers/bluetooth/hci_ll.c && grep -Fq "msleep(retry == 3 ? 15 : 50);" drivers/bluetooth/hci_ll.c && grep -Fq "msleep(retry == 3 ? 15 : 100);" drivers/bluetooth/hci_ll.c && ! grep -Fq "mdelay(150);" drivers/bluetooth/hci_ll.c || { echo "PATCH_GATE_VIOLATION: 0008 hci_ll.c fast-baud/local-bd-address/non-spinlock reset marker missing!" >&2; exit 1; }
 grep -Fq "#0x1C000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0009 head.S 0x1C000000 initrd reloc marker missing!" >&2; exit 1; }
 grep -Fq "mmc_blk_mazda_boot1_only_rw" drivers/mmc/core/block.c && grep -Fq "mmc_blk_mazda_init_p3_guard" drivers/mmc/core/block.c && grep -Fq "mmc_blk_mazda_req_write_allowed" drivers/mmc/core/block.c || { echo "PATCH_GATE_VIOLATION: 0010 block.c mazda,boot1-only-rw / p3 LBA fence guard missing!" >&2; exit 1; }
 grep -Fq "kexec_in_progress" drivers/mmc/core/mmc.c && grep -Fq "mmc_go_idle(host);" drivers/mmc/core/mmc.c || { echo "PATCH_GATE_VIOLATION: 0010 mmc.c kexec_in_progress CMD0 idle guard missing!" >&2; exit 1; }
@@ -3032,6 +3087,17 @@ grep -Fq "preserve live PLL5_VIDEO / LVDS display" drivers/clk/imx/clk-imx6q.c &
 grep -Fq "writel_relaxed(0xffffffff, sdma->regs + SDMA_H_STATSTOP);" drivers/dma/imx-sdma.c && grep -Fq "writel_relaxed(1, sdma->regs + SDMA_H_RESET);" drivers/dma/imx-sdma.c || { echo "PATCH_GATE_VIOLATION: 0016 imx-sdma.c soft-kexec reset marker missing!" >&2; exit 1; }
 grep -Fq "hdev->manufacturer == 13 && lmp_bredr_capable(hdev)" net/bluetooth/hci_sync.c && grep -Fq "if (err == -ENOSYS || err == -EILSEQ)" net/bluetooth/hci_sync.c || { echo "PATCH_GATE_VIOLATION: 0017 hci_sync.c TI WL1285Q BR/EDR-only marker missing!" >&2; exit 1; }
 grep -Fq "if (eid != 0x3b)" drivers/net/wireless/ti/wlcore/cmd.c && ! grep -Fq "if (eid != 0x7f && eid != 0x3b)" drivers/net/wireless/ti/wlcore/cmd.c && grep -Fq "wiphy->extended_capabilities_len = 0;" net/mac80211/main.c || { echo "PATCH_GATE_VIOLATION: 0018 wlcore/mac80211 ext_capa/IE strip marker missing or stale 0x7f strip present!" >&2; exit 1; }
+grep -Fq "if (!hcd->has_tt)" drivers/usb/host/ehci-hcd.c && grep -Fq "PROBE_PREFER_ASYNCHRONOUS" drivers/usb/chipidea/ci_hdrc_imx.c && grep -Fq "PROBE_PREFER_ASYNCHRONOUS" drivers/usb/chipidea/core.c && grep -Fq "PROBE_PREFER_ASYNCHRONOUS" drivers/media/i2c/adv7180.c && grep -Fq "PROBE_PREFER_ASYNCHRONOUS" drivers/crypto/caam/ctrl.c || { echo "PATCH_GATE_VIOLATION: 0019 ehci/async-probe marker missing!" >&2; exit 1; }
+grep -Fq "if (!was_off && glue->powered_once)" drivers/net/wireless/ti/wlcore/sdio.c || { echo "PATCH_GATE_VIOLATION: 0020 wlcore sdio skip-redundant-hw-reset marker missing!" >&2; exit 1; }
+grep -Fq "CFLAGS_decompress.o += -O3" arch/arm/boot/compressed/Makefile || { echo "PATCH_GATE_VIOLATION: 0021 compressed decompress -O3 marker missing!" >&2; exit 1; }
+grep -Fq "no TX DMA channel, using PIO" drivers/spi/spi-imx.c || { echo "PATCH_GATE_VIOLATION: 0022 spi-imx ENODEV PIO debug marker missing!" >&2; exit 1; }
+
+if [ -f /gl/bsp/mazda-gen1/init/slot-init-c/slot-init.c ]; then
+  arm-linux-gnueabihf-gcc -DMZD_SLOT_INIT_FREESTANDING -static -no-pie -nostdlib -ffreestanding -fno-builtin -Os \
+    -Wall -Wextra -Werror -fno-stack-protector -fno-asynchronous-unwind-tables \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections,-z,noexecstack,--build-id=none \
+    -s -o /preview/slot-init.elf /gl/bsp/mazda-gen1/init/slot-init-c/slot-init.c
+fi
 
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
 # Reset to clean imx_v6_v7_defconfig whenever switching between sd-only and fastboot profiles so
@@ -3645,9 +3711,17 @@ if [ -n "$BASE_BUNDLE_OUT" ]; then
   fi
   BUNDLE_SLOT_IR="$MZD_SLOT_INITRAMFS"
   if [ -z "$BUNDLE_SLOT_IR" ] && [ -n "$BUNDLE_STAGE1" ] && [ -f "$BUNDLE_INITRD" ]; then
-    AUTO_SLOT_IR="$GREENLIGHT_OUT_DIR/slot-initramfs-${IMAGE_TAG}.cpio.zst"
+    AUTO_SLOT_INIT="$REPO_DIR/bsp/mazda-gen1/init/slot-init"
+    if [ -f "$GREENLIGHT_OUT_DIR/slot-init.elf" ]; then
+      AUTO_SLOT_INIT="$GREENLIGHT_OUT_DIR/slot-init.elf"
+    fi
+    if [ "$AUTO_SLOT_INIT" = "$GREENLIGHT_OUT_DIR/slot-init.elf" ] && command -v lz4 >/dev/null 2>&1; then
+      AUTO_SLOT_IR="$GREENLIGHT_OUT_DIR/slot-initramfs-${IMAGE_TAG}.cpio.lz4"
+    else
+      AUTO_SLOT_IR="$GREENLIGHT_OUT_DIR/slot-initramfs-${IMAGE_TAG}.cpio.zst"
+    fi
     build_slot_initramfs_cpio \
-      "$BUNDLE_INITRD" "" "" "$REPO_DIR/bsp/mazda-gen1/init/slot-init" "$AUTO_SLOT_IR"
+      "$BUNDLE_INITRD" "" "" "$AUTO_SLOT_INIT" "$AUTO_SLOT_IR"
     BUNDLE_SLOT_IR="$AUTO_SLOT_IR"
   fi
   pack_mzd_kit_base_tarball \

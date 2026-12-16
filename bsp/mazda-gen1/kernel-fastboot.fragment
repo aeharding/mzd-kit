@@ -15,12 +15,17 @@ CONFIG_BLK_DEV_INITRD=y
 CONFIG_INITRAMFS_SOURCE=""
 CONFIG_RD_ZSTD=y
 CONFIG_DECOMPRESS_ZSTD=y
+CONFIG_RD_LZ4=y
+CONFIG_DECOMPRESS_LZ4=y
 CONFIG_RD_GZIP=y
 # CONFIG_RD_BZIP2 is not set
 # CONFIG_RD_LZMA is not set
 # CONFIG_RD_XZ is not set
 # CONFIG_RD_LZO is not set
-# CONFIG_RD_LZ4 is not set
+# CONFIG_SWAP is not set
+# CONFIG_IOSCHED_BFQ is not set
+# CONFIG_MQ_IOSCHED_KYBER is not set
+# CONFIG_RCU_TRACE is not set
 
 # Permanent Zero-Brick Kconfig Locks (explicitly re-asserted across ALL profiles!)
 # CONFIG_IMX_THERMAL is not set

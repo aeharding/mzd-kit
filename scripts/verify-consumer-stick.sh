@@ -1112,6 +1112,89 @@ def parse_newc_cpio_member(
     return pos
 
 
+LZ4_LEGACY_MAGIC = b"\x02\x21\x4c\x18"
+MAX_LZ4_BLOCK_BYTES = 8 * 1024 * 1024
+
+
+def decompress_lz4_legacy(data, start, label):
+    """Pure-Python Linux CONFIG_RD_LZ4 legacy frame decompressor (magic 02 21 4c 18)."""
+    n = len(data)
+    if start + 4 > n or data[start : start + 4] != LZ4_LEGACY_MAGIC:
+        raise ValueError(f"{label}: invalid LZ4 legacy magic at offset {start}")
+    pos = start + 4
+    out = bytearray()
+    blocks = 0
+    while pos + 4 <= n:
+        chunk_sz = struct.unpack_from("<I", data, pos)[0]
+        if chunk_sz == 0:
+            pos += 4
+            break
+        if chunk_sz == 0x184C2102:
+            # Next concatenated LZ4 legacy member
+            break
+        if chunk_sz > MAX_LZ4_BLOCK_BYTES or pos + 4 + chunk_sz > n:
+            raise ValueError(
+                f"{label}: truncated/oversized LZ4 legacy block ({chunk_sz} B) at offset {pos}"
+            )
+        pos += 4
+        block = data[pos : pos + chunk_sz]
+        pos += chunk_sz
+        blocks += 1
+        bp = 0
+        blen = len(block)
+        block_out = bytearray()
+        while bp < blen:
+            tok = block[bp]
+            bp += 1
+            lit_len = tok >> 4
+            if lit_len == 15:
+                while True:
+                    if bp >= blen:
+                        raise ValueError(f"{label}: truncated LZ4 literal length")
+                    extra = block[bp]
+                    bp += 1
+                    lit_len += extra
+                    if extra != 255:
+                        break
+            if bp + lit_len > blen:
+                raise ValueError(f"{label}: truncated LZ4 literal payload")
+            if len(out) + len(block_out) + lit_len > MAX_DECOMPRESSED_BYTES:
+                raise ValueError(f"{label}: LZ4 member exceeds {MAX_DECOMPRESSED_BYTES} B cap")
+            block_out.extend(block[bp : bp + lit_len])
+            bp += lit_len
+            if bp == blen:
+                break
+            if bp + 2 > blen:
+                raise ValueError(f"{label}: truncated LZ4 match offset")
+            off = block[bp] | (block[bp + 1] << 8)
+            bp += 2
+            if off == 0 or off > len(block_out):
+                raise ValueError(f"{label}: invalid LZ4 match offset {off}")
+            match_len = (tok & 0x0F) + 4
+            if (tok & 0x0F) == 15:
+                while True:
+                    if bp >= blen:
+                        raise ValueError(f"{label}: truncated LZ4 match length")
+                    extra = block[bp]
+                    bp += 1
+                    match_len += extra
+                    if extra != 255:
+                        break
+            if len(out) + len(block_out) + match_len > MAX_DECOMPRESSED_BYTES:
+                raise ValueError(f"{label}: LZ4 member exceeds {MAX_DECOMPRESSED_BYTES} B cap")
+            # Copy byte-by-byte when overlapping (RLE), slice-copy otherwise
+            if off >= match_len:
+                src_pos = len(block_out) - off
+                block_out.extend(block_out[src_pos : src_pos + match_len])
+            else:
+                for _ in range(match_len):
+                    block_out.append(block_out[-off])
+        out.extend(block_out)
+    if blocks == 0:
+        raise ValueError(f"{label}: empty LZ4 legacy stream at offset {start}")
+    return bytes(out), pos
+
+
 def walk_initramfs_stream(
     data,
     files_map,
@@ -1200,6 +1283,21 @@ def walk_initramfs_stream(
                 files_map,
                 symlinks_map,
                 f"{label}[xz]",
+                zstd_cmd,
+                state,
+                depth + 1,
+                extra_targets=extra_targets,
+                extra_prefixes=extra_prefixes,
+                forbid_xz=forbid_xz,
+                mesa_drivers=mesa_drivers,
+            )
+        elif data[pos : pos + 4] == LZ4_LEGACY_MAGIC:
+            out, pos = decompress_lz4_legacy(data, pos, label)
+            walk_initramfs_stream(
+                out,
+                files_map,
+                symlinks_map,
+                f"{label}[lz4]",
                 zstd_cmd,
                 state,
                 depth + 1,
@@ -1656,7 +1754,6 @@ def verify_stage2_overlay_file(path, label):
 
 SLOT_INITRAMFS_REQUIRED_FIRMWARE = (
     "lib/firmware/ti-connectivity/wl128x-nvs.bin",
-    "lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin",
     "lib/firmware/ti-connectivity/TIInit_10.6.15.bts",
     "lib/firmware/v4l-coda960-imx6q.bin",
     "lib/firmware/regulatory.db",
@@ -1675,14 +1772,15 @@ def verify_slot_initramfs_file(path, label, zstd_cmd, allow_missing_zstd):
         fail(f"{label}: slot_initramfs size {sz} B outside [16, {MAX_SLOT_INITRAMFS_BYTES}]")
         return
     valid_magic = (
-        raw[:4] == b"\x28\xb5\x2f\xfd"
+        raw[:4] == LZ4_LEGACY_MAGIC
+        or raw[:4] == b"\x28\xb5\x2f\xfd"
         or raw[:2] == b"\x1f\x8b"
         or raw[:6] in (b"070701", b"070702")
     )
     if not valid_magic:
         fail(
             f"{label}: slot_initramfs bad archive magic {raw[:6]!r} "
-            f"(expected zstd, gzip, or uncompressed newc CPIO; xz is unsupported by Stage 1)"
+            f"(expected lz4-legacy, zstd, gzip, or uncompressed newc CPIO; xz is unsupported by Stage 1)"
         )
         return
 
@@ -1698,6 +1796,7 @@ def verify_slot_initramfs_file(path, label, zstd_cmd, allow_missing_zstd):
             zstd_cmd,
             state,
             0,
+            extra_targets=frozenset(("init",)),
             extra_prefixes=("lib/firmware/",),
             forbid_xz=True,
         )
@@ -1717,6 +1816,13 @@ def verify_slot_initramfs_file(path, label, zstd_cmd, allow_missing_zstd):
                 f"/lib/firmware/ blobs inside slot_initramfs (install `zstd` or pass --allow-missing-zstd)"
             )
         return
+
+    if "init" in symlinks_map:
+        fail(f"{label}:/init must not be a symlink")
+        return
+    if "init" in files_map and files_map["init"].startswith(b"\x7fELF"):
+        if not verify_static_musl_arm_elf_bytes(files_map["init"], f"{label}:/init"):
+            return
 
     missing_or_bad = []
     for req in SLOT_INITRAMFS_REQUIRED_FIRMWARE:

@@ -2761,7 +2761,7 @@ else
     fail "Flight Recorder & P2-3 hygiene check failed"
 fi
 
-# 20j: Reproducible Linux 7.3.7 kernel patch series completeness (0001..0006, 0008..0018, zero silent orphans)
+# 20j: Reproducible Linux 7.3.7 kernel patch series completeness (0001..0006, 0008..0022, zero silent orphans)
 KPATCH_MISSING=""
 KPATCH_COUNT=0
 for kp in "${REPO_DIR}"/bsp/mazda-gen1/patches/*.patch; do
@@ -2775,8 +2775,8 @@ for kp in "${REPO_DIR}"/bsp/mazda-gen1/patches/*.patch; do
         KPATCH_MISSING="${KPATCH_MISSING} ${kp_base}"
     fi
 done
-if [ "$KPATCH_COUNT" -eq 17 ] && [ -z "$KPATCH_MISSING" ]; then
-    pass "Reproducible kernel patch series: all 17 patches (0001..0006, 0008..0018) wired into build-base-image.sh preflight, apply loop & PATCH_GATE_VIOLATION"
+if [ "$KPATCH_COUNT" -eq 21 ] && [ -z "$KPATCH_MISSING" ]; then
+    pass "Reproducible kernel patch series: all 21 patches (0001..0006, 0008..0022) wired into build-base-image.sh preflight, apply loop & PATCH_GATE_VIOLATION"
 else
     fail "Reproducible kernel patch series mismatch (count=${KPATCH_COUNT}, unwired=${KPATCH_MISSING:-none})"
 fi

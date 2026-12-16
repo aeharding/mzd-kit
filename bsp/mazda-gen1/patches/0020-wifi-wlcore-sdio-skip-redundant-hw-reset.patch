@@ -1,0 +1,56 @@
+From: mzd-kit <dev@mzd-kit.org>
+Subject: [PATCH] wifi: wlcore: sdio: skip redundant mmc_hw_reset after cold/off power-up
+
+`wl12xx_sdio_power_on()` calls `pm_runtime_resume_and_get(&card->dev)` — which
+already runs a full `mmc_power_up()` (`reg_wl12xx` 70 ms + SDIO reinit) when
+resuming from `MMC_POWER_OFF` — and immediately followed it with an
+unconditional `mmc_hw_reset(card)`, forcing a second back-to-back ~105 ms
+power cycle on both initial `wlcore` probe and `hostapd` interface open.
+
+Skip `mmc_hw_reset(card)` when the card either just resumed from `MMC_POWER_OFF`
+/ runtime-suspended state or is on its first cold-boot power-on directly after
+`mmc_attach_sdio()`, while preserving full `mmc_hw_reset(card)` for any
+subsequent warm/recovery reset while already powered on.
+---
+ drivers/net/wireless/ti/wlcore/sdio.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/ti/wlcore/sdio.c b/drivers/net/wireless/ti/wlcore/sdio.c
+--- a/drivers/net/wireless/ti/wlcore/sdio.c
++++ b/drivers/net/wireless/ti/wlcore/sdio.c
+@@ -30,6 +30,7 @@
+ struct wl12xx_sdio_glue {
+ 	struct device *dev;
+ 	struct platform_device *core;
++	bool powered_once;
+ };
+ 
+ static const struct sdio_device_id wl1271_devices[] = {
+@@ -130,6 +131,8 @@
+ 	int ret;
+ 	struct sdio_func *func = dev_to_sdio_func(glue->dev);
+ 	struct mmc_card *card = func->card;
++	bool was_off = (card->host->ios.power_mode == MMC_POWER_OFF) ||
++		       pm_runtime_suspended(&card->dev);
+ 
+ 	ret = pm_runtime_resume_and_get(&card->dev);
+ 	if (ret < 0) {
+@@ -141,10 +144,15 @@
+ 
+ 	sdio_claim_host(func);
+ 	/*
+-	 * To guarantee that the SDIO card is power cycled, as required to make
+-	 * the FW programming to succeed, let's do a brute force HW reset.
++	 * Skip redundant mmc_hw_reset() when the card either just underwent a
++	 * full mmc_power_up() + mmc_sdio_reinit_card() inside runtime resume
++	 * from MMC_POWER_OFF, or is on its initial cold-boot probe right after
++	 * mmc_attach_sdio(). Preserve brute-force mmc_hw_reset() for warm or
++	 * error-recovery resets while already powered on.
+ 	 */
+-	mmc_hw_reset(card);
++	if (!was_off && glue->powered_once)
++		mmc_hw_reset(card);
++	glue->powered_once = true;
+ 
+ 	sdio_enable_func(func);
+ 	sdio_release_host(func);

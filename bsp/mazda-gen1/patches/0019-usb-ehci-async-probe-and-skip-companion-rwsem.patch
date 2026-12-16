@@ -1,0 +1,87 @@
+From: mzd-kit <dev@mzd-kit.org>
+Subject: [PATCH] usb/ehci/drivers: skip companion rwsem on integrated-TT EHCI and enable async probes
+
+1. On i.MX6Q ChipIdea USB controllers (`hcd->has_tt = 1`), there are zero
+   UHCI/OHCI companion controllers. Yet `ehci_run()` unconditionally takes
+   `down_write(&ehci_cf_port_reset_rwsem)`, blocking the second controller
+   (`ci_hdrc.1`) for 143-264 ms on PID 1 while `khubd` resets `usb 1-1` on
+   the first controller. Guard the companion rwsem with `if (!hcd->has_tt)`.
+2. Enable `PROBE_PREFER_ASYNCHRONOUS` on `ci_hdrc_imx`, `ci_hdrc`, `adv7180`,
+   and `caam` so USB, I2C camera decoder (`35-43 ms`), and CAAM RNG4 (`28 ms`)
+   probe in parallel across both Cortex-A9 cores alongside `sdhci-esdhc-imx`
+   and `imx-drm`.
+---
+ drivers/crypto/caam/ctrl.c        | 1 +
+ drivers/media/i2c/adv7180.c       | 1 +
+ drivers/usb/chipidea/ci_hdrc_imx.c | 1 +
+ drivers/usb/chipidea/core.c       | 1 +
+ drivers/usb/host/ehci-hcd.c       | 6 ++++--
+ 5 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/host/ehci-hcd.c b/drivers/usb/host/ehci-hcd.c
+--- a/drivers/usb/host/ehci-hcd.c
++++ b/drivers/usb/host/ehci-hcd.c
+@@ -627,7 +627,8 @@ static int ehci_run (struct usb_hcd *hcd)
+ 	 * a short delay lets the hardware catch up; new resets shouldn't
+ 	 * be started before the port switching actions could complete.
+ 	 */
+-	down_write(&ehci_cf_port_reset_rwsem);
++	if (!hcd->has_tt)
++		down_write(&ehci_cf_port_reset_rwsem);
+ 	ehci->rh_state = EHCI_RH_RUNNING;
+ 	ehci_writel(ehci, FLAG_CF, &ehci->regs->configured_flag);
+ 
+@@ -645,7 +646,8 @@ static int ehci_run (struct usb_hcd *hcd)
+ 		rc = ehci_handshake(ehci, &ehci->regs->status, STS_HALT,
+ 				    0, 100 * 1000);
+ 
+-	up_write(&ehci_cf_port_reset_rwsem);
++	if (!hcd->has_tt)
++		up_write(&ehci_cf_port_reset_rwsem);
+ 
+ 	if (rc) {
+ 		ehci_err(ehci, "USB %x.%x, controller refused to start: %d\n",
+diff --git a/drivers/usb/chipidea/ci_hdrc_imx.c b/drivers/usb/chipidea/ci_hdrc_imx.c
+--- a/drivers/usb/chipidea/ci_hdrc_imx.c
++++ b/drivers/usb/chipidea/ci_hdrc_imx.c
+@@ -774,6 +774,7 @@ static struct platform_driver ci_hdrc_imx_driver = {
+ 		.name = "imx_usb",
+ 		.of_match_table = ci_hdrc_imx_dt_ids,
+ 		.pm = pm_ptr(&ci_hdrc_imx_pm_ops),
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 	 },
+ };
+ 
+diff --git a/drivers/usb/chipidea/core.c b/drivers/usb/chipidea/core.c
+--- a/drivers/usb/chipidea/core.c
++++ b/drivers/usb/chipidea/core.c
+@@ -1484,6 +1484,7 @@ static struct platform_driver ci_hdrc_driver = {
+ 		.name	= "ci_hdrc",
+ 		.pm	= &ci_pm_ops,
+ 		.dev_groups = ci_groups,
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 	},
+ };
+ 
+diff --git a/drivers/media/i2c/adv7180.c b/drivers/media/i2c/adv7180.c
+--- a/drivers/media/i2c/adv7180.c
++++ b/drivers/media/i2c/adv7180.c
+@@ -1709,6 +1709,7 @@ static struct i2c_driver adv7180_driver = {
+ 		   .name = KBUILD_MODNAME,
+ 		   .pm = ADV7180_PM_OPS,
+ 		   .of_match_table = adv7180_of_id,
++		   .probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 		   },
+ 	.probe = adv7180_probe,
+ 	.remove = adv7180_remove,
+diff --git a/drivers/crypto/caam/ctrl.c b/drivers/crypto/caam/ctrl.c
+--- a/drivers/crypto/caam/ctrl.c
++++ b/drivers/crypto/caam/ctrl.c
+@@ -1161,6 +1161,7 @@ static struct platform_driver caam_driver = {
+ 		.name = "caam",
+ 		.of_match_table = caam_match,
+ 		.pm = pm_ptr(&caam_ctrl_pm_ops),
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 	},
+ 	.probe       = caam_probe,
+ };

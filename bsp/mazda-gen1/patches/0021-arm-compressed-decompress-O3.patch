@@ -1,0 +1,25 @@
+From: mzd-kit <dev@mzd-kit.org>
+Subject: [PATCH] ARM: compressed: compile decompress.o with -O3 under CONFIG_CC_OPTIMIZE_FOR_SIZE
+
+Under `CONFIG_CC_OPTIMIZE_FOR_SIZE=y` (`-Os`), `arch/arm/boot/compressed/decompress.o`
+(which `#include`s `lib/lz4/lz4_decompress.c`) builds without loop unrolling or
+hot-path inlining, costing ~20-28 ms during ARM32 LZ4 `zImage` self-decompression
+on Cortex-A9. Explicitly override `CFLAGS_decompress.o += -O3` to match kernel
+`lib/lz4/Makefile`.
+---
+ arch/arm/boot/compressed/Makefile | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm/boot/compressed/Makefile b/arch/arm/boot/compressed/Makefile
+--- a/arch/arm/boot/compressed/Makefile
++++ b/arch/arm/boot/compressed/Makefile
+@@ -17,6 +17,9 @@ endif
+ # string library code (-Os is enforced to keep it much smaller)
+ OBJS		+= string.o
+ CFLAGS_string.o	:= -Os
++
++# Hot LZ4/Zstd kernel decompressor loop benefits from -O3 even under -Os
++CFLAGS_decompress.o += -O3
+ 
+ ifeq ($(CONFIG_ARM_VIRT_EXT),y)
+ OBJS		+= hyp-stub.o

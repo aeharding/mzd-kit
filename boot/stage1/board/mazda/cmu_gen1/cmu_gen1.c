@@ -986,10 +986,104 @@ static int format_s1_prof(char *buf, size_t sz, const struct mzd_s1_prof *p)
 	return 0;
 }
 
+/*
+ * Read persisted BlueZ adapter BD_ADDR from already-mounted p4:/mzd-boot/persist/bluetooth/
+ * in RO mode (< 0.5 ms), mirroring lib-runtime.sh:find_expected_bt_adapter_mac():
+ *   1. Prefer an adapter directory `<ADAPTER_MAC>` that has a bonded `<PEER>/info` file.
+ *   2. Otherwise, accept the sole valid-MAC adapter directory if exactly one exists.
+ *   3. Clean no-op (returns false) if absent, empty, or ambiguous.
+ * Outputs LSB-first 6-byte Linux DT `local-bd-address`.
+ */
+static bool try_read_persisted_bt_bdaddr(u8 out_le[6])
+{
+	struct fs_dir_stream *dirs = NULL;
+	struct fs_dirent *dent = NULL;
+	char cands[4][18];
+	u8 cands_le[4][6];
+	u32 cand_count = 0;
+	u32 scanned = 0;
+	u32 i;
+
+	if (!out_le)
+		return false;
+
+	if (ext4fs_opendir("/mzd-boot/persist/bluetooth", &dirs) != 0 || !dirs)
+		return false;
+
+	while (scanned < 32U && ext4fs_readdir(dirs, &dent) == 0 && dent) {
+		u8 parsed_le[6];
+
+		scanned++;
+		if (dent->type != FS_DT_DIR)
+			continue;
+		if (!mzd_parse_bt_mac_le(dent->name, parsed_le))
+			continue;
+		if (cand_count < ARRAY_SIZE(cands)) {
+			memcpy(cands[cand_count], dent->name, 17);
+			cands[cand_count][17] = '\0';
+			memcpy(cands_le[cand_count], parsed_le, 6);
+		}
+		cand_count++;
+	}
+	ext4fs_closedir(dirs);
+
+	if (cand_count == 0U)
+		return false;
+
+	/* Prefer a candidate that holds at least one bonded <PEER>/info file. */
+	for (i = 0; i < cand_count && i < ARRAY_SIZE(cands); i++) {
+		char ad_path[64];
+		char peer_names[8][18];
+		u32 peer_count = 0;
+		u32 p_scanned = 0;
+		u32 j;
+
+		snprintf(ad_path, sizeof(ad_path), "/mzd-boot/persist/bluetooth/%s", cands[i]);
+		dirs = NULL;
+		if (ext4fs_opendir(ad_path, &dirs) != 0 || !dirs)
+			continue;
+		while (p_scanned < 16U && ext4fs_readdir(dirs, &dent) == 0 && dent) {
+			u8 peer_le[6];
+
+			p_scanned++;
+			if (dent->type != FS_DT_DIR)
+				continue;
+			if (!mzd_parse_bt_mac_le(dent->name, peer_le))
+				continue;
+			if (peer_count < ARRAY_SIZE(peer_names)) {
+				memcpy(peer_names[peer_count], dent->name, 17);
+				peer_names[peer_count][17] = '\0';
+				peer_count++;
+			}
+		}
+		ext4fs_closedir(dirs);
+
+		for (j = 0; j < peer_count; j++) {
+			char info_path[96];
+
+			snprintf(info_path, sizeof(info_path),
+				 "/mzd-boot/persist/bluetooth/%s/%s/info",
+				 cands[i], peer_names[j]);
+			if (ext4fs_exists(info_path)) {
+				memcpy(out_le, cands_le[i], 6);
+				return true;
+			}
+		}
+	}
+
+	if (cand_count == 1U) {
+		memcpy(out_le, cands_le[0], 6);
+		return true;
+	}
+
+	return false;
+}
+
 static int patch_linux_fdt(void *dtb, size_t max_size, u32 stage1_us,
 			   const char *target_name, u8 attempt, u8 max_attempts,
 			   u32 stage1_rc, const char *cmdline_override,
 			   u32 initrd_start, u32 initrd_size,
+			   const u8 *bt_bdaddr_le,
 			   const struct mzd_s1_prof *prof)
 {
 	int ret, chosen, n;
@@ -1073,6 +1167,17 @@ static int patch_linux_fdt(void *dtb, size_t max_size, u32 stage1_us,
 	if (ret < 0)
 		return ret;
 
+	if (bt_bdaddr_le) {
+		int bt_node = fdt_node_offset_by_compatible(dtb, -1, "ti,wl1285-st");
+
+		if (bt_node >= 0) {
+			ret = fdt_setprop(dtb, bt_node, "local-bd-address",
+					  bt_bdaddr_le, 6);
+			if (ret < 0)
+				return ret;
+		}
+	}
+
 	return fdt_pack(dtb);
 }
 
@@ -1083,6 +1188,7 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 			      bool verbose, struct mzd_s1_prof *prof)
 {
 	static const char * const initrd_names[] = {
+		"initramfs.cpio.lz4",
 		"initramfs.cpio.zst",
 		"initramfs.cpio.gz",
 		"initrd.cpio.gz",
@@ -1090,6 +1196,8 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 	};
 	char path[128];
 	char cmdline_buf[MZD_MAX_CMDLINE_BYTES + 1];
+	u8 bt_bdaddr_le[6];
+	bool has_bt_bdaddr = false;
 	loff_t k_len = 0, d_len = 0, i_len = 0;
 	u32 z_magic, z_start, z_end, f_magic, jump_us, t0;
 	int rc, n;
@@ -1166,6 +1274,10 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 	if (rc != 0 && rc != -ENOENT)
 		return rc;
 
+	/* Optional persisted Bluetooth adapter BD_ADDR for single-boot hci-ti bring-up */
+	if (target_name && strcmp(target_name, "os") == 0)
+		has_bt_bdaddr = try_read_persisted_bt_bdaddr(bt_bdaddr_le);
+
 	/* Prevent stale appended DTB inside zImage from overriding patched r2 DTB */
 	if ((z_end - z_start) < (u32)MZD_MAX_KERNEL_BYTES - 4U)
 		writel(0, MZD_KERNEL_LOAD_ADDR + (z_end - z_start));
@@ -1176,7 +1288,9 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 			     stage1_rc,
 			     cmdline_buf[0] ? cmdline_buf : NULL,
 			     i_len > 0 ? MZD_INITRD_LOAD_ADDR : 0U,
-			     (u32)i_len, prof);
+			     (u32)i_len,
+			     has_bt_bdaddr ? bt_bdaddr_le : NULL,
+			     prof);
 	if (rc != 0)
 		return rc;
 
@@ -1476,7 +1590,7 @@ int board_late_init(void)
 
 	u32 pm_late_start, gpt_late_start;
 	u32 gpt_vip_s, gpt_vip_e;
-	u32 gpt_mmc_s, gpt_mmc_e;
+	u32 gpt_mmc_s, gpt_mmc_mid, gpt_mmc_mid2, gpt_mmc_e;
 	u32 gpt_mzb_s, gpt_mzb_e;
 	u32 gpt_raw_s = 0, gpt_raw_e = 0;
 	u32 gpt_ext4_s = 0, gpt_ext4_e = 0;
@@ -1504,22 +1618,28 @@ int board_late_init(void)
 		parse_incoming_ibc_atags(telem->entry_r2, &ibc_rev,
 					 ibc_cmdline, sizeof(ibc_cmdline));
 
-	/* Phase 1: Direct ECSPI2 + GPIO42 VIP handshake & Back-key probe */
-	gpt_vip_s = read_gpt1();
-	vip_early_probe(&vip);
-	gpt_vip_e = read_gpt1();
-
-	/* Phase 2: Bring up uSDHC3 eMMC (DDR52 8-bit 3.3V) */
+	/* Phase 1+2 (Overlapped): Kick off uSDHC3 eMMC CMD0+CMD1 first so MMC04G's
+	 * cold-12V FTL busy wait runs in parallel with ECSPI2 VIP early probe (-3.6 ms),
+	 * then finish mmc_init() (DDR52 8-bit 3.3V). */
 	gpt_mmc_s = read_gpt1();
 	if (uclass_get_device_by_seq(UCLASS_MMC, 2, &mmc_dev) != 0)
 		uclass_first_device(UCLASS_MMC, &mmc_dev);
 	if (mmc_dev) {
 		mmc = mmc_get_mmc_dev(mmc_dev);
-		if (mmc) {
-			mmc_ret = mmc_init(mmc);
-			if (mmc_ret == 0)
-				desc = mmc_get_blk_desc(mmc);
-		}
+		if (mmc)
+			(void)mmc_start_init(mmc);
+	}
+	gpt_mmc_mid = read_gpt1();
+
+	gpt_vip_s = read_gpt1();
+	vip_early_probe(&vip);
+	gpt_vip_e = read_gpt1();
+
+	gpt_mmc_mid2 = read_gpt1();
+	if (mmc) {
+		mmc_ret = mmc_init(mmc);
+		if (mmc_ret == 0)
+			desc = mmc_get_blk_desc(mmc);
 	}
 	gpt_mmc_e = read_gpt1();
 
@@ -1547,7 +1667,8 @@ int board_late_init(void)
 		memset(&prof, 0, sizeof(prof));
 		prof.core_us = pm_delta_to_us(pm_late_start);
 		prof.vip_us = gpt_delta_to_us(gpt_vip_s, gpt_vip_e);
-		prof.mmc_us = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_e);
+		prof.mmc_us = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_mid) +
+			      gpt_delta_to_us(gpt_mmc_mid2, gpt_mmc_e);
 		prof.mzb_r_us = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
 		prof.mode = mmc_mode_short_tag(mmc->selected_mode);
 		prof.width = mmc->bus_width;
@@ -1628,7 +1749,8 @@ int board_late_init(void)
 		memset(&prof, 0, sizeof(prof));
 		prof.core_us = pm_delta_to_us(pm_late_start);
 		prof.vip_us = gpt_delta_to_us(gpt_vip_s, gpt_vip_e);
-		prof.mmc_us = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_e);
+		prof.mmc_us = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_mid) +
+			      gpt_delta_to_us(gpt_mmc_mid2, gpt_mmc_e);
 		prof.mzb_r_us = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
 		prof.mode = mmc_mode_short_tag(mmc->selected_mode);
 		prof.width = mmc->bus_width;
@@ -1702,7 +1824,8 @@ int board_late_init(void)
 	us_uboot_core = pm_delta_to_us(g_pm_board_init);
 	us_late_init = pm_delta_to_us(pm_late_start);
 	us_vip = gpt_delta_to_us(gpt_vip_s, gpt_vip_e);
-	us_mmc_init = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_e);
+	us_mmc_init = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_mid) +
+		      gpt_delta_to_us(gpt_mmc_mid2, gpt_mmc_e);
 	us_mzb1 = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
 	us_raw_read = gpt_delta_to_us(gpt_raw_s, gpt_raw_e);
 	us_ext4 = gpt_delta_to_us(gpt_ext4_s, gpt_ext4_e);

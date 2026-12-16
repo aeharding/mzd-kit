@@ -337,4 +337,57 @@ static inline void mzb1_plan_boot(const struct mzb1_block *cur, u32 stage1_abi,
 	out->next_block = next;
 }
 
+static inline int mzd_hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	return -1;
+}
+
+/*
+ * Parse a BlueZ adapter directory name ("XX:XX:XX:XX:XX:XX", MSB-first) into a
+ * Linux DT `local-bd-address` 6-byte LSB-first array (matching `bdaddr_t` and
+ * `Documentation/devicetree/bindings/net/bluetooth/bluetooth-controller.yaml`).
+ * Rejects malformed strings, all-00, and all-FF addresses.
+ */
+static inline bool mzd_parse_bt_mac_le(const char *s, u8 out_le[6])
+{
+	u8 msb[6];
+	u8 all_zero = 0U;
+	u8 all_ff = 0xFFU;
+	int i;
+
+	if (!s || !out_le)
+		return false;
+
+	for (i = 0; i < 6; i++) {
+		int hi = mzd_hex_nibble(s[i * 3]);
+		int lo = mzd_hex_nibble(s[i * 3 + 1]);
+
+		if (hi < 0 || lo < 0)
+			return false;
+		if (i < 5) {
+			if (s[i * 3 + 2] != ':')
+				return false;
+		} else {
+			if (s[17] != '\0')
+				return false;
+		}
+		msb[i] = (u8)((hi << 4) | lo);
+		all_zero |= msb[i];
+		all_ff &= msb[i];
+	}
+
+	if (all_zero == 0U || all_ff == 0xFFU)
+		return false;
+
+	for (i = 0; i < 6; i++)
+		out_le[i] = msb[5 - i];
+	return true;
+}
+
 #endif /* __MZD_STAGE1_MZB1_H */

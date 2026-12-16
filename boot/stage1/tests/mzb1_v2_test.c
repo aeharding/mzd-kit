@@ -386,12 +386,41 @@ static void test_12_case_state_machine_truth_table(void)
 	EXPECT(d.kind == MZB1_TARGET_STAGE2 && !d.need_commit, "NULL cur fails safe to Stage 2");
 }
 
+static void test_bt_mac_le_parser(void)
+{
+	u8 le[6];
+	static const u8 exp_upper[6] = { 0x37U, 0x89U, 0x8DU, 0xC1U, 0xD9U, 0x0EU };
+	static const u8 exp_lower[6] = { 0x55U, 0x44U, 0x33U, 0x22U, 0x11U, 0x00U };
+
+	memset(le, 0xAA, sizeof(le));
+	EXPECT(mzd_parse_bt_mac_le("0E:D9:C1:8D:89:37", le), "valid uppercase MAC parses");
+	EXPECT(memcmp(le, exp_upper, 6) == 0, "uppercase MAC converts to LSB-first DT byte order");
+
+	EXPECT(mzd_parse_bt_mac_le("00:11:22:33:44:55", le), "valid DT example MAC parses");
+	EXPECT(memcmp(le, exp_lower, 6) == 0, "DT binding example [55 44 33 22 11 00] matches");
+
+	EXPECT(mzd_parse_bt_mac_le("aa:bb:cc:dd:ee:01", le), "lowercase hex MAC parses");
+	EXPECT(le[0] == 0x01U && le[5] == 0xAAU, "lowercase MAC LSB-first order");
+
+	EXPECT(!mzd_parse_bt_mac_le(NULL, le), "NULL string rejected");
+	EXPECT(!mzd_parse_bt_mac_le("0E:D9:C1:8D:89:37", NULL), "NULL output rejected");
+	EXPECT(!mzd_parse_bt_mac_le("00:00:00:00:00:00", le), "all-zero MAC rejected");
+	EXPECT(!mzd_parse_bt_mac_le("FF:FF:FF:FF:FF:FF", le), "all-FF uppercase MAC rejected");
+	EXPECT(!mzd_parse_bt_mac_le("ff:ff:ff:ff:ff:ff", le), "all-FF lowercase MAC rejected");
+	EXPECT(!mzd_parse_bt_mac_le("0E:D9:C1:8D:89:3", le), "short MAC rejected");
+	EXPECT(!mzd_parse_bt_mac_le("0E:D9:C1:8D:89:37:00", le), "long MAC rejected");
+	EXPECT(!mzd_parse_bt_mac_le("0E-D9-C1-8D-89-37", le), "dash separator rejected");
+	EXPECT(!mzd_parse_bt_mac_le("0G:D9:C1:8D:89:37", le), "non-hex char rejected");
+	EXPECT(!mzd_parse_bt_mac_le("settings", le), "non-MAC filename rejected");
+}
+
 int main(void)
 {
 	test_golden_crc_and_validation();
 	test_legacy_v1_detection();
 	test_12_case_state_machine_truth_table();
-	printf("MZB1_V2_C11_TESTS_OK: golden_crc=0x%08x cases=12 legacy_v1=PASS\n",
+	test_bt_mac_le_parser();
+	printf("MZB1_V2_C11_TESTS_OK: golden_crc=0x%08x cases=12 legacy_v1=PASS bt_mac_le=PASS\n",
 	       MZB1_GOLDEN_V2_CRC32);
 	return 0;
 }

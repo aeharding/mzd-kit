@@ -1074,6 +1074,63 @@ attach_two_stage_files(
     slot_ir_bytes=b"\xfd7zXZ\x00" + b"\x00" * 32,
 )
 
+def encode_lz4_legacy_literal_block(payload):
+    """Minimal spec-valid Linux LZ4 legacy frame (`02 21 4c 18`) with pure literal block(s)."""
+    out = bytearray(b"\x02\x21\x4c\x18")
+    off = 0
+    while off < len(payload):
+        chunk = payload[off : off + 65536]
+        off += len(chunk)
+        blk = bytearray()
+        n = len(chunk)
+        if n < 15:
+            blk.append(n << 4)
+        else:
+            blk.append(15 << 4)
+            rem = n - 15
+            while rem >= 255:
+                blk.append(255)
+                rem -= 255
+            blk.append(rem)
+        blk.extend(chunk)
+        out.extend(struct.pack("<I", len(blk)))
+        out.extend(blk)
+    return bytes(out)
+
+good_slot_ir_lz4_entries = [
+    ("init", 0o100755, good_s2_static_elf),
+    ("lib/firmware/imx/sdma/sdma-imx6q.bin", 0o100644, b"SDMA_BLOB"),
+    ("lib/firmware/ti-connectivity/wl1271-nvs.bin", 0o100644, b"NVS_BLOB"),
+    ("lib/firmware/ti-connectivity/wl128x-nvs.bin", 0o120777, b"wl1271-nvs.bin"),
+    ("lib/firmware/ti-connectivity/TI128x_INIT.bts", 0o100644, b"BTS_BLOB"),
+    ("lib/firmware/ti-connectivity/TIInit_10.6.15.bts", 0o120777, b"TI128x_INIT.bts"),
+    ("lib/firmware/vpu_fw_imx6q.bin", 0o100644, b"VPU_FW_BLOB"),
+    ("lib/firmware/v4l-coda960-imx6q.bin", 0o120777, b"vpu_fw_imx6q.bin"),
+    ("lib/firmware/regulatory.db", 0o100644, b"REGDB_BLOB"),
+]
+good_slot_ir_lz4 = encode_lz4_legacy_literal_block(build_newc_cpio(good_slot_ir_lz4_entries))
+bad_slot_ir_lz4_glibc_init = encode_lz4_legacy_literal_block(
+    build_newc_cpio([
+        ("init", 0o100755, bad_s2_glibc_elf) if e[0] == "init" else e
+        for e in good_slot_ir_lz4_entries
+    ])
+)
+bad_slot_ir_lz4_no_bts = encode_lz4_legacy_literal_block(
+    build_newc_cpio([
+        e for e in good_slot_ir_lz4_entries
+        if e[0] != "lib/firmware/ti-connectivity/TIInit_10.6.15.bts"
+    ])
+)
+
+for slug, ir_bytes in [
+    ("valid-two-stage-lz4-static-init", good_slot_ir_lz4),
+    ("bad-two-stage-lz4-glibc-init", bad_slot_ir_lz4_glibc_init),
+    ("bad-two-stage-lz4-no-bts", bad_slot_ir_lz4_no_bts),
+]:
+    d = os.path.join(root, slug)
+    write_stick(d)
+    attach_two_stage_files(d, good_s1, good_s2_ov, slot_ir_bytes=ir_bytes)
+
 for slug, ir_bytes in [
     ("bad-two-stage-slot-no-wl-nvs", slot_ir_without("lib/firmware/ti-connectivity/wl128x-nvs.bin")),
     ("bad-two-stage-slot-no-bts", slot_ir_without("lib/firmware/ti-connectivity/TIInit_10.6.15.bts")),
@@ -1433,6 +1490,12 @@ expect_fail "32l. slot_initramfs dangling wl128x-nvs.bin symlink FAILS CLOSED" \
   "/lib/firmware/ti-connectivity/wl128x-nvs.bin (dangling symlink" "${TMP_ROOT}/bad-two-stage-slot-dangling-nvs"
 expect_fail "32m. Legacy abi_ver=1 Stage 1 MZD1 FAILS CLOSED (MZB1 v2 abi_ver>=2 required)" \
   "MZD1 abi_ver=1 < 2" "${TMP_ROOT}/bad-two-stage-mzd1-abi1"
+expect_pass "32n. LZ4-legacy slot_initramfs with static ARMv7 ELF /init (no busybox/wl128x-fw) PASSES" \
+  "${TMP_ROOT}/valid-two-stage-lz4-static-init"
+expect_fail "32o. LZ4-legacy slot_initramfs with dynamically-linked /init FAILS CLOSED" \
+  "failed stripped static ARMv7 musl ELF check" "${TMP_ROOT}/bad-two-stage-lz4-glibc-init"
+expect_fail "32p. LZ4-legacy slot_initramfs missing TIInit_10.6.15.bts FAILS CLOSED" \
+  "/lib/firmware/ti-connectivity/TIInit_10.6.15.bts (missing)" "${TMP_ROOT}/bad-two-stage-lz4-no-bts"
 
 # 33: Fail-loud Mesa shader-cache contract checks (etnaviv_dri.so / libgallium-*.so)
 expect_pass "33a. Mesa 24.0.9 etnaviv_dri.so + usr/share/mzd/mesa-profile.txt (shader_cache=enabled) PASSES" \

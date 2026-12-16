@@ -1269,12 +1269,16 @@ fn trigger_stock_escape(
 const MAX_KEXEC_MODULE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STAGE2_OVERLAY_BYTES: u64 = 12 * 1024 * 1024;
 
-/// Validate gzip (`1f 8b`), zstd (`28 b5 2f fd`), or SVR4 newc/crc CPIO (`070701`/`070702`) magic.
-fn has_valid_initramfs_magic(buf: &[u8], allow_zstd: bool) -> bool {
+/// Validate gzip (`1f 8b`), zstd (`28 b5 2f fd`), Linux LZ4-legacy (`02 21 4c 18`),
+/// or SVR4 newc/crc CPIO (`070701`/`070702`) magic.
+fn has_valid_initramfs_magic(buf: &[u8], allow_modern_compression: bool) -> bool {
     if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b {
         return true;
     }
-    if allow_zstd && buf.len() >= 4 && buf[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+    if allow_modern_compression
+        && buf.len() >= 4
+        && (buf[..4] == [0x28, 0xb5, 0x2f, 0xfd] || buf[..4] == [0x02, 0x21, 0x4c, 0x18])
+    {
         return true;
     }
     buf.len() >= 6 && (&buf[..6] == b"070701" || &buf[..6] == b"070702")
@@ -1516,7 +1520,7 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
                 }
                 if !has_valid_initramfs_magic(&buf, true) {
                     return Err(KexecError::InvalidInput(format!(
-                        "slot_initramfs {} missing zstd/gzip/newc CPIO magic",
+                        "slot_initramfs {} missing lz4-legacy/zstd/gzip/newc CPIO magic",
                         rel.display()
                     )));
                 }
@@ -2739,5 +2743,23 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initramfs_magic_accepts_lz4_legacy_only_when_modern_allowed() {
+        let lz4_legacy = [0x02u8, 0x21, 0x4c, 0x18, 0x04, 0x00, 0x00, 0x00];
+        let zstd = [0x28u8, 0xb5, 0x2f, 0xfd, 0x20, 0x00];
+        let gzip = [0x1fu8, 0x8b, 0x08, 0x00];
+        let lz4_standard_frame = [0x04u8, 0x22, 0x4d, 0x18, 0x64, 0x40];
+
+        assert!(has_valid_initramfs_magic(&lz4_legacy, true));
+        assert!(has_valid_initramfs_magic(&zstd, true));
+        assert!(has_valid_initramfs_magic(&gzip, true));
+        // Stock 3.0.35 stage2_overlay rejects modern zstd & lz4-legacy
+        assert!(!has_valid_initramfs_magic(&lz4_legacy, false));
+        assert!(!has_valid_initramfs_magic(&zstd, false));
+        assert!(has_valid_initramfs_magic(&gzip, false));
+        // Linux CONFIG_RD_LZ4 requires legacy framing (`lz4 -l`), never standard frame magic
+        assert!(!has_valid_initramfs_magic(&lz4_standard_frame, true));
     }
 }

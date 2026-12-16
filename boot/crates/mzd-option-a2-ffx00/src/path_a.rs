@@ -1308,7 +1308,9 @@ fn classify_stage2_overlay_filename(bytes: &[u8]) -> Result<&'static str, Option
 }
 
 fn classify_slot_initramfs_filename(bytes: &[u8]) -> Result<&'static str, OptionA2Error> {
-    if bytes.len() >= 4 && bytes[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+    if bytes.len() >= 4 && bytes[..4] == [0x02, 0x21, 0x4c, 0x18] {
+        Ok("initramfs.cpio.lz4")
+    } else if bytes.len() >= 4 && bytes[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
         Ok("initramfs.cpio.zst")
     } else if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         Ok("initramfs.cpio.gz")
@@ -1316,7 +1318,7 @@ fn classify_slot_initramfs_filename(bytes: &[u8]) -> Result<&'static str, Option
         Ok("initrd.cpio")
     } else {
         Err(OptionA2Error::InvalidInput(
-            "slot initramfs missing zstd (28 b5 2f fd), gzip (1f 8b), or newc CPIO magic"
+            "slot initramfs missing lz4-legacy (02 21 4c 18), zstd (28 b5 2f fd), gzip (1f 8b), or newc CPIO magic"
                 .to_string(),
         ))
     }
@@ -1476,7 +1478,7 @@ pub fn stage_two_stage_p3_factory_files(
 }
 
 /// Stage Stage 1's canonical single-slot OS boot files (`zImage`, `board.dtb`, optional
-/// `initramfs.cpio.{zst,gz}` / `initrd.cpio`, sanitized `cmdline`) inside `<os_dir>/boot/` —
+/// `initramfs.cpio.{lz4,zst,gz}` / `initrd.cpio`, sanitized `cmdline`) inside `<os_dir>/boot/` —
 /// 100% matching `boot/stage1/board/mazda/cmu_gen1/cmu_gen1.c::try_boot_linux_dir`.
 fn stage_os_boot_files(
     os_dir: &Path,
@@ -1501,6 +1503,7 @@ fn stage_os_boot_files(
 
     // Remove all known initrd filenames first so Stage 1 can never pick a stale older format.
     for old_name in [
+        "initramfs.cpio.lz4",
         "initramfs.cpio.zst",
         "initramfs.cpio.gz",
         "initrd.cpio.gz",
@@ -4393,6 +4396,66 @@ mod tests {
         );
         assert_eq!(read_prefix_512(&mbr_file).unwrap(), factory_mbr);
         assert_eq!(read_prefix_512(&ffx00).unwrap(), factory_s0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slot_initramfs_lz4_legacy_classification_and_stale_cleanup() {
+        let lz4_legacy = [0x02u8, 0x21, 0x4c, 0x18, 0x04, 0x00, 0x00, 0x00];
+        let zstd = [0x28u8, 0xb5, 0x2f, 0xfd, 0x20, 0x00];
+        let gzip = [0x1fu8, 0x8b, 0x08, 0x00];
+        let newc = b"07070100000000";
+        let lz4_standard = [0x04u8, 0x22, 0x4d, 0x18, 0x64, 0x40];
+
+        assert_eq!(
+            classify_slot_initramfs_filename(&lz4_legacy).unwrap(),
+            "initramfs.cpio.lz4"
+        );
+        assert_eq!(
+            classify_slot_initramfs_filename(&zstd).unwrap(),
+            "initramfs.cpio.zst"
+        );
+        assert_eq!(
+            classify_slot_initramfs_filename(&gzip).unwrap(),
+            "initramfs.cpio.gz"
+        );
+        assert_eq!(
+            classify_slot_initramfs_filename(newc).unwrap(),
+            "initrd.cpio"
+        );
+        assert!(classify_slot_initramfs_filename(&lz4_standard).is_err());
+
+        // Upgrading from zstd -> lz4-legacy removes stale initramfs.cpio.zst and writes initramfs.cpio.lz4
+        let root = std::env::temp_dir().join(format!("mzd-a2-lz4-slot-ir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let os_dir = root.join("os");
+        let boot_dir = os_dir.join("boot");
+        fs::create_dir_all(&boot_dir).unwrap();
+        fs::write(boot_dir.join("initramfs.cpio.zst"), zstd).unwrap();
+
+        let zimg_path = root.join("zImage");
+        let mut zimg = vec![0u8; 64];
+        zimg[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+        zimg[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        zimg[0x2c..0x30].copy_from_slice(&64u32.to_le_bytes());
+        fs::write(&zimg_path, &zimg).unwrap();
+
+        let dtb_path = root.join("board.dtb");
+        let mut dtb = vec![0u8; 64];
+        dtb[0..4].copy_from_slice(&FDT_MAGIC_BE);
+        dtb[4..8].copy_from_slice(&64u32.to_be_bytes());
+        fs::write(&dtb_path, &dtb).unwrap();
+
+        let ir_path = root.join("slot-initramfs.cpio.lz4");
+        fs::write(&ir_path, lz4_legacy).unwrap();
+
+        stage_os_boot_files(&os_dir, &zimg_path, &dtb_path, Some(&ir_path), None)
+            .expect("stage_os_boot_files must accept LZ4-legacy initramfs");
+        assert!(!boot_dir.join("initramfs.cpio.zst").exists());
+        assert_eq!(
+            fs::read(boot_dir.join("initramfs.cpio.lz4")).unwrap(),
+            lz4_legacy
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

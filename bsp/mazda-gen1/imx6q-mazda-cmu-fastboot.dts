@@ -51,6 +51,7 @@
 	no-1-8-v;
 	no-sd;
 	no-sdio;
+	post-power-on-delay-ms = <1>;
 	keep-power-in-suspend;
 	mazda,boot1-only-rw;
 	status = "okay";

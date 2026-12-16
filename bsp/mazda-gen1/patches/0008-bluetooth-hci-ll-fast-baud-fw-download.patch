@@ -9,9 +9,15 @@ completes downloads the entire 46 KiB firmware script in ~160 ms (~3.8 s faster
 on every cold boot and Phase 2 Option A2 direct boot).
 
 Also:
-  - Extends the WL1285Q BT_EN reset pulse (5 ms -> 50 ms) and post-deassert
-    wake delay (100 ms -> 150 ms) so UART4 CTS asserts reliably after both
-    cold boots and warm kexec from Stock 3.0.35.
+  - Replaces the 50 ms reset + 150 ms CPU busy-wait spinlock (`mdelay(150)`)
+    with sleepable `msleep(retry == 3 ? 15 : 50)` + `msleep(retry == 3 ? 15 : 100)`
+    paired with `serdev_device_wait_for_cts(serdev, true, 200)` so WL1285Q wakes
+    as soon as hardware CTS asserts without burning CPU cycles (falling back to
+    full 50 ms / 100 ms settle margins on retry).
+  - Reads standard DT `local-bd-address` (LSB-first, matching `bdaddr_t`) in
+    `hci_ti_probe()` before falling back to `nvmem_cell_get()` so Stage 1
+    bootloader-injected adapter MACs program on the single initial HCI boot
+    without triggering a second `.bts` firmware download.
   - Resets the serdev baudrate back to 115,200 bps at the start of each BT_EN
     retry iteration.
   - Hardens ll_set_bdaddr() with HCI command-complete status checking
@@ -150,10 +156,10 @@ diff --git a/drivers/bluetooth/hci_ll.c b/drivers/bluetooth/hci_ll.c
  		/* Reset the Bluetooth device */
  		gpiod_set_value_cansleep(lldev->enable_gpio, 0);
 -		msleep(5);
-+		msleep(50);
++		msleep(retry == 3 ? 15 : 50);
  		gpiod_set_value_cansleep(lldev->enable_gpio, 1);
 -		mdelay(100);
-+		mdelay(150);
++		msleep(retry == 3 ? 15 : 100);
  		err = serdev_device_wait_for_cts(serdev, true, 200);
  		if (err) {
  			bt_dev_err(hu->hdev, "Failed to get CTS");
@@ -182,3 +188,20 @@ diff --git a/drivers/bluetooth/hci_ll.c b/drivers/bluetooth/hci_ll.c
  		__le32 speed_le = cpu_to_le32(speed);
  		struct sk_buff *skb;
  
+@@ -722,6 +778,16 @@
+ 	    of_device_is_compatible(serdev->dev.of_node, "ti,wl1837-st"))
+ 		lldev->broken_enhanced_setup = true;
+ 
++	/* Prefer standard DT local-bd-address (LSB-first, matching bdaddr_t)
++	 * injected by bootloader before falling back to nvmem_cell_get().
++	 */
++	if (!of_property_read_u8_array(serdev->dev.of_node, "local-bd-address",
++				       lldev->bdaddr.b, sizeof(bdaddr_t)) &&
++	    bacmp(&lldev->bdaddr, BDADDR_ANY) &&
++	    bacmp(&lldev->bdaddr, BDADDR_NONE))
++		return hci_uart_register_device(hu, &llp);
++	bacpy(&lldev->bdaddr, BDADDR_ANY);
++
+ 	/* optional BD address from nvram */
+ 	bdaddr_cell = nvmem_cell_get(&serdev->dev, "bd-address");
+ 	if (IS_ERR(bdaddr_cell)) {

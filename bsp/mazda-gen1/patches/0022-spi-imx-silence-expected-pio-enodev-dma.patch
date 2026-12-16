@@ -1,0 +1,40 @@
+From: mzd-kit <dev@mzd-kit.org>
+Subject: [PATCH] spi: imx: log -ENODEV DMA fallback at debug level for PIO-only nodes
+
+Board DTS nodes that intentionally omit `dmas`/`dma-names` for low-latency PIO
+(e.g., 20-byte VIP SPI frames on `&ecspi2`) return `-ENODEV` from
+`dma_request_chan()`, which previously emitted a `KERN_ERR` line to the serial
+console even under `quiet` (~5-7 ms blocking write at 115,200 baud). Log
+`-ENODEV` at `dev_dbg` while keeping `dev_err_probe` loud for all genuine DMA
+failures.
+---
+ drivers/spi/spi-imx.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/spi/spi-imx.c b/drivers/spi/spi-imx.c
+--- a/drivers/spi/spi-imx.c
++++ b/drivers/spi/spi-imx.c
+@@ -1411,7 +1411,10 @@ static int spi_imx_sdma_init(struct device *dev, struct spi_imx_data *spi_imx,
+ 	controller->dma_tx = dma_request_chan(dev, "tx");
+ 	if (IS_ERR(controller->dma_tx)) {
+ 		ret = PTR_ERR(controller->dma_tx);
+-		dev_err_probe(dev, ret, "can't get the TX DMA channel!\n");
++		if (ret == -ENODEV)
++			dev_dbg(dev, "no TX DMA channel, using PIO\n");
++		else
++			dev_err_probe(dev, ret, "can't get the TX DMA channel!\n");
+ 		controller->dma_tx = NULL;
+ 		goto err;
+ 	}
+@@ -1420,7 +1423,10 @@ static int spi_imx_sdma_init(struct device *dev, struct spi_imx_data *spi_imx,
+ 	controller->dma_rx = dma_request_chan(dev, "rx");
+ 	if (IS_ERR(controller->dma_rx)) {
+ 		ret = PTR_ERR(controller->dma_rx);
+-		dev_err_probe(dev, ret, "can't get the RX DMA channel!\n");
++		if (ret == -ENODEV)
++			dev_dbg(dev, "no RX DMA channel, using PIO\n");
++		else
++			dev_err_probe(dev, ret, "can't get the RX DMA channel!\n");
+ 		controller->dma_rx = NULL;
+ 		goto err;
+ 	}
