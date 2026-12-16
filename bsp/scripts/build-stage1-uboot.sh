@@ -239,66 +239,12 @@ run_build_inner() {
     fi
     echo "  ELF nm symbol gate: ZERO_BRICK_SYMBOLS_CLEAN"
 
-    echo "[stage1] Gate 2b/4: C11 host mzb1.h ABI & golden CRC-32 parity check ..."
-    mkdir -p "${work}/mzb1_inc/linux"
-    printf '#include <stddef.h>\n' > "${work}/mzb1_inc/linux/stddef.h"
-    printf '#include <stdint.h>\n' > "${work}/mzb1_inc/linux/types.h"
-    cat > "${work}/mzb1_parity.c" <<'MZB1C'
-#include <stdint.h>
-#include <stddef.h>
-#include <stdio.h>
-#include <string.h>
-typedef uint8_t u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-#define __packed __attribute__((packed))
-#include "mzb1.h"
-
-static uint32_t crc32_ieee(const uint8_t *buf, size_t len) {
-    uint32_t crc = 0xFFFFFFFFU;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= (uint32_t)buf[i];
-        for (int b = 0; b < 8; b++)
-            crc = (crc >> 1) ^ (0xEDB88320U & -(crc & 1U));
-    }
-    return ~crc;
-}
-
-int main(void) {
-    struct mzb1_block b;
-    memset(&b, 0, sizeof(b));
-    b.magic = MZB1_MAGIC_LE;
-    b.schema_ver = MZB1_SCHEMA_VER;
-    b.flags = MZB1_FLAG_VERBOSE_UART;
-    b.seq = 0x0102030405060708ULL;
-    b.active_slot = MZB1_SLOT_B;
-    b.pending_slot = MZB1_SLOT_A;
-    b.default_os = MZB1_DEFAULT_STOCK;
-    b.boot_attempts = 2;
-    b.max_attempts = 3;
-    b.next_action = MZB1_ACTION_BOOT_CUSTOM_ONCE;
-    b.stage2_part_num = 3;
-    b.os_part_num = 4;
-    b.last_stage1_rc = MZB1_RC_ROLLED_BACK;
-    b.min_stage1_abi = 1;
-    b.p3_start_lba = 0x00123400ULL;
-    b.p3_sectors = 0x00080000ULL;
-    b.p4_start_lba = 0x001A3400ULL;
-    b.p4_sectors = 0x00300000ULL;
-    b.crc32 = crc32_ieee((const uint8_t *)&b, MZB1_CRC_OFFSET);
-    if (b.crc32 != 0x85F8CCF7U) {
-        fprintf(stderr, "MZB1 CRC mismatch: expected 0x85f8ccf7, got 0x%08x\n", b.crc32);
-        return 1;
-    }
-    return 0;
-}
-MZB1C
-    gcc -std=c11 -Wall -Werror -I"${work}/mzb1_inc" \
+    echo "[stage1] Gate 2b/4: C11 host mzb1.h v2 ABI, golden CRC-32, legacy-v1 & 12-case truth table ..."
+    gcc -std=c11 -Wall -Wextra -Werror \
         -I"${stage1_dir}/board/mazda/cmu_gen1" \
-        "${work}/mzb1_parity.c" -o "${work}/mzb1_parity"
-    "${work}/mzb1_parity"
-    echo "  C11 mzb1.h ABI & golden CRC-32 (0x85f8ccf7): PASS"
+        "${stage1_dir}/tests/mzb1_v2_test.c" -o "${work}/mzb1_v2_test"
+    "${work}/mzb1_v2_test"
+    echo "  C11 mzb1.h v2 ABI, golden CRC-32 (0xdcdc286a), legacy-v1 & 12-case truth table: PASS"
 
     echo "[stage1] Gate 3/4: PIC relocation audit (R_ARM_RELATIVE only) ..."
     local bad_relocs

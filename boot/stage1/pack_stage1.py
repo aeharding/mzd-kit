@@ -23,7 +23,7 @@ STUB_OFF = 0x80
 #   bit0: DDR52 8-bit 3.3V eMMC
 #   bit1: ext4 RO slot loader
 #   bit2: ECSPI2 VIP Back-key probe
-#   bit3: MZB1 dual-sector atomic A/B + 3-strike rollback
+#   bit3: MZB1 v2 dual-sector atomic single-slot + 3-strike Stage 2 recovery
 #   bit4: PMCCNTR + 3MHz GPT1 telemetry
 #   bit5: 512 KiB chunked DDR52 eMMC read + ATAGS Stock/Stage2 handoff
 MZD1_CAPS_DEFAULT = 0x0000003F
@@ -110,8 +110,8 @@ def verify_image(image: bytes, max_bytes: int | None = None) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--verify", metavar="BIN", help="Verify an existing packed mzd-stage1.bin")
-    ap.add_argument("--semver", default="1.0.0", help="Stage 1 semver (default: 1.0.0)")
-    ap.add_argument("--abi", type=int, default=1, help="Stage 1 ABI version (default: 1)")
+    ap.add_argument("--semver", default="2.0.0", help="Stage 1 semver (default: 2.0.0)")
+    ap.add_argument("--abi", type=int, default=2, help="Stage 1 ABI version (default: 2)")
     ap.add_argument(
         "--caps",
         type=lambda x: int(x, 0),

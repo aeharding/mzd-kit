@@ -6,11 +6,13 @@
  *   - True silent hot path (un-silences UART2 only on verbose flag, bench mode, or failure)
  *   - Glitch-free ECSPI2 + GPIO42 Renesas VIP early probe (0x0002 + 0x0160 + 0x0030)
  *     with 1-frame warm-kexec flush and NACK retry for Back-key detection (0x00B3/0x009B)
- *   - Atomic dual-sector MZB1 boot-control block on mmcblk0boot1 sectors 1 & 5
+ *   - Atomic dual-sector MZB1 v2 boot-control block on mmcblk0boot1 sectors 1 & 5
  *     with double-layered Zero-Brick write fence (board + drivers/mmc/mmc_write.c)
- *   - 3-strike rollback state machine mirroring boot/crates/mzd-boot-layout/src/mzb1.rs
- *   - Direct FDT Linux boot (zImage + board.dtb [+ initramfs] [+ cmdline])
+ *   - Single-slot 3-strike trial & recovery state machine in mzb1.h mirroring
+ *     boot/crates/mzd-boot-layout/src/mzb1.rs
+ *   - Direct FDT Linux boot (p4:/mzd-boot/os/boot/{zImage,board.dtb[,initramfs][,cmdline]})
  *   - Canonical IBC 1.68.21 ATAGS boot for preserved Stock 3.0.35 and Stage 2 overlay
+ *   - Fail-closed legacy MZB1 v1 route to Stage 2 Recovery (0 boot1 writes)
  *   - Non-destructive RAM-benchmark mode when MZB1 is absent (zero eMMC writes)
  */
 
@@ -22,7 +24,6 @@
 #include <init.h>
 #include <mmc.h>
 #include <part.h>
-#include <u-boot/crc.h>
 #include <asm/arch/clock.h>
 #include <asm/arch/imx-regs.h>
 #include <asm/cache.h>
@@ -96,8 +97,8 @@ DECLARE_GLOBAL_DATA_PTR;
 #define MZD_CCM_CCGR6			(CCM_BASE_ADDR + 0x80)
 
 /* Stage 1 version / ABI identity (must match uboot-version.env & pack_stage1.py) */
-#define MZD_STAGE1_VER_STR		"1.0.0"
-#define MZD_STAGE1_ABI			MZB1_STAGE1_ABI_V1
+#define MZD_STAGE1_VER_STR		"2.0.0"
+#define MZD_STAGE1_ABI			MZB1_STAGE1_ABI_V2
 #define MZD_STAGE1_CAPS			0x0000003FU
 
 /* Image staging ceilings (strictly disjoint from lvds_fb0 @ 0x1800_0000 & kexec_vault @ 0x37FF_2000) */
@@ -578,64 +579,13 @@ struct mzb1_runtime {
 	bool valid;
 	bool copy_a_valid;
 	bool copy_b_valid;
+	bool legacy_v1;
+	u64 legacy_v1_seq;
+	u8 legacy_v1_stage2_part;
 	u32 active_sector;
 	u32 next_write_sector;
 	u32 boot1_magics[8];
 };
-
-enum mzb1_boot_kind {
-	MZB1_TARGET_CUSTOM = 0,
-	MZB1_TARGET_STAGE2 = 1,
-	MZB1_TARGET_STOCK  = 2,
-};
-
-struct mzb1_decision {
-	enum mzb1_boot_kind kind;
-	u8 slot;		/* MZB1_SLOT_A or MZB1_SLOT_B when CUSTOM */
-	u8 attempt;		/* 1..=max_attempts when CUSTOM */
-	bool rolled_back;
-	u32 reason_rc;
-	bool need_commit;
-	struct mzb1_block next_block;
-};
-
-static bool mzb1_validate(const struct mzb1_block *blk)
-{
-	u32 calc;
-
-	if (blk->magic != MZB1_MAGIC_LE)
-		return false;
-	if (blk->schema_ver != MZB1_SCHEMA_VER)
-		return false;
-	if (blk->active_slot > MZB1_SLOT_B)
-		return false;
-	if (blk->pending_slot > MZB1_SLOT_B && blk->pending_slot != MZB1_SLOT_NONE)
-		return false;
-	if (blk->default_os > MZB1_DEFAULT_STOCK)
-		return false;
-	if (blk->max_attempts < MZB1_MIN_ATTEMPTS ||
-	    blk->max_attempts > MZB1_MAX_ATTEMPTS_CAP)
-		return false;
-	if (blk->next_action > MZB1_ACTION_INSTALL_COMPLETE)
-		return false;
-	if (blk->stage2_part_num < MZB1_MIN_DATA_PART ||
-	    blk->stage2_part_num > MZB1_MAX_DATA_PART)
-		return false;
-	if (blk->os_part_num < MZB1_MIN_DATA_PART ||
-	    blk->os_part_num > MZB1_MAX_DATA_PART)
-		return false;
-
-	calc = crc32(0, (const unsigned char *)blk, MZB1_CRC_OFFSET);
-	return calc == blk->crc32;
-}
-
-static void mzb1_finalize_crc(struct mzb1_block *blk)
-{
-	blk->magic = MZB1_MAGIC_LE;
-	blk->schema_ver = MZB1_SCHEMA_VER;
-	memset(blk->reserved, 0, sizeof(blk->reserved));
-	blk->crc32 = crc32(0, (const unsigned char *)blk, MZB1_CRC_OFFSET);
-}
 
 static void mzb1_read_boot1(struct blk_desc *desc, struct mzb1_runtime *rt)
 {
@@ -673,6 +623,21 @@ static void mzb1_read_boot1(struct blk_desc *desc, struct mzb1_runtime *rt)
 			rt->valid = true;
 			rt->active_sector = MZB1_SECTOR_B;
 			rt->next_write_sector = MZB1_SECTOR_A;
+		} else {
+			bool leg_a = mzb1_is_legacy_v1(a);
+			bool leg_b = mzb1_is_legacy_v1(b);
+
+			if (leg_a || leg_b) {
+				const struct mzb1_block *leg =
+					(leg_a && (!leg_b || a->seq >= b->seq)) ? a : b;
+				u8 part = leg->stage2_part_num;
+
+				rt->legacy_v1 = true;
+				rt->legacy_v1_seq = leg->seq;
+				rt->legacy_v1_stage2_part =
+					(part >= MZB1_MIN_DATA_PART && part <= MZB1_MAX_DATA_PART)
+					? part : MZB1_DEFAULT_STAGE2_PART;
+			}
 		}
 	}
 
@@ -733,131 +698,6 @@ static int mzb1_write_sector(struct blk_desc *desc, struct mzb1_runtime *rt,
 	/* Unconditionally restore User Data Area (hwpart 0) */
 	(void)blk_dselect_hwpart(desc, 0);
 	return ret;
-}
-
-/* Exact C mirror of boot/crates/mzd-boot-layout/src/mzb1.rs::evaluate_stage1_boot() */
-static void mzb1_plan_boot(const struct mzb1_block *cur, bool back_held,
-			   struct mzb1_decision *out)
-{
-	struct mzb1_block next = *cur;
-	bool had_install_complete;
-	bool had_action;
-	bool has_pending;
-	u8 candidate;
-
-	memset(out, 0, sizeof(*out));
-
-	if (back_held) {
-		out->kind = MZB1_TARGET_STAGE2;
-		out->reason_rc = MZB1_RC_OK;
-		out->need_commit = false;
-		return;
-	}
-
-	if (cur->min_stage1_abi > MZD_STAGE1_ABI) {
-		next.last_stage1_rc = MZB1_RC_ABI_TOO_OLD;
-		out->kind = MZB1_TARGET_STAGE2;
-		out->reason_rc = MZB1_RC_ABI_TOO_OLD;
-		out->need_commit = true;
-		out->next_block = next;
-		return;
-	}
-
-	if (cur->next_action == MZB1_ACTION_BOOT_MENU) {
-		next.next_action = MZB1_ACTION_NONE;
-		next.last_stage1_rc = MZB1_RC_OK;
-		out->kind = MZB1_TARGET_STAGE2;
-		out->reason_rc = MZB1_RC_OK;
-		out->need_commit = true;
-		out->next_block = next;
-		return;
-	}
-
-	if (cur->next_action == MZB1_ACTION_BOOT_STOCK ||
-	    (cur->default_os == MZB1_DEFAULT_STOCK &&
-	     cur->next_action != MZB1_ACTION_BOOT_CUSTOM_ONCE &&
-	     cur->next_action != MZB1_ACTION_INSTALL_COMPLETE)) {
-		out->kind = MZB1_TARGET_STOCK;
-		out->reason_rc = MZB1_RC_OK;
-		if (cur->next_action == MZB1_ACTION_BOOT_STOCK) {
-			next.next_action = MZB1_ACTION_NONE;
-			next.last_stage1_rc = MZB1_RC_OK;
-			out->need_commit = true;
-			out->next_block = next;
-		}
-		return;
-	}
-
-	/*
-	 * Custom OS boot:
-	 *  - Active trial / unconfirmed slot (pending_slot != NONE,
-	 *    next_action == InstallComplete, or boot_attempts > 0):
-	 *    enforce full 3-strike trial & automatic rollback / Stage 2 recovery.
-	 *  - Already-settled steady-state slot (pending_slot == NONE,
-	 *    next_action == NONE, boot_attempts == 0, last_stage1_rc == OK):
-	 *    boot directly with ZERO mmcblk0boot1 writes (saves ~644 ms cold /
-	 *    ~161 ms warm on Toshiba MMC04G and eliminates everyday boot1 wear).
-	 */
-	had_install_complete = (next.next_action == MZB1_ACTION_INSTALL_COMPLETE);
-	had_action = (next.next_action != MZB1_ACTION_NONE);
-	if (had_install_complete) {
-		next.next_action = MZB1_ACTION_NONE;
-		next.boot_attempts = 0;
-	} else if (next.next_action == MZB1_ACTION_BOOT_CUSTOM_ONCE) {
-		next.next_action = MZB1_ACTION_NONE;
-	}
-
-	has_pending = (next.pending_slot <= MZB1_SLOT_B);
-	candidate = has_pending ? next.pending_slot : next.active_slot;
-
-	if (!has_pending && !had_install_complete && next.boot_attempts == 0) {
-		out->kind = MZB1_TARGET_CUSTOM;
-		out->slot = candidate;
-		out->attempt = 0;
-		out->rolled_back = false;
-		out->reason_rc = MZB1_RC_OK;
-		if (had_action || next.last_stage1_rc != MZB1_RC_OK) {
-			next.last_stage1_rc = MZB1_RC_OK;
-			out->need_commit = true;
-			out->next_block = next;
-		} else {
-			out->need_commit = false;
-		}
-		return;
-	}
-
-	if (next.boot_attempts >= next.max_attempts) {
-		if (has_pending && next.pending_slot != next.active_slot) {
-			next.pending_slot = MZB1_SLOT_NONE;
-			next.boot_attempts = 1;
-			next.last_stage1_rc = MZB1_RC_ROLLED_BACK;
-			out->kind = MZB1_TARGET_CUSTOM;
-			out->slot = next.active_slot;
-			out->attempt = 1;
-			out->rolled_back = true;
-			out->reason_rc = MZB1_RC_ROLLED_BACK;
-			out->need_commit = true;
-			out->next_block = next;
-			return;
-		}
-		next.last_stage1_rc = MZB1_RC_STRIKE_EXHAUSTED;
-		out->kind = MZB1_TARGET_STAGE2;
-		out->reason_rc = MZB1_RC_STRIKE_EXHAUSTED;
-		out->need_commit = true;
-		out->next_block = next;
-		return;
-	}
-
-	if (next.boot_attempts < 0xFFU)
-		next.boot_attempts++;
-	next.last_stage1_rc = MZB1_RC_OK;
-	out->kind = MZB1_TARGET_CUSTOM;
-	out->slot = candidate;
-	out->attempt = next.boot_attempts;
-	out->rolled_back = false;
-	out->reason_rc = MZB1_RC_OK;
-	out->need_commit = true;
-	out->next_block = next;
 }
 
 /* ============================================================================
@@ -1147,7 +987,7 @@ static int format_s1_prof(char *buf, size_t sz, const struct mzd_s1_prof *p)
 }
 
 static int patch_linux_fdt(void *dtb, size_t max_size, u32 stage1_us,
-			   const char *slot_name, u8 attempt, u8 max_attempts,
+			   const char *target_name, u8 attempt, u8 max_attempts,
 			   u32 stage1_rc, const char *cmdline_override,
 			   u32 initrd_start, u32 initrd_size,
 			   const struct mzd_s1_prof *prof)
@@ -1184,7 +1024,7 @@ static int patch_linux_fdt(void *dtb, size_t max_size, u32 stage1_us,
 	ret = fdt_setprop_u32(dtb, chosen, "mzd,stage1-rc", stage1_rc);
 	if (ret < 0)
 		return ret;
-	ret = fdt_setprop_string(dtb, chosen, "mzd,slot", slot_name);
+	ret = fdt_setprop_string(dtb, chosen, "mzd,target", target_name);
 	if (ret < 0)
 		return ret;
 	ret = fdt_setprop_u32(dtb, chosen, "mzd,attempt", attempt);
@@ -1206,10 +1046,10 @@ static int patch_linux_fdt(void *dtb, size_t max_size, u32 stage1_us,
 
 	n = snprintf(extra, sizeof(extra),
 		     "mzd_boot.stage1_ver=%s mzd_boot.stage1_abi=%u mzd_boot.stage1_caps=0x%x "
-		     "mzd_boot.stage1_us=%u mzd_boot.stage1_rc=%u mzd_boot.slot=%s mzd_boot.attempt=%u/%u"
+		     "mzd_boot.stage1_us=%u mzd_boot.stage1_rc=%u mzd_boot.target=%s mzd_boot.attempt=%u/%u"
 		     "%s%s",
 		     MZD_STAGE1_VER_STR, MZD_STAGE1_ABI, MZD_STAGE1_CAPS,
-		     stage1_us, stage1_rc, slot_name, attempt, max_attempts,
+		     stage1_us, stage1_rc, target_name, attempt, max_attempts,
 		     prof_buf[0] ? " mzd_boot.s1_prof=" : "", prof_buf);
 	if (n < 0 || (size_t)n >= sizeof(extra))
 		return -ENOSPC;
@@ -1238,7 +1078,7 @@ static int patch_linux_fdt(void *dtb, size_t max_size, u32 stage1_us,
 
 /* Load and jump to an FDT-based ARM32 Linux image from an already-mounted ext4 partition */
 static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
-			      const char *dir, const char *slot_name,
+			      const char *dir, const char *target_name,
 			      u8 attempt, u8 max_attempts, u32 stage1_rc,
 			      bool verbose, struct mzd_s1_prof *prof)
 {
@@ -1332,7 +1172,7 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 
 	jump_us = pm_delta_to_us(read_pmccntr());
 	rc = patch_linux_fdt((void *)MZD_DTB_LOAD_ADDR, MZD_MAX_DTB_BYTES,
-			     jump_us, slot_name, attempt, max_attempts,
+			     jump_us, target_name, attempt, max_attempts,
 			     stage1_rc,
 			     cmdline_buf[0] ? cmdline_buf : NULL,
 			     i_len > 0 ? MZD_INITRD_LOAD_ADDR : 0U,
@@ -1346,8 +1186,8 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 
 	if (verbose) {
 		unsilence_console();
-		printf("[MZD1_JUMP] dir=%s slot=%s k=%lluB dtb=%lluB initrd=%lluB total_us=%u\n",
-		       dir, slot_name, (unsigned long long)k_len,
+		printf("[MZD1_JUMP] dir=%s target=%s k=%lluB dtb=%lluB initrd=%lluB total_us=%u\n",
+		       dir, target_name, (unsigned long long)k_len,
 		       (unsigned long long)d_len, (unsigned long long)i_len,
 		       pm_delta_to_us(read_pmccntr()));
 	}
@@ -1715,7 +1555,7 @@ int board_late_init(void)
 		prof.sclk_mhz = mxc_get_clock(MXC_ESDHC3_CLK) / 1000000U;
 		prof.sd3_mux = read_sd3_upper_mux_nibbles();
 
-		mzb1_plan_boot(&mzb.active, vip.back_seen, &dec);
+		mzb1_plan_boot(&mzb.active, MZD_STAGE1_ABI, vip.back_seen, &dec);
 
 		if (dec.need_commit) {
 			int wrc;
@@ -1731,29 +1571,25 @@ int board_late_init(void)
 			}
 		}
 
-		if (dec.kind == MZB1_TARGET_CUSTOM) {
-			const char *slot_dir = (dec.slot == MZB1_SLOT_B)
-				? "/mzd-boot/slots/b/boot" : "/mzd-boot/slots/a/boot";
-			const char *slot_name = (dec.slot == MZB1_SLOT_B) ? "b" : "a";
-
+		if (dec.kind == MZB1_TARGET_CUSTOM_OS) {
 			t0 = read_gpt1();
 			rc = mount_ext4_data_part(desc, os_part, &mzb.active);
 			prof.mnt_us = gpt_delta_to_us(t0, read_gpt1());
 			if (rc == 0) {
-				rc = try_boot_linux_dir(mmc, desc, slot_dir, slot_name,
-							dec.attempt, max_att,
+				rc = try_boot_linux_dir(mmc, desc, "/mzd-boot/os/boot",
+							"os", dec.attempt, max_att,
 							dec.reason_rc, verbose, &prof);
 				ext4fs_close();
 			}
 
-			/* Custom slot failed to load/verify -> record & fall back to Stage 2 */
+			/* Single-slot OS failed to load/verify -> record & fall back to Stage 2 */
 			unsilence_console();
-			printf("[MZD1_ERR] slot=%s part=p%u load failed rc=%d; entering Stage 2\n",
-			       slot_name, os_part, rc);
-			record_failure_rc_best_effort(desc, &mzb, MZB1_RC_SLOT_LOAD_ERR);
+			printf("[MZD1_ERR] target=os part=p%u load failed rc=%d; entering Stage 2\n",
+			       os_part, rc);
+			record_failure_rc_best_effort(desc, &mzb, MZB1_RC_OS_LOAD_ERR);
 			(void)try_boot_stage2(mmc, desc, stage2_part, &mzb.active,
 					      ibc_rev, ibc_cmdline,
-					      MZB1_RC_SLOT_LOAD_ERR, true, &prof);
+					      MZB1_RC_OS_LOAD_ERR, true, &prof);
 			record_failure_rc_best_effort(desc, &mzb, MZB1_RC_STAGE2_LOAD_ERR);
 		} else if (dec.kind == MZB1_TARGET_STOCK) {
 			t0 = read_gpt1();
@@ -1780,14 +1616,42 @@ int board_late_init(void)
 			printf("[MZD1_ERR] Stage 2 boot failed rc=%d\n", rc);
 			record_failure_rc_best_effort(desc, &mzb, MZB1_RC_STAGE2_LOAD_ERR);
 		}
+	} else if (mzb.legacy_v1 && mmc && desc && mmc_ret == 0) {
+		/*
+		 * Fail-closed legacy MZB1 v1 handling: route straight to Stage 2
+		 * on p3 with ZERO boot1 writes (never drop to blank-MZB1 RAM-bench
+		 * mode when an installed legacy v1 CMU upgrades Stage 1 first).
+		 */
+		struct mzd_s1_prof prof;
+		int rc;
+
+		memset(&prof, 0, sizeof(prof));
+		prof.core_us = pm_delta_to_us(pm_late_start);
+		prof.vip_us = gpt_delta_to_us(gpt_vip_s, gpt_vip_e);
+		prof.mmc_us = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_e);
+		prof.mzb_r_us = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
+		prof.mode = mmc_mode_short_tag(mmc->selected_mode);
+		prof.width = mmc->bus_width;
+		prof.clk_mhz = mmc->clock / 1000000U;
+		prof.sclk_mhz = mxc_get_clock(MXC_ESDHC3_CLK) / 1000000U;
+		prof.sd3_mux = read_sd3_upper_mux_nibbles();
+
+		unsilence_console();
+		printf("[MZD1_WARN] legacy MZB1 schema_ver=1 (seq=%llu); entering Stage 2 on p%u (0 boot1 writes)\n",
+		       (unsigned long long)mzb.legacy_v1_seq,
+		       mzb.legacy_v1_stage2_part);
+		rc = try_boot_stage2(mmc, desc, mzb.legacy_v1_stage2_part, NULL,
+				     ibc_rev, ibc_cmdline, MZB1_RC_OK, true, &prof);
+		printf("[MZD1_ERR] legacy MZB1 Stage 2 boot failed rc=%d\n", rc);
 	}
 
 	/* ====================================================================
 	 * Blank/Absent MZB1 Path (ZERO eMMC writes): RAM-Bench & Stage 2 Probe
-	 * Only runs when MZB1 is absent; if MZB1 was valid and all boot targets
-	 * failed, fall straight through to emergency diagnostics + 'r' prompt.
+	 * Only runs when MZB1 is completely absent; if MZB1 (v2 or legacy v1)
+	 * was present and all boot targets failed, fall straight through to
+	 * emergency diagnostics + 'r' prompt.
 	 * ==================================================================== */
-	if (!mzb.valid) {
+	if (!mzb.valid && !mzb.legacy_v1) {
 		gpt_raw_s = read_gpt1();
 		if (mmc && desc && mmc_ret == 0) {
 			lbaint_t bench_lba =
@@ -1897,13 +1761,13 @@ int board_late_init(void)
 		printf("[MZD1_MMC] FAIL ret=%d dev=%p\n", mmc_ret, mmc_dev);
 	}
 
-	printf("[MZD1_BOOT1] s0=0x%08x s1=0x%08x s2=0x%08x s4=0x%08x s5=0x%08x s6=0x%08x mzb1_valid=%d",
+	printf("[MZD1_BOOT1] s0=0x%08x s1=0x%08x s2=0x%08x s4=0x%08x s5=0x%08x s6=0x%08x mzb1_valid=%d legacy_v1=%d",
 	       mzb.boot1_magics[0], mzb.boot1_magics[1], mzb.boot1_magics[2],
 	       mzb.boot1_magics[4], mzb.boot1_magics[5], mzb.boot1_magics[6],
-	       mzb.valid ? 1 : 0);
+	       mzb.valid ? 1 : 0, mzb.legacy_v1 ? 1 : 0);
 	if (mzb.valid) {
-		printf(" slot=%c seq=%llu att=%u/%u act=%u os_p=%u s2_p=%u rc=%u",
-		       mzb.active.active_slot ? 'B' : 'A',
+		printf(" trial=%u seq=%llu att=%u/%u act=%u os_p=%u s2_p=%u rc=%u",
+		       mzb.active.trial_pending,
 		       (unsigned long long)mzb.active.seq,
 		       mzb.active.boot_attempts, mzb.active.max_attempts,
 		       mzb.active.next_action, mzb.active.os_part_num,

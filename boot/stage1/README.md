@@ -15,34 +15,35 @@ Stage 1 resides in `/dev/ffx00` as a tiny (`< 96 KiB`) position-independent ARM3
    - True silent console on hot path (`CONFIG_SILENT_CONSOLE=y`, `silent=1`); UART2 is un-silenced only on `MZB1_FLAG_VERBOSE_UART`, error fallback, or blank-`MZB1` RAM-bench mode.
    - **VIP SPI Early Probe:** Glitch-free `ECSPI2` (`4 MHz` Mode 3, `CONREG=0x09f0e0f1`, `CONFIGREG=0x00100111`) with a leading 1-frame `FRAME_IDLE` warm-kexec flush, `GPIO42` (`VIP_IRQ`) active-LOW pacing, and NACK retry exchanging `0x0002` + `0x0160` + `0x0030` while sampling Commander `Back` (`0x00B3` / `0x009B`).
    - **eMMC Bring-Up:** `uSDHC3` 8-bit 3.3 V `DDR52` (`49.5 MHz`) with `PROCTL_INIT=0x08800020`, `WTMK_LVL=0x10401040` (`patches/0002-fsl-esdhc-usdhc-burst-wml.patch`), mainline U-Boot `drivers/mmc/mmc.c` init sequence (verified across both cold 12V power-on and warm `WDOG1` resets), and `CONFIG_SYS_MMC_MAX_BLK_COUNT=1024` (`512 KiB` chunks with mainline `CMD18+CMD12`, verified at `21.58–28.2 MiB/s` on Toshiba `MMC04G` silicon).
-3. **Atomic `MZB1` Boot-Control State Machine (`mzb1.h` <-> `mzd-boot-layout::mzb1`):**
-   - Stored in `mmcblk0boot1` (`hwpart == 2`) sectors **`1` (`0x0200`)** and **`5` (`0x0A00`)**, strictly disjoint from `GLC1` (`0/4`) and `MZF1` (`2..3/6..7`).
-   - Exact 512-byte little-endian struct with trailing IEEE 802.3 CRC-32 (`[0x000..0x1FC)`), verified at compile time by 21 `_Static_assert`s in `mzb1.h` and mirrored byte-for-byte in `boot/crates/mzd-boot-layout/src/mzb1.rs`.
-   - Reads both copies, picks the CRC-valid copy with the highest monotonic `seq`, and commits updates strictly to the opposite sector (`1 <-> 5`) with readback verification and unconditional restore to User Data Area (`hwpart 0`).
+3. **Atomic Single-Slot `MZB1 v2` Boot-Control State Machine (`mzb1.h` <-> `mzd-boot-layout::mzb1`):**
+   - Stored in `mmcblk0boot1` (`hwpart == 2`) sectors **`1` (`0x0200`)** and **`5` (`0x0A00`)**, strictly disjoint from `MZF1` (`2..3/6..7`).
+   - Exact 512-byte little-endian `schema_ver = 2` struct with trailing IEEE 802.3 CRC-32 (`[0x000..0x1FC)`), verified at compile time by 21 `_Static_assert`s and pure C11 `mzb1_validate()` / `mzb1_is_legacy_v1()` / `mzb1_plan_boot()` in `mzb1.h`, mirrored byte-for-byte in `boot/crates/mzd-boot-layout/src/mzb1.rs` and proven on every build via Gate 2b/4 (`tests/mzb1_v2_test.c`).
+   - Reads both copies, picks the CRC-valid `v2` copy with the highest monotonic `seq`, and commits updates strictly to the opposite sector (`1 <-> 5`) with readback verification and unconditional restore to User Data Area (`hwpart 0`).
    - Priority order:
      1. `Back` held -> Stage 2 (no `MZB1` write)
-     2. `min_stage1_abi > 1` -> Stage 2 (`MZB1_RC_ABI_TOO_OLD`)
+     2. `min_stage1_abi > 2` -> Stage 2 (`MZB1_RC_ABI_TOO_OLD`)
      3. `next_action == BootMenu` -> clear atomically -> Stage 2
      4. `next_action == BootStock` or (`default_os == Stock` without `BootCustomOnce`/`InstallComplete`) -> preserved Stock `3.0.35` via canonical IBC `1.68.21` ATAGS (`stage2_part:/mzd-boot/factory/{stock-zimage,stock-initrd}`)
-     5. Custom OS A/B slot (`os_part:/mzd-boot/slots/{a|b}/boot/{zImage,board.dtb[,initramfs][,cmdline]}`):
-        - **Steady-state already-settled slot** (`pending_slot == NONE`, `next_action == NONE`, `boot_attempts == 0`, `last_stage1_rc == 0`): boots directly with **zero `mmcblk0boot1` writes** (`attempt=0/<max>`, eliminating ~644 ms cold / ~161 ms warm `MMC04G` SLC write latency and everyday `boot1` flash wear).
-        - **Active trial / unconfirmed slot** (`pending_slot != NONE`, `InstallComplete`, or `boot_attempts > 0`): enforces full 3-strike `boot_attempts` tracking (`1/<max>..=<max>/<max>`), rolling back `pending_slot -> active_slot` (`MZB1_RC_ROLLED_BACK`) after `max_attempts`, or dropping to Stage 2 Recovery (`MZB1_RC_STRIKE_EXHAUSTED`) if `active_slot` also exhausts strikes.
-   - **Blank-`MZB1` Non-Destructive Mode:** When neither sector `1` nor `5` contains a valid `MZB1` block (e.g., Bone-Stock RAM-kexec bench or QEMU smoke), Stage 1 performs **zero eMMC writes**, runs the 5.20 MiB raw DDR52 benchmark, prints dual-clock (`PMCCNTR` + `3 MHz GPT1`) telemetry, quiesces `uSDHC3` (`PART=0 + CMD0 + RSTA`), and services `DO_WDI` until `'r'` triggers a `WDOG1` warm reset.
+     5. Custom OS single slot (`os_part:/mzd-boot/os/boot/{zImage,board.dtb[,initramfs][,cmdline]}`):
+        - **Steady-state already-settled OS** (`trial_pending == 0`, `next_action == NONE`, `boot_attempts == 0`, `last_stage1_rc == 0`): boots directly with **zero `mmcblk0boot1` writes** (`attempt=0/<max>`, eliminating ~644 ms cold / ~161 ms warm `MMC04G` SLC write latency and everyday `boot1` flash wear).
+        - **Active trial / unconfirmed install or update** (`trial_pending == 1`, `InstallComplete`, or `boot_attempts > 0`): enforces full 3-strike `boot_attempts` tracking (`1/<max>..=<max>/<max>`), automatically dropping to Stage 2 Recovery (`MZB1_RC_STRIKE_EXHAUSTED`) after `max_attempts` with preserved Stock 1 click away.
+   - **Legacy `MZB1 v1` Fail-Closed Route:** If neither sector `1` nor `5` contains a valid `v2` block, but a CRC-valid legacy `schema_ver == 1` block is present, Stage 1 performs **zero `boot1` writes**, logs `[MZD1_WARN] legacy MZB1 schema_ver=1`, and routes straight to Stage 2 on `p3` (never dropping into blank-`MZB1` RAM-bench mode).
+   - **Blank-`MZB1` Non-Destructive Mode:** When neither sector `1` nor `5` contains a valid `v2` or legacy `v1` `MZB1` block (e.g., Bone-Stock RAM-kexec bench or QEMU smoke), Stage 1 performs **zero eMMC writes**, runs the 5.20 MiB raw DDR52 benchmark, prints dual-clock (`PMCCNTR` + `3 MHz GPT1`) telemetry, quiesces `uSDHC3` (`PART=0 + CMD0 + RSTA`), and services `DO_WDI` until `'r'` triggers a `WDOG1` warm reset.
 
 ## Kernel Handoff Contract
 
 Stage 1 exports its identity and boot metadata to every booted kernel:
 
 - **FDT `/chosen` properties (Linux DT boots):**
-  - `mzd,stage1-ver` (string, e.g. `"1.0.0"`)
-  - `mzd,stage1-abi` (`u32`, `1`)
+  - `mzd,stage1-ver` (string, e.g. `"2.0.0"`)
+  - `mzd,stage1-abi` (`u32`, `2`)
   - `mzd,stage1-caps` (`u32`, `0x3f`)
   - `mzd,stage1-us` (`u32`, microseconds from instruction #0 to jump)
   - `mzd,stage1-rc` (`u32`, `MZB1_RC_*`)
-  - `mzd,slot` (string: `"a"`, `"b"`, `"stage2"`, or `"bench"`)
+  - `mzd,target` (string: `"os"`, `"stage2"`, or `"bench"`)
   - `mzd,attempt` (`u32`)
 - **Kernel command line (both FDT `bootargs` and ATAGS `ATAG_CMDLINE`):**
-  - `mzd_boot.stage1_ver=1.0.0 mzd_boot.stage1_abi=1 mzd_boot.stage1_caps=0x3f mzd_boot.stage1_us=<us> mzd_boot.stage1_rc=<rc>` (plus `mzd_boot.slot=<slot> mzd_boot.attempt=<n>/<max>` on DT boots)
+  - `mzd_boot.stage1_ver=2.0.0 mzd_boot.stage1_abi=2 mzd_boot.stage1_caps=0x3f mzd_boot.stage1_us=<us> mzd_boot.stage1_rc=<rc>` (plus `mzd_boot.target=<target> mzd_boot.attempt=<n>/<max>` on DT boots, and `mzd_boot.s1_prof=...`)
 
 ## Zero-Brick Hardware Locks
 
