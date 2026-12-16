@@ -1758,7 +1758,72 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_slot_initramfs_and_fails_closed()
         .is_err()
     );
 
-    // Fail-closed 4 (P1-3): `.cpio.xz` slot_initramfs MUST fail closed (Stage 1 only supports zstd/gzip/newc)!
+    // Valid LZ4-legacy (`02 21 4c 18`) slot_initramfs packs to `slot-initramfs.cpio.lz4`
+    // and verifies end-to-end through both `verify_usb_stick` and `mzd_boot_kexec::verify_os_bundle`.
+    let lz4_slot_ir_path = tmp.path().join("slot-initramfs.cpio.lz4");
+    let mut lz4_bytes = vec![0x02, 0x21, 0x4c, 0x18];
+    lz4_bytes.extend_from_slice(&[0u8; 32]);
+    fs::write(&lz4_slot_ir_path, &lz4_bytes).unwrap();
+    let lz4_out = tmp.path().join("out-lz4-slot-ir");
+    let lz4_rep = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml.clone(),
+        lock_path: lock.clone(),
+        binary_override: None,
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: lz4_out.clone(),
+        format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
+        stage1_bin: Some(s1_path.clone()),
+        stage2_overlay: Some(tmp.path().join("stage2-overlay.cpio.gz")),
+        slot_initramfs: Some(lz4_slot_ir_path),
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect("lz4-legacy slot_initramfs must pack cleanly");
+    assert_eq!(lz4_rep.slot_initramfs_bytes, Some(lz4_bytes.len()));
+    let lz4_verified =
+        verify_live_usb_dir(&lz4_out).expect("mzd-pack verify on lz4 slot_initramfs");
+    assert_eq!(
+        lz4_verified.slot_initramfs.as_deref(),
+        Some(Path::new("slot-initramfs.cpio.lz4"))
+    );
+    let lz4_kexec =
+        verify_os_bundle(&lz4_out).expect("mzd-boot-kexec verify_os_bundle on lz4 slot_initramfs");
+    assert!(lz4_kexec.slot_initramfs_sha256.is_some());
+    let lz4_sums = fs::read_to_string(lz4_out.join("SHA256SUMS")).unwrap();
+    assert!(
+        lz4_sums.contains("  slot-initramfs.cpio.lz4\n"),
+        "{lz4_sums}"
+    );
+
+    // Fail-closed 4a: Standard LZ4 frame (`04 22 4d 18`) MUST fail closed (Linux CONFIG_RD_LZ4 requires legacy `02 21 4c 18`)!
+    let lz4_std_path = tmp.path().join("slot-initramfs-std.cpio.lz4");
+    let mut lz4_std_bytes = vec![0x04, 0x22, 0x4d, 0x18];
+    lz4_std_bytes.extend_from_slice(&[0u8; 32]);
+    fs::write(&lz4_std_path, &lz4_std_bytes).unwrap();
+    pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml.clone(),
+        lock_path: lock.clone(),
+        binary_override: None,
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out-bad-lz4-std"),
+        format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
+        stage1_bin: Some(s1_path.clone()),
+        stage2_overlay: Some(tmp.path().join("stage2-overlay.cpio.gz")),
+        slot_initramfs: Some(lz4_std_path),
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect_err("standard LZ4 frame magic must fail closed");
+
+    // Fail-closed 4 (P1-3): `.cpio.xz` slot_initramfs MUST fail closed (Stage 1 only supports lz4-legacy/zstd/gzip/newc)!
     let xz_slot_ir_path = tmp.path().join("slot-initramfs.cpio.xz");
     let mut xz_bytes = vec![0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00];
     xz_bytes.extend_from_slice(&[0u8; 32]);
