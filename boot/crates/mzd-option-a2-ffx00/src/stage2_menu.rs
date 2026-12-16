@@ -18,6 +18,9 @@ use mzd_boot_layout::boot_state::{
     BOOT_STATE_REL_PATH, BootState, DefaultOs, SlotId, SlotMetadata, load_boot_state,
     save_boot_state_atomic,
 };
+use mzd_boot_layout::classifier::{
+    Boot1ProbeState, CmuStorageSnapshot, CmuStorageState, classify_cmu_storage,
+};
 use mzd_boot_layout::mzb1::{
     MZB1_RC_STRIKE_EXHAUSTED, Mzb1Arbitration, Mzb1ControlBlock, Mzb1NextAction,
 };
@@ -31,7 +34,9 @@ use mzd_boot_menu::state::{
     CompleteKind, DEFAULT_RECOVERY_COUNTDOWN_S, DefaultOsChoice, ErrorScreenKind, InitialScreen,
     MenuAction, MenuState, Screen, UsbBundleInfo,
 };
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Relative path of the one-shot Stage 2 boot intent file inside the OS data partition (`p4` or
@@ -556,6 +561,130 @@ pub struct Stage2MenuRunResult {
     pub usb_dev: Option<PathBuf>,
     pub scratch_dev: Option<PathBuf>,
     pub recovered_stock_toob: Option<PathBuf>,
+    /// Most recent calibrated Renesas VIP ATOD battery voltage reading in millivolts (`None` if
+    /// no ATOD response has been observed yet).
+    pub last_battery_mv: Option<u16>,
+}
+
+/// Validate the latest calibrated Renesas VIP ATOD battery voltage against the single-source
+/// [`mzd_boot_layout::MIN_SAFE_BATTERY_MV`] (`11,000 mV`) safety floor before any mutating
+/// internal flash write.
+///
+/// Returns `Ok(())` when `battery_mv` is `>= 11,000 mV` or `None` (no ATOD sample yet); returns
+/// `Err(mv)` when a calibrated reading is strictly below `11,000 mV`.
+pub const fn check_stage2_battery_mv(battery_mv: Option<u16>) -> Result<(), u16> {
+    match battery_mv {
+        Some(mv) if mv < mzd_boot_layout::MIN_SAFE_BATTERY_MV => Err(mv),
+        _ => Ok(()),
+    }
+}
+
+fn read_prefix_512_nofollow(path: &Path) -> Option<[u8; 512]> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+        .open(path)
+        .ok()?;
+    let mut buf = [0u8; 512];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Strictly read-only probe of `/dev/mmcblk0boot1` (or an offline regular-file fixture) into
+/// [`Boot1ProbeState`] for upfront Guard #3 classification.
+pub fn probe_boot1_state(boot1_path: Option<&Path>, allow_regular_file: bool) -> Boot1ProbeState {
+    let Some(path) = boot1_path else {
+        return Boot1ProbeState::Unavailable;
+    };
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(_) => return Boot1ProbeState::Unavailable,
+    };
+
+    // Heap-allocated 64 KiB buffer to stay safely within Stock 3.0.35's 128 KiB stack limit.
+    let mut buf = vec![0u8; 65_536];
+    let mut total: u64 = 0;
+    let mut all_zero = true;
+    let mut all_ff = true;
+    let mut first4 = [0u8; 4];
+    let mut have_first4 = 0usize;
+
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Boot1ProbeState::Unavailable,
+        };
+        if have_first4 < 4 {
+            let take = (4 - have_first4).min(n);
+            first4[have_first4..have_first4 + take].copy_from_slice(&buf[..take]);
+            have_first4 += take;
+        }
+        if all_zero && buf[..n].iter().any(|&b| b != 0x00) {
+            all_zero = false;
+        }
+        if all_ff && buf[..n].iter().any(|&b| b != 0xff) {
+            all_ff = false;
+        }
+        total = total.saturating_add(n as u64);
+        if total > crate::preflight::MAX_BOOT1_BYTES {
+            return Boot1ProbeState::Unavailable;
+        }
+    }
+
+    if total < crate::preflight::MIN_BOOT1_BYTES {
+        return Boot1ProbeState::TooSmall { bytes: total };
+    }
+    if all_zero || all_ff {
+        return Boot1ProbeState::Blank;
+    }
+    if read_mzb1_from_boot1(path, allow_regular_file)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Boot1ProbeState::HasMzb1;
+    }
+    if crate::mzf1::read_mzf1_anchor(path).ok().flatten().is_some() {
+        return Boot1ProbeState::HasLegacyGreenlight;
+    }
+    if crate::preflight::DEFAULT_GREENLIGHT_BOOT1_MAGICS
+        .iter()
+        .any(|m| m.as_slice() == first4.as_slice())
+    {
+        return Boot1ProbeState::HasLegacyGreenlight;
+    }
+    Boot1ProbeState::UnknownNonZero { first4 }
+}
+
+/// Strictly read-only file-level storage probe feeding [`classify_cmu_storage`].
+pub fn probe_cmu_storage_from_paths(
+    emmc_path: &Path,
+    emmc_total_sectors: u64,
+    boot1_path: Option<&Path>,
+    ffx00_path: &Path,
+    allow_regular_file: bool,
+    has_incomplete_recovery_journal: bool,
+) -> CmuStorageState {
+    let emmc_mbr = read_prefix_512_nofollow(emmc_path);
+    let boot1 = probe_boot1_state(boot1_path, allow_regular_file);
+    let ffx00_sector0 = read_prefix_512_nofollow(ffx00_path);
+    let ffx00_total_sectors = crate::probe_block_device_size_bytes_ro(ffx00_path)
+        .ok()
+        .and_then(|bytes| (bytes % 512 == 0).then_some(bytes / 512))
+        .and_then(|secs| u32::try_from(secs).ok());
+    classify_cmu_storage(&CmuStorageSnapshot {
+        emmc_total_sectors,
+        emmc_mbr,
+        boot1,
+        ffx00_total_sectors,
+        ffx00_sector0,
+        has_incomplete_recovery_journal,
+    })
 }
 
 /// Result of executing a mutating Stage 2 operation (First-Time Install, A/B Swap, Restore Factory).
@@ -577,6 +706,7 @@ pub enum Stage2ExitReason {
     BootedStock,
     TriedUsb { os_name: String },
     RestartRequested,
+    UnsupportedStorageRefused { code: &'static str },
     Preempted,
     Dismissed,
 }
@@ -585,6 +715,9 @@ pub enum Stage2ExitReason {
 /// cross-platform tests of every Stage 2 screen transition and live Stock `3.0.35` `/dev/fb0`
 /// execution with zero duplicated state-machine logic.
 pub trait Stage2HardwareOps {
+    /// Strictly read-only upfront classification of Mazda CMU internal storage (`Guard #3`).
+    fn classify_storage(&mut self) -> CmuStorageState;
+
     fn run_menu_step(
         &mut self,
         state: &mut MenuState,
@@ -738,6 +871,37 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
     store: &mut S,
     hw: &mut H,
 ) -> Result<Stage2ExitReason, String> {
+    // Guard #3: Strictly read-only upfront CMU storage classification BEFORE consuming any
+    // boot-control intent or allowing Install / Restore / Update actions. Any unrecognized,
+    // incompatible, or unsafe storage layout renders a calm refusal screen with zero writes!
+    match hw.classify_storage() {
+        CmuStorageState::UnsupportedStorage(reason) => {
+            let code = reason.code();
+            eprintln!("STAGE2_STORAGE_REFUSED: code={code} reason={reason}");
+            let mut refusal_state = MenuState::new_error(
+                &cfg.version,
+                ErrorScreenKind::UnsupportedStorage { code },
+                false,
+            );
+            let res =
+                hw.run_menu_step(&mut refusal_state, InitialScreen::Menu, true, None, store)?;
+            return match res.action {
+                MenuAction::Preempted => Ok(Stage2ExitReason::Preempted),
+                MenuAction::Dismiss => Ok(Stage2ExitReason::Dismissed),
+                _ => {
+                    hw.reboot_system()?;
+                    Ok(Stage2ExitReason::UnsupportedStorageRefused { code })
+                }
+            };
+        }
+        CmuStorageState::IncompleteRecovery { ref detail } => {
+            println!("STAGE2_STORAGE_CLASS: IncompleteRecovery detail={detail}");
+        }
+        other => {
+            println!("STAGE2_STORAGE_CLASS: {}", other.as_str());
+        }
+    }
+
     let mut effective_initial = cfg.initial_screen;
     if let Some(intent) = store.consume_next_action() {
         match intent {
@@ -836,6 +1000,18 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                 }
             }
             MenuAction::InstallUsb(bundle) => {
+                if let Err(mv) = check_stage2_battery_mv(res.last_battery_mv) {
+                    eprintln!(
+                        "STAGE2_LOW_BATTERY_REFUSED: action=install battery_mv={mv} min_mv={}",
+                        mzd_boot_layout::MIN_SAFE_BATTERY_MV
+                    );
+                    watch_removed_dev = None;
+                    state.screen = Screen::Error {
+                        kind: ErrorScreenKind::LowBatteryPreWrite,
+                        can_return_to_menu: !state.is_first_time_install,
+                    };
+                    continue;
+                }
                 let is_first_time = state.is_first_time_install
                     || usb_bundle_has_install_resume_journal(&bundle.bundle_dir);
                 let outcome = if is_first_time {
@@ -882,6 +1058,18 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                 }
             }
             MenuAction::UninstallStock => {
+                if let Err(mv) = check_stage2_battery_mv(res.last_battery_mv) {
+                    eprintln!(
+                        "STAGE2_LOW_BATTERY_REFUSED: action=restore battery_mv={mv} min_mv={}",
+                        mzd_boot_layout::MIN_SAFE_BATTERY_MV
+                    );
+                    watch_removed_dev = None;
+                    state.screen = Screen::Error {
+                        kind: ErrorScreenKind::LowBatteryPreWrite,
+                        can_return_to_menu: !state.is_first_time_install,
+                    };
+                    continue;
+                }
                 let os_name = state.installed_name.clone();
                 match hw.execute_restore_factory(&os_name, res.scratch_dev.as_deref()) {
                     Stage2ActionOutcome::Succeeded { watched_dev } => {
@@ -1119,7 +1307,6 @@ pub fn resolve_bundle_rootfs_source(
 #[cfg(target_os = "linux")]
 pub mod linux_stage2 {
     use super::*;
-    use crate::FFX00_TOTAL_BYTES;
     use crate::WriteSafetyAuth;
     use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind, FbProgressSpec};
     use crate::path_a::{
@@ -1135,14 +1322,18 @@ pub mod linux_stage2 {
     };
     use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind};
     use crate::sha256::Digest;
-    use mzd_boot_layout::ShrinkPolicy;
+    use crate::tar_stream::measure_dir_tree;
     use mzd_boot_layout::boot_state::SlotBootMode;
     use mzd_boot_layout::recovery::{
         RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryStage, load_recovery_journal,
     };
     use mzd_boot_layout::two_stage_mbr::{
         STAGE2_FACTORY_SECTOR0_REL, STAGE2_STOCK_CMDLINE_REL, STAGE2_STOCK_INITRD_REL,
-        STAGE2_STOCK_ZIMAGE_REL,
+        STAGE2_STOCK_ZIMAGE_REL, plan_two_stage_install,
+    };
+    use mzd_boot_layout::{
+        DiskGeometry, SECTOR_SIZE as LAYOUT_SECTOR_SIZE, ShrinkPolicy, parse_factory_mbr_sector,
+        plan_install,
     };
     use mzd_boot_menu::fbdev::Fb0Display;
     use mzd_boot_menu::hw_linux::{
@@ -1151,6 +1342,38 @@ pub mod linux_stage2 {
     };
     use std::process::Command;
     use std::time::Duration;
+
+    fn probe_emmc_total_sectors_linux(emmc_path: &Path) -> u64 {
+        if let Some(name) = emmc_path.file_name().and_then(|n| n.to_str())
+            && let Ok(raw) = fs::read_to_string(format!("/sys/block/{name}/size"))
+            && let Ok(sectors) = raw.trim().parse::<u64>()
+            && sectors > 0
+        {
+            return sectors;
+        }
+        crate::probe_block_device_size_bytes_ro(emmc_path)
+            .ok()
+            .map(|bytes| bytes / LAYOUT_SECTOR_SIZE)
+            .unwrap_or(0)
+    }
+
+    /// Strictly read-only live Linux probe of `/dev/mmcblk0`, `/dev/mmcblk0boot1`, and
+    /// `/dev/ffx00` for upfront Guard #3 classification (zero mounts, zero writes).
+    pub fn probe_cmu_storage_linux(
+        emmc_path: &Path,
+        boot1_path: Option<&Path>,
+        ffx00_path: &Path,
+    ) -> CmuStorageState {
+        let emmc_total_sectors = probe_emmc_total_sectors_linux(emmc_path);
+        probe_cmu_storage_from_paths(
+            emmc_path,
+            emmc_total_sectors,
+            boot1_path,
+            ffx00_path,
+            false,
+            false,
+        )
+    }
 
     /// Runtime paths for live Stock `3.0.35` Stage 2 interactive menu execution.
     #[derive(Debug, Clone)]
@@ -1169,8 +1392,10 @@ pub mod linux_stage2 {
 
     impl Default for LinuxStage2Paths {
         fn default() -> Self {
+            let ffx00_path = PathBuf::from("/dev/ffx00");
+            let confirmed_device_size = crate::probe_ffx00_size_bytes(&ffx00_path).ok();
             Self {
-                ffx00_path: PathBuf::from("/dev/ffx00"),
+                ffx00_path,
                 boot1_path: Some(PathBuf::from(crate::mzf1::DEFAULT_BOOT1_DEVICE)),
                 p1_dir: PathBuf::from("/tmp/mnt/resources"),
                 p3_dir: PathBuf::from("/tmp/mzd-p3"),
@@ -1182,7 +1407,7 @@ pub mod linux_stage2 {
                 auth: WriteSafetyAuth {
                     allow_regular_file: false,
                     human_signoff_and_backup: true,
-                    confirmed_device_size: Some(FFX00_TOTAL_BYTES),
+                    confirmed_device_size,
                 },
             }
         }
@@ -1198,6 +1423,7 @@ pub mod linux_stage2 {
         fb0: Option<Fb0Display>,
         lvds_awake: bool,
         active_usb_guard: Option<mzd_boot_menu::hw_linux::StandaloneMenuOutcome>,
+        cached_storage_state: Option<CmuStorageState>,
     }
 
     impl LinuxStage2Hardware {
@@ -1207,12 +1433,23 @@ pub mod linux_stage2 {
             initial_fb0: Option<Fb0Display>,
             lvds_awake: bool,
         ) -> Self {
+            Self::new_with_storage_state(paths, cfg, initial_fb0, lvds_awake, None)
+        }
+
+        pub fn new_with_storage_state(
+            paths: LinuxStage2Paths,
+            cfg: Stage2SessionConfig,
+            initial_fb0: Option<Fb0Display>,
+            lvds_awake: bool,
+            initial_storage_state: Option<CmuStorageState>,
+        ) -> Self {
             Self {
                 paths,
                 cfg,
                 fb0: initial_fb0,
                 lvds_awake,
                 active_usb_guard: None,
+                cached_storage_state: initial_storage_state,
             }
         }
 
@@ -1370,6 +1607,19 @@ pub mod linux_stage2 {
     }
 
     impl Stage2HardwareOps for LinuxStage2Hardware {
+        fn classify_storage(&mut self) -> CmuStorageState {
+            if let Some(ref cached) = self.cached_storage_state {
+                return cached.clone();
+            }
+            let st = probe_cmu_storage_linux(
+                Path::new("/dev/mmcblk0"),
+                self.paths.boot1_path.as_deref(),
+                &self.paths.ffx00_path,
+            );
+            self.cached_storage_state = Some(st.clone());
+            st
+        }
+
         fn run_menu_step(
             &mut self,
             state: &mut MenuState,
@@ -1406,6 +1656,7 @@ pub mod linux_stage2 {
                 usb_dev: outcome.usb_dev.clone(),
                 scratch_dev: outcome.scratch_dev.clone(),
                 recovered_stock_toob: outcome.recovered_stock_toob.clone(),
+                last_battery_mv: outcome.last_battery_mv,
             };
             // Keep RO USB mount alive across TryUsb / InstallUsb until consumed or dropped.
             if matches!(
@@ -1457,9 +1708,9 @@ pub mod linux_stage2 {
                 } else {
                     bundle.bundle_dir.clone()
                 };
-            // Start VIP SPI keepalive BEFORE releasing `active_usb_guard` (belt-and-suspenders
-            // alongside `umount2_rcu_safe` so Renesas VIP `0x0030` heartbeats stay continuous
-            // across single-stick RO -> RW remount handoff on Stock 3.0.35!).
+            // Start VIP SPI keepalive BEFORE upfront RO p1 / boot1 checks and before releasing
+            // `active_usb_guard` (belt-and-suspenders alongside `umount2_rcu_safe` so Renesas VIP
+            // `0x0030` heartbeats stay continuous across single-stick RO -> RW remount handoff!).
             let vip_guard = match VipKeepaliveGuard::start() {
                 Ok(g) => g,
                 Err(e) => {
@@ -1469,6 +1720,115 @@ pub mod linux_stage2 {
                     };
                 }
             };
+
+            let _ = fs::create_dir_all(&self.paths.p1_dir);
+            let _ = fs::create_dir_all(&self.paths.p3_dir);
+            let _ = fs::create_dir_all(&self.paths.data_dir);
+            let p1_str = self.paths.p1_dir.to_string_lossy().to_string();
+            let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
+            let data_str = self.paths.data_dir.to_string_lossy().to_string();
+
+            // Guards #1 + #4A: Strictly BEFORE dropping the RO USB mount or mounting USB RW (and
+            // BEFORE any MZD_RECOVERY/journal.toml can be created!), verify `boot1` clean canvas
+            // and RO `p1` health + shrink plan on fresh / pre-MBR installs!
+            let pre_mbr_upfront_check = if single_stick {
+                let ro_jpath = old_ro_root
+                    .join(RECOVERY_DIR_NAME)
+                    .join(RECOVERY_JOURNAL_FILE);
+                let ro_journal = if fs::symlink_metadata(&ro_jpath)
+                    .map(|m| m.file_type().is_file())
+                    .unwrap_or(false)
+                {
+                    load_recovery_journal(&ro_jpath).ok()
+                } else {
+                    None
+                };
+                ro_journal
+                    .as_ref()
+                    .is_none_or(|j| j.stage == RecoveryStage::InstallBackupP1Started)
+            } else {
+                !Path::new("/sys/block/mmcblk0/mmcblk0p3/dev").exists()
+            };
+
+            let mut p1_mounted_ro_upfront = false;
+            if pre_mbr_upfront_check {
+                if let Some(ref b1) = self.paths.boot1_path
+                    && let Err(e) = crate::preflight::verify_boot1_clean_canvas(
+                        b1,
+                        true,
+                        crate::preflight::DEFAULT_GREENLIGHT_BOOT1_MAGICS,
+                    )
+                {
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: e.to_string(),
+                        recovery_in_progress: false,
+                    };
+                }
+                if !wait_block_dev(
+                    Path::new("/dev/mmcblk0p1"),
+                    "/sys/block/mmcblk0/mmcblk0p1/dev",
+                    20,
+                    Duration::from_millis(50),
+                ) {
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: "block device /dev/mmcblk0p1 not found".to_string(),
+                        recovery_in_progress: false,
+                    };
+                }
+                if let Err(e) = mount_fs(
+                    "/dev/mmcblk0p1",
+                    &p1_str,
+                    "relfs",
+                    MS_RDONLY | MS_NOATIME,
+                    "",
+                ) {
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: format!("upfront RO /dev/mmcblk0p1 mount failed: {e}"),
+                        recovery_in_progress: false,
+                    };
+                }
+                p1_mounted_ro_upfront = true;
+
+                let upfront_p1_plan_res: Result<(), String> = (|| {
+                    let raw_mbr = read_prefix_512_nofollow(Path::new("/dev/mmcblk0"))
+                        .ok_or_else(|| "failed to read /dev/mmcblk0 MBR".to_string())?;
+                    let emmc_sectors = probe_emmc_total_sectors_linux(Path::new("/dev/mmcblk0"));
+                    let geom = if emmc_sectors > 0 {
+                        DiskGeometry {
+                            sector_size: LAYOUT_SECTOR_SIZE,
+                            total_sectors: emmc_sectors,
+                        }
+                    } else {
+                        DiskGeometry::hardware_mmc04g()
+                    };
+                    let factory_mbr =
+                        parse_factory_mbr_sector(&raw_mbr, geom).map_err(|e| e.to_string())?;
+                    let (_files, used_p1_bytes) =
+                        measure_dir_tree(&self.paths.p1_dir).map_err(|e| e.to_string())?;
+                    let policy = ShrinkPolicy::default();
+                    if bundle.two_stage.is_some() {
+                        plan_two_stage_install(&factory_mbr, used_p1_bytes.max(4096), &policy)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        plan_install(&factory_mbr, used_p1_bytes.max(4096), &policy)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    }
+                })();
+                if let Err(err) = upfront_p1_plan_res {
+                    umount_path(&p1_str);
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: format!("upfront RO p1 health/plan check refused install: {err}"),
+                        recovery_in_progress: false,
+                    };
+                }
+            }
+
             if single_stick {
                 // Release RO mount FIRST so RW mount of the same partition never hits -EBUSY!
                 self.active_usb_guard = None;
@@ -1479,6 +1839,9 @@ pub mod linux_stage2 {
             let scratch_str = scratch_mnt.to_string_lossy().to_string();
             let dev_str = scratch_dev_path.to_string_lossy().to_string();
             if let Err(err) = Self::mount_scratch_rw(&dev_str, &scratch_str) {
+                if p1_mounted_ro_upfront {
+                    umount_path(&p1_str);
+                }
                 let _ = vip_guard.stop_and_join();
                 return Stage2ActionOutcome::Failed {
                     err,
@@ -1503,6 +1866,9 @@ pub mod linux_stage2 {
                     let s1_sha = match Digest::from_hex(&ts.stage1_bin_sha256) {
                         Ok(d) => Some(d),
                         Err(e) => {
+                            if p1_mounted_ro_upfront {
+                                umount_path(&p1_str);
+                            }
                             umount_path(&scratch_str);
                             let _ = vip_guard.stop_and_join();
                             return Stage2ActionOutcome::Failed {
@@ -1514,6 +1880,9 @@ pub mod linux_stage2 {
                     let ov_sha = match Digest::from_hex(&ts.stage2_overlay_sha256) {
                         Ok(d) => Some(d),
                         Err(e) => {
+                            if p1_mounted_ro_upfront {
+                                umount_path(&p1_str);
+                            }
                             umount_path(&scratch_str);
                             let _ = vip_guard.stop_and_join();
                             return Stage2ActionOutcome::Failed {
@@ -1549,6 +1918,9 @@ pub mod linux_stage2 {
             ) {
                 Ok(s) => s,
                 Err(e) => {
+                    if p1_mounted_ro_upfront {
+                        umount_path(&p1_str);
+                    }
                     umount_path(&scratch_str);
                     let _ = vip_guard.stop_and_join();
                     return Stage2ActionOutcome::Failed {
@@ -1558,12 +1930,6 @@ pub mod linux_stage2 {
                 }
             };
 
-            let _ = fs::create_dir_all(&self.paths.p1_dir);
-            let _ = fs::create_dir_all(&self.paths.p3_dir);
-            let _ = fs::create_dir_all(&self.paths.data_dir);
-            let p1_str = self.paths.p1_dir.to_string_lossy().to_string();
-            let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
-            let data_str = self.paths.data_dir.to_string_lossy().to_string();
             let jpath = scratch_mnt
                 .join(RECOVERY_DIR_NAME)
                 .join(RECOVERY_JOURNAL_FILE);
@@ -1579,7 +1945,7 @@ pub mod linux_stage2 {
                 .as_ref()
                 .map(|j| j.stage == RecoveryStage::InstallBackupP1Started)
                 .unwrap_or(true);
-            if need_p1_ro {
+            if need_p1_ro && !p1_mounted_ro_upfront {
                 if !wait_block_dev(
                     Path::new("/dev/mmcblk0p1"),
                     "/sys/block/mmcblk0/mmcblk0p1/dev",
@@ -1609,6 +1975,8 @@ pub mod linux_stage2 {
                         recovery_in_progress: rec,
                     };
                 }
+            } else if !need_p1_ro && p1_mounted_ro_upfront {
+                umount_path(&p1_str);
             }
             let need_ext4_rw = journal_opt.as_ref().is_some_and(|j| {
                 matches!(
@@ -2461,6 +2829,7 @@ mod tests {
         Box<dyn FnMut(&mut MenuState, &mut dyn BootControlStore) -> Stage2MenuRunResult>;
 
     struct ScriptedStage2Hw {
+        storage_state: CmuStorageState,
         steps: VecDeque<ScriptedMenuStep>,
         screens_seen: Vec<Screen>,
         first_install_outcome: Option<Stage2ActionOutcome>,
@@ -2476,6 +2845,7 @@ mod tests {
     impl ScriptedStage2Hw {
         fn new() -> Self {
             Self {
+                storage_state: CmuStorageState::BoneStockClean,
                 steps: VecDeque::new(),
                 screens_seen: Vec::new(),
                 first_install_outcome: Some(Stage2ActionOutcome::Succeeded {
@@ -2501,6 +2871,16 @@ mod tests {
             usb_dev: Option<&str>,
             scratch_dev: Option<&str>,
         ) {
+            self.push_inputs_with_battery(inputs, usb_dev, scratch_dev, None);
+        }
+
+        fn push_inputs_with_battery(
+            &mut self,
+            inputs: Vec<MenuInput>,
+            usb_dev: Option<&str>,
+            scratch_dev: Option<&str>,
+            last_battery_mv: Option<u16>,
+        ) {
             let usb_dev = usb_dev.map(PathBuf::from);
             let scratch_dev = scratch_dev.map(PathBuf::from);
             self.steps.push_back(Box::new(move |state, store| {
@@ -2522,6 +2902,7 @@ mod tests {
                             usb_dev: usb_dev.clone(),
                             scratch_dev: scratch_dev.clone(),
                             recovered_stock_toob: None,
+                            last_battery_mv,
                         };
                     }
                 }
@@ -2530,12 +2911,17 @@ mod tests {
                     usb_dev: None,
                     scratch_dev: None,
                     recovered_stock_toob: None,
+                    last_battery_mv,
                 }
             }));
         }
     }
 
     impl Stage2HardwareOps for ScriptedStage2Hw {
+        fn classify_storage(&mut self) -> CmuStorageState {
+            self.storage_state.clone()
+        }
+
         fn run_menu_step(
             &mut self,
             state: &mut MenuState,
@@ -3009,6 +3395,7 @@ mod tests {
                     usb_dev: Some(PathBuf::from("/dev/sdb1")),
                     scratch_dev: None,
                     recovered_stock_toob: None,
+                    last_battery_mv: None,
                 }
             }));
         let cfg_stock_cancel = Stage2SessionConfig {
@@ -3146,5 +3533,256 @@ mod tests {
         assert!(!cmdline_indicates_stage1_recovery(
             "rdinit=/mzd-boot mzd_boot.stage1_rc=0"
         ));
+    }
+
+    #[test]
+    fn stage2_upfront_storage_classifier_refuses_unsupported_before_install_and_zero_store_writes()
+    {
+        use mzd_boot_layout::classifier::UnsupportedReason;
+
+        let mut store = InMemoryBootControlStore::empty();
+        store.next_action = Some(Stage2BootIntent::ConfirmInstall);
+        let mut hw = ScriptedStage2Hw::new();
+        hw.storage_state =
+            CmuStorageState::UnsupportedStorage(UnsupportedReason::Boot1UnknownData {
+                first4: [0xDE, 0xAD, 0xBE, 0xEF],
+            });
+        // Pressing OK on the calm UnsupportedStorage refusal screen exits cleanly -> reboot!
+        hw.push_inputs(vec![MenuInput::OkPress], None, None);
+
+        let cfg = Stage2SessionConfig {
+            initial_screen: Stage2InitialScreen::ConfirmInstall,
+            ..Stage2SessionConfig::default()
+        };
+        let exit = run_stage2_session(&cfg, &mut store, &mut hw).expect("refusal exit ok");
+        assert_eq!(
+            exit,
+            Stage2ExitReason::UnsupportedStorageRefused { code: "CMU-B1-01" }
+        );
+        assert!(hw.rebooted);
+        assert_eq!(hw.actions_log, vec!["reboot"]);
+        // Zero mutations to BootControlStore (next_action was NOT even consumed!).
+        assert_eq!(store.next_action, Some(Stage2BootIntent::ConfirmInstall));
+        assert_eq!(
+            hw.screens_seen,
+            vec![Screen::Error {
+                kind: ErrorScreenKind::UnsupportedStorage { code: "CMU-B1-01" },
+                can_return_to_menu: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn stage2_low_battery_guard_refuses_below_11v_and_allows_at_or_above_11v() {
+        assert_eq!(check_stage2_battery_mv(Some(10_999)), Err(10_999));
+        assert_eq!(check_stage2_battery_mv(Some(11_000)), Ok(()));
+        assert_eq!(check_stage2_battery_mv(Some(14_200)), Ok(()));
+        assert_eq!(check_stage2_battery_mv(None), Ok(()));
+
+        // 1. First-time Install with 10,800 mV refuses BEFORE execute_first_time_install!
+        let mut store = InMemoryBootControlStore::empty();
+        let mut hw = ScriptedStage2Hw::new();
+        let bundle = sample_usb_bundle("Greenlight", "2.0.0");
+        hw.push_inputs_with_battery(
+            vec![
+                MenuInput::UsbInserted(Box::new(bundle)),
+                MenuInput::RotateCw,
+                MenuInput::OkPress,
+                MenuInput::RotateCw,
+                MenuInput::OkPress,
+            ],
+            Some("/dev/sda1"),
+            Some("/dev/sda1"),
+            Some(10_800),
+        );
+        hw.push_inputs(vec![MenuInput::OkPress], None, None); // Restart from LowBatteryPreWrite
+        let exit = run_stage2_session(&Stage2SessionConfig::default(), &mut store, &mut hw)
+            .expect("low battery session");
+        assert_eq!(exit, Stage2ExitReason::RestartRequested);
+        assert_eq!(hw.actions_log, vec!["reboot"]); // execute_first_time_install NEVER ran!
+        assert_eq!(
+            hw.screens_seen.last(),
+            Some(&Screen::Error {
+                kind: ErrorScreenKind::LowBatteryPreWrite,
+                can_return_to_menu: false,
+            })
+        );
+
+        // 2. Installed car Restore Factory with 10,999 mV refuses -> Back to Menu -> Boot Stock!
+        let mut store_rst = InMemoryBootControlStore::with_state(sample_installed_boot_state(
+            "Greenlight",
+            "2.0.0",
+            0,
+        ));
+        let mut hw_rst = ScriptedStage2Hw::new();
+        hw_rst.push_inputs_with_battery(
+            vec![
+                MenuInput::ScratchMediaChanged(Some(mzd_boot_menu::state::ScratchMedia::UsbDrive)),
+                MenuInput::RotateCw,
+                MenuInput::RotateCw,
+                MenuInput::OkPress,
+                MenuInput::RotateCw,
+                MenuInput::OkPress,
+            ],
+            None,
+            Some("/dev/sda1"),
+            Some(10_999),
+        );
+        hw_rst.push_inputs(
+            vec![
+                MenuInput::OkPress,  // Back to Menu (can_return_to_menu = true!)
+                MenuInput::RotateCw, // focus=1 Boot Mazda Connect
+                MenuInput::OkPress,
+            ],
+            None,
+            None,
+        );
+        let exit_rst =
+            run_stage2_session(&Stage2SessionConfig::default(), &mut store_rst, &mut hw_rst)
+                .expect("low battery restore refusal");
+        assert_eq!(exit_rst, Stage2ExitReason::BootedStock);
+        assert_eq!(hw_rst.actions_log, vec!["boot_stock"]);
+        assert_eq!(
+            hw_rst.screens_seen[1],
+            Screen::Error {
+                kind: ErrorScreenKind::LowBatteryPreWrite,
+                can_return_to_menu: true,
+            }
+        );
+    }
+
+    #[test]
+    fn probe_cmu_storage_from_paths_classifies_real_files_bone_stock_two_stage_and_dirty_boot1() {
+        use mzd_boot_layout::two_stage_mbr::{patch_two_stage_mbr_sector, plan_two_stage_install};
+        use mzd_boot_layout::{
+            FactoryMbrLayout, HARDWARE_EMMC_TOTAL_SECTORS, MBR_ENTRY_SIZE, MBR_SIG_OFFSET,
+            MBR_SIGNATURE, MBR_TABLE_OFFSET, RegionProfile, ShrinkPolicy,
+        };
+
+        let tmp = TempDir::new("storage-probe");
+        let emmc = tmp.path().join("emmc.img");
+        let boot1 = tmp.path().join("boot1.img");
+        let ffx00 = tmp.path().join("ffx00.img");
+
+        // Factory MBR
+        let factory = FactoryMbrLayout::hardware_factory();
+        let mut mbr = [0u8; 512];
+        for (idx, part) in [factory.p1, factory.p2].iter().enumerate() {
+            let off = MBR_TABLE_OFFSET + idx * MBR_ENTRY_SIZE;
+            mbr[off + 4] = part.partition_type;
+            mbr[off + 8..off + 12].copy_from_slice(&(part.start_sector as u32).to_le_bytes());
+            mbr[off + 12..off + 16].copy_from_slice(&(part.sector_count as u32).to_le_bytes());
+        }
+        mbr[MBR_SIG_OFFSET..512].copy_from_slice(&MBR_SIGNATURE);
+        fs::write(&emmc, mbr).unwrap();
+
+        // Clean blank boot1 (1 MiB all 0x00)
+        fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
+
+        // Factory Stock /dev/ffx00 image (44,744 sectors)
+        let mut ffx = vec![0xfeu8; crate::FFX00_TOTAL_BYTES as usize];
+        ffx[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+        ffx[4..8].copy_from_slice(&3u32.to_le_bytes());
+        for (idx, (k, pbytes, start, nsec)) in [
+            (0u32, 2_404_776u32, 1u32, 4_697u32),
+            (2u32, 125u32, 4_698u32, 1u32),
+            (1u32, 1_579_277u32, 4_699u32, 3_085u32),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let off = 0x40 + idx * 20;
+            ffx[off..off + 4].copy_from_slice(&k.to_le_bytes());
+            ffx[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
+            ffx[off + 8..off + 12].copy_from_slice(&pbytes.to_le_bytes());
+            ffx[off + 12..off + 16].copy_from_slice(&start.to_le_bytes());
+            ffx[off + 16..off + 20].copy_from_slice(&nsec.to_le_bytes());
+        }
+        fs::write(&ffx00, &ffx).unwrap();
+
+        assert_eq!(
+            probe_cmu_storage_from_paths(
+                &emmc,
+                HARDWARE_EMMC_TOTAL_SECTORS,
+                Some(&boot1),
+                &ffx00,
+                true,
+                false,
+            ),
+            CmuStorageState::BoneStockClean
+        );
+
+        // Out-of-range /dev/ffx00 geometry (e.g. 1 MiB = 2,048 sectors < 8 MiB floor) MUST
+        // preserve exact CMU-FFX-02 (Ffx00Geometry) rather than masking as CMU-FFX-01!
+        let tiny_ffx = tmp.path().join("ffx00-tiny.img");
+        fs::write(&tiny_ffx, &ffx[..1024 * 1024]).unwrap();
+        match probe_cmu_storage_from_paths(
+            &emmc,
+            HARDWARE_EMMC_TOTAL_SECTORS,
+            Some(&boot1),
+            &tiny_ffx,
+            true,
+            false,
+        ) {
+            CmuStorageState::UnsupportedStorage(r) => assert_eq!(r.code(), "CMU-FFX-02"),
+            other => panic!("expected CMU-FFX-02 on 1 MiB ffx00, got {other:?}"),
+        }
+
+        // Dirty unknown byte on boot1 -> refused with CMU-B1-01
+        let mut dirty_b1 = vec![0u8; 1024 * 1024];
+        dirty_b1[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        fs::write(&boot1, &dirty_b1).unwrap();
+        match probe_cmu_storage_from_paths(
+            &emmc,
+            HARDWARE_EMMC_TOTAL_SECTORS,
+            Some(&boot1),
+            &ffx00,
+            true,
+            false,
+        ) {
+            CmuStorageState::UnsupportedStorage(r) => assert_eq!(r.code(), "CMU-B1-01"),
+            other => panic!("expected CMU-B1-01 on dirty boot1, got {other:?}"),
+        }
+
+        // TwoStageInstalled (4-part MBR + valid MZB1 + Stage 1 2-entry TOOB)
+        let policy = ShrinkPolicy::default();
+        let plan = plan_two_stage_install(
+            &factory,
+            RegionProfile::Na.typical_resources_used_bytes(),
+            &policy,
+        )
+        .unwrap();
+        let ts_mbr = patch_two_stage_mbr_sector(&mbr, &plan, &policy).unwrap();
+        fs::write(&emmc, ts_mbr).unwrap();
+        fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
+        write_mzb1_atomic_to_boot1(
+            &boot1,
+            &Mzb1ControlBlock {
+                seq: 1,
+                active_slot: SlotId::A,
+                p3_start_lba: plan.installed.p3.start_sector,
+                p3_sectors: plan.installed.p3.sector_count,
+                p4_start_lba: plan.installed.p4.start_sector,
+                p4_sectors: plan.installed.p4.sector_count,
+                ..Mzb1ControlBlock::default()
+            },
+            true,
+        )
+        .unwrap();
+        let s1_s0 = crate::build_option_a2_toob_sector(78_548, 154, 23).unwrap();
+        ffx[..512].copy_from_slice(&s1_s0);
+        fs::write(&ffx00, &ffx).unwrap();
+
+        assert_eq!(
+            probe_cmu_storage_from_paths(
+                &emmc,
+                HARDWARE_EMMC_TOTAL_SECTORS,
+                Some(&boot1),
+                &ffx00,
+                true,
+                false,
+            ),
+            CmuStorageState::TwoStageInstalled
+        );
     }
 }

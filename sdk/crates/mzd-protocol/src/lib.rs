@@ -55,6 +55,8 @@ pub const MAX_VPU_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MIN_PLAUSIBLE_BATTERY_MV: u16 = 5_000;
 pub const MAX_PLAUSIBLE_BATTERY_MV: u16 = 20_000;
 /// Battery protection thresholds & freshness TTL (mV / ms).
+/// Minimum safe battery voltage (`11.0 V`) required before any flash-writing lifecycle operation.
+pub const MIN_SAFE_BATTERY_MV: u16 = 11_000;
 pub const CRITICAL_BATTERY_MV: u16 = 11_500;
 pub const LOW_BATTERY_CUTOFF_MV: u16 = 11_900;
 pub const LOW_BATTERY_HYSTERESIS_MV: u16 = 150;

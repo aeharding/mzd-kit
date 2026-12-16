@@ -5096,6 +5096,24 @@ else
     fail "Wave 8B cold-boot perf (21h-5): failed (ok_rc=${W8B_STG_OK_RC} cap_rc=${W8B_STG_CAP_RC} prewarm_ln=${W8B_PREWARM_LN} prio_m15_ln=${W8B_PRIO_M15_LN} prio_0_ln=${W8B_PRIO_0_LN} out='${W8B_STG_OK_OUT}')"
 fi
 
+# 21i: Wave 9A single-source MIN_SAFE_BATTERY_MV = 11_000 parity across protocol, C ABI header,
+#      mzdd-core, mzd-vm, Layer-0 mzd-boot-layout, and mzd-oem-prompt.sh (ZERO drifted 11,800 mV!)
+if grep -Fq 'pub const MIN_SAFE_BATTERY_MV: u16 = 11_000;' "${REPO_DIR}/sdk/crates/mzd-protocol/src/lib.rs" \
+    && grep -Eq '^#define[[:space:]]+MZD_MIN_SAFE_BATTERY_MV[[:space:]]+11000u$' "${REPO_DIR}/sdk/include/mzd.h" \
+    && grep -Fq 'pub use mzd_protocol::' "${REPO_DIR}/mzdd/crates/mzdd-core/src/power.rs" \
+    && grep -Fq 'MIN_SAFE_BATTERY_MV' "${REPO_DIR}/mzdd/crates/mzdd-core/src/power.rs" \
+    && ! grep -Fq 'const MIN_SAFE_BATTERY_MV' "${REPO_DIR}/mzdd/crates/mzdd-core/src/power.rs" \
+    && grep -Fq 'use mzd_protocol::' "${REPO_DIR}/sdk/crates/mzd-vm/src/sim_server.rs" \
+    && grep -Fq 'MIN_SAFE_BATTERY_MV' "${REPO_DIR}/sdk/crates/mzd-vm/src/sim_server.rs" \
+    && ! grep -Fq 'const MIN_SAFE_BATTERY_MV' "${REPO_DIR}/sdk/crates/mzd-vm/src/sim_server.rs" \
+    && ! grep -Fq '11_800' "${REPO_DIR}/sdk/crates/mzd-vm/src/sim_server.rs" \
+    && grep -Fq 'pub const MIN_SAFE_BATTERY_MV: u16 = 11_000;' "${REPO_DIR}/boot/crates/mzd-boot-layout/src/lib.rs" \
+    && grep -Fq '[ "$uv" -lt 11000000 ]' "${REPO_DIR}/boot/usb-bootstrapper/mzd-oem-prompt.sh"; then
+    pass "Wave 9A battery floor SSOT (21i): MIN_SAFE_BATTERY_MV = 11_000 mV locked across protocol, mzd.h, mzdd-core, mzd-vm, mzd-boot-layout, and mzd-oem-prompt.sh"
+else
+    fail "Wave 9A battery floor SSOT (21i): MIN_SAFE_BATTERY_MV drift detected!"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

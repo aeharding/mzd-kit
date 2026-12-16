@@ -1960,7 +1960,19 @@ case "$CHOICE" in
         if [ "$USE_ROOT" -eq 1 ]; then
             set -- "$@" --allow-regular-file
         else
-            set -- "$@" --i-have-human-signoff-and-backup --confirm-device-size 22908928
+            FFX_CONFIRM_BYTES=22908928
+            if [ -r /sys/block/ffx00/size ]; then
+                _ffx_secs=$(cat /sys/block/ffx00/size 2>/dev/null | tr -d ' \t\r\n')
+                case "$_ffx_secs" in
+                    ''|*[!0-9]*) ;;
+                    *)
+                        if [ "$_ffx_secs" -ge 16384 ] && [ "$_ffx_secs" -le 262144 ]; then
+                            FFX_CONFIRM_BYTES=$((_ffx_secs * 512))
+                        fi
+                        ;;
+                esac
+            fi
+            set -- "$@" --i-have-human-signoff-and-backup --confirm-device-size "$FFX_CONFIRM_BYTES"
         fi
 
         if RES_OUT=$("$@" 2>&1); then

@@ -1060,12 +1060,13 @@ impl PathAOps for StockPathAOps {
 
     fn write_mbr_and_verify(&mut self, mbr: &[u8; 512]) -> Result<(), OptionA2Error> {
         if !self.auth.allow_regular_file {
+            let live_ffx_bytes = option_a2_ffx00::probe_ffx00_size_bytes(&self.ffx00_path)?;
             if !self.auth.human_signoff_and_backup
-                || self.auth.confirmed_device_size != Some(FFX00_TOTAL_BYTES)
+                || self.auth.confirmed_device_size != Some(live_ffx_bytes)
             {
-                return Err(OptionA2Error::SafetyInterlock(
-                    "refusing live MBR write without --i-have-human-signoff-and-backup --confirm-device-size 22908928".to_string(),
-                ));
+                return Err(OptionA2Error::SafetyInterlock(format!(
+                    "refusing live MBR write without --i-have-human-signoff-and-backup --confirm-device-size {live_ffx_bytes}"
+                )));
             }
             if self.mbr_dev != Path::new("/dev/mmcblk0") {
                 return Err(OptionA2Error::ForbiddenTarget(format!(

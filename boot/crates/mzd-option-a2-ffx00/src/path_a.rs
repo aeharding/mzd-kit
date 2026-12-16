@@ -755,6 +755,83 @@ fn save_journal_durable<O: PathAOps>(
     sync_scratch_media_checked(ops, journal.stage.as_str())
 }
 
+struct UpfrontInstallPreflight {
+    raw_mbr: [u8; 512],
+    factory_s0: [u8; 512],
+    used_p1_bytes: u64,
+    target_p1_sectors: u64,
+    target_p3_start: u64,
+    target_p3_sectors: u64,
+}
+
+/// Strictly read-only upfront preflight executed BEFORE creating `MZD_RECOVERY/journal.toml`
+/// (fresh install) and before mutating eMMC/NAND (resumed pre-MBR install):
+/// - Validates Two-Stage payloads (`MZD1`, `stage2-overlay`, slot kernel/dtb/initramfs)
+/// - Guard #1: verifies `/dev/mmcblk0boot1` is blank or known `MZB1`/`MZF1`/`GLC1` (refuses
+///   unknown non-zero `boot1` bytes fail-closed before any write!)
+/// - Guard #4: reads factory MBR, walks RO `p1` (`measure_dir_tree`), and proves the shrink plan
+///   (`plan_two_stage_install` / `plan_install`) succeeds with zero orphan journal on failure
+/// - Guard #2: validates factory `/dev/ffx00` Sector 0 against live `/dev/ffx00` capacity.
+fn run_upfront_install_preflight<O: PathAOps>(
+    ops: &O,
+    opts: &PathAInstallOptions,
+) -> Result<UpfrontInstallPreflight, OptionA2Error> {
+    if let Some(ref ts) = opts.two_stage {
+        validate_two_stage_payload_upfront(ts)?;
+        if ops.p4_dir().is_none() {
+            return Err(OptionA2Error::InvalidInput(
+                "two-stage 4-partition install requires ops.p4_dir()".to_string(),
+            ));
+        }
+        if ops.boot1_path().is_none() {
+            return Err(OptionA2Error::SafetyInterlock(
+                "two-stage install requires /dev/mmcblk0boot1 for MZB1 + MZF1".to_string(),
+            ));
+        }
+    }
+    if let Some(b1) = ops.boot1_path() {
+        crate::preflight::verify_boot1_clean_canvas(
+            b1,
+            true,
+            crate::preflight::DEFAULT_GREENLIGHT_BOOT1_MAGICS,
+        )?;
+    }
+    let raw_mbr = ops.read_mbr()?;
+    let factory_mbr = parse_factory_mbr_sector(&raw_mbr, ops.disk_geometry())
+        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+    let (_files, used_p1_bytes) = measure_dir_tree(ops.p1_dir())?;
+    let (target_p1_sectors, target_p3_start, target_p3_sectors) = if opts.two_stage.is_some() {
+        let plan = plan_two_stage_install(&factory_mbr, used_p1_bytes.max(4096), &opts.policy)
+            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+        (
+            plan.installed.p1.sector_count,
+            plan.installed.p3.start_sector,
+            plan.installed.p3.sector_count,
+        )
+    } else {
+        let plan = plan_install(&factory_mbr, used_p1_bytes.max(4096), &opts.policy)
+            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+        (
+            plan.installed.p1.sector_count,
+            plan.installed.p3.start_sector,
+            plan.installed.p3.sector_count,
+        )
+    };
+    let factory_s0 = read_prefix_512(ops.ffx00_path())?;
+    let ffx_bytes = crate::probe_ffx00_size_bytes(ops.ffx00_path())?;
+    let ffx_sectors = (ffx_bytes / (SECTOR_SIZE as u64)) as u32;
+    crate::validate_factory_sector0_for_total(&factory_s0, ffx_sectors)?;
+
+    Ok(UpfrontInstallPreflight {
+        raw_mbr,
+        factory_s0,
+        used_p1_bytes,
+        target_p1_sectors,
+        target_p3_start,
+        target_p3_sectors,
+    })
+}
+
 /// Execute first-time Path A `mmcblk0p1` shrink + `mmcblk0p3` creation + OS Slot A install +
 /// standalone `mzd-boot` 3-step flash, OR automatically resume from `MZD_RECOVERY/journal.toml`!
 pub fn execute_path_a_install_or_resume<O: PathAOps>(
@@ -767,6 +844,7 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
     let mbr_bak_path = rec_dir.join(RECOVERY_MBR_FILE);
     let s0_bak_path = rec_dir.join(RECOVERY_SECTOR0_FILE);
 
+    let mut upfront_preflight: Option<UpfrontInstallPreflight> = None;
     let (mut journal, resumed_from) = if journal_path.is_file() {
         let existing = load_recovery_journal(&journal_path)
             .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
@@ -780,13 +858,17 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
         let prev = existing.stage;
         (existing, Some(prev))
     } else {
-        // Fresh install: verify writable scratch media >= min_free_bytes BEFORE touching anything!
+        // Fresh install: verify writable scratch AND all read-only storage guards (boot1 clean
+        // canvas, MBR, RO p1 measure + shrink plan, live /dev/ffx00 TOOB) STRICTLY BEFORE creating
+        // MZD_RECOVERY/journal.toml so any failure leaves zero orphan journal on the USB drive!
         probe_scratch_directory(
             &opts.scratch_dir,
             opts.scratch_kind,
             None,
             opts.min_scratch_free_bytes,
         )?;
+        ops.on_progress(PathAProgressPhase::Preparing, 0, None, true);
+        upfront_preflight = Some(run_upfront_install_preflight(ops, opts)?);
         let j = RecoveryJournal::new(RecoveryOperation::Install, &opts.os_spec.os_name);
         save_journal_durable(ops, &journal_path, &j)?;
         (j, None)
@@ -805,49 +887,19 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
         match step {
             ResumeStep::BackupP1ToTarAndVerify => {
                 ops.on_progress(PathAProgressPhase::Preparing, 0, None, true);
-                if let Some(ref ts) = opts.two_stage {
-                    validate_two_stage_payload_upfront(ts)?;
-                    if ops.p4_dir().is_none() {
-                        return Err(OptionA2Error::InvalidInput(
-                            "two-stage 4-partition install requires ops.p4_dir()".to_string(),
-                        ));
-                    }
-                    if ops.boot1_path().is_none() {
-                        return Err(OptionA2Error::SafetyInterlock(
-                            "two-stage install requires /dev/mmcblk0boot1 for MZB1 + MZF1"
-                                .to_string(),
-                        ));
-                    }
-                }
-                let raw_mbr = ops.read_mbr()?;
-                let factory_mbr = parse_factory_mbr_sector(&raw_mbr, ops.disk_geometry())
-                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-                let (_files, used_p1_bytes) = measure_dir_tree(ops.p1_dir())?;
-                overall_eta.set_p1_total_bytes(used_p1_bytes);
-                let (target_p1_sectors, target_p3_start, target_p3_sectors) = if opts
-                    .two_stage
-                    .is_some()
-                {
-                    let plan =
-                        plan_two_stage_install(&factory_mbr, used_p1_bytes.max(4096), &opts.policy)
-                            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-                    (
-                        plan.installed.p1.sector_count,
-                        plan.installed.p3.start_sector,
-                        plan.installed.p3.sector_count,
-                    )
-                } else {
-                    let plan = plan_install(&factory_mbr, used_p1_bytes.max(4096), &opts.policy)
-                        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-                    (
-                        plan.installed.p1.sector_count,
-                        plan.installed.p3.start_sector,
-                        plan.installed.p3.sector_count,
-                    )
+                let pre = match upfront_preflight.take() {
+                    Some(p) => p,
+                    None => run_upfront_install_preflight(ops, opts)?,
                 };
-
-                let factory_s0 = read_prefix_512(ops.ffx00_path())?;
-                validate_factory_sector0(&factory_s0)?;
+                overall_eta.set_p1_total_bytes(pre.used_p1_bytes);
+                let UpfrontInstallPreflight {
+                    raw_mbr,
+                    factory_s0,
+                    target_p1_sectors,
+                    target_p3_start,
+                    target_p3_sectors,
+                    ..
+                } = pre;
 
                 let mbr_sha = write_atomic_regular_backup(&mbr_bak_path, &raw_mbr)?;
                 let s0_sha = write_atomic_regular_backup(&s0_bak_path, &factory_s0)?;
@@ -4201,6 +4253,120 @@ mod tests {
         assert_eq!(read_prefix_512(&ffx00).unwrap(), factory_s0);
         assert_eq!(un_rep.restored_p1_tree_sha256, orig_p1_hash.tree_sha256);
         assert!(read_mzb1_from_boot1(&boot1, true).unwrap().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upfront_preflight_refuses_dirty_boot1_and_bad_p1_with_zero_orphan_journal() {
+        let root =
+            std::env::temp_dir().join(format!("mzd-path-a-upfront-guards-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let scratch_dir = root.join("usb_scratch");
+        let p1_dir = root.join("p1");
+        let p3_dir = root.join("p3");
+        let p4_dir = root.join("p4");
+        fs::create_dir_all(&scratch_dir).unwrap();
+        fs::create_dir_all(&p1_dir).unwrap();
+        fs::create_dir_all(&p3_dir).unwrap();
+        fs::create_dir_all(&p4_dir).unwrap();
+        fs::write(p1_dir.join("app.dat"), vec![0x11u8; 8192]).unwrap();
+
+        let factory_layout = FactoryMbrLayout::hardware_factory();
+        let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
+        let mbr_file = root.join("mmcblk0.mbr");
+        fs::write(&mbr_file, factory_mbr).unwrap();
+
+        let ffx00 = root.join("ffx00.img");
+        let (factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
+
+        let boot1 = root.join("mmcblk0boot1.img");
+        // Seed unknown non-zero bytes at offset 0 of boot1 (Guard #1!)
+        let mut dirty_boot1 = vec![0u8; 1024 * 1024];
+        dirty_boot1[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        fs::write(&boot1, &dirty_boot1).unwrap();
+
+        let zimg = root.join("zImage-linux7");
+        make_synthetic_zimage_dtb(&zimg, 0x42);
+        let initrd = root.join("initramfs.cpio");
+        fs::write(&initrd, b"070701synthetic-initramfs").unwrap();
+        let os_dir = root.join("os_rootfs");
+        fs::create_dir_all(&os_dir).unwrap();
+        fs::write(os_dir.join("init"), b"#!/bin/sh\n").unwrap();
+
+        let mut ops = MockPathAOps {
+            disk: factory_layout.disk,
+            scratch_dir: scratch_dir.clone(),
+            mbr_file: mbr_file.clone(),
+            p1_dir: p1_dir.clone(),
+            p3_dir: p3_dir.clone(),
+            p4_dir: Some(p4_dir.clone()),
+            ffx00: ffx00.clone(),
+            boot1: boot1.clone(),
+            p1_format_calls: 0,
+            p1_fsck_calls: 0,
+            p3_format_calls: 0,
+            p4_format_calls: 0,
+            progress_events: Vec::new(),
+            events: std::cell::RefCell::new(Vec::new()),
+            fail_sync_on_stage: None,
+        };
+
+        let opts = PathAInstallOptions {
+            scratch_dir: scratch_dir.clone(),
+            scratch_kind: ScratchMediaKind::UsbDrive,
+            min_scratch_free_bytes: 1024 * 1024,
+            policy: ShrinkPolicy::default(),
+            os_spec: SlotOsInstallSpec {
+                os_id: Some("greenlight".to_string()),
+                os_name: "Greenlight".to_string(),
+                os_version: Some("1.0.0".to_string()),
+                boot_mode: SlotBootMode::SwitchRoot,
+                rootfs_source: RootfsSource::Directory(os_dir),
+                kexec_kernel: None,
+                kexec_dtb: None,
+                kexec_initramfs: None,
+                cmdline: None,
+            },
+            mzd_boot_payload: MzdBootPayloadSpec {
+                kernel_zimage_dtb: zimg,
+                initramfs_cpio: initrd,
+                cmdline: crate::DEFAULT_LINUX7_CMDLINE.to_string(),
+                expected_stock_sha256: Some(stock_sha),
+            },
+            two_stage: None,
+            stop_after_stage_for_test: None,
+        };
+
+        // 1. Guard #1: Dirty non-zero boot1 refuses BEFORE creating MZD_RECOVERY/journal.toml!
+        let err_b1 = execute_path_a_install_or_resume(&mut ops, &opts)
+            .expect_err("dirty boot1 must be refused before journal creation");
+        assert!(matches!(err_b1, OptionA2Error::SafetyInterlock(_)));
+        assert!(
+            !scratch_dir.join(RECOVERY_DIR_NAME).exists(),
+            "dirty boot1 failure must leave ZERO orphan MZD_RECOVERY directory!"
+        );
+        assert_eq!(read_prefix_512(&mbr_file).unwrap(), factory_mbr);
+        assert_eq!(read_prefix_512(&ffx00).unwrap(), factory_s0);
+
+        // 2. Guard #4: Clean boot1 + bad p1 (missing / unreadable p1 dir) refuses BEFORE creating
+        //    MZD_RECOVERY/journal.toml!
+        fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
+        let bad_p1_dir = root.join("missing_p1");
+        ops.p1_dir = bad_p1_dir;
+        let err_p1 = execute_path_a_install_or_resume(&mut ops, &opts)
+            .expect_err("unreadable p1 must be refused before journal creation");
+        assert!(matches!(
+            err_p1,
+            OptionA2Error::Io(_)
+                | OptionA2Error::InvalidInput(_)
+                | OptionA2Error::SafetyInterlock(_)
+        ));
+        assert!(
+            !scratch_dir.join(RECOVERY_DIR_NAME).exists(),
+            "RO p1 preflight failure must leave ZERO orphan MZD_RECOVERY directory!"
+        );
+        assert_eq!(read_prefix_512(&mbr_file).unwrap(), factory_mbr);
+        assert_eq!(read_prefix_512(&ffx00).unwrap(), factory_s0);
         let _ = fs::remove_dir_all(&root);
     }
 }

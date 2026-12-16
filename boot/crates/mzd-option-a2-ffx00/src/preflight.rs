@@ -11,9 +11,7 @@
 //!   on `--allow-upgrade` (rejecting any unknown third-party content fail-closed!).
 
 use crate::sha256::{Digest, Sha256};
-use crate::{
-    FFX_ERASED_FILL_BYTE, OptionA2Error, STOCK_PROTECTED_LAST_SECTOR_INCL, is_valid_option_a2_toob,
-};
+use crate::{FFX_ERASED_FILL_BYTE, OptionA2Error, is_valid_option_a2_toob_for_total};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -279,14 +277,14 @@ pub fn verify_clean_canvas(
     let opened = crate::open_target_ro(ffx00_path)?;
     let mut sec0 = [0u8; crate::SECTOR_SIZE];
     crate::read_exact_at_offset_pub(&opened, &mut sec0, 0)?;
-    let ffx00_is_existing_option_a2 = is_valid_option_a2_toob(&sec0);
+    let ffx00_is_existing_option_a2 = is_valid_option_a2_toob_for_total(&sec0, insp.total_sectors);
 
     if !insp.tail_is_erased_fe && !(allow_upgrade && ffx00_is_existing_option_a2) {
         return Err(OptionA2Error::SafetyInterlock(format!(
             "Layer 2 REFUSED: {} tail sectors {}..{} contain non-0x{:02x} bytes on non-Option-A2 device (refusing to clobber unknown data)",
             ffx00_path.display(),
-            STOCK_PROTECTED_LAST_SECTOR_INCL + 1,
-            crate::FFX00_TOTAL_SECTORS - 1,
+            insp.stock_protected_end_excl,
+            insp.total_sectors - 1,
             FFX_ERASED_FILL_BYTE
         )));
     }

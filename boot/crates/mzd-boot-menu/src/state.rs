@@ -211,6 +211,8 @@ pub enum ErrorScreenKind {
     UpdateFailedPreWrite,
     RestoreFailedPreWrite,
     RecoverySafeToResume,
+    LowBatteryPreWrite,
+    UnsupportedStorage { code: &'static str },
 }
 
 impl ErrorScreenKind {
@@ -220,6 +222,8 @@ impl ErrorScreenKind {
             Self::UpdateFailedPreWrite => "Update Failed",
             Self::RestoreFailedPreWrite => "Restore Failed",
             Self::RecoverySafeToResume => "Operation Interrupted",
+            Self::LowBatteryPreWrite => "Battery Too Low",
+            Self::UnsupportedStorage { .. } => "Unsupported System",
         }
     }
 
@@ -233,6 +237,29 @@ impl ErrorScreenKind {
             Self::RecoverySafeToResume => {
                 "Your backup is safe on the USB/SD drive. Leave the drive plugged in and restart to resume automatically."
             }
+            Self::LowBatteryPreWrite => {
+                "Car battery is below 11.0 V. Start the engine and try again. No changes were made."
+            }
+            Self::UnsupportedStorage { .. } => {
+                "This Mazda CMU layout isn't supported yet. No changes were made."
+            }
+        }
+    }
+
+    /// Optional concise diagnostic code shown in muted text below the calm error body.
+    pub const fn diagnostic_code(self) -> Option<&'static str> {
+        match self {
+            Self::UnsupportedStorage { code } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// Primary button label for this error screen.
+    pub const fn button_label(self, can_return_to_menu: bool) -> &'static str {
+        match self {
+            Self::UnsupportedStorage { .. } => "Exit",
+            _ if can_return_to_menu => "Back to Menu",
+            _ => "Restart",
         }
     }
 }
@@ -1365,6 +1392,10 @@ impl MenuState {
                 self.return_to_screen(ReturnScreen::Main);
                 MenuAction::None
             }
+            Screen::Error {
+                kind: ErrorScreenKind::UnsupportedStorage { .. },
+                can_return_to_menu: false,
+            } => MenuAction::Restart,
             Screen::Progress { .. }
             | Screen::ActionComplete { .. }
             | Screen::Error {
@@ -2371,5 +2402,22 @@ mod tests {
             err_reboot.handle_input(MenuInput::OkPress),
             MenuAction::Restart
         );
+
+        // UnsupportedStorage refusal screen exits cleanly on OK or Back with zero writes
+        let mut unsup = MenuState::new_error(
+            "v0.4.0",
+            ErrorScreenKind::UnsupportedStorage { code: "CMU-B1-01" },
+            false,
+        );
+        assert_eq!(
+            ErrorScreenKind::UnsupportedStorage { code: "CMU-B1-01" }.button_label(false),
+            "Exit"
+        );
+        assert_eq!(
+            ErrorScreenKind::UnsupportedStorage { code: "CMU-B1-01" }.diagnostic_code(),
+            Some("CMU-B1-01")
+        );
+        assert_eq!(unsup.handle_input(MenuInput::Back), MenuAction::Restart);
+        assert_eq!(unsup.handle_input(MenuInput::OkPress), MenuAction::Restart);
     }
 }

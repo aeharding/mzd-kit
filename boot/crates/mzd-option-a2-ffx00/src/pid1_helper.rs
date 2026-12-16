@@ -22,8 +22,6 @@
 //!    `reboot(LINUX_REBOOT_CMD_RESTART)` (`~3–4 s` round-trip, skipping Stock JCI/Opera!).
 
 #[cfg(target_os = "linux")]
-use crate::FFX00_TOTAL_BYTES;
-#[cfg(target_os = "linux")]
 use crate::blkpg;
 #[cfg(target_os = "linux")]
 use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind};
@@ -1761,7 +1759,7 @@ pub fn run_as_pid1() -> ! {
     let auth = WriteSafetyAuth {
         allow_regular_file: false,
         human_signoff_and_backup: true,
-        confirmed_device_size: Some(FFX00_TOTAL_BYTES),
+        confirmed_device_size: crate::probe_ffx00_size_bytes(ffx_path).ok(),
     };
 
     let (run_res, scratch_dev_used, recovery_in_progress) = if is_path_a {
@@ -3020,6 +3018,15 @@ pub(crate) mod linux_sys {
 
     impl PathAOps for Pid1PathAOps<'_> {
         fn disk_geometry(&self) -> DiskGeometry {
+            if let Ok(raw) = std::fs::read_to_string("/sys/block/mmcblk0/size")
+                && let Ok(total_sectors) = raw.trim().parse::<u64>()
+                && total_sectors > 0
+            {
+                return DiskGeometry {
+                    sector_size: mzd_boot_layout::SECTOR_SIZE,
+                    total_sectors,
+                };
+            }
             DiskGeometry::hardware_mmc04g()
         }
 
@@ -4150,7 +4157,23 @@ pub(crate) mod linux_sys {
         let _ = std::fs::create_dir_all(&p3_dir);
         let _ = std::fs::create_dir_all(&data_dir);
 
-        if let Some(data_dev) = select_stage2_os_data_dev(has_p4, has_p3) {
+        let effective_boot1 =
+            boot1_path.or_else(|| has_boot1.then(|| PathBuf::from(DEFAULT_BOOT1_DEVICE)));
+
+        // Guard #3: Classify internal CMU storage strictly read-only (while VIP keepalive is still
+        // running!) BEFORE mounting p3/p4 so an unsupported layout NEVER triggers an ext4 mount or
+        // journal replay!
+        let initial_storage_state = crate::stage2_menu::linux_stage2::probe_cmu_storage_linux(
+            Path::new("/dev/mmcblk0"),
+            effective_boot1.as_deref(),
+            Path::new("/dev/ffx00"),
+        );
+        let storage_unsupported = matches!(
+            initial_storage_state,
+            mzd_boot_layout::classifier::CmuStorageState::UnsupportedStorage(_)
+        );
+
+        if !storage_unsupported && let Some(data_dev) = select_stage2_os_data_dev(has_p4, has_p3) {
             let data_str = data_dir.to_string_lossy().to_string();
             if let Err(e) = mount_fs(data_dev, &data_str, "ext4", MS_NOATIME, "") {
                 eprintln!("STAGE2_MOUNT_DATA_WARN: mount {data_dev} -> {data_str}: {e}");
@@ -4173,8 +4196,6 @@ pub(crate) mod linux_sys {
         // to the interactive Stage 2 `/dev/fb0` menu loop (so there is zero SPI contention!).
         stop_vip_and_log(vip_guard);
 
-        let effective_boot1 =
-            boot1_path.or_else(|| has_boot1.then(|| PathBuf::from(DEFAULT_BOOT1_DEVICE)));
         let mut paths = LinuxStage2Paths {
             p3_dir: if has_p3 && !has_p4 {
                 data_dir.clone()
@@ -4217,8 +4238,13 @@ pub(crate) mod linux_sys {
             false,
             true,
         );
-        let mut hw =
-            LinuxStage2Hardware::new(paths, cfg.clone(), Some(fb_prog.into_display()), false);
+        let mut hw = LinuxStage2Hardware::new_with_storage_state(
+            paths,
+            cfg.clone(),
+            Some(fb_prog.into_display()),
+            false,
+            Some(initial_storage_state),
+        );
         match run_stage2_session(&cfg, &mut store, &mut hw) {
             Ok(reason) => println!("STAGE2_MENU_EXIT: {reason:?}"),
             Err(e) => eprintln!("STAGE2_MENU_FAIL: {e}"),

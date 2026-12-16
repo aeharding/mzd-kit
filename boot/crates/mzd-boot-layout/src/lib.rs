@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod boot_state;
+pub mod classifier;
 pub mod mzb1;
 pub mod mzb1_io;
 pub mod mzd1;
@@ -38,6 +39,12 @@ pub const DEFAULT_ALIGN_SECTORS: u64 = SECTORS_PER_MIB;
 
 /// Standard MBR partition type for Linux `ext4` (`mmcblk0p3`).
 pub const MBR_TYPE_LINUX: u8 = 0x83;
+
+/// Minimum safe 12 V automotive battery rail (`11.0 V` = `11_000 mV`) required before any
+/// flash-writing install, update, or factory-restore operation (mirrors
+/// `mzd-protocol::MIN_SAFE_BATTERY_MV`, `sdk/include/mzd.h::MZD_MIN_SAFE_BATTERY_MV`, and
+/// `mzd-oem-prompt.sh` `11000000 uV` while keeping Layer-0 `boot/` strictly zero-dep).
+pub const MIN_SAFE_BATTERY_MV: u16 = 11_000;
 
 /// Verified live-hardware `MMC04G` eMMC total capacity (`7,684,096` sectors = `3,934,257,152 B` = `3,752 MiB`).
 pub const HARDWARE_EMMC_TOTAL_SECTORS: u64 = 7_684_096;

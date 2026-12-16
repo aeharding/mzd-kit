@@ -19,11 +19,12 @@ use mzd_protocol::{
     HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalHello,
     HalServer, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
     INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, IgnitionState, InputKind, InputPhase, InputServer,
-    InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, MzdInputEvent, NightModePolicy,
-    PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand, ReverseSource,
-    STATE_SHM_FILE, STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter, StateSnapshot,
-    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion,
-    VideoStandard, VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent, endpoint_path,
+    InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MzdFlags, MzdInputEvent,
+    NightModePolicy, PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand,
+    ReverseSource, STATE_SHM_FILE, STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter,
+    StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear,
+    VehicleRegion, VideoStandard, VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent,
+    endpoint_path,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -36,7 +37,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 const MAX_HAL_CLIENTS: usize = 16;
-const MIN_SAFE_BATTERY_MV: u16 = 11_800;
 /// Simulated NTSC Backup Camera publish cadence (`33 ms` ≈ `30 fps`) into `/run/mzd/camera.shm`.
 const CAM_SHM_FRAME_INTERVAL_MS: u64 = 33;
 /// Post-Reverse warm camera coast window (`500 ms`): mirrors real `mzd-cam` warm camera power so

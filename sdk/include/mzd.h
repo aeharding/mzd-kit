@@ -71,6 +71,7 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_MAX_DMABUF_FDS             16u
 #define MZD_MIN_PLAUSIBLE_BATT_MV      5000u
 #define MZD_MAX_PLAUSIBLE_BATT_MV      20000u
+#define MZD_MIN_SAFE_BATTERY_MV        11000u
 #define MZD_CRITICAL_BATTERY_MV        11500u
 #define MZD_LOW_BATTERY_CUTOFF_MV      11900u
 #define MZD_LOW_BATTERY_HYSTERESIS_MV  150u

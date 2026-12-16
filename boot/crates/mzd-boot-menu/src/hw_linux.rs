@@ -420,6 +420,10 @@ pub const VIP_MSG_MAP_POWERDOWN_READY: u16 = 0x0051;
 pub const VIP_MSG_CAN_DAY_MODE: u16 = 0x00e0;
 pub const VIP_MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
 pub const VIP_MSG_SPI_COMM_READY: u16 = 0x0160;
+/// Renesas VIP 12 V battery ADC channel request/response (verified on DPS-150 Mazda Gen-1 silicon).
+pub const VIP_MSG_ATOD_REQUEST_1: u16 = 0x0080;
+pub const VIP_MSG_ATOD_RESPONSE_1: u16 = 0x0081;
+pub const VIP_ATOD_BATTERY_CHANNEL: u8 = 0x03;
 /// Verified Stock `74.00.324A` Mazda Gen-1 physical `★` Favorites button (`SW3Button5` = `KEY_T`).
 pub const VIP_MSG_FAVORITES_BTN: u16 = 0x00a9;
 /// Legacy `KEY_F3` switch ID accepted alongside `0x00a9` for backwards compatibility.
@@ -804,6 +808,22 @@ pub fn encode_vip_frame(msg_id: u16, payload: &[u8]) -> [u8; VIP_FRAME_LEN] {
     frame
 }
 
+/// Decode Mazda Gen-1 VIP `0x0081` (`MSG_ATOD_RESPONSE_1`) battery channel ADC counts into
+/// calibrated millivolts (`18.367 mV/LSB + 186 mV`, plausible automotive rail `5,000..=20,000 mV`).
+pub fn decode_vip_atod_battery_mv(payload: &[u8]) -> Option<u16> {
+    let lo = *payload.first()?;
+    let hi = *payload.get(1)?;
+    let raw = u16::from_le_bytes([lo, hi]);
+    if raw == 0 || raw == 0xffff {
+        return None;
+    }
+    let mv = ((u64::from(raw) * 18_367 + 500) / 1_000) + 186;
+    if !(5_000..=20_000).contains(&mv) {
+        return None;
+    }
+    Some(mv as u16)
+}
+
 /// Pure-safe Renesas VIP SPI stop-and-wait link + Commander-only input decoder.
 #[derive(Debug, Default)]
 pub struct VipMenuLink {
@@ -817,6 +837,8 @@ pub struct VipMenuLink {
     pub back_pressed_seen: bool,
     pub last_dimmer_pct: u8,
     pub desired_lvds_brightness: Option<u16>,
+    /// Latest calibrated 12 V automotive battery rail reading (`mV`) decoded from VIP `0x0081`.
+    pub last_battery_mv: Option<u16>,
     pub rx_acks: u64,
     pub rx_valid: u64,
     pub transfers: u64,
@@ -842,6 +864,15 @@ impl VipMenuLink {
         self.enqueue(encode_vip_frame(VIP_MSG_MAP_POWERDOWN_READY, b"0"));
         self.enqueue(encode_vip_frame(VIP_MSG_SYS_HELLO, &[]));
         self.enqueue(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]));
+        self.enqueue_battery_poll();
+    }
+
+    /// Queue a single Renesas VIP `0x0080` ATOD battery channel 3 poll frame.
+    pub fn enqueue_battery_poll(&mut self) {
+        self.enqueue(encode_vip_frame(
+            VIP_MSG_ATOD_REQUEST_1,
+            &[VIP_ATOD_BATTERY_CHANNEL],
+        ));
     }
 
     /// Minimal early-boot VIP SPI handshake (`0x0002` + `0x0160` `MSG_SPI_COMM_READY` + `0x0030`)
@@ -940,6 +971,11 @@ impl VipMenuLink {
         match msg_id {
             VIP_MSG_HB_REQ => self.enqueue_heartbeat(),
             VIP_MSG_SYS_HELLO => self.enqueue(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[])),
+            VIP_MSG_ATOD_RESPONSE_1 => {
+                if let Some(mv) = decode_vip_atod_battery_mv(payload) {
+                    self.last_battery_mv = Some(mv);
+                }
+            }
             // Mazda CAN Day/Night illumination (`0x00e0`: payload[0] bit0 = night_mode, payload[1] = dimmer)
             VIP_MSG_CAN_DAY_MODE => {
                 if let Some(&b0) = payload.first() {
@@ -1360,6 +1396,9 @@ pub struct StandaloneMenuOutcome {
     /// Populated when a Bone-Stock USB handoff staged `<usb>/MZD_RECOVERY/stock-ffx00.bin`
     /// into RAM during USB settle/detection.
     pub recovered_stock_toob: Option<PathBuf>,
+    /// Latest calibrated 12 V automotive battery voltage (`mV`) received from VIP ATOD (`0x0081`),
+    /// used by Stage 2's pre-install `MIN_SAFE_BATTERY_MV` (`11.0 V`) interlock.
+    pub last_battery_mv: Option<u16>,
     #[cfg(target_os = "linux")]
     _guard: linux_hw::StandaloneMenuGuard,
 }
@@ -4082,6 +4121,7 @@ mod linux_hw {
         };
 
         let mut last_sec = Instant::now();
+        let mut last_atod = Instant::now();
         let mut last_usb = Instant::now();
         let mut events = Vec::new();
 
@@ -4169,6 +4209,10 @@ mod linux_hw {
                     }
                 }
                 last_usb = Instant::now();
+            }
+            if now.saturating_duration_since(last_atod) >= Duration::from_secs(2) {
+                link.enqueue_battery_poll();
+                last_atod = now;
             }
             if now.saturating_duration_since(last_sec) >= Duration::from_secs(1) {
                 events.push(MenuInput::Tick1s);
@@ -4266,6 +4310,7 @@ mod linux_hw {
                         scratch_dev,
                         usb_dev,
                         recovered_stock_toob,
+                        last_battery_mv: link.last_battery_mv,
                         _guard: StandaloneMenuGuard {
                             usb_mount_dir,
                             _drm_display: drm_guard,
@@ -5790,5 +5835,49 @@ Wireless CarPlay on stock hardware. No dongles or hub swap.
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vip_menu_link_polls_and_decodes_calibrated_atod_battery_mv() {
+        // Exact match with Mazda Gen-1 DPS-150 calibration (`18.367 mV/LSB + 186 mV`)
+        assert_eq!(
+            decode_vip_atod_battery_mv(&741u16.to_le_bytes()),
+            Some(13_796)
+        );
+        assert_eq!(
+            decode_vip_atod_battery_mv(&643u16.to_le_bytes()),
+            Some(11_996)
+        );
+        assert_eq!(
+            decode_vip_atod_battery_mv(&580u16.to_le_bytes()),
+            Some(10_839)
+        );
+        // Invalid / out-of-range counts ignored
+        assert_eq!(decode_vip_atod_battery_mv(&0u16.to_le_bytes()), None);
+        assert_eq!(decode_vip_atod_battery_mv(&0xffffu16.to_le_bytes()), None);
+        assert_eq!(decode_vip_atod_battery_mv(&[0x01]), None);
+
+        let mut link = VipMenuLink::new();
+        link.enqueue_startup_handshake();
+        let mut saw_atod_req = false;
+        let mut out = Vec::new();
+        for _ in 0..16 {
+            let (tx, sent) = link.next_tx_frame();
+            if sent && u16::from_le_bytes([tx[0], tx[1]]) == VIP_MSG_ATOD_REQUEST_1 {
+                assert_eq!(tx[2], 1);
+                assert_eq!(tx[3], VIP_ATOD_BATTERY_CHANNEL);
+                saw_atod_req = true;
+            }
+            link.on_rx_frame(&VIP_FRAME_ACK, sent, &mut out);
+        }
+        assert!(
+            saw_atod_req,
+            "startup handshake must queue VIP ATOD battery poll"
+        );
+        assert_eq!(link.last_battery_mv, None);
+
+        let rx_low = encode_vip_frame(VIP_MSG_ATOD_RESPONSE_1, &580u16.to_le_bytes());
+        link.on_rx_frame(&rx_low, false, &mut out);
+        assert_eq!(link.last_battery_mv, Some(10_839));
     }
 }

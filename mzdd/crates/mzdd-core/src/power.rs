@@ -10,7 +10,7 @@ use mzd_protocol::{
 };
 pub use mzd_protocol::{
     PowerPhase, CRITICAL_BATTERY_MV, LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV,
-    MIN_PLAUSIBLE_BATTERY_MV,
+    MIN_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV,
 };
 use std::fs;
 use std::path::Path;
@@ -22,8 +22,6 @@ pub const LOW_BATTERY_DEBOUNCE_SAMPLES: u8 = 2;
 /// Conservative ACC-OFF power-hold ceiling (`45 s`) when calibrated ATOD telemetry has not been
 /// observed (strictly inside Mazda Gen-1's `53 s` VIP hardware power-cut ceiling).
 pub const UNCALIBRATED_POWER_HOLD_MS: u64 = PROTO_UNCALIBRATED_POWER_HOLD_MS as u64;
-/// Minimum safe battery voltage (`11.0 V`) required for flash-writing lifecycle interlocks.
-pub const MIN_SAFE_BATTERY_MV: u16 = 11_000;
 pub const VIP_ALIVE_MAX_AGE_MS: u64 = 5_000;
 pub const BATTERY_MAX_AGE_MS: u64 = BATTERY_FRESH_TTL_MS as u64;
 

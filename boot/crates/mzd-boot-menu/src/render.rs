@@ -1182,14 +1182,12 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             can_return_to_menu,
         } => {
             draw_header(c, &state.version);
-            draw_footer_custom(
-                c,
-                if can_return_to_menu {
-                    "OK  \u{00b7}  Back"
-                } else {
-                    "OK  \u{00b7}  Restart"
-                },
-            );
+            let footer = match kind {
+                ErrorScreenKind::UnsupportedStorage { .. } => "OK  \u{00b7}  Exit",
+                _ if can_return_to_menu => "OK  \u{00b7}  Back",
+                _ => "OK  \u{00b7}  Restart",
+            };
+            draw_footer_custom(c, footer);
             render_error_screen(c, kind, can_return_to_menu);
         }
     }
@@ -1640,7 +1638,12 @@ fn render_error_screen(c: &mut Canvas, kind: ErrorScreenKind, can_return_to_menu
     let body_max_w = ROW_W - 2 * ROW_TEXT_PAD;
     let body_lines = wrap_lines(&INTER_REG_22, kind.body(), body_max_w);
     let body_h = (body_lines.len() as i32 * 29).max(29);
-    let total_h = title_h + 14 + body_h + 28 + h;
+    let diag_h = if kind.diagnostic_code().is_some() {
+        10 + 28
+    } else {
+        0
+    };
+    let total_h = title_h + 14 + body_h + diag_h + 28 + h;
     let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
     c.draw_text_vcenter(
@@ -1654,7 +1657,22 @@ fn render_error_screen(c: &mut Canvas, kind: ErrorScreenKind, can_return_to_menu
     y += title_h + 14;
 
     let drawn_h = draw_notice_lines(c, PAD_X + ROW_TEXT_PAD, y, body_max_w, COL_FG, kind.body());
-    y += drawn_h + 28;
+    y += drawn_h;
+
+    if let Some(code) = kind.diagnostic_code() {
+        y += 10;
+        let label = format!("Code: {code}");
+        c.draw_text_vcenter(
+            &INTER_REG_22,
+            PAD_X + ROW_TEXT_PAD,
+            y,
+            28,
+            COL_MUTED,
+            &label,
+        );
+        y += 28;
+    }
+    y += 28;
 
     draw_row(
         c,
@@ -1665,11 +1683,7 @@ fn render_error_screen(c: &mut Canvas, kind: ErrorScreenKind, can_return_to_menu
         RowKind::Normal,
         true,
         false,
-        if can_return_to_menu {
-            "Back to Menu"
-        } else {
-            "Restart"
-        },
+        kind.button_label(can_return_to_menu),
     );
 }
 
@@ -2340,6 +2354,8 @@ mod tests {
             ErrorScreenKind::UpdateFailedPreWrite,
             ErrorScreenKind::RestoreFailedPreWrite,
             ErrorScreenKind::RecoverySafeToResume,
+            ErrorScreenKind::LowBatteryPreWrite,
+            ErrorScreenKind::UnsupportedStorage { code: "CMU-B1-01" },
         ] {
             for txt in [kind.title(), kind.body()] {
                 for ch in txt.chars() {
