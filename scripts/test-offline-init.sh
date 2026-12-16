@@ -4933,8 +4933,8 @@ printf 'STALE_TEMP_FILE' > "${W8_TMP}/persist/mesa_shader_cache/ab/stale.tmp"
 printf 'STALE_TEMP2' > "${W8_TMP}/persist/mesa_shader_cache/ab/stale2.tmp.99"
 
 # 21h-1: stage_mesa_shader_cache_tmpfs copies regular warm cache, strips *.tmp*, handles missing src,
-#        and fails closed on symlinks & over-cap sources!
-W8_STG_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8_TMP}/persist' '${W8_TMP}/tmpfs-cache'" 2>&1)
+#        handles trailing slashes, counts *.tmp* bytes toward cap before cp -a, and fails closed on symlinks & over-cap sources!
+W8_STG_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8_TMP}/persist/' '${W8_TMP}/tmpfs-cache/'" 2>&1)
 W8_STG_RC=$?
 W8_EMPTY_RC=0
 sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8_TMP}/no-such-dir' '${W8_TMP}/tmpfs-empty'" >/dev/null 2>&1 || W8_EMPTY_RC=$?
@@ -4944,6 +4944,12 @@ W8_SYM_RC=0
 sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8_TMP}/bad-sym' '${W8_TMP}/tmpfs-sym'" >/dev/null 2>&1 || W8_SYM_RC=$?
 W8_CAP_RC=0
 sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8_TMP}/persist' '${W8_TMP}/tmpfs-cap' 10" >/dev/null 2>&1 || W8_CAP_RC=$?
+# P2-1 regression: an oversized leftover *.tmp file must count toward `_ms_total` BEFORE `cp -a`!
+mkdir -p "${W8_TMP}/tmp-cap/mesa_shader_cache/ab"
+printf 'TINY' > "${W8_TMP}/tmp-cap/mesa_shader_cache/ab/ok"
+printf '0123456789012345678901234567890123456789' > "${W8_TMP}/tmp-cap/mesa_shader_cache/ab/huge.tmp"
+W8_TMPCAP_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8_TMP}/tmp-cap' '${W8_TMP}/tmpfs-tmpcap' 20" >/dev/null 2>&1 || W8_TMPCAP_RC=$?
 
 if [ "$W8_STG_RC" -eq 0 ] \
     && printf '%s\n' "$W8_STG_OUT" | grep -Fq 'MZD_MESA_CACHE_STAGED:' \
@@ -4952,19 +4958,20 @@ if [ "$W8_STG_RC" -eq 0 ] \
     && [ ! -e "${W8_TMP}/tmpfs-cache/mesa_shader_cache/ab/stale.tmp" ] \
     && [ ! -e "${W8_TMP}/tmpfs-cache/mesa_shader_cache/ab/stale2.tmp.99" ] \
     && [ "$W8_EMPTY_RC" -eq 0 ] && [ -d "${W8_TMP}/tmpfs-empty" ] \
-    && [ "$W8_SYM_RC" -ne 0 ] && [ "$W8_CAP_RC" -ne 0 ]; then
-    pass "Wave 8 Mesa tmpfs cache (21h-1): stage_mesa_shader_cache_tmpfs stages warm cache RO->tmpfs, strips *.tmp*, handles absent src, and rejects symlinks & cap overflow"
+    && [ "$W8_SYM_RC" -ne 0 ] && [ "$W8_CAP_RC" -ne 0 ] \
+    && [ "$W8_TMPCAP_RC" -ne 0 ] && [ ! -e "${W8_TMP}/tmpfs-tmpcap/mesa_shader_cache/ab/ok" ]; then
+    pass "Wave 8 Mesa tmpfs cache (21h-1): stage_mesa_shader_cache_tmpfs stages warm cache RO->tmpfs (incl. trailing slashes), strips *.tmp*, counts *.tmp* toward cap, handles absent src, and rejects symlinks & cap overflow"
 else
-    fail "Wave 8 Mesa tmpfs cache (21h-1): staging failed (rc=${W8_STG_RC} empty=${W8_EMPTY_RC} sym=${W8_SYM_RC} cap=${W8_CAP_RC} out='${W8_STG_OUT}')"
+    fail "Wave 8 Mesa tmpfs cache (21h-1): staging failed (rc=${W8_STG_RC} empty=${W8_EMPTY_RC} sym=${W8_SYM_RC} cap=${W8_CAP_RC} tmpcap=${W8_TMPCAP_RC} out='${W8_STG_OUT}')"
 fi
 
 # 21h-2: sync_mesa_shader_cache_to_persist:
-#   (a) Boot #1 syncs all new blobs + atomic index (skipping in-flight *.tmp)
+#   (a) Boot #1 syncs all new blobs + atomic index (skipping in-flight *.tmp, handling trailing slashes)
 #   (b) Boot #2+ unchanged warm cache performs 0 eMMC writes (MZD_MESA_CACHE_SYNC_CLEAN, inode unchanged!)
 #   (c) New shader compiled -> copies ONLY new blob + updates index atomically
 #   (d) Rejects symlinks fail-closed
 printf 'INFLIGHT_MESA_TMP' > "${W8_TMP}/tmpfs-cache/mesa_shader_cache/ab/inflight.tmp"
-W8_SYNC1_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync() { :; }; sync_mesa_shader_cache_to_persist '${W8_TMP}/tmpfs-cache' '${W8_TMP}/persist-boot1'" 2>&1)
+W8_SYNC1_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync() { :; }; sync_mesa_shader_cache_to_persist '${W8_TMP}/tmpfs-cache/' '${W8_TMP}/persist-boot1/'" 2>&1)
 W8_SYNC1_RC=$?
 W8_IDX_INO1=$(stat -c %i "${W8_TMP}/persist-boot1/mesa_shader_cache/index" 2>/dev/null || stat -f %i "${W8_TMP}/persist-boot1/mesa_shader_cache/index" 2>/dev/null)
 W8_BLOB_INO1=$(stat -c %i "${W8_TMP}/persist-boot1/mesa_shader_cache/ab/blob1" 2>/dev/null || stat -f %i "${W8_TMP}/persist-boot1/mesa_shader_cache/ab/blob1" 2>/dev/null)
@@ -5026,8 +5033,8 @@ else
     fail "Wave 8 reveal quiet window (21h-3): failed (hold='${W8_HOLD_OUT}' mid='${W8_MID_OUT}' rev0='${W8_REV0_OUT}')"
 fi
 
-# 21h-4: run_low_prio works with & without nice, and /init wires tmpfs cache staging/sync-back,
-#        350 ms reveal hold, and run_low_prio without bare 'nice -n'
+# 21h-4: run_low_prio works with & without nice, /init wires tmpfs cache staging/sync-back,
+#        350 ms reveal hold, and run_low_prio strictly on background daemons (NEVER mzd-cam or launch_mzd_services!)
 W8_PRIO_OK=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_low_prio echo low-prio-ok" 2>&1)
 W8_PRIO_NONICE=$(/bin/sh -c "PATH=/nonexistent; . '${INIT_DIR}/lib-runtime.sh'; run_low_prio /bin/echo fallback-ok" 2>&1)
 if [ "$W8_PRIO_OK" = "low-prio-ok" ] \
@@ -5037,8 +5044,10 @@ if [ "$W8_PRIO_OK" = "low-prio-ok" ] \
     && grep -Fq 'wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 350000' "${INIT_DIR}/init" \
     && grep -Fq 'run_low_prio "$INIT_DIR/supervise.sh" mzd-vpu' "${INIT_DIR}/init" \
     && grep -Fq 'run_low_prio /usr/sbin/hostapd' "${INIT_DIR}/init" \
-    && grep -Fq 'run_low_prio /usr/libexec/bluetooth/bluetoothd' "${INIT_DIR}/init"; then
-    pass "Wave 8 /init wiring (21h-4): tmpfs Mesa staging/sync-back, 350 ms reveal hold, and safe run_low_prio background bring-up verified"
+    && grep -Fq 'run_low_prio /usr/libexec/bluetooth/bluetoothd' "${INIT_DIR}/init" \
+    && ! grep -Fq 'run_low_prio "$INIT_DIR/supervise.sh" mzd-cam' "${INIT_DIR}/init" \
+    && ! grep -Fq 'run_low_prio "$svc_hook"' "${INIT_DIR}/init"; then
+    pass "Wave 8 /init wiring (21h-4): tmpfs Mesa staging/sync-back, 350 ms reveal hold, and safe run_low_prio (keeping mzd-cam & sidecars at normal priority) verified"
 else
     fail "Wave 8 /init wiring (21h-4): failed (prio='${W8_PRIO_OK}' nonice='${W8_PRIO_NONICE}')"
 fi

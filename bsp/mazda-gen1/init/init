@@ -152,7 +152,8 @@ launch_alsa_and_camera() {
             echo "=== CAMERA_INIT_PRE: i2cdump -y -f 1 0x20 b ==="
             i2cdump -y -f 1 0x20 b 2>&1 || true
         } >> /tmp/v4l2_cam.log 2>&1
-        MZD_CAM_MODE_FILE="$cam_mode_out" run_low_prio "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
+        # Keep FMVSS 111 safety-critical Reverse camera daemon at normal scheduling priority (nice 0).
+        MZD_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
             /usr/bin/mzd-cam --camera-sock /run/mzd/camera.sock /dev/video6 &
         usleep 1000000
         {
@@ -176,7 +177,8 @@ launch_mzd_services() {
         [ -f "$svc_hook" ] && [ ! -L "$svc_hook" ] && [ -x "$svc_hook" ] || continue
         svc_name=$(basename "$svc_hook" .sh)
         if mkdir "/run/mzd-init/svc-${svc_name}.lock" 2>/dev/null; then
-            MZD_INIT_DIR="$INIT_DIR" MZD_RUN_DIR=/run/mzd run_low_prio "$svc_hook" &
+            # Keep declarative sidecars (e.g. cprxd 100 Hz touch HID/RTSP/BT) at normal priority.
+            MZD_INIT_DIR="$INIT_DIR" MZD_RUN_DIR=/run/mzd "$svc_hook" &
             boot_stage "svc_${svc_name}_spawned"
         fi
     done

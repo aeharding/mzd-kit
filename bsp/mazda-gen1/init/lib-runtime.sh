@@ -1245,6 +1245,8 @@ stage_mesa_shader_cache_tmpfs() {
     ms_src="$1"
     ms_dst="$2"
     ms_max="${3:-33554432}"
+    while [ "$ms_src" != "/" ] && [ "${ms_src%/}" != "$ms_src" ]; do ms_src="${ms_src%/}"; done
+    while [ "$ms_dst" != "/" ] && [ "${ms_dst%/}" != "$ms_dst" ]; do ms_dst="${ms_dst%/}"; done
 
     if [ -L "$ms_dst" ] || { [ -e "$ms_dst" ] && [ ! -d "$ms_dst" ]; }; then
         echo "MZD_MESA_CACHE_STAGE_FAIL: refusing symlink or non-directory destination $ms_dst" >&2
@@ -1286,9 +1288,6 @@ stage_mesa_shader_cache_tmpfs() {
     _ms_total=0
     while IFS= read -r _ms_f; do
         [ -n "$_ms_f" ] || continue
-        case "$(basename "$_ms_f")" in
-            *.tmp|*.tmp.*) continue ;;
-        esac
         _ms_sz=$(_file_size_bytes "$_ms_f")
         case "$_ms_sz" in
             ''|*[!0-9]*)
@@ -1297,12 +1296,17 @@ stage_mesa_shader_cache_tmpfs() {
                 return 1
                 ;;
         esac
+        # Count EVERY regular file (including stale *.tmp*) toward `_ms_total` BEFORE `cp -a` so
+        # an oversized leftover temp file can never bypass the tmpfs cap!
         _ms_total=$((_ms_total + _ms_sz))
         if [ "$_ms_total" -gt "$ms_max" ]; then
             rm -f "$_ms_list" 2>/dev/null || true
             echo "MZD_MESA_CACHE_STAGE_FAIL: source $ms_src exceeds cap ${ms_max} bytes (seen ${_ms_total})" >&2
             return 1
         fi
+        case "$(basename "$_ms_f")" in
+            *.tmp|*.tmp.*) continue ;;
+        esac
         _ms_files=$((_ms_files + 1))
     done < "$_ms_list"
     rm -f "$_ms_list" 2>/dev/null || true
@@ -1331,6 +1335,8 @@ sync_mesa_shader_cache_to_persist() {
     ms_src="$1"
     ms_dst="$2"
     ms_max="${3:-33554432}"
+    while [ "$ms_src" != "/" ] && [ "${ms_src%/}" != "$ms_src" ]; do ms_src="${ms_src%/}"; done
+    while [ "$ms_dst" != "/" ] && [ "${ms_dst%/}" != "$ms_dst" ]; do ms_dst="${ms_dst%/}"; done
 
     if [ -L "$ms_src" ] || [ ! -d "$ms_src" ]; then
         echo "MZD_MESA_CACHE_SYNC_FAIL: invalid tmpfs source dir $ms_src" >&2

@@ -252,6 +252,92 @@ pub fn load_optional_install_tips(bundle_dir: &Path) -> Vec<String> {
     Vec::new()
 }
 
+#[cfg(target_os = "linux")]
+fn is_media_absent_open_errno(errno: Option<i32>) -> bool {
+    // Linux asm-generic errno values (identical on ARM32/AArch64/x86_64):
+    // ENOENT=2, ENXIO=6, ENODEV=19, ENOMEDIUM=123
+    matches!(errno, Some(2 | 6 | 19 | 123))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_removable_disk_media_absent(disk_sysfs: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if disk_sysfs.parent() != Some(Path::new("/sys/block")) {
+        return false;
+    }
+    let Some(disk) = disk_sysfs.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !disk.starts_with("sd")
+        || disk.len() < 3
+        || disk.len() > 4
+        || !disk[2..].bytes().all(|b| b.is_ascii_lowercase())
+    {
+        return false;
+    }
+    if std::fs::read_to_string(disk_sysfs.join("removable"))
+        .map(|s| s.trim() != "1")
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    let dev_path = PathBuf::from(format!("/dev/{disk}"));
+    match ensure_dev_node_from_sysfs(&dev_path, &disk_sysfs.join("dev"), SysfsDevKind::Block) {
+        Ok(false) => return true,
+        Err(_) => return false,
+        Ok(true) => {}
+    }
+    // Open O_RDONLY without O_NONBLOCK so Linux 3.0.35 `sd_open()` runs `check_disk_change()` ->
+    // SCSI `TEST UNIT READY` -> `-ENOMEDIUM` (and updates `/sys/block/<disk>/size` to `0`) even
+    // when `events_dfl_poll_msecs == 0` and no `udevd` runs in Stage 2 PID-1.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(linux_hw::O_NOFOLLOW | linux_hw::O_CLOEXEC);
+    match opts.open(&dev_path) {
+        Ok(_) => false,
+        Err(e) => is_media_absent_open_errno(e.raw_os_error()),
+    }
+}
+
+/// True when a removable block device's sysfs directory no longer exists (USB stick unplugged),
+/// its `/sys/block/<disk>/size` reads `0` (SD card ejected from Mazda Connect's permanently
+/// attached internal `Generic Ultra HS-COMBO` USB card reader, where `/sys/block/sda` stays
+/// present forever), or a live Linux `O_RDONLY` open on `/dev/<disk>` reports `-ENOMEDIUM` /
+/// `-ENXIO` / `-ENODEV` (forcing `sd_open() -> check_disk_change()` under Stock `3.0.35` PID-1
+/// where `events_dfl_poll_msecs == 0` and no `udevd` is running).
+pub fn is_removable_disk_sysfs_absent_or_empty(disk_sysfs: &Path) -> bool {
+    if !disk_sysfs.exists() {
+        return true;
+    }
+    match std::fs::read_to_string(disk_sysfs.join("size")) {
+        Ok(s) if s.trim().parse::<u64>().ok() == Some(0) => return true,
+        // If `size` vanished mid-hotplug unplug, treat as removed!
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(_) => {}
+    }
+    #[cfg(target_os = "linux")]
+    {
+        probe_linux_removable_disk_media_absent(disk_sysfs)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Testable sysfs root variant of [`is_removable_disk_absent_or_empty`].
+pub fn is_removable_disk_absent_or_empty_at(sys_block_root: &Path, disk: &str) -> bool {
+    is_removable_disk_sysfs_absent_or_empty(&sys_block_root.join(disk))
+}
+
+/// True when `/sys/block/<disk>` is absent (USB stick pulled) OR `/sys/block/<disk>/size` is `0`
+/// (SD card ejected from a permanent USB card reader such as Mazda's `Generic Ultra HS-COMBO`).
+pub fn is_removable_disk_absent_or_empty(disk: &str) -> bool {
+    is_removable_disk_absent_or_empty_at(Path::new("/sys/block"), disk)
+}
+
 /// Stock `3.0.35`-safe `umount2(2)` wrapper — the **ONLY** permitted `umount2` call site across
 /// `mzd-boot-menu` and `mzd-option-a2-ffx00` (compile-time enforced by keeping `extern "C" fn
 /// umount2` strictly function-local here!).
@@ -1619,7 +1705,7 @@ mod linux_hw {
     pub(super) const O_NOFOLLOW: c_int = 0o100000;
     #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
     pub(super) const O_NOFOLLOW: c_int = 0o400000;
-    const O_CLOEXEC: c_int = 0o2000000;
+    pub(super) const O_CLOEXEC: c_int = 0o2000000;
     const PROT_READ: c_int = 1;
     const PROT_WRITE: c_int = 2;
     const MAP_SHARED: c_int = 1;
@@ -3932,10 +4018,20 @@ mod linux_hw {
             .and_then(block_disk_name_from_dev_path);
         let mut watched_media_removed = false;
         if let Some(ref disk) = watched_disk {
-            if !Path::new(&format!("/sys/block/{disk}")).exists() {
+            if is_removable_disk_absent_or_empty(disk) {
                 watched_media_removed = true;
                 let _ = state.handle_input(MenuInput::WatchedMediaRemoved);
             }
+        } else if matches!(
+            state.screen,
+            crate::state::Screen::ActionComplete {
+                media_removed: false,
+                ..
+            }
+        ) {
+            // No-deadlock fallback: if no watchable disk handle was provided, unlock Restart now.
+            watched_media_removed = true;
+            let _ = state.handle_input(MenuInput::WatchedMediaRemoved);
         }
 
         pump_vip(
@@ -4016,7 +4112,7 @@ mod linux_hw {
                 }
                 if !watched_media_removed {
                     if let Some(ref disk) = watched_disk {
-                        if !Path::new(&format!("/sys/block/{disk}")).exists() {
+                        if is_removable_disk_absent_or_empty(disk) {
                             watched_media_removed = true;
                             events.push(MenuInput::WatchedMediaRemoved);
                         }
@@ -5646,6 +5742,51 @@ Wireless CarPlay on stock hardware. No dongles or hub swap.
             std::fs::create_dir_all(&sym_boot_dir).unwrap();
             symlink(&boot_dir, sym_boot_dir.join("boot")).unwrap();
             assert!(load_optional_install_tips(&sym_boot_dir).is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn removable_disk_absent_or_empty_handles_usb_unplug_and_hs_combo_sd_eject() {
+        let base = std::env::temp_dir().join(format!(
+            "mzd-boot-removable-disk-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Absent /sys/block/sdb (USB stick physically unplugged) -> removed
+        assert!(is_removable_disk_absent_or_empty_at(&base, "sdb"));
+
+        // 2. Present /sys/block/sda with size > 0 (SD card / USB stick still inserted) -> plugged
+        let sda = base.join("sda");
+        std::fs::create_dir_all(&sda).unwrap();
+        std::fs::write(sda.join("size"), "15633408\n").unwrap();
+        assert!(!is_removable_disk_absent_or_empty_at(&base, "sda"));
+
+        // 3. Present /sys/block/sda with size == 0 (SD ejected from Mazda HS-COMBO reader!) -> removed
+        std::fs::write(sda.join("size"), "0\n").unwrap();
+        assert!(is_removable_disk_absent_or_empty_at(&base, "sda"));
+
+        // 4. Present /sys/block/sda with missing `size` (mid-unplug race) -> removed
+        std::fs::remove_file(sda.join("size")).unwrap();
+        assert!(is_removable_disk_absent_or_empty_at(&base, "sda"));
+
+        #[cfg(target_os = "linux")]
+        {
+            // 5. Linux `sd_open()` media-absent errnos (ENOENT/ENXIO/ENODEV/ENOMEDIUM) vs EACCES/EBUSY
+            assert!(is_media_absent_open_errno(Some(2))); // ENOENT
+            assert!(is_media_absent_open_errno(Some(6))); // ENXIO
+            assert!(is_media_absent_open_errno(Some(19))); // ENODEV
+            assert!(is_media_absent_open_errno(Some(123))); // ENOMEDIUM
+            assert!(!is_media_absent_open_errno(Some(13))); // EACCES
+            assert!(!is_media_absent_open_errno(Some(16))); // EBUSY
+            assert!(!is_media_absent_open_errno(None));
         }
 
         let _ = std::fs::remove_dir_all(&base);

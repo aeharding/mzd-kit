@@ -2766,8 +2766,11 @@ pub(crate) mod linux_sys {
         let disk_sys = scratch_dev
             .and_then(scratch_disk_sysfs_path)
             .or_else(find_present_removable_usb_sysfs_path);
-        // No-deadlock fallback: if no removable sysfs disk handle exists, unlock Restart immediately.
-        let mut media_removed = disk_sys.as_ref().is_none_or(|p| !p.exists());
+        // No-deadlock fallback: if no removable sysfs disk handle exists (or SD card ejected from
+        // Mazda's permanent HS-COMBO reader leaving size == 0), unlock Restart immediately.
+        let mut media_removed = disk_sys
+            .as_ref()
+            .is_none_or(|p| mzd_boot_menu::hw_linux::is_removable_disk_sysfs_absent_or_empty(p));
         fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
             kind,
             media_removed,
@@ -2779,11 +2782,11 @@ pub(crate) mod linux_sys {
             let mut baseline = guard.ok_press_count();
             loop {
                 if !media_removed {
-                    // Hard USB-removal gate: ignore OK presses while the USB drive is still
-                    // plugged in and advance baseline so buffered clicks never auto-fire on pull.
+                    // Hard USB/SD-removal gate: ignore OK presses while the media is still
+                    // inserted and advance baseline so buffered clicks never auto-fire on pull.
                     baseline = guard.ok_press_count();
                     if let Some(ref p) = disk_sys
-                        && !p.exists()
+                        && mzd_boot_menu::hw_linux::is_removable_disk_sysfs_absent_or_empty(p)
                     {
                         media_removed = true;
                         fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {

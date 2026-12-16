@@ -1147,7 +1147,7 @@ pub mod linux_stage2 {
     use mzd_boot_menu::fbdev::Fb0Display;
     use mzd_boot_menu::hw_linux::{
         MenuDisplayBackend, StandaloneMenuConfig, block_disk_name_from_dev_path,
-        run_standalone_menu_with_fb0,
+        is_removable_disk_absent_or_empty, run_standalone_menu_with_fb0,
     };
     use std::process::Command;
     use std::time::Duration;
@@ -1345,9 +1345,8 @@ pub mod linux_stage2 {
                     ));
                 }
             }
-            // Keep painted transition screen ("Starting <OS>..." / "Returning to Mazda Connect...")
-            // visible briefly (~150 ms), then clear `/dev/fb0` black + powerdown + 2-pass PWM=0 +
-            // LVDS Powerdown LOW before kexec handoff.
+            // Keep painted transition screen ("Starting <OS>...") visible briefly (~150 ms), then
+            // clear `/dev/fb0` black + powerdown + 2-pass PWM=0 + LVDS Powerdown LOW before kexec.
             std::thread::sleep(Duration::from_millis(150));
             sync_all_filesystems();
             self.blank_display_before_reboot();
@@ -2301,8 +2300,8 @@ pub mod linux_stage2 {
 
         fn is_media_removed(&self, dev: &Path) -> bool {
             block_disk_name_from_dev_path(dev)
-                .map(|disk| !Path::new(&format!("/sys/block/{disk}")).exists())
-                .unwrap_or(false)
+                .map(|disk| is_removable_disk_absent_or_empty(&disk))
+                .unwrap_or(true)
         }
 
         fn reboot_system(&mut self) -> Result<(), String> {
