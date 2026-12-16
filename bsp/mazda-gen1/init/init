@@ -239,7 +239,7 @@ else
     # is strictly 16 MiB kernel-RO Stage 2). On Stage 1 (`#38`) cold boots, perform a bounded wait
     # (0 ms when already ready) so asynchronous `sdhci-esdhc-imx` eMMC probe finishes before
     # `switch_root`.
-    if [ -n "${MZD_STAGE1_VER:-}" ] && { [ "${MZD_STAGE1_SLOT:-}" = "a" ] || [ "${MZD_STAGE1_SLOT:-}" = "b" ]; } && [ "${MZD_P3_DIR_MODE:-0}" != "1" ]; then
+    if [ -n "${MZD_STAGE1_VER:-}" ] && [ "${MZD_STAGE1_TARGET:-}" = "os" ] && [ "${MZD_P3_DIR_MODE:-0}" != "1" ]; then
         MZD_PATH_A_DEV=$(wait_for_stage1_data_dev /dev/mmcblk0p4 || true)
         MZD_STAGE1_DEV_WAITED=1
     else
@@ -251,9 +251,9 @@ else
     # Re-resolve in case `maybe_run_early_boot_menu` staged `/run/mzd-boot/ffx00-stock.bin` during a
     # Bone-Stock `mzd_boot.confirm_install=1` USB boot (P1-2).
     MZD_STOCK_TOOB=$(resolve_stock_toob_path /lib/stock/ffx00-stock.bin /run/mzd-boot/ffx00-stock.bin || true)
-    # 0d. Two-Stage internal `mmcblk0p4` (`ext4`) A/B slot boot (~2.0 s `switch_root` onto `ro`
-    #     slot, or warm `kexec` for 3rd-party OSes; strictly 0 ms no-op when absent or
-    #     `/run/mzd-boot/p3-booted` is already present).
+    # 0d. Two-Stage internal `mmcblk0p4` (`ext4`) single-slot OS boot (`switch_root` onto `ro`
+    #     `p4:/mzd-boot/os/rootfs`; strictly 0 ms no-op when absent or `/run/mzd-boot/p3-booted`
+    #     is already present).
     try_path_a_mmcblk0p3_boot "${MZD_PATH_A_DEV:-/dev/mmcblk0p4}" /mnt/p3 /bin/mzd-boot "$MZD_STOCK_TOOB" "$MZD_DRM_NODE" || true
 fi
 

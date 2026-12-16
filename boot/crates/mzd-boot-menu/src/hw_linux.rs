@@ -1421,7 +1421,7 @@ impl StandaloneMenuOutcome {
 
 /// Run the full interactive standalone early-boot `mzd-boot menu` on Linux hardware.
 /// `on_default_changed` is invoked live whenever the user presses `★` Favorites (`VIP 0x00a9`)
-/// so `boot-state.toml` / `MZB1` persists atomically while keeping the menu open; returning
+/// so `MZB1 v2` persists atomically while keeping the menu open; returning
 /// `Err(msg)` logs loudly to `stderr`, reverts the star, and shows an inline amber notice!
 pub fn run_standalone_menu<F>(
     state: &mut MenuState,

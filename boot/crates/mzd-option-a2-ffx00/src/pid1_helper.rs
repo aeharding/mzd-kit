@@ -3662,6 +3662,15 @@ pub(crate) mod linux_sys {
             let data_str = data_dir.to_string_lossy().to_string();
             if let Err(e) = mount_fs(data_dev, &data_str, "ext4", MS_NOATIME, "") {
                 eprintln!("STAGE2_MOUNT_DATA_WARN: mount {data_dev} -> {data_str}: {e}");
+            } else {
+                match crate::path_a::recover_interrupted_os_swap(&data_dir) {
+                    Ok(crate::path_a::OsSwapRecovery::NoOp) => {}
+                    Ok(rec) => {
+                        println!("STAGE2_OS_SWAP_RECOVERED: {rec:?}");
+                        sync_all_filesystems();
+                    }
+                    Err(e) => eprintln!("STAGE2_OS_SWAP_RECOVER_WARN: {e}"),
+                }
             }
             if has_p3 {
                 let p3_str = p3_dir.to_string_lossy().to_string();

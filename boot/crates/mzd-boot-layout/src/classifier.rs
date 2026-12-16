@@ -47,8 +47,11 @@ pub enum Boot1ProbeState {
     Unavailable,
     /// Clean blank canvas (`100% 0x00` or `100% 0xFF`, size `>= 512 KiB`).
     Blank,
-    /// Contains a valid CRC-32 `MZB1` Two-Stage control block.
+    /// Contains a valid CRC-32 `MZB1 v2` Two-Stage control block.
     HasMzb1,
+    /// Contains a valid CRC-32 retired legacy `MZB1 v1` A/B control block (routes safely to Stage 2
+    /// upgrade/recovery, never misclassified as unknown third-party data).
+    HasLegacyMzb1V1,
     /// Contains a recognized legacy Greenlight/mzd-boot signature (`MZF1` or `GLC1`, without `MZB1`).
     HasLegacyGreenlight,
     /// Non-blank unknown bytes (neither blank nor recognized `MZB1`/`MZF1`/`GLC1`).
@@ -427,6 +430,7 @@ pub fn classify_cmu_storage(snap: &CmuStorageSnapshot) -> CmuStorageState {
         }
         Boot1ProbeState::Blank
         | Boot1ProbeState::HasMzb1
+        | Boot1ProbeState::HasLegacyMzb1V1
         | Boot1ProbeState::HasLegacyGreenlight => {}
     }
 
@@ -463,12 +467,13 @@ pub fn classify_cmu_storage(snap: &CmuStorageSnapshot) -> CmuStorageState {
                 );
             }
             match (toob_kind, snap.boot1) {
-                (Ffx00ToobKind::FactoryStock, Boot1ProbeState::HasMzb1) => {
-                    CmuStorageState::IncompleteRecovery {
-                        detail: "2-partition MBR with Stock TOOB but residual MZB1 on boot1"
-                            .to_string(),
-                    }
-                }
+                (
+                    Ffx00ToobKind::FactoryStock,
+                    Boot1ProbeState::HasMzb1 | Boot1ProbeState::HasLegacyMzb1V1,
+                ) => CmuStorageState::IncompleteRecovery {
+                    detail: "2-partition MBR with Stock TOOB but residual MZB1 on boot1"
+                        .to_string(),
+                },
                 (Ffx00ToobKind::FactoryStock, _) => CmuStorageState::BoneStockClean,
                 (Ffx00ToobKind::Stage1TwoEntry | Ffx00ToobKind::LegacySplitThreeEntry, _) => {
                     CmuStorageState::IncompleteRecovery {
@@ -517,6 +522,12 @@ pub fn classify_cmu_storage(snap: &CmuStorageSnapshot) -> CmuStorageState {
             match (toob_kind, snap.boot1) {
                 (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::HasMzb1) => {
                     CmuStorageState::TwoStageInstalled
+                }
+                (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::HasLegacyMzb1V1) => {
+                    CmuStorageState::IncompleteRecovery {
+                        detail: "4-partition eMMC uses legacy MZB1 v1; upgrade or reinstall to migrate to MZB1 v2"
+                            .to_string(),
+                    }
                 }
                 (Ffx00ToobKind::FactoryStock, _)
                 | (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::Blank)

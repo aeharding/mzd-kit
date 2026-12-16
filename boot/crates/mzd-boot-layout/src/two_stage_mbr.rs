@@ -10,7 +10,7 @@
 //!   backups (`/mzd-boot/factory/{stock-zimage,stock-initrd,stage2-overlay.cpio,mbr-factory.bin,
 //!   ffx00-sector0.bin}`), **unconditionally kernel-locked READ-ONLY in Linux 7** (patch `0010`)
 //! - `p4`: Remainder (`~1.97 GiB` on NA, `4 MiB`-aligned) `ext4` writable custom OS sandbox
-//!   (`/mzd-boot/{slots/{a,b},persist/*,boot-state.toml}`)
+//!   (`/mzd-boot/{os/{boot,rootfs,meta.toml},persist/*}`)
 //!
 //! Restore Factory verifies that `p1`+`p3`+`p4` lie strictly inside the backed-up factory `p1`
 //! extent, `p2` never drifted, and returns a 100% bit-exact 512-byte factory `p1`+`p2` MBR!

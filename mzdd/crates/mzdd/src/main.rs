@@ -43,7 +43,7 @@ use mzdd_core::tuner::OemBusTxPolicy;
 use path_a::{
     cmdline_has_live_usb, cmdline_requests_skip_menu, invoke_boot_menu, invoke_reboot_stock,
     invoke_uninstall, invoke_usb_update, is_p3_persist_active, is_p3_persist_rw_ready,
-    path_a_p3_has_boot_state, query_p3_persist_avail_bytes, quiesce_p3_persist_ro_for_powerdown,
+    path_a_p4_has_os_meta, query_p3_persist_avail_bytes, quiesce_p3_persist_ro_for_powerdown,
     resume_p3_persist_rw_after_cancelled_powerdown, wait_pid_gone, BOOT_MENU_RAN_MARKER,
     PATH_A_P4_RW_READY_MARKER, PATH_A_PERSIST_MNT,
 };
@@ -121,31 +121,41 @@ fn clear_runtime_marker_if_regular(run_dir: &Path, name: &str) {
 const DEFAULT_GUEST_QUOTA_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Resolve honest `GuestStorageInfo` backing & quota bytes:
-/// - Live-USB Try (`live_usb == true`): strictly volatile `Memory` (zero-write RAM-only).
-/// - Path A `mmcblk0p3` ext4 persistence: internal persistent eMMC (`Boot1` wire variant,
-///   preserving Protocol v1 ABI) with live `statvfs` available bytes capped at `256 MiB`.
-/// - Legacy non-Path-A: `Boot1` with probed `boot1_bytes` (or 16 MiB default).
+/// - Installed Two-Stage `mmcblk0p4` ext4 persistence (`!live_usb && p3_persist_active`):
+///   internal persistent eMMC (`Boot1` wire variant, preserving Protocol v1 ABI) with live
+///   `statvfs` available bytes capped at `256 MiB`.
+/// - Live-USB Try (`live_usb == true`) or missing `p4` persistence: strictly volatile `Memory`
+///   (legacy `boot1` guest-vault persistence is retired).
 fn resolve_guest_storage_config(
     live_usb: bool,
     p3_persist_active: bool,
     p3_avail_bytes: Option<u64>,
-    boot1_bytes: u64,
 ) -> (GuestStorageBacking, u64) {
-    if live_usb {
-        return (GuestStorageBacking::Memory, DEFAULT_GUEST_QUOTA_BYTES);
-    }
-    if p3_persist_active {
+    if !live_usb && p3_persist_active {
         let quota = p3_avail_bytes
             .map(|b| b.min(P3_GUEST_QUOTA_CAP_BYTES))
             .unwrap_or(P3_GUEST_QUOTA_FALLBACK_BYTES);
         return (GuestStorageBacking::Boot1, quota);
     }
-    let quota = if boot1_bytes > 0 {
-        boot1_bytes
-    } else {
-        DEFAULT_GUEST_QUOTA_BYTES
-    };
-    (GuestStorageBacking::Boot1, quota)
+    (GuestStorageBacking::Memory, DEFAULT_GUEST_QUOTA_BYTES)
+}
+
+/// Resolve `(stock_backup_verified, can_reboot_stock)` for Two-Stage cars:
+/// - On installed Two-Stage cars (`!live_usb && path_a_installed`), factory Mazda Connect is
+///   permanently preserved on kernel-RO `p3:/mzd-boot/factory/` (verified by Stage 2 on install
+///   and locked `BD_READ_ONLY` by kernel patch `0010`), so `stock_backup_verified = true` even
+///   when legacy Split-TOOB `/lib/stock/ffx00-stock.bin` is absent!
+/// - In Live-USB Try mode (`live_usb == true`), `stock_backup_verified` stays `false` (unless a
+///   standalone backup file was explicitly supplied) so Try mode never advertises destructive
+///   uninstall/install actions, while `can_reboot_stock` stays `true`.
+fn resolve_two_stage_lifecycle_caps(
+    live_usb: bool,
+    path_a_installed: bool,
+    file_stock_backup_ok: bool,
+) -> (bool, bool) {
+    let stock_backup_verified = file_stock_backup_ok || (!live_usb && path_a_installed);
+    let can_reboot_stock = live_usb || path_a_installed || file_stock_backup_ok;
+    (stock_backup_verified, can_reboot_stock)
 }
 
 static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
@@ -405,9 +415,13 @@ fn main() {
         None
     };
     let (guest_storage_backing, guest_storage_quota_bytes) =
-        resolve_guest_storage_config(live_usb, p3_persist_active, p3_avail_bytes, boot1_bytes);
-    let stock_ok = verify_stock_backup(&cli.stock_backup);
-    let can_reboot_stock = live_usb || path_a_p3_has_boot_state() || stock_ok;
+        resolve_guest_storage_config(live_usb, p3_persist_active, p3_avail_bytes);
+    let path_a_installed = path_a_p4_has_os_meta();
+    let (stock_ok, can_reboot_stock) = resolve_two_stage_lifecycle_caps(
+        live_usb,
+        path_a_installed,
+        verify_stock_backup(&cli.stock_backup),
+    );
     let menu_already_ran =
         Path::new(BOOT_MENU_RAN_MARKER).exists() || cmdline_requests_skip_menu(&proc_cmdline);
     if live_usb {
@@ -538,6 +552,7 @@ fn main() {
         vip_tx_queue: Arc::clone(&vip_tx_queue),
         vip_capture: cli.vip_capture.clone(),
         stock_backup: cli.stock_backup.clone(),
+        path_a_installed,
         live_usb,
         stop: Arc::clone(&stop_workers),
         wake: wake.clone(),
@@ -939,7 +954,7 @@ fn main() {
             boot_prompt.preempt_now();
             drm_failover.stop();
             #[cfg(target_os = "linux")]
-            if !path_a_p3_has_boot_state() {
+            if !path_a_p4_has_os_meta() {
                 stop_workers.store(true, Ordering::Release);
                 for h in worker_handles.drain(..) {
                     let _ = h.join();
@@ -962,6 +977,7 @@ fn main() {
                     vip_tx_queue: Arc::clone(&vip_tx_queue),
                     vip_capture: cli.vip_capture.clone(),
                     stock_backup: cli.stock_backup.clone(),
+                    path_a_installed,
                     live_usb,
                     stop: Arc::clone(&stop_workers),
                     wake: wake.clone(),
@@ -1169,35 +1185,63 @@ mod tests {
     }
 
     #[test]
-    fn resolve_guest_storage_config_distinguishes_live_usb_path_a_p3_and_legacy_boot1() {
-        // 1. Live-USB Try ALWAYS reports volatile Memory (even if p3 or boot1 exist!).
+    fn resolve_guest_storage_config_distinguishes_two_stage_p4_and_volatile_memory() {
+        // 1. Live-USB Try ALWAYS reports volatile Memory (even if p4 exists!).
         assert_eq!(
-            resolve_guest_storage_config(true, true, Some(1024 * 1024 * 1024), 4 * 1024 * 1024),
+            resolve_guest_storage_config(true, true, Some(1024 * 1024 * 1024)),
             (GuestStorageBacking::Memory, DEFAULT_GUEST_QUOTA_BYTES)
         );
-        // 2. Path A p3 persistence caps statvfs available bytes at 256 MiB.
+        // 2. Installed Two-Stage p4 persistence caps statvfs available bytes at 256 MiB.
         assert_eq!(
-            resolve_guest_storage_config(false, true, Some(900 * 1024 * 1024), 4 * 1024 * 1024),
+            resolve_guest_storage_config(false, true, Some(900 * 1024 * 1024)),
             (GuestStorageBacking::Boot1, P3_GUEST_QUOTA_CAP_BYTES)
         );
-        // 3. Path A p3 persistence reports exact lower free space honestly (no inflated floor).
+        // 3. Installed Two-Stage p4 persistence reports exact lower free space honestly.
         assert_eq!(
-            resolve_guest_storage_config(false, true, Some(12 * 1024 * 1024), 4 * 1024 * 1024),
+            resolve_guest_storage_config(false, true, Some(12 * 1024 * 1024)),
             (GuestStorageBacking::Boot1, 12 * 1024 * 1024)
         );
-        // 4. Path A p3 persistence falls back to 64 MiB if statvfs unavailable.
+        // 4. Installed Two-Stage p4 persistence falls back to 64 MiB if statvfs unavailable.
         assert_eq!(
-            resolve_guest_storage_config(false, true, None, 4 * 1024 * 1024),
+            resolve_guest_storage_config(false, true, None),
             (GuestStorageBacking::Boot1, P3_GUEST_QUOTA_FALLBACK_BYTES)
         );
-        // 5. Legacy non-Path-A uses probed boot1 size or 16 MiB default.
+        // 5. Missing Two-Stage p4 persistence reports volatile Memory (legacy boot1 vault retired).
         assert_eq!(
-            resolve_guest_storage_config(false, false, None, 4 * 1024 * 1024),
-            (GuestStorageBacking::Boot1, 4 * 1024 * 1024)
+            resolve_guest_storage_config(false, false, None),
+            (GuestStorageBacking::Memory, DEFAULT_GUEST_QUOTA_BYTES)
         );
+    }
+
+    #[test]
+    fn two_stage_lifecycle_caps_enables_install_and_uninstall_without_split_toob_backup() {
+        // 1. Installed Two-Stage car without Split-TOOB `/lib/stock/ffx00-stock.bin`:
+        //    factory Stock lives on kernel-RO p3:/mzd-boot/factory/ -> both caps enabled!
         assert_eq!(
-            resolve_guest_storage_config(false, false, None, 0),
-            (GuestStorageBacking::Boot1, DEFAULT_GUEST_QUOTA_BYTES)
+            resolve_two_stage_lifecycle_caps(false, true, false),
+            (true, true)
+        );
+        // 2. Live-USB Try on Bone-Stock car: zero-write Try (stock_backup_verified=false)
+        //    with clean RebootStock enabled.
+        assert_eq!(
+            resolve_two_stage_lifecycle_caps(true, false, false),
+            (false, true)
+        );
+        // 3. Live-USB Try on an already-installed Two-Stage car: keeps destructive
+        //    stock_backup_verified=false in Try mode while RebootStock stays enabled.
+        assert_eq!(
+            resolve_two_stage_lifecycle_caps(true, true, false),
+            (false, true)
+        );
+        // 4. Neither installed Two-Stage nor Live-USB nor backup file: fails closed.
+        assert_eq!(
+            resolve_two_stage_lifecycle_caps(false, false, false),
+            (false, false)
+        );
+        // 5. Explicit verified stock backup file still satisfies both caps.
+        assert_eq!(
+            resolve_two_stage_lifecycle_caps(false, false, true),
+            (true, true)
         );
     }
 

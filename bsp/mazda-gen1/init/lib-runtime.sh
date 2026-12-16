@@ -138,7 +138,7 @@ parse_cmdline() {
     MZD_SKIP_P3_BOOT=0
     MZD_CONFIRM_INSTALL=0
     MZD_STAGE1_VER=""
-    MZD_STAGE1_SLOT=""
+    MZD_STAGE1_TARGET=""
 
     [ -r "$cmdline_file" ] || return 0
     raw_cmd=$(cat "$cmdline_file" 2>/dev/null || true)
@@ -193,8 +193,8 @@ parse_cmdline() {
                     [ "$cleaned" = "$val" ] && MZD_STAGE1_VER="$val"
                 fi
                 ;;
-            mzd_boot.slot=a|mzd_boot.slot=b)
-                MZD_STAGE1_SLOT="${tok#*=}"
+            mzd_boot.target=os|mzd_boot.target=stage2|mzd_boot.target=bench)
+                MZD_STAGE1_TARGET="${tok#*=}"
                 ;;
             mzd_boot.skip_p3=1)
                 MZD_SKIP_P3_BOOT=1
@@ -390,13 +390,13 @@ should_run_legacy_live_usb_override() {
 }
 
 # Preserve embedded Stock 3.0.35 image and stamp post-switch_root guard + booted OS identity
-# (`slot`, `OS_ID`, `OS_VERSION`, `ROOTFS_TAR_SHA256`) onto writable `/run` BEFORE
+# (`target`, `OS_ID`, `OS_VERSION`, `ROOTFS_TAR_SHA256`) onto writable `/run` BEFORE
 # `exec switch_root` wipes the initramfs (P0-1 / P1-2).
-# Usage: prepare_p3_switch_root_handoff <stock_toob> <run_boot_dir> <slot_name> [os_id] [os_version] [rootfs_tar_sha256]
+# Usage: prepare_p3_switch_root_handoff <stock_toob> <run_boot_dir> <target_name> [os_id] [os_version] [rootfs_tar_sha256]
 prepare_p3_switch_root_handoff() {
     psh_stock="$1"
     psh_dir="$2"
-    psh_slot="$3"
+    psh_target="$3"
     psh_os_id="${4:-}"
     psh_os_ver="${5:-}"
     psh_rf_sha="${6:-}"
@@ -408,7 +408,7 @@ prepare_p3_switch_root_handoff() {
             && mv -f "${psh_dir}/ffx00-stock.bin.tmp" "${psh_dir}/ffx00-stock.bin" 2>/dev/null || true
     fi
     {
-        printf 'slot=%s\n' "$psh_slot" || return 1
+        printf 'target=%s\n' "$psh_target" || return 1
         if [ -n "$psh_os_id" ]; then
             printf 'OS_ID=%s\n' "$psh_os_id" || return 1
         fi
@@ -488,7 +488,7 @@ maybe_run_early_boot_menu() {
         return 0
     fi
     # Stage 1 (#38) already handled Back-key & MZB1 next_action before jumping directly into Linux 7.
-    if [ -n "${MZD_STAGE1_VER:-}" ] && { [ "${MZD_STAGE1_SLOT:-}" = "a" ] || [ "${MZD_STAGE1_SLOT:-}" = "b" ]; }; then
+    if [ -n "${MZD_STAGE1_VER:-}" ] && [ "${MZD_STAGE1_TARGET:-}" = "os" ]; then
         return 0
     fi
     if [ -f "${mb_run_dir}/p3-booted" ] && [ ! -L "${mb_run_dir}/p3-booted" ]; then
@@ -562,8 +562,8 @@ maybe_run_early_boot_menu() {
                 esac
             fi
         fi
-        if [ -f "${mb_p3_mnt}/mzd-boot/boot-state.toml" ] && [ ! -L "${mb_p3_mnt}/mzd-boot/boot-state.toml" ]; then
-            mb_bs_arg="${mb_p3_mnt}/mzd-boot/boot-state.toml"
+        if [ -f "${mb_p3_mnt}/mzd-boot/os/meta.toml" ] && [ ! -L "${mb_p3_mnt}/mzd-boot/os/meta.toml" ]; then
+            mb_bs_arg="${mb_p3_mnt}/mzd-boot/os/meta.toml"
         fi
     fi
 
@@ -587,7 +587,7 @@ maybe_run_early_boot_menu() {
     mkdir -p "$mb_run_dir" 2>/dev/null || true
     set -- "$mb_bin" menu
     [ -n "$mb_initial_screen" ] && set -- "$@" --initial-screen "$mb_initial_screen"
-    [ -n "$mb_bs_arg" ] && set -- "$@" --boot-state "$mb_bs_arg"
+    [ -n "$mb_bs_arg" ] && set -- "$@" --os-meta "$mb_bs_arg"
     set -- "$@" --stock-toob "$mb_stock"
     [ -n "$mb_drm" ] && set -- "$@" --drm-device "$mb_drm"
     if cmdline_has_mzd_bench "$mb_cmdline"; then
@@ -607,15 +607,15 @@ maybe_run_early_boot_menu() {
     return 0
 }
 
-# Path A internal `mmcblk0p3` (`ext4`) A/B slot boot dispatcher (~2.0 s cold boot via `switch_root`,
-# or warm `kexec` for 3rd-party OSes bringing their own distinct kernel).
+# Two-Stage internal `mmcblk0p4` (`ext4`) single-slot OS boot dispatcher (used when running
+# full `/init` rather than the slim `slot-init` fast-path).
 #
 # Safety & performance invariants:
-# - Strictly 0 ms no-op when `/dev/mmcblk0p3` is absent (SD-only / legacy Split-TOOB) or when
-#   `mzd_boot.live_usb=1` / `mzd_boot.skip_p3=1` is set on cmdline.
-# - Mounts `mmcblk0p3` RW strictly for atomic `boot-state.toml` attempt/rollback update, then
-#   IMMEDIATELY remounts `ro` before handing off via `switch_root` or `kexec` (zero dirty ext4
-#   journal during normal driving!).
+# - Strictly 0 ms no-op when not booted by Stage 1 (`mzd_boot.stage1_ver=...` +
+#   `mzd_boot.target=os`), when `mzd_boot.live_usb=1` / `mzd_boot.skip_p3=1` is set, or when
+#   `/run/mzd-boot/p3-booted` is already present.
+# - Mounts `mmcblk0p4` strictly READ-ONLY (zero ext4 writes during boot — mutable boot-control
+#   state lives exclusively in `MZB1 v2` on `/dev/mmcblk0boot1`).
 # - Supports offline host test mode via `MZD_P3_DIR_MODE=1` (skips mount/switch_root and prints
 #   exact dispatch decision `PATH_A_DISPATCH: ...` for deterministic unit testing).
 # Usage: try_path_a_mmcblk0p3_boot [p3_dev] [p3_mnt] [mzd_boot_bin] [stock_toob] [drm_node] [menu_run_dir] [cmdline_file]
@@ -639,11 +639,11 @@ try_path_a_mmcblk0p3_boot() {
         return 1
     fi
 
-    # Stage 1 (#38) fast-path: Stage 1 ALREADY selected slot `a`/`b` and atomically updated
-    # `MZB1.boot_attempts` in `/dev/mmcblk0boot1` -> mount `p4` strictly READ-ONLY (zero ext4
-    # writes on boot!), read optional OS identity from `boot-state.toml`, stamp `p3-booted`, and
-    # `exec switch_root` straight into `p4:/mzd-boot/slots/{a|b}/rootfs`!
-    if [ -n "${MZD_STAGE1_VER:-}" ] && { [ "${MZD_STAGE1_SLOT:-}" = "a" ] || [ "${MZD_STAGE1_SLOT:-}" = "b" ]; }; then
+    # Stage 1 (#38) single-slot fast-path: Stage 1 ALREADY validated `MZB1 v2` and incremented
+    # `boot_attempts` (when `trial_pending=1`) in `/dev/mmcblk0boot1` -> mount `p4` strictly
+    # READ-ONLY (zero ext4 writes on boot!), read immutable OS identity from `os/meta.toml`,
+    # stamp `p3-booted`, and `exec switch_root` straight into `p4:/mzd-boot/os/rootfs`!
+    if [ -n "${MZD_STAGE1_VER:-}" ] && [ "${MZD_STAGE1_TARGET:-}" = "os" ]; then
         s1_mounted=0
         if [ "$p3_dir_mode" != "1" ]; then
             if { [ -z "$p3_dev" ] || [ ! -b "$p3_dev" ] || [ -L "$p3_dev" ]; } \
@@ -662,9 +662,9 @@ try_path_a_mmcblk0p3_boot() {
             fi
             s1_mounted=1
         fi
-        s1_rootfs="${p3_mnt}/mzd-boot/slots/${MZD_STAGE1_SLOT}/rootfs"
+        s1_rootfs="${p3_mnt}/mzd-boot/os/rootfs"
         if [ -L "$s1_rootfs" ] || [ ! -d "$s1_rootfs" ]; then
-            echo "PATH_A_DISPATCH_FAIL: stage1 missing slot rootfs ${s1_rootfs}" >&2
+            echo "PATH_A_DISPATCH_FAIL: stage1 missing OS rootfs ${s1_rootfs}" >&2
             [ "$s1_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
             return 1
         fi
@@ -684,45 +684,36 @@ try_path_a_mmcblk0p3_boot() {
         s1_os_version=""
         s1_rf_sha=""
         s1_os_label=""
-        s1_state="${p3_mnt}/mzd-boot/boot-state.toml"
-        if [ -f "$s1_state" ] && [ ! -L "$s1_state" ] && [ -r "$s1_state" ]; then
-            s1_meta=$(awk -v target="slot_${MZD_STAGE1_SLOT}" '
-                /^[[:space:]]*\[/ {
-                    sec = $0
-                    gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", sec)
-                    next
-                }
-                sec == target {
-                    line = $0
-                    sub(/[[:space:]]*#.*$/, "", line)
-                    eq = index(line, "=")
-                    if (eq == 0) next
-                    k = substr(line, 1, eq - 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
-                    v = substr(line, eq + 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-                    if (substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") {
-                        v = substr(v, 2, length(v) - 2)
-                    }
-                    if (k == "os_id") print "OS_ID=" v
-                    else if (k == "os_version") print "OS_VERSION=" v
-                    else if (k == "rootfs_tar_sha256") print "ROOTFS_TAR_SHA256=" v
-                    else if (k == "os_name") print "OS_LABEL=" v
-                }
-            ' "$s1_state" 2>/dev/null || true)
-            while IFS='=' read -r sk sv; do
-                case "$sk" in
-                    OS_ID) s1_os_id="$sv" ;;
-                    OS_VERSION) s1_os_version="$sv" ;;
-                    ROOTFS_TAR_SHA256) s1_rf_sha="$sv" ;;
-                    OS_LABEL) s1_os_label="$sv" ;;
+        s1_meta_file="${p3_mnt}/mzd-boot/os/meta.toml"
+        if [ -f "$s1_meta_file" ] && [ ! -L "$s1_meta_file" ] && [ -r "$s1_meta_file" ]; then
+            while IFS= read -r _ml || [ -n "$_ml" ]; do
+                _ml="${_ml%%#*}"
+                _ml="${_ml#"${_ml%%[! 	]*}"}"
+                _ml="${_ml%"${_ml##*[! 	]}"}"
+                case "$_ml" in
+                    ""|\[*\]) continue ;;
+                    *=*)
+                        _mk="${_ml%%=*}"
+                        _mv="${_ml#*=}"
+                        _mk="${_mk%"${_mk##*[! 	]}"}"
+                        _mv="${_mv#"${_mv%%[! 	]*}"}"
+                        case "$_mv" in
+                            \"*\") _mv="${_mv#\"}"; _mv="${_mv%\"}" ;;
+                        esac
+                        case "$_mk" in
+                            id) s1_os_id="$_mv" ;;
+                            version) s1_os_version="$_mv" ;;
+                            rootfs_tar_sha256) s1_rf_sha="$_mv" ;;
+                            name) s1_os_label="$_mv" ;;
+                        esac
+                        ;;
                 esac
-            done <<EOF_S1_META
-$s1_meta
-EOF_S1_META
+            done < "$s1_meta_file"
         fi
-        echo "PATH_A_DISPATCH: action=stage1_boot_slot slot=${MZD_STAGE1_SLOT} stage1_ver=${MZD_STAGE1_VER} mode=switch_root rootfs=${s1_rootfs} init=${s1_init} os=${s1_os_label}"
+        echo "PATH_A_DISPATCH: action=stage1_boot_os target=${MZD_STAGE1_TARGET} stage1_ver=${MZD_STAGE1_VER} mode=switch_root rootfs=${s1_rootfs} init=${s1_init} os=${s1_os_label}"
         if [ "$p3_dir_mode" = "1" ]; then
             prepare_p3_switch_root_handoff \
-                "$p3_stock" "$p3_menu_run_dir" "$MZD_STAGE1_SLOT" \
+                "$p3_stock" "$p3_menu_run_dir" "$MZD_STAGE1_TARGET" \
                 "$s1_os_id" "$s1_os_version" "$s1_rf_sha" || true
             return 0
         fi
@@ -739,7 +730,7 @@ EOF_S1_META
                 return 1
             fi
             prepare_p3_switch_root_handoff \
-                "$p3_stock" "$p3_menu_run_dir" "$MZD_STAGE1_SLOT" \
+                "$p3_stock" "$p3_menu_run_dir" "$MZD_STAGE1_TARGET" \
                 "$s1_os_id" "$s1_os_version" "$s1_rf_sha" || true
             if [ "$s1_mounted" -eq 1 ]; then
                 umount "$p3_mnt" 2>/dev/null || umount -l "$p3_mnt" 2>/dev/null || true
@@ -759,169 +750,8 @@ EOF_S1_META
         return 1
     fi
 
-    if [ ! -x "$p3_bin" ] || [ -L "$p3_bin" ]; then
-        return 1
-    fi
-
-    p3_mounted=0
-    if [ "$p3_dir_mode" != "1" ]; then
-        [ -b "$p3_dev" ] && [ ! -L "$p3_dev" ] || return 1
-        mkdir -p "$p3_mnt" 2>/dev/null || return 1
-        if ! mount -t ext4 -o rw,noatime,nodiratime,nosuid,nodev "$p3_dev" "$p3_mnt" 2>/dev/null; then
-            return 1
-        fi
-        p3_mounted=1
-    fi
-
-    p3_state="${p3_mnt}/mzd-boot/boot-state.toml"
-    if [ ! -f "$p3_state" ] || [ -L "$p3_state" ]; then
-        [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
-        return 1
-    fi
-
-    if [ -f "${p3_menu_run_dir}/menu-ran" ] && [ ! -L "${p3_menu_run_dir}/menu-ran" ]; then
-        p3_sel=$("$p3_bin" boot-state select --state "$p3_state" --force-custom 2>/dev/null || true)
-    else
-        p3_sel=$("$p3_bin" boot-state select --state "$p3_state" 2>/dev/null || true)
-    fi
-    # Immediately drop p3 back to strictly read-only BEFORE booting any OS!
-    if [ "$p3_mounted" -eq 1 ]; then
-        sync
-        mount -o remount,ro "$p3_mnt" 2>/dev/null || true
-    fi
-
-    p3_action=""
-    p3_slot=""
-    p3_mode=""
-    p3_rootfs_rel=""
-    p3_os_id=""
-    p3_os_version=""
-    p3_rootfs_tar_sha256=""
-    p3_os_label=""
-    p3_failed_slot=""
-    p3_kernel_rel=""
-    p3_dtb_rel=""
-    p3_initramfs_rel=""
-    p3_cmdline=""
-
-    while IFS='=' read -r k v; do
-        case "$k" in
-            ACTION) p3_action="$v" ;;
-            SLOT) p3_slot="$v" ;;
-            BOOT_MODE) p3_mode="$v" ;;
-            ROOTFS_DIR) p3_rootfs_rel="$v" ;;
-            OS_ID) p3_os_id="$v" ;;
-            OS_VERSION) p3_os_version="$v" ;;
-            ROOTFS_TAR_SHA256) p3_rootfs_tar_sha256="$v" ;;
-            OS_LABEL) p3_os_label="$v" ;;
-            FAILED_SLOT) p3_failed_slot="$v" ;;
-            KERNEL) p3_kernel_rel="$v" ;;
-            DTB) p3_dtb_rel="$v" ;;
-            INITRAMFS) p3_initramfs_rel="$v" ;;
-            CMDLINE) p3_cmdline="$v" ;;
-        esac
-    done <<EOF_P3_SEL
-$p3_sel
-EOF_P3_SEL
-
-    case "$p3_action" in
-        stock_default)
-            echo "PATH_A_DISPATCH: action=stock_default"
-            if [ "$p3_dir_mode" = "1" ]; then
-                return 0
-            fi
-            [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
-            if [ -f "$p3_stock" ] && [ ! -L "$p3_stock" ]; then
-                "$p3_bin" reboot-stock --stock-toob "$p3_stock" || true
-            fi
-            return 1
-            ;;
-        recovery_menu)
-            echo "PATH_A_DISPATCH: action=recovery_menu failed_slot=${p3_failed_slot} os=${p3_os_label}"
-            if [ "$p3_dir_mode" = "1" ]; then
-                return 0
-            fi
-            set -- "$p3_bin" menu --recovery --boot-state "$p3_state" --installed-name "$p3_os_label" --stock-toob "$p3_stock"
-            [ -n "$p3_drm" ] && set -- "$@" --drm-device "$p3_drm"
-            if cmdline_has_mzd_bench "$p3_proc_cmdline"; then
-                set -- "$@" --bench-stdin
-            fi
-            "$@" || true
-            [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
-            return 1
-            ;;
-        boot_slot|rolled_back)
-            if [ "$p3_mode" = "kexec" ]; then
-                p3_slot_boot_dir="${p3_mnt}/mzd-boot/slots/${p3_slot}/boot"
-                echo "PATH_A_DISPATCH: action=${p3_action} slot=${p3_slot} mode=kexec boot_dir=${p3_slot_boot_dir} kernel=${p3_kernel_rel} dtb=${p3_dtb_rel} os=${p3_os_label}"
-                if [ "$p3_dir_mode" = "1" ]; then
-                    return 0
-                fi
-                if [ -f "${p3_slot_boot_dir}/cmu-boot.toml" ] && [ ! -L "${p3_slot_boot_dir}/cmu-boot.toml" ]; then
-                    "$p3_bin" live-usb-boot --usb-dir "$p3_slot_boot_dir" --cmdline-file /dev/null --stock-toob "$p3_stock" --no-evdev || true
-                fi
-                [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
-                return 1
-            fi
-
-            # Default same-kernel Path A boot: ~2.0 s `switch_root` onto strictly read-only slot rootfs!
-            p3_rootfs="${p3_mnt}/${p3_rootfs_rel}"
-            p3_init=""
-            for cand in /sbin/init /init; do
-                if [ -x "${p3_rootfs}${cand}" ] && [ ! -L "${p3_rootfs}${cand}" ]; then
-                    p3_init="$cand"
-                    break
-                fi
-            done
-            if [ -z "$p3_init" ]; then
-                echo "PATH_A_DISPATCH_FAIL: missing executable init under ${p3_rootfs}" >&2
-                [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
-                return 1
-            fi
-            echo "PATH_A_DISPATCH: action=${p3_action} slot=${p3_slot} mode=switch_root rootfs=${p3_rootfs} init=${p3_init} os=${p3_os_label}"
-            if [ "$p3_dir_mode" = "1" ]; then
-                return 0
-            fi
-            mkdir -p /newroot 2>/dev/null || return 1
-            if mount --bind "$p3_rootfs" /newroot 2>/dev/null \
-                && mount -o remount,ro,bind /newroot 2>/dev/null; then
-                # Verify switch_root is actually invocable BEFORE moving /proc, /sys, /run, /dev so
-                # a missing symlink can never exit PID 1 with 127 (kernel panic 0x00007f00).
-                if [ ! -x /bin/busybox ] && ! command -v switch_root >/dev/null 2>&1; then
-                    echo "PATH_A_DISPATCH_FAIL: switch_root unavailable (no /bin/busybox or switch_root in PATH)" >&2
-                    umount /newroot 2>/dev/null || umount -l /newroot 2>/dev/null || true
-                    [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
-                    return 1
-                fi
-                # Preserve embedded Stock 3.0.35 backup & stamp post-switch_root guard + booted OS
-                # identity (`OS_ID`, `OS_VERSION`, `ROOTFS_TAR_SHA256`) onto writable `/run` BEFORE
-                # `switch_root` destroys the initramfs (P0-1 / P1-2)!
-                prepare_p3_switch_root_handoff \
-                    "$p3_stock" "$p3_menu_run_dir" "$p3_slot" \
-                    "$p3_os_id" "$p3_os_version" "$p3_rootfs_tar_sha256" || true
-                # Release `/mnt/p3` before switch_root (`/newroot` owns its own bind mount).
-                if [ "$p3_mounted" -eq 1 ]; then
-                    umount "$p3_mnt" 2>/dev/null || umount -l "$p3_mnt" 2>/dev/null || true
-                    p3_mounted=0
-                fi
-                mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run 2>/dev/null || true
-                mount --move /proc /newroot/proc 2>/dev/null || umount /proc 2>/dev/null || true
-                mount --move /sys /newroot/sys 2>/dev/null || umount /sys 2>/dev/null || true
-                mount --move /run /newroot/run 2>/dev/null || true
-                mount --move /dev /newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
-                if [ -x /bin/busybox ]; then
-                    exec /bin/busybox switch_root /newroot "$p3_init"
-                fi
-                exec switch_root /newroot "$p3_init"
-            fi
-            [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
-            return 1
-            ;;
-        *)
-            [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
-            return 1
-            ;;
-    esac
+    # Legacy `boot-state.toml` A/B dispatcher is retired (`MZB1 v2` Stage 1 is mandatory).
+    return 1
 }
 
 # Check whether a Path A `mmcblk0p4`/`mmcblk0p3` ext4 persistence mountpoint (default
@@ -1753,11 +1583,14 @@ init_path_a_p3_persistence() {
         p3p_is_rw=1
     fi
 
-    # Verify genuine Path A partition (`/mzd-boot/boot-state.toml` must exist as regular non-symlink).
+    # Verify genuine Two-Stage partition (`/mzd-boot/os/meta.toml` must exist as regular non-symlink).
     p3p_mb="${p3p_mnt}/mzd-boot"
-    p3p_state="${p3p_mb}/boot-state.toml"
-    if [ -L "$p3p_mb" ] || [ ! -d "$p3p_mb" ] || [ -L "$p3p_state" ] || [ ! -f "$p3p_state" ]; then
-        echo "MZD_P3_PERSIST_FAIL: missing valid Path A boot-state.toml under $p3p_mnt" >&2
+    p3p_os_dir="${p3p_mb}/os"
+    p3p_meta="${p3p_os_dir}/meta.toml"
+    if [ -L "$p3p_mb" ] || [ ! -d "$p3p_mb" ] \
+        || [ -L "$p3p_os_dir" ] || [ ! -d "$p3p_os_dir" ] \
+        || [ -L "$p3p_meta" ] || [ ! -f "$p3p_meta" ]; then
+        echo "MZD_P3_PERSIST_FAIL: missing valid Two-Stage os/meta.toml under $p3p_mnt" >&2
         _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
         return 1
     fi
@@ -1947,111 +1780,12 @@ init_path_a_p3_persistence() {
     return 0
 }
 
-# Mount an ext4 `mmcblk0p3` block device RW for atomic `boot-state settle`.
-# After Path A `switch_root`, `mmcblk0p3`'s ext4 superblock is already live as `/` with `SB_RDONLY`,
-# so a fresh direct `rw` mount returns `-EBUSY` (`sget_fc` RO mismatch). Falling back to a fresh
-# `ro` mount followed by `mount -o remount,rw,sync` clears `SB_RDONLY` while keeping `/` strictly
-# `MNT_READONLY`.
-# Usage: mount_ext4_p3_rw_for_settle <dev> <mnt>
-mount_ext4_p3_rw_for_settle() {
-    ms_dev="$1"
-    ms_mnt="$2"
-    if mount -t ext4 -o rw,noatime,sync,nosuid,nodev,noexec "$ms_dev" "$ms_mnt" 2>/dev/null; then
-        return 0
-    fi
-    if mount -t ext4 -o ro,noatime,nosuid,nodev,noexec "$ms_dev" "$ms_mnt" 2>/dev/null; then
-        if mount -o remount,rw,sync "$ms_mnt" 2>/dev/null; then
-            return 0
-        fi
-        umount "$ms_mnt" 2>/dev/null || true
-    fi
-    return 1
-}
-
-# Atomically settle Path A `mmcblk0p3:/mzd-boot/boot-state.toml` once `/run/mzd/healthy` is up.
-# When `/mnt/p3-persist` is already mounted RW (`ext4`), settles directly in-place (+ `sync`) and
-# NEVER remounts the shared `mmcblk0p3` ext4 superblock read-only (which would turn live
-# `/var/lib/bluetooth`, `/var/lib/greenlight/carplay`, `/var/lib/mzd`, and shaders `EROFS`!).
-# Usage: settle_path_a_boot_state [p3_dev] [p3_mnt] [mzd_boot_bin] [persist_mnt] [proc_mounts]
-settle_path_a_boot_state() {
-    sp3_dev="${1:-}"
-    if [ -z "$sp3_dev" ]; then
-        sp3_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 2>/dev/null || printf '/dev/mmcblk0p4')
-    fi
-    sp3_mnt="${2:-/mnt/p3-settle}"
-    sp3_bin="${3:-/bin/mzd-boot}"
-    sp3_persist_mnt="${4:-${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}}"
-    sp3_proc_mounts="${5:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
-    sp3_dir_mode="${MZD_P3_DIR_MODE:-0}"
-
-    [ -x "$sp3_bin" ] && [ ! -L "$sp3_bin" ] || return 1
-
-    # Fast-path & shared-superblock safety: whenever `/mnt/p3-persist` is mounted (RW, or RO
-    # awaiting async promotion), settle directly in-place (promoting RW if needed) and NEVER
-    # mount a second copy + `remount,ro` (which would flip `SB_RDONLY` across `/var`!).
-    if is_p3_persist_mounted "$sp3_persist_mnt" "$sp3_proc_mounts" "$sp3_dev"; then
-        if ! is_p3_persist_mounted_rw "$sp3_persist_mnt" "$sp3_proc_mounts" "$sp3_dev"; then
-            if ! remount_ext4_p3_persist_rw "$sp3_persist_mnt"; then
-                echo "PATH_A_BOOT_SETTLE_FAIL: remount RW failed on live persist mount $sp3_persist_mnt" >&2
-                return 1
-            fi
-            if ! is_p3_persist_mounted_rw "$sp3_persist_mnt" "$sp3_proc_mounts" "$sp3_dev"; then
-                if ! mount -o remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$sp3_persist_mnt" 2>/dev/null; then
-                    echo "PATH_A_BOOT_SETTLE_FAIL: bind remount RW failed on live persist mount $sp3_persist_mnt" >&2
-                    return 1
-                fi
-            fi
-        fi
-        sp3_live_mb="${sp3_persist_mnt}/mzd-boot"
-        sp3_live_state="${sp3_live_mb}/boot-state.toml"
-        if [ -L "$sp3_live_mb" ] || [ ! -d "$sp3_live_mb" ] || [ -L "$sp3_live_state" ] || [ ! -f "$sp3_live_state" ]; then
-            echo "PATH_A_BOOT_SETTLE_FAIL: live persist mount $sp3_persist_mnt missing valid boot-state.toml" >&2
-            return 1
-        fi
-        sp3_err=""
-        if sp3_err=$("$sp3_bin" boot-state settle --state "$sp3_live_state" 2>&1 >/dev/null); then
-            sync
-            return 0
-        fi
-        echo "PATH_A_BOOT_SETTLE_FAIL: boot-state settle failed on live $sp3_live_state (${sp3_err:-no stderr})" >&2
-        return 1
-    fi
-
-    sp3_mounted=0
-    if [ "$sp3_dir_mode" != "1" ]; then
-        [ -b "$sp3_dev" ] && [ ! -L "$sp3_dev" ] || return 1
-        mkdir -p "$sp3_mnt" 2>/dev/null || return 1
-        if ! mount_ext4_p3_rw_for_settle "$sp3_dev" "$sp3_mnt"; then
-            return 1
-        fi
-        sp3_mounted=1
-    fi
-
-    sp3_state="${sp3_mnt}/mzd-boot/boot-state.toml"
-    sp3_rc=1
-    if [ -f "$sp3_state" ] && [ ! -L "$sp3_state" ]; then
-        sp3_err=""
-        if sp3_err=$("$sp3_bin" boot-state settle --state "$sp3_state" 2>&1 >/dev/null); then
-            sp3_rc=0
-        else
-            echo "PATH_A_BOOT_SETTLE_FAIL: boot-state settle failed on $sp3_state (${sp3_err:-no stderr})" >&2
-        fi
-    fi
-
-    if [ "$sp3_mounted" -eq 1 ]; then
-        sync
-        mount -o remount,ro "$sp3_mnt" 2>/dev/null || true
-        umount "$sp3_mnt" 2>/dev/null || true
-    fi
-    return "$sp3_rc"
-}
-
-# Atomically settle `#38` Stage 1 `MZB1` boot-control state in `/dev/mmcblk0boot1` (sectors 1/5):
-# promotes `pending_slot -> active_slot` and resets `boot_attempts = 0`.
+# Atomically settle `#38` Stage 1 `MZB1 v2` boot-control state in `/dev/mmcblk0boot1` (sectors 1/5):
+# clears `trial_pending` and resets `boot_attempts = 0` (0 writes when already settled).
 # Returns:
-#   0 = MZB1 was present and settled cleanly
-#   2 = MZB1 not present (legacy pre-Two-Stage install; caller should fall through cleanly)
-#   1 = MZB1 present but settle failed loudly
+#   0 = MZB1 v2 was present and settled cleanly
+#   2 = MZB1 v2 not present (e.g. legacy CMUBOOT test; caller falls through cleanly)
+#   1 = MZB1 v2 present but settle failed loudly
 # Usage: settle_mzb1_boot_state [mzd_boot_bin] [boot1_dev] [allow_regular_file]
 settle_mzb1_boot_state() {
     sm_bin="${1:-/bin/mzd-boot}"

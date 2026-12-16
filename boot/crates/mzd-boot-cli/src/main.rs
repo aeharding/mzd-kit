@@ -14,13 +14,11 @@ use mzd_boot_kexec::kexec::{
 use mzd_boot_kexec::toob::{
     parse_mbr_sector0, read_ro_prefix_exact, verify_bootloader_preflight_ro, TOOB_SECTOR_SIZE,
 };
-use mzd_boot_layout::boot_state::{
-    load_boot_state, save_boot_state_atomic, BootSelection, DefaultOs, SlotBootMode,
-};
 use mzd_boot_layout::mzb1::{Mzb1Arbitration, Mzb1NextAction};
 use mzd_boot_layout::mzb1_io::{
     read_mzb1_from_boot1, update_mzb1_atomic_on_boot1, DEFAULT_BOOT1_DEV,
 };
+use mzd_boot_layout::os_meta::{load_os_meta, DefaultOs};
 use mzd_boot_layout::two_stage_mbr::{
     plan_two_stage_factory_revert, plan_two_stage_install, TwoStageInstallPlan, TwoStageRevertPlan,
 };
@@ -28,8 +26,8 @@ use mzd_boot_layout::{
     FactoryMbrLayout, RegionProfile, ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS, MIB, SECTOR_SIZE,
 };
 use mzd_boot_menu::hw_linux::{
-    check_early_boot_trigger, remount_p3_mountpoint, run_hosted_usb_prompt, run_standalone_menu,
-    sync_filesystems, HostedPromptConfig, StandaloneMenuConfig, DEFAULT_USB_SETTLE_MS,
+    check_early_boot_trigger, run_hosted_usb_prompt, run_standalone_menu, sync_filesystems,
+    HostedPromptConfig, StandaloneMenuConfig, DEFAULT_USB_SETTLE_MS,
 };
 use mzd_boot_menu::png::write_xrgb8888_png;
 use mzd_boot_menu::render::{render_menu, Canvas, SCREEN_H, SCREEN_W};
@@ -56,10 +54,10 @@ fn print_usage() {
            mzd-boot plan [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--min-p3-mib <MiB>] [--json]\n\
            mzd-boot verify-revert [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--json]\n\
            mzd-boot verify-bundle --boot-dir <DIR> [--json]\n\
-           mzd-boot boot-state <show|select|settle|set-default> --state <PATH> [--default custom|stock] [--force-custom] [--dry-run] [--json]\n\
-           mzd-boot mzb1 <read|settle|set-next-action> [--boot1 <PATH>] [--allow-regular-file]\n\
-                         [--action none|boot-menu|boot-stock|boot-custom-once|install-complete] [--dry-run] [--json]\n\
-           mzd-boot menu [--check-trigger] [--probe-ms <MS>] [--recovery [--countdown <S>]] [--boot-state <PATH>]\n\
+           mzd-boot mzb1 <read|settle|set-next-action|set-default> [--boot1 <PATH>] [--allow-regular-file]\n\
+                         [--action none|boot-menu|boot-stock|boot-custom-once|install-complete] [--default custom|stock] [--dry-run] [--json]\n\
+           mzd-boot menu [--check-trigger] [--probe-ms <MS>] [--recovery [--countdown <S>]] [--os-meta <PATH>]\n\
+                         [--boot1 <PATH>] [--allow-regular-boot1]\n\
                          [--initial-screen <menu|confirm-install|confirm-restore>] [--usb-settle-ms <MS>] [--bench-stdin]\n\
                          [--installed-name <NAME>] [--installed-version <VER>] [--usb-name <NAME>] [--usb-version <VER>]\n\
                          [--first-install] [--installed-boot-sha256 <HEX>] [--usb-boot-sha256 <HEX>] [--usb-boot-version <VER>]\n\
@@ -980,45 +978,25 @@ fn version_badge() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Atomically persist `default_os` (`★` Favorites toggle) to `boot-state.toml`.
-/// If the containing `mmcblk0p3` mount is currently read-only (`EROFS`), uses direct Linux
-/// `mount(NULL, mnt, NULL, MS_REMOUNT | ...)` (never BusyBox `/etc/fstab` `mount -o remount`)
-/// to briefly remount `rw,sync`, writes atomically (`tmp -> fsync -> rename`), calls `sync(2)`,
-/// and unconditionally remounts `ro`. Fails loudly on any error instead of silently swallowing!
-fn persist_default_os_to_boot_state(path: &Path, choice: DefaultOsChoice) -> Result<(), String> {
-    let mut bs =
-        load_boot_state(path).map_err(|e| format!("load boot-state {}: {e}", path.display()))?;
-    bs.set_default_os(match choice {
+/// Atomically persist `default_os` (`★` Favorites toggle) into the dual-sector `MZB1 v2` control
+/// block on `/dev/mmcblk0boot1` (`sectors 1 & 5`). Fails loudly on any error.
+fn persist_default_os_to_mzb1(
+    boot1_path: &Path,
+    allow_regular: bool,
+    choice: DefaultOsChoice,
+) -> Result<(), String> {
+    let target = match choice {
         DefaultOsChoice::Custom => DefaultOs::Custom,
         DefaultOsChoice::Stock => DefaultOs::Stock,
-    });
-    match save_boot_state_atomic(path, &bs) {
-        Ok(()) => {
-            sync_filesystems();
-            Ok(())
-        }
-        Err(first_err) => {
-            // `<mnt>/mzd-boot/boot-state.toml` -> mountpoint is grandparent directory (`<mnt>`).
-            let Some(mnt) = path.parent().and_then(|d| d.parent()) else {
-                return Err(format!("save boot-state {}: {first_err}", path.display()));
-            };
-            remount_p3_mountpoint(mnt, true, true).map_err(|rem_err| {
-                format!(
-                    "save boot-state {} failed ({first_err}); remount rw failed ({rem_err})",
-                    path.display()
-                )
-            })?;
-            let write_res = save_boot_state_atomic(path, &bs);
-            sync_filesystems();
-            if let Err(ro_err) = remount_p3_mountpoint(mnt, false, false) {
-                eprintln!(
-                    "MZD_BOOT_DEFAULT_PERSIST_WARN: remount {} ro failed: {ro_err}",
-                    mnt.display()
-                );
-            }
-            write_res.map_err(|e| format!("save boot-state {} after remount: {e}", path.display()))
-        }
-    }
+    };
+    update_mzb1_atomic_on_boot1(boot1_path, allow_regular, |cur| {
+        let mut next = cur.clone();
+        next.default_os = target;
+        next.last_stage1_rc = 0;
+        Ok(next)
+    })?;
+    sync_filesystems();
+    Ok(())
 }
 
 struct MenuCliArgs {
@@ -1035,7 +1013,9 @@ struct MenuCliArgs {
     installed_boot_sha_override: Option<String>,
     usb_boot_sha_override: Option<String>,
     usb_boot_ver_override: Option<String>,
-    boot_state_path: Option<PathBuf>,
+    os_meta_path: Option<PathBuf>,
+    boot1_path: PathBuf,
+    allow_regular_boot1: bool,
     default_os_override: Option<DefaultOsChoice>,
     scratch_ready_override: Option<Option<ScratchMedia>>,
     scratch_issue_override: Option<ScratchIssue>,
@@ -1075,7 +1055,9 @@ fn parse_menu_args(args: &[String]) -> Result<MenuCliArgs, String> {
         installed_boot_sha_override: None,
         usb_boot_sha_override: None,
         usb_boot_ver_override: None,
-        boot_state_path: None,
+        os_meta_path: None,
+        boot1_path: PathBuf::from(DEFAULT_BOOT1_DEV),
+        allow_regular_boot1: false,
         default_os_override: None,
         scratch_ready_override: None,
         scratch_issue_override: None,
@@ -1180,10 +1162,24 @@ fn parse_menu_args(args: &[String]) -> Result<MenuCliArgs, String> {
                     Some(require_str("--usb-boot-version", args.get(i + 1))?.to_string());
                 i += 2;
             }
-            "--boot-state" => {
-                parsed.boot_state_path =
-                    Some(PathBuf::from(require_str("--boot-state", args.get(i + 1))?));
+            "--os-meta" => {
+                parsed.os_meta_path =
+                    Some(PathBuf::from(require_str("--os-meta", args.get(i + 1))?));
                 i += 2;
+            }
+            "--boot1" => {
+                parsed.boot1_path = PathBuf::from(require_str("--boot1", args.get(i + 1))?);
+                i += 2;
+            }
+            "--allow-regular-boot1" => {
+                parsed.allow_regular_boot1 = true;
+                i += 1;
+            }
+            "--boot-state" => {
+                return Err(
+                    "--boot-state is retired in MZB1 v2 single-slot layout; use --os-meta <PATH>"
+                        .to_string(),
+                );
             }
             "--default-os" => {
                 let raw = require_str("--default-os", args.get(i + 1))?;
@@ -1322,7 +1318,9 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         installed_boot_sha_override,
         usb_boot_sha_override,
         usb_boot_ver_override,
-        boot_state_path,
+        os_meta_path,
+        boot1_path,
+        allow_regular_boot1,
         default_os_override,
         scratch_ready_override,
         scratch_issue_override,
@@ -1368,42 +1366,25 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         };
     }
 
-    let loaded_boot_state = boot_state_path
-        .as_deref()
-        .and_then(|p| load_boot_state(p).ok());
+    let loaded_os_meta = os_meta_path.as_deref().and_then(|p| load_os_meta(p).ok());
     let (installed_name, installed_version) = if installed_name_arg.is_some() {
         read_installed_os_name_and_version(
             installed_name_arg.as_deref(),
             installed_ver_arg.as_deref(),
         )
-    } else if let Some(ref bs) = loaded_boot_state {
-        let active = bs.slot(bs.effective_slot());
-        if active.present {
-            let base = sanitize_os_label(Some(&active.os_name), DEFAULT_INSTALLED_NAME);
-            let ver = sanitize_os_version(
-                installed_ver_arg
-                    .as_deref()
-                    .or(active.os_version.as_deref()),
-            );
-            (base, ver)
-        } else {
-            (
-                DEFAULT_INSTALLED_NAME.to_string(),
-                sanitize_os_version(installed_ver_arg.as_deref()),
-            )
-        }
+    } else if let Some(ref meta) = loaded_os_meta {
+        let base = sanitize_os_label(Some(&meta.name), DEFAULT_INSTALLED_NAME);
+        let ver = sanitize_os_version(installed_ver_arg.as_deref().or(meta.version.as_deref()));
+        (base, ver)
     } else {
         read_installed_os_name_and_version(None, installed_ver_arg.as_deref())
     };
-    let installed_mzd_boot_sha256 = installed_boot_sha_override.or_else(|| {
-        loaded_boot_state
-            .as_ref()
-            .and_then(|bs| bs.mzd_boot_sha256.clone())
-    });
+    let installed_mzd_boot_sha256 = installed_boot_sha_override;
     let initial_default_os = default_os_override.unwrap_or_else(|| {
-        loaded_boot_state
-            .as_ref()
-            .map(|bs| match bs.default_os {
+        read_mzb1_from_boot1(&boot1_path, allow_regular_boot1)
+            .ok()
+            .flatten()
+            .map(|arb| match arb.block.default_os {
                 DefaultOs::Custom => DefaultOsChoice::Custom,
                 DefaultOs::Stock => DefaultOsChoice::Stock,
             })
@@ -1412,7 +1393,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     let initial_scratch = scratch_ready_override.unwrap_or(None);
     // Option 2A 3 GB USB/SD scratch gate applies to Two-Stage 4-partition installs (`mmcblk0p4`).
     let require_scratch_for_uninstall = !no_scratch_gate
-        && (boot_state_path.is_some()
+        && (os_meta_path.is_some()
             || Path::new("/dev/mmcblk0p4").exists()
             || scratch_ready_override.is_some()
             || dump_png.is_some());
@@ -1580,7 +1561,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         .any(|t| t == "mzd_boot.confirm_install=1");
     let is_first_time_install = first_install_override
         || (!path_a_p4_present
-            && loaded_boot_state.is_none()
+            && loaded_os_meta.is_none()
             && (is_live_usb
                 || is_confirm_install_cmdline
                 || initial_screen == InitialScreen::ConfirmInstall));
@@ -1638,15 +1619,11 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     };
     let stock_toob = resolve_stock_toob_default(&stock_toob);
     loop {
-        let bs_path_for_cb = boot_state_path.clone();
+        let boot1_for_cb = boot1_path.clone();
         // Keep `outcome` alive across `execute_standalone_menu_action` so any active USB mountpoint
         // (for TryUsb / InstallUsb) and progress DRM scanout stay intact until action execution ends!
         let outcome = run_standalone_menu(&mut state, &cfg, move |choice| {
-            if let Some(ref p) = bs_path_for_cb {
-                persist_default_os_to_boot_state(p, choice)
-            } else {
-                Err("no boot-state.toml path configured".to_string())
-            }
+            persist_default_os_to_mzb1(&boot1_for_cb, allow_regular_boot1, choice)
         })?;
         let action = outcome.action.clone();
         let effective_stock_toob = outcome
@@ -1987,265 +1964,12 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
     })
 }
 
-fn run_boot_state(args: &[String]) -> Result<CmdResult, String> {
-    if args.is_empty() {
-        return Err(
-            "boot-state requires a subaction: show, select, settle, or set-default".to_string(),
-        );
-    }
-    let subaction = args[0].as_str();
-    let mut state_path: Option<PathBuf> = None;
-    let mut default_arg: Option<DefaultOs> = None;
-    let mut force_custom = false;
-    let mut dry_run = false;
-    let mut json = false;
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--state" => {
-                state_path = Some(PathBuf::from(require_str("--state", args.get(i + 1))?));
-                i += 2;
-            }
-            "--default" => {
-                let raw = require_str("--default", args.get(i + 1))?;
-                default_arg = Some(DefaultOs::parse(raw).ok_or_else(|| {
-                    format!("invalid --default '{raw}' (expected custom or stock)")
-                })?);
-                i += 2;
-            }
-            "--force-custom" => {
-                force_custom = true;
-                i += 1;
-            }
-            "--dry-run" => {
-                dry_run = true;
-                i += 1;
-            }
-            "--json" => {
-                json = true;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                print_usage();
-                return Ok(CmdResult::ok(String::new()));
-            }
-            other => return Err(format!("unknown flag '{other}'")),
-        }
-    }
-
-    let path = state_path.ok_or_else(|| "boot-state requires --state <PATH>".to_string())?;
-    let mut st = load_boot_state(&path).map_err(|e| e.to_string())?;
-
-    match subaction {
-        "show" => {
-            let label = st.active_display_label();
-            let out = if json {
-                let pending = st
-                    .pending_slot
-                    .map(|s| format!("\"{}\"", s.as_str()))
-                    .unwrap_or_else(|| "null".to_string());
-                format!(
-                    "{{\n\
-                     \x20 \"schema\": {},\n\
-                     \x20 \"active_slot\": \"{}\",\n\
-                     \x20 \"pending_slot\": {pending},\n\
-                     \x20 \"boot_attempts\": {},\n\
-                     \x20 \"max_attempts\": {},\n\
-                     \x20 \"default_os\": \"{}\",\n\
-                     \x20 \"os_label\": \"{}\"\n\
-                     }}",
-                    st.schema,
-                    st.active_slot.as_str(),
-                    st.boot_attempts,
-                    st.max_attempts,
-                    st.default_os.as_str(),
-                    json_escape(&label),
-                )
-            } else {
-                format!(
-                    "ACTIVE_SLOT={}\nPENDING_SLOT={}\nBOOT_ATTEMPTS={}\nMAX_ATTEMPTS={}\nDEFAULT_OS={}\nOS_LABEL={}",
-                    st.active_slot.as_str(),
-                    st.pending_slot.map(|s| s.as_str()).unwrap_or(""),
-                    st.boot_attempts,
-                    st.max_attempts,
-                    st.default_os.as_str(),
-                    label,
-                )
-            };
-            Ok(CmdResult::ok(out))
-        }
-        "settle" => {
-            st.mark_settled();
-            if !dry_run {
-                save_boot_state_atomic(&path, &st).map_err(|e| e.to_string())?;
-            }
-            Ok(CmdResult::ok(format!(
-                "BOOT_STATE_SETTLED: active_slot={} default_os={}",
-                st.active_slot.as_str(),
-                st.default_os.as_str()
-            )))
-        }
-        "set-default" => {
-            let target = default_arg.ok_or_else(|| {
-                "boot-state set-default requires --default <custom|stock>".to_string()
-            })?;
-            st.set_default_os(target);
-            if !dry_run {
-                save_boot_state_atomic(&path, &st).map_err(|e| e.to_string())?;
-            }
-            Ok(CmdResult::ok(format!(
-                "BOOT_STATE_DEFAULT_UPDATED: default_os={}",
-                st.default_os.as_str()
-            )))
-        }
-        "select" => {
-            let sel = st.plan_boot_selection_with_override(force_custom);
-            if !dry_run && !matches!(sel, BootSelection::StockDefault) {
-                save_boot_state_atomic(&path, &st).map_err(|e| e.to_string())?;
-            }
-            let out = match sel {
-                BootSelection::StockDefault => {
-                    if json {
-                        "{\"action\": \"stock_default\"}".to_string()
-                    } else {
-                        "ACTION=stock_default".to_string()
-                    }
-                }
-                BootSelection::RecoveryMenu { failed_slot } => {
-                    let label = st.slot(failed_slot).display_label();
-                    if json {
-                        format!(
-                            "{{\"action\": \"recovery_menu\", \"failed_slot\": \"{}\", \"os_label\": \"{}\"}}",
-                            failed_slot.as_str(),
-                            json_escape(&label)
-                        )
-                    } else {
-                        format!(
-                            "ACTION=recovery_menu\nFAILED_SLOT={}\nOS_LABEL={}",
-                            failed_slot.as_str(),
-                            label
-                        )
-                    }
-                }
-                BootSelection::BootSlot {
-                    slot,
-                    attempt,
-                    max_attempts,
-                    meta,
-                } => {
-                    let label = meta.display_label();
-                    let os_id = meta.os_id.as_deref().unwrap_or("");
-                    let os_ver = meta.os_version.as_deref().unwrap_or("");
-                    let rf_tar_sha = meta.rootfs_tar_sha256.as_deref().unwrap_or("");
-                    let k = meta.kernel_relpath.as_deref().unwrap_or("");
-                    let d = meta.dtb_relpath.as_deref().unwrap_or("");
-                    let ir = meta.initramfs_relpath.as_deref().unwrap_or("");
-                    let cl = meta.cmdline.as_deref().unwrap_or("");
-                    if json {
-                        let os_id_json = match &meta.os_id {
-                            Some(s) => format!("\"{}\"", json_escape(s)),
-                            None => "null".to_string(),
-                        };
-                        let os_ver_json = match &meta.os_version {
-                            Some(s) => format!("\"{}\"", json_escape(s)),
-                            None => "null".to_string(),
-                        };
-                        let rf_sha_json = match &meta.rootfs_tar_sha256 {
-                            Some(s) => format!("\"{}\"", json_escape(s)),
-                            None => "null".to_string(),
-                        };
-                        format!(
-                            "{{\"action\": \"boot_slot\", \"slot\": \"{}\", \"boot_mode\": \"{}\", \"rootfs_dir\": \"{}\", \"os_id\": {os_id_json}, \"os_version\": {os_ver_json}, \"rootfs_tar_sha256\": {rf_sha_json}, \"os_label\": \"{}\", \"attempt\": {attempt}, \"max_attempts\": {max_attempts}}}",
-                            slot.as_str(),
-                            meta.boot_mode.as_str(),
-                            json_escape(&meta.rootfs_dir),
-                            json_escape(&label),
-                        )
-                    } else {
-                        let mut lines = vec![
-                            "ACTION=boot_slot".to_string(),
-                            format!("SLOT={}", slot.as_str()),
-                            format!("BOOT_MODE={}", meta.boot_mode.as_str()),
-                            format!("ROOTFS_DIR={}", meta.rootfs_dir),
-                            format!("OS_ID={os_id}"),
-                            format!("OS_VERSION={os_ver}"),
-                            format!("ROOTFS_TAR_SHA256={rf_tar_sha}"),
-                            format!("OS_LABEL={label}"),
-                            format!("ATTEMPT={attempt}"),
-                            format!("MAX_ATTEMPTS={max_attempts}"),
-                        ];
-                        if meta.boot_mode == SlotBootMode::Kexec {
-                            lines.push(format!("KERNEL={k}"));
-                            lines.push(format!("DTB={d}"));
-                            lines.push(format!("INITRAMFS={ir}"));
-                            lines.push(format!("CMDLINE={cl}"));
-                        }
-                        lines.join("\n")
-                    }
-                }
-                BootSelection::RolledBackToSlot {
-                    failed_slot,
-                    fallback_slot,
-                    meta,
-                } => {
-                    let label = meta.display_label();
-                    let os_id = meta.os_id.as_deref().unwrap_or("");
-                    let os_ver = meta.os_version.as_deref().unwrap_or("");
-                    let rf_tar_sha = meta.rootfs_tar_sha256.as_deref().unwrap_or("");
-                    let k = meta.kernel_relpath.as_deref().unwrap_or("");
-                    let d = meta.dtb_relpath.as_deref().unwrap_or("");
-                    let ir = meta.initramfs_relpath.as_deref().unwrap_or("");
-                    let cl = meta.cmdline.as_deref().unwrap_or("");
-                    if json {
-                        let os_id_json = match &meta.os_id {
-                            Some(s) => format!("\"{}\"", json_escape(s)),
-                            None => "null".to_string(),
-                        };
-                        let os_ver_json = match &meta.os_version {
-                            Some(s) => format!("\"{}\"", json_escape(s)),
-                            None => "null".to_string(),
-                        };
-                        let rf_sha_json = match &meta.rootfs_tar_sha256 {
-                            Some(s) => format!("\"{}\"", json_escape(s)),
-                            None => "null".to_string(),
-                        };
-                        format!(
-                            "{{\"action\": \"rolled_back\", \"failed_slot\": \"{}\", \"slot\": \"{}\", \"boot_mode\": \"{}\", \"rootfs_dir\": \"{}\", \"os_id\": {os_id_json}, \"os_version\": {os_ver_json}, \"rootfs_tar_sha256\": {rf_sha_json}, \"os_label\": \"{}\"}}",
-                            failed_slot.as_str(),
-                            fallback_slot.as_str(),
-                            meta.boot_mode.as_str(),
-                            json_escape(&meta.rootfs_dir),
-                            json_escape(&label),
-                        )
-                    } else {
-                        let mut lines = vec![
-                            "ACTION=rolled_back".to_string(),
-                            format!("FAILED_SLOT={}", failed_slot.as_str()),
-                            format!("SLOT={}", fallback_slot.as_str()),
-                            format!("BOOT_MODE={}", meta.boot_mode.as_str()),
-                            format!("ROOTFS_DIR={}", meta.rootfs_dir),
-                            format!("OS_ID={os_id}"),
-                            format!("OS_VERSION={os_ver}"),
-                            format!("ROOTFS_TAR_SHA256={rf_tar_sha}"),
-                            format!("OS_LABEL={label}"),
-                        ];
-                        if meta.boot_mode == SlotBootMode::Kexec {
-                            lines.push(format!("KERNEL={k}"));
-                            lines.push(format!("DTB={d}"));
-                            lines.push(format!("INITRAMFS={ir}"));
-                            lines.push(format!("CMDLINE={cl}"));
-                        }
-                        lines.join("\n")
-                    }
-                }
-            };
-            Ok(CmdResult::ok(out))
-        }
-        other => Err(format!(
-            "unknown boot-state action '{other}' (expected show, select, settle, or set-default)"
-        )),
-    }
+fn run_boot_state(_args: &[String]) -> Result<CmdResult, String> {
+    Err(
+        "boot-state subcommand is retired in MZB1 v2 single-slot layout; use 'mzd-boot mzb1' \
+         (mmcblk0boot1 boot control) and /mzd-boot/os/meta.toml"
+            .to_string(),
+    )
 }
 
 fn parse_mzb1_action_flag(raw: &str) -> Result<Mzb1NextAction, String> {
@@ -2273,49 +1997,44 @@ fn mzb1_action_str(a: Mzb1NextAction) -> &'static str {
 
 fn format_mzb1_output(status: &str, arb: &Mzb1Arbitration, json: bool) -> String {
     let b = &arb.block;
-    let pending_str = match b.pending_slot {
-        Some(s) => s.as_str(),
-        None => "none",
-    };
-    let pending_json = match b.pending_slot {
-        Some(s) => format!("\"{}\"", s.as_str()),
-        None => "null".to_string(),
-    };
     let action_s = mzb1_action_str(b.next_action);
     if json {
         format!(
             "{{\n\
              \x20 \"status\": \"{status}\",\n\
+             \x20 \"schema_ver\": {},\n\
              \x20 \"seq\": {},\n\
              \x20 \"active_sector\": {},\n\
              \x20 \"next_write_sector\": {},\n\
              \x20 \"copy_a_valid\": {},\n\
              \x20 \"copy_b_valid\": {},\n\
-             \x20 \"active_slot\": \"{}\",\n\
-             \x20 \"pending_slot\": {pending_json},\n\
+             \x20 \"trial_pending\": {},\n\
              \x20 \"default_os\": \"{}\",\n\
              \x20 \"next_action\": \"{action_s}\",\n\
              \x20 \"boot_attempts\": {},\n\
              \x20 \"max_attempts\": {},\n\
              \x20 \"stage2_part_num\": {},\n\
              \x20 \"os_part_num\": {},\n\
+             \x20 \"min_stage1_abi\": {},\n\
              \x20 \"p3_start_lba\": {},\n\
              \x20 \"p3_sectors\": {},\n\
              \x20 \"p4_start_lba\": {},\n\
              \x20 \"p4_sectors\": {},\n\
              \x20 \"last_stage1_rc\": {}\n\
              }}",
+            b.schema_ver,
             b.seq,
             arb.active_sector,
             arb.next_write_sector,
             arb.copy_a_valid,
             arb.copy_b_valid,
-            b.active_slot.as_str(),
+            b.trial_pending,
             b.default_os.as_str(),
             b.boot_attempts,
             b.max_attempts,
             b.stage2_part_num,
             b.os_part_num,
+            b.min_stage1_abi,
             b.p3_start_lba,
             b.p3_sectors,
             b.p4_start_lba,
@@ -2325,29 +2044,32 @@ fn format_mzb1_output(status: &str, arb: &Mzb1Arbitration, json: bool) -> String
     } else {
         format!(
             "STATUS={status}\n\
+             SCHEMA_VER={}\n\
              SEQ={}\n\
              ACTIVE_SECTOR={}\n\
-             ACTIVE_SLOT={}\n\
-             PENDING_SLOT={pending_str}\n\
+             TRIAL_PENDING={}\n\
              DEFAULT_OS={}\n\
              NEXT_ACTION={action_s}\n\
              BOOT_ATTEMPTS={}\n\
              MAX_ATTEMPTS={}\n\
              STAGE2_PART={}\n\
              OS_PART={}\n\
+             MIN_STAGE1_ABI={}\n\
              P3_START_LBA={}\n\
              P3_SECTORS={}\n\
              P4_START_LBA={}\n\
              P4_SECTORS={}\n\
              LAST_STAGE1_RC={}",
+            b.schema_ver,
             b.seq,
             arb.active_sector,
-            b.active_slot.as_str(),
+            b.trial_pending,
             b.default_os.as_str(),
             b.boot_attempts,
             b.max_attempts,
             b.stage2_part_num,
             b.os_part_num,
+            b.min_stage1_abi,
             b.p3_start_lba,
             b.p3_sectors,
             b.p4_start_lba,
@@ -2366,6 +2088,7 @@ fn run_mzb1(args: &[String]) -> Result<CmdResult, String> {
     let mut boot1_path = PathBuf::from(DEFAULT_BOOT1_DEV);
     let mut allow_regular = false;
     let mut action_opt: Option<Mzb1NextAction> = None;
+    let mut default_opt: Option<DefaultOs> = None;
     let mut dry_run = false;
     let mut json = false;
 
@@ -2383,6 +2106,13 @@ fn run_mzb1(args: &[String]) -> Result<CmdResult, String> {
             "--action" => {
                 let raw = require_str("--action", args.get(i + 1))?;
                 action_opt = Some(parse_mzb1_action_flag(raw)?);
+                i += 2;
+            }
+            "--default" => {
+                let raw = require_str("--default", args.get(i + 1))?;
+                default_opt = Some(DefaultOs::parse(raw).ok_or_else(|| {
+                    format!("invalid --default '{raw}' (expected custom or stock)")
+                })?);
                 i += 2;
             }
             "--dry-run" => {
@@ -2405,7 +2135,7 @@ fn run_mzb1(args: &[String]) -> Result<CmdResult, String> {
         "read" => {
             let arb = read_mzb1_from_boot1(&boot1_path, allow_regular)?.ok_or_else(|| {
                 format!(
-                    "no valid MZB1 control block found on {}",
+                    "no valid MZB1 v2 control block found on {}",
                     boot1_path.display()
                 )
             })?;
@@ -2420,7 +2150,7 @@ fn run_mzb1(args: &[String]) -> Result<CmdResult, String> {
                 let mut arb =
                     read_mzb1_from_boot1(&boot1_path, allow_regular)?.ok_or_else(|| {
                         format!(
-                            "no valid MZB1 control block found on {}",
+                            "no valid MZB1 v2 control block found on {}",
                             boot1_path.display()
                         )
                     })?;
@@ -2436,7 +2166,7 @@ fn run_mzb1(args: &[String]) -> Result<CmdResult, String> {
             // mmcblk0boot1 flash write and force_ro unlock completely.
             let current = read_mzb1_from_boot1(&boot1_path, allow_regular)?.ok_or_else(|| {
                 format!(
-                    "no valid MZB1 control block found on {}",
+                    "no valid MZB1 v2 control block found on {}",
                     boot1_path.display()
                 )
             })?;
@@ -2466,7 +2196,7 @@ fn run_mzb1(args: &[String]) -> Result<CmdResult, String> {
                 let mut arb =
                     read_mzb1_from_boot1(&boot1_path, allow_regular)?.ok_or_else(|| {
                         format!(
-                            "no valid MZB1 control block found on {}",
+                            "no valid MZB1 v2 control block found on {}",
                             boot1_path.display()
                         )
                     })?;
@@ -2491,8 +2221,41 @@ fn run_mzb1(args: &[String]) -> Result<CmdResult, String> {
                 json,
             )))
         }
+        "set-default" => {
+            let target_default = default_opt.ok_or_else(|| {
+                "mzb1 set-default requires --default <custom|stock>".to_string()
+            })?;
+            if dry_run {
+                let mut arb =
+                    read_mzb1_from_boot1(&boot1_path, allow_regular)?.ok_or_else(|| {
+                        format!(
+                            "no valid MZB1 v2 control block found on {}",
+                            boot1_path.display()
+                        )
+                    })?;
+                arb.block.default_os = target_default;
+                arb.block.last_stage1_rc = 0;
+                return Ok(CmdResult::ok(format_mzb1_output(
+                    "MZB1_DEFAULT_DRY_RUN",
+                    &arb,
+                    json,
+                )));
+            }
+            let arb = update_mzb1_atomic_on_boot1(&boot1_path, allow_regular, |cur| {
+                let mut next = cur.clone();
+                next.default_os = target_default;
+                next.last_stage1_rc = 0;
+                Ok(next)
+            })?;
+            sync_filesystems();
+            Ok(CmdResult::ok(format_mzb1_output(
+                "MZB1_DEFAULT_OK",
+                &arb,
+                json,
+            )))
+        }
         other => Err(format!(
-            "unknown mzb1 subcommand '{other}' (expected read, settle, or set-next-action)"
+            "unknown mzb1 subcommand '{other}' (expected read, settle, set-next-action, or set-default)"
         )),
     }
 }
@@ -2517,7 +2280,7 @@ fn run(args: &[String]) -> Result<CmdResult, String> {
         "live-usb-boot" => run_live_usb_boot(&args[2..]),
         "reboot-stock" => run_reboot_stock(&args[2..]),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, boot-state, mzb1, menu, usb-prompt, live-usb-boot, or reboot-stock)"
+            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, mzb1, menu, usb-prompt, live-usb-boot, or reboot-stock)"
         )),
     }
 }
@@ -3075,163 +2838,49 @@ mod tests {
     }
 
     #[test]
-    fn cli_boot_state_select_rollback_settle_and_favorites_default() {
-        use mzd_boot_layout::boot_state::{BootState, SlotId, SlotMetadata};
+    fn cli_os_meta_menu_rendering_and_retired_boot_state_fail_closed() {
+        use mzd_boot_layout::os_meta::{save_os_meta_atomic, OsMeta};
 
-        let dir = mktemp("boot-state-cli");
-        let st_path = dir.join("boot-state.toml");
-        let mut st = BootState::new_empty();
-        let mut meta_a = SlotMetadata::empty(SlotId::A);
-        meta_a.os_name = "Greenlight".to_string();
-        meta_a.os_version = Some("0.4.0".to_string());
-        st.commit_slot_install(SlotId::A, meta_a, None).unwrap();
-        save_boot_state_atomic(&st_path, &st).unwrap();
+        let dir = mktemp("os-meta-cli");
+        let meta_path = dir.join("meta.toml");
+        let meta = OsMeta {
+            id: Some("greenlight".to_string()),
+            name: "Greenlight".to_string(),
+            version: Some("0.4.0".to_string()),
+            rootfs_tar_sha256: Some("c".repeat(64)),
+            mzd_boot_version: Some("0.5.0".to_string()),
+        };
+        save_os_meta_atomic(&meta_path, &meta).unwrap();
 
-        // 1. `show --json` reports Slot A, default=custom, label="Greenlight 0.4.0"
-        let mut st_a_id = load_boot_state(&st_path).unwrap();
-        st_a_id.slot_a.os_id = Some("greenlight".to_string());
-        st_a_id.slot_a.rootfs_tar_sha256 = Some("c".repeat(64));
-        save_boot_state_atomic(&st_path, &st_a_id).unwrap();
-        let show1 = run(&s(&[
+        // 1. Retired `boot-state` subcommand and `--boot-state` menu flag MUST fail closed!
+        let bs_err = run(&s(&[
             "mzd-boot",
             "boot-state",
             "show",
             "--state",
-            st_path.to_str().unwrap(),
-            "--json",
+            meta_path.to_str().unwrap(),
         ]))
-        .expect("show");
-        assert!(show1.output.contains("\"active_slot\": \"a\""));
-        assert!(show1.output.contains("\"default_os\": \"custom\""));
-        assert!(show1.output.contains("\"os_label\": \"Greenlight 0.4.0\""));
+        .err()
+        .expect("retired boot-state subcommand must fail");
+        assert!(bs_err.contains("retired"));
 
-        // 2. Toggle `★` Favorites default to stock, verify `select` returns stock_default
-        //    AND `select --force-custom` overrides stock_default (user picked Boot <OS> in menu)
-        let def_stock = run(&s(&[
-            "mzd-boot",
-            "boot-state",
-            "set-default",
-            "--state",
-            st_path.to_str().unwrap(),
-            "--default",
-            "stock",
-        ]))
-        .expect("set-default stock");
-        assert!(def_stock.output.contains("default_os=stock"));
-
-        let sel_stock = run(&s(&[
-            "mzd-boot",
-            "boot-state",
-            "select",
-            "--state",
-            st_path.to_str().unwrap(),
-        ]))
-        .expect("select stock");
-        assert_eq!(sel_stock.output, "ACTION=stock_default");
-
-        let sel_forced = run(&s(&[
-            "mzd-boot",
-            "boot-state",
-            "select",
-            "--state",
-            st_path.to_str().unwrap(),
-            "--force-custom",
-        ]))
-        .expect("select --force-custom");
-        assert!(sel_forced.output.contains("ACTION=boot_slot"));
-        assert!(sel_forced.output.contains("SLOT=a"));
-        assert!(sel_forced.output.contains("BOOT_MODE=switch_root"));
-        assert!(sel_forced.output.contains("OS_ID=greenlight"));
-        assert!(sel_forced.output.contains("OS_VERSION=0.4.0"));
-        assert!(sel_forced
-            .output
-            .contains(&format!("ROOTFS_TAR_SHA256={}", "c".repeat(64))));
-        assert!(sel_forced.output.contains("OS_LABEL=Greenlight 0.4.0"));
-
-        // Verify `--json` boot-state select also emits os_id, os_version, rootfs_tar_sha256
-        let sel_json = run(&s(&[
-            "mzd-boot",
-            "boot-state",
-            "select",
-            "--state",
-            st_path.to_str().unwrap(),
-            "--force-custom",
-            "--dry-run",
-            "--json",
-        ]))
-        .expect("select --json");
-        assert!(sel_json.output.contains("\"os_id\": \"greenlight\""));
-        assert!(sel_json.output.contains("\"os_version\": \"0.4.0\""));
-        assert!(sel_json
-            .output
-            .contains(&format!("\"rootfs_tar_sha256\": \"{}\"", "c".repeat(64))));
-
-        // 3. Stage Slot B (kexec OS) -> pending_slot=b & default_os automatically reset to custom!
-        let mut st2 = load_boot_state(&st_path).unwrap();
-        let mut meta_b = SlotMetadata::empty(SlotId::B);
-        meta_b.os_name = "MyOS".to_string();
-        meta_b.os_version = Some("1.2.0".to_string());
-        meta_b.boot_mode = SlotBootMode::Kexec;
-        meta_b.kernel_relpath = Some("boot/zImage".to_string());
-        meta_b.dtb_relpath = Some("boot/imx6q-mazda-cmu.dtb".to_string());
-        st2.commit_slot_install(SlotId::B, meta_b, None).unwrap();
-        assert_eq!(st2.default_os, DefaultOs::Custom);
-        save_boot_state_atomic(&st_path, &st2).unwrap();
-
-        // 3 failed boots of pending Slot B -> 4th select automatically rolls back to Slot A!
-        for attempt in 1..=3 {
-            let sel = run(&s(&[
-                "mzd-boot",
-                "boot-state",
-                "select",
-                "--state",
-                st_path.to_str().unwrap(),
-            ]))
-            .expect("select pending b");
-            assert!(sel.output.contains("ACTION=boot_slot"));
-            assert!(sel.output.contains("SLOT=b"));
-            assert!(sel.output.contains("BOOT_MODE=kexec"));
-            assert!(sel.output.contains(&format!("ATTEMPT={attempt}")));
-        }
-        let rb = run(&s(&[
-            "mzd-boot",
-            "boot-state",
-            "select",
-            "--state",
-            st_path.to_str().unwrap(),
-        ]))
-        .expect("auto rollback to a");
-        assert!(rb.output.contains("ACTION=rolled_back"));
-        assert!(rb.output.contains("FAILED_SLOT=b"));
-        assert!(rb.output.contains("SLOT=a"));
-        assert!(rb.output.contains("BOOT_MODE=switch_root"));
-        assert!(rb.output.contains("OS_ID=greenlight"));
-        assert!(rb.output.contains("OS_VERSION=0.4.0"));
-        assert!(rb
-            .output
-            .contains(&format!("ROOTFS_TAR_SHA256={}", "c".repeat(64))));
-
-        // 4. `settle` resets boot_attempts to 0 cleanly
-        let settled = run(&s(&[
-            "mzd-boot",
-            "boot-state",
-            "settle",
-            "--state",
-            st_path.to_str().unwrap(),
-        ]))
-        .expect("settle");
-        assert!(settled.output.contains("BOOT_STATE_SETTLED: active_slot=a"));
-        let after = load_boot_state(&st_path).unwrap();
-        assert_eq!(after.boot_attempts, 0);
-        assert_eq!(after.pending_slot, None);
-
-        // 5. `menu --dump-png` with `--boot-state` + `--scratch-ready usb` loads label & default
-        let png = dir.join("from-state.png");
-        let png_res = run(&s(&[
+        let flag_err = run(&s(&[
             "mzd-boot",
             "menu",
             "--boot-state",
-            st_path.to_str().unwrap(),
+            meta_path.to_str().unwrap(),
+        ]))
+        .err()
+        .expect("retired --boot-state flag must fail");
+        assert!(flag_err.contains("retired"));
+
+        // 2. `menu --dump-png` with `--os-meta` + `--scratch-ready usb` loads label cleanly
+        let png = dir.join("from-os-meta.png");
+        let png_res = run(&s(&[
+            "mzd-boot",
+            "menu",
+            "--os-meta",
+            meta_path.to_str().unwrap(),
             "--scratch-ready",
             "usb",
             "--dump-png",
@@ -3239,17 +2888,17 @@ mod tests {
             "--screen",
             "confirm-uninstall",
         ]))
-        .expect("menu dump-png from boot-state");
+        .expect("menu dump-png from os-meta");
         assert_eq!(png_res.code, ExitCode::SUCCESS);
         assert!(fs::read(&png).unwrap().len() > 1000);
 
-        // 6. `menu --dump-png` unified Confirm Install (different mzd-boot & first-time install)
+        // 3. `menu --dump-png` unified Confirm Install (different mzd-boot & first-time install)
         let png_diff = dir.join("confirm-install-diff.png");
         let diff_res = run(&s(&[
             "mzd-boot",
             "menu",
-            "--boot-state",
-            st_path.to_str().unwrap(),
+            "--os-meta",
+            meta_path.to_str().unwrap(),
             "--usb-name",
             "MyOS",
             "--usb-version",
@@ -3412,27 +3061,31 @@ mod tests {
 
         assert!(parse_menu_args(&s(&["--bench-stdin=1"])).is_err());
 
-        // `persist_default_os_to_boot_state` persists atomically and fails loudly on bad path
-        let bs_dir = dir.join("p3/mzd-boot");
-        fs::create_dir_all(&bs_dir).unwrap();
-        let bs_path = bs_dir.join("boot-state.toml");
-        let mut bs = mzd_boot_layout::boot_state::BootState::new_empty();
-        let mut slot_a = mzd_boot_layout::boot_state::SlotMetadata::empty(
-            mzd_boot_layout::boot_state::SlotId::A,
-        );
-        slot_a.present = true;
-        slot_a.os_name = "Greenlight".to_string();
-        bs.commit_slot_install(mzd_boot_layout::boot_state::SlotId::A, slot_a, None)
-            .unwrap();
-        save_boot_state_atomic(&bs_path, &bs).unwrap();
-        persist_default_os_to_boot_state(&bs_path, DefaultOsChoice::Stock)
+        // `persist_default_os_to_mzb1` persists atomically to boot1 and fails loudly on bad path
+        let boot1_img = dir.join("boot1-default.img");
+        fs::write(&boot1_img, vec![0u8; 1024 * 1024]).unwrap();
+        let blk = mzd_boot_layout::mzb1::Mzb1ControlBlock {
+            seq: 1,
+            p3_start_lba: 2_500_000,
+            p3_sectors: 32_768,
+            p4_start_lba: 2_532_768,
+            p4_sectors: 4_000_000,
+            ..mzd_boot_layout::mzb1::Mzb1ControlBlock::default()
+        };
+        mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1(&boot1_img, &blk, true).unwrap();
+        persist_default_os_to_mzb1(&boot1_img, true, DefaultOsChoice::Stock)
             .expect("persist default=stock");
         assert_eq!(
-            load_boot_state(&bs_path).unwrap().default_os,
+            read_mzb1_from_boot1(&boot1_img, true)
+                .unwrap()
+                .unwrap()
+                .block
+                .default_os,
             DefaultOs::Stock
         );
-        assert!(persist_default_os_to_boot_state(
-            &dir.join("missing/mzd-boot/boot-state.toml"),
+        assert!(persist_default_os_to_mzb1(
+            &dir.join("missing.img"),
+            true,
             DefaultOsChoice::Custom
         )
         .is_err());
@@ -3469,8 +3122,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_mzb1_read_settle_set_next_action_and_fail_closed() {
-        use mzd_boot_layout::boot_state::SlotId;
+    fn cli_mzb1_read_settle_set_next_action_set_default_and_fail_closed() {
         use mzd_boot_layout::mzb1::Mzb1ControlBlock;
         use mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1;
 
@@ -3499,11 +3151,10 @@ mod tests {
         ]))
         .is_err());
 
-        // 2. Seed MZB1 with pending_slot = B, boot_attempts = 2
+        // 2. Seed MZB1 v2 with trial_pending = true, boot_attempts = 2
         let init_blk = Mzb1ControlBlock {
             seq: 1,
-            active_slot: SlotId::A,
-            pending_slot: Some(SlotId::B),
+            trial_pending: true,
             default_os: DefaultOs::Custom,
             next_action: Mzb1NextAction::None,
             boot_attempts: 2,
@@ -3529,10 +3180,11 @@ mod tests {
         ]))
         .expect("mzb1 read");
         assert!(rd.output.contains("\"status\": \"MZB1_READ_OK\""));
-        assert!(rd.output.contains("\"pending_slot\": \"b\""));
+        assert!(rd.output.contains("\"schema_ver\": 2"));
+        assert!(rd.output.contains("\"trial_pending\": true"));
         assert!(rd.output.contains("\"boot_attempts\": 2"));
 
-        // 3. Settle promotes pending_slot B -> active_slot B and clears boot_attempts = 0!
+        // 3. Settle clears trial_pending and boot_attempts = 0!
         let st = run(&s(&[
             "mzd-boot",
             "mzb1",
@@ -3542,8 +3194,7 @@ mod tests {
             "--allow-regular-file",
         ]))
         .expect("mzb1 settle");
-        assert!(st.output.contains("ACTIVE_SLOT=b"));
-        assert!(st.output.contains("PENDING_SLOT=none"));
+        assert!(st.output.contains("TRIAL_PENDING=false"));
         assert!(st.output.contains("BOOT_ATTEMPTS=0"));
         assert!(st.output.contains("SEQ=2"));
 
@@ -3609,6 +3260,22 @@ mod tests {
         .expect("set-next-action boot-stock");
         assert!(act2.output.contains("\"next_action\": \"boot-stock\""));
         assert!(act2.output.contains("\"seq\": 5"));
+
+        // 4b. set-default toggles default_os atomically on boot1!
+        let def1 = run(&s(&[
+            "mzd-boot",
+            "mzb1",
+            "set-default",
+            "--boot1",
+            &b1_s,
+            "--allow-regular-file",
+            "--default",
+            "stock",
+            "--json",
+        ]))
+        .expect("set-default stock");
+        assert!(def1.output.contains("\"default_os\": \"stock\""));
+        assert!(def1.output.contains("\"seq\": 6"));
 
         // 5. Hardware mode rejects non-/dev/mmcblk0boot1 path fail-closed!
         assert!(run(&s(&["mzd-boot", "mzb1", "read", "--boot1", &b1_s])).is_err());

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure-Rust SVR4 `newc` (`070701`) CPIO builder & parser (zero external dependencies).
 //!
-//! Used by Phase 2B Split-TOOB (`#53`) to append a self-contained, 4-byte-aligned CPIO trailer
-//! carrying the user's own `/dev/ffx00` sectors `0..=7,783` (`3,985,408` bytes) at
-//! `/lib/stock/ffx00-stock.bin` directly behind the pre-built `RD_ZSTD` Greenlight initramfs —
-//! ensuring zero proprietary Mazda firmware bytes ever exist in git or release artifacts.
+//! Used by `mzd-pack` to construct deterministic, 4-byte-aligned initramfs layer and guest
+//! overlay archives appended to `guest-base-initramfs`.
 
 use crate::OptionA2Error;
 
@@ -14,10 +12,6 @@ pub const CPIO_NEWC_MAGIC: &[u8; 6] = b"070701";
 pub const CPIO_NEWC_HDR_LEN: usize = 110;
 /// Standard CPIO end-of-archive marker name.
 pub const CPIO_TRAILER_NAME: &str = "TRAILER!!!";
-
-/// Default path inside initramfs where Split-TOOB unpacks the user's own Stock 3.0.35
-/// sectors `0..=7,783` (`3,985,408` bytes = factory sector 0 + Stock kernel/cmdline/initrd).
-pub const STOCK_EMBED_CPIO_PATH: &str = "lib/stock/ffx00-stock.bin";
 
 /// Directory file mode (`S_IFDIR | 0755`).
 pub const CPIO_MODE_DIR: u32 = 0o040_755;

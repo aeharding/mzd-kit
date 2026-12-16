@@ -918,7 +918,7 @@ if shutil.which("zstd") is not None:
 # 32: Two-Stage (#37 + #38) stage1_bin (MZD1) + stage2_overlay + slot_initramfs fixtures
 import zlib
 
-def build_synthetic_mzd1(ver_maj=0, ver_min=4, ver_pat=0, payload=b"STAGE1_TEST_PAYLOAD"):
+def build_synthetic_mzd1(ver_maj=2, ver_min=0, ver_pat=0, abi_ver=2, payload=b"STAGE1_TEST_PAYLOAD"):
     total = ((0x200 + max(64, len(payload)) + 3) // 4) * 4
     img = bytearray(total)
     # ARM32 zImage header at 0x24..0x30
@@ -928,7 +928,7 @@ def build_synthetic_mzd1(ver_maj=0, ver_min=4, ver_pat=0, payload=b"STAGE1_TEST_
     payload_crc = zlib.crc32(bytes(img[0x80:])) & 0xFFFFFFFF
     hdr = bytearray(64)
     hdr[0:4] = b"MZD1"
-    struct.pack_into("<HHHHHHIII", hdr, 4, 1, 64, ver_maj, ver_min, ver_pat, 1, 0x3F, total, payload_crc)
+    struct.pack_into("<HHHHHHIII", hdr, 4, abi_ver, 64, ver_maj, ver_min, ver_pat, 1, 0x3F, total, payload_crc)
     hdr_crc = zlib.crc32(bytes(hdr[:60])) & 0xFFFFFFFF
     struct.pack_into("<I", hdr, 60, hdr_crc)
     img[0x40:0x80] = hdr
@@ -983,7 +983,8 @@ def attach_two_stage_files(stick_dir, stage1_bytes, stage2_ov_bytes, slot_ir_byt
     with open(sums_p, "w", encoding="utf-8") as fh:
         fh.write("\n".join(sorted(lines)) + "\n")
 
-good_s1 = build_synthetic_mzd1(0, 4, 0)
+good_s1 = build_synthetic_mzd1(2, 0, 0, abi_ver=2)
+bad_s1_abi1 = build_synthetic_mzd1(1, 0, 0, abi_ver=1)
 bad_s1_crc = bytearray(good_s1)
 bad_s1_crc[0x210] ^= 0xFF
 bad_s1_crc = bytes(bad_s1_crc)
@@ -1043,6 +1044,10 @@ attach_two_stage_files(valid_ts_stick, good_s1, good_s2_ov, good_slot_ir)
 bad_ts_crc = os.path.join(root, "bad-two-stage-mzd1-crc")
 write_stick(bad_ts_crc)
 attach_two_stage_files(bad_ts_crc, bad_s1_crc, good_s2_ov)
+
+bad_ts_abi1 = os.path.join(root, "bad-two-stage-mzd1-abi1")
+write_stick(bad_ts_abi1)
+attach_two_stage_files(bad_ts_abi1, bad_s1_abi1, good_s2_ov)
 
 bad_ts_unpaired = os.path.join(root, "bad-two-stage-unpaired")
 write_stick(bad_ts_unpaired)
@@ -1426,6 +1431,8 @@ expect_fail "32k. slot_initramfs missing regulatory.db FAILS CLOSED" \
   "/lib/firmware/regulatory.db (missing)" "${TMP_ROOT}/bad-two-stage-slot-no-regdb"
 expect_fail "32l. slot_initramfs dangling wl128x-nvs.bin symlink FAILS CLOSED" \
   "/lib/firmware/ti-connectivity/wl128x-nvs.bin (dangling symlink" "${TMP_ROOT}/bad-two-stage-slot-dangling-nvs"
+expect_fail "32m. Legacy abi_ver=1 Stage 1 MZD1 FAILS CLOSED (MZB1 v2 abi_ver>=2 required)" \
+  "MZD1 abi_ver=1 < 2" "${TMP_ROOT}/bad-two-stage-mzd1-abi1"
 
 # 33: Fail-loud Mesa shader-cache contract checks (etnaviv_dri.so / libgallium-*.so)
 expect_pass "33a. Mesa 24.0.9 etnaviv_dri.so + usr/share/mzd/mesa-profile.txt (shader_cache=enabled) PASSES" \

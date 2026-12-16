@@ -2915,182 +2915,98 @@ MZD_SUPERVISE_RUN_DIR="${BM_DIR}/sup-m2" MZD_SUPERVISE_MAX_RESTARTS=3 MZD_SUPERV
 assert_eq "$(cat "$RESCUE_BOOT_LOG" 2>/dev/null || echo none)" "kexec-stock --ffx00-image ${BM_DIR}/stock.bin" \
     "Phase 2 supervise: falls back cleanly to kexec-stock if recovery menu returns non-zero"
 
-# 20m: Path A `mmcblk0p3` A/B slot boot dispatcher (`switch_root` / `kexec` / rollback / `stock_default` + `--force-custom` / settle)
+# 20m: Single-Slot `MZB1 v2` (`p4:/mzd-boot/os/`) boot dispatcher & retirement of legacy A/B `boot-state.toml`
 P3_DIR="${TMP_ROOT}/path-a-p3"
-mkdir -p "${P3_DIR}/mnt/mzd-boot/slots/a/rootfs/sbin" "${P3_DIR}/mnt/mzd-boot/slots/b/boot" "${P3_DIR}/run-empty" "${P3_DIR}/run-menu"
-printf 'schema = 1\n' > "${P3_DIR}/mnt/mzd-boot/boot-state.toml"
-printf '#!/bin/sh\nexit 0\n' > "${P3_DIR}/mnt/mzd-boot/slots/a/rootfs/sbin/init"
-chmod 755 "${P3_DIR}/mnt/mzd-boot/slots/a/rootfs/sbin/init"
+mkdir -p "${P3_DIR}/mnt/mzd-boot/os/rootfs/sbin" "${P3_DIR}/run-empty" "${P3_DIR}/run-menu"
+cat > "${P3_DIR}/mnt/mzd-boot/os/meta.toml" << 'EOF'
+schema = 1
+id = "greenlight"
+name = "Greenlight"
+version = "2.0.0"
+rootfs_tar_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "${P3_DIR}/mnt/mzd-boot/os/rootfs/sbin/init"
+chmod 755 "${P3_DIR}/mnt/mzd-boot/os/rootfs/sbin/init"
 : > "${P3_DIR}/run-menu/menu-ran"
 P3_LOG="${P3_DIR}/mzd-boot.log"
 P3_MOCK="${P3_DIR}/mock-mzd-boot"
 cat > "$P3_MOCK" << EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$P3_LOG"
-if [ "\$1" = "boot-state" ] && [ "\$2" = "select" ]; then
-    case "\${MOCK_P3_MODE:-switch_root}" in
-        switch_root)
-            printf 'ACTION=boot_slot\nSLOT=a\nBOOT_MODE=switch_root\nROOTFS_DIR=mzd-boot/slots/a/rootfs\nOS_LABEL=Greenlight 0.4.0\nATTEMPT=1\nMAX_ATTEMPTS=3\n'
-            ;;
-        kexec)
-            printf 'ACTION=boot_slot\nSLOT=b\nBOOT_MODE=kexec\nROOTFS_DIR=mzd-boot/slots/b/rootfs\nOS_LABEL=ThirdPartyOS 1.0\nKERNEL=boot/zImage\nDTB=boot/imx6q-mazda-cmu.dtb\n'
-            ;;
-        rolled_back)
-            printf 'ACTION=rolled_back\nFAILED_SLOT=b\nSLOT=a\nBOOT_MODE=switch_root\nROOTFS_DIR=mzd-boot/slots/a/rootfs\nOS_LABEL=Greenlight 0.4.0\n'
-            ;;
-        stock_default)
-            case "\$*" in
-                *--force-custom*)
-                    printf 'ACTION=boot_slot\nSLOT=a\nBOOT_MODE=switch_root\nROOTFS_DIR=mzd-boot/slots/a/rootfs\nOS_LABEL=Greenlight 0.4.0\nATTEMPT=1\nMAX_ATTEMPTS=3\n'
-                    ;;
-                *)
-                    printf 'ACTION=stock_default\n'
-                    ;;
-            esac
-            ;;
-        recovery_menu)
-            printf 'ACTION=recovery_menu\nFAILED_SLOT=a\nOS_LABEL=Greenlight 0.4.0\n'
-            ;;
-    esac
-    exit 0
-fi
-if [ "\$1" = "boot-state" ] && [ "\$2" = "settle" ]; then
-    printf 'BOOT_STATE_SETTLED: active_slot=a default_os=custom\n'
-    exit 0
-fi
-exit 0
+exit 1
 EOF
 chmod 755 "$P3_MOCK"
 
-# 1. Default same-kernel Slot A -> switch_root dispatch
-rm -f "$P3_LOG"
-p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=switch_root sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
-assert_eq "$p3_out" "PATH_A_DISPATCH: action=boot_slot slot=a mode=switch_root rootfs=${P3_DIR}/mnt/mzd-boot/slots/a/rootfs init=/sbin/init os=Greenlight 0.4.0" \
-    "Path A p3: Slot A switch_root dispatches executable /sbin/init cleanly"
+# 1. Stage 1 `mzd_boot.target=os` dispatches `p4:/mzd-boot/os/rootfs` read-only with zero `boot-state` calls
+rm -f "$P3_LOG" "${P3_DIR}/run-empty/p3-booted"
+printf 'console=ttymxc1,115200 mzd_boot.stage1_ver=2.0.0 mzd_boot.target=os mzd_boot.attempt=1/3\n' > "${P3_DIR}/cmd-s1-os"
+p3_out=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${P3_DIR}/cmd-s1-os'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
+assert_eq "$p3_out" "PATH_A_DISPATCH: action=stage1_boot_os target=os stage1_ver=2.0.0 mode=switch_root rootfs=${P3_DIR}/mnt/mzd-boot/os/rootfs init=/sbin/init os=Greenlight" \
+    "Two-Stage p4: Stage 1 target=os switch_root dispatches executable /sbin/init cleanly"
+if [ ! -e "$P3_LOG" ] && grep -Fxq 'target=os' "${P3_DIR}/run-empty/p3-booted"; then
+    pass "Two-Stage p4: Stage 1 target=os never invokes retired mzd-boot boot-state and stamps target=os"
+else
+    fail "Two-Stage p4: unexpected mzd-boot invocation or missing target=os stamp"
+fi
 
-# 2. 3rd-party distinct-kernel Slot B -> kexec dispatch
-p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=kexec sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
-assert_eq "$p3_out" "PATH_A_DISPATCH: action=boot_slot slot=b mode=kexec boot_dir=${P3_DIR}/mnt/mzd-boot/slots/b/boot kernel=boot/zImage dtb=boot/imx6q-mazda-cmu.dtb os=ThirdPartyOS 1.0" \
-    "Path A p3: distinct-kernel Slot B dispatches warm kexec cleanly"
+# 2. Non-Stage-1 boot (no mzd_boot.stage1_ver/target=os) returns 1 cleanly (legacy boot-state.toml dispatcher retired)
+rm -f "$P3_LOG" "${P3_DIR}/run-empty/p3-booted"
+printf 'console=ttymxc1,115200\n' > "${P3_DIR}/cmd-no-s1"
+if ! MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${P3_DIR}/cmd-no-s1'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'" && [ ! -e "$P3_LOG" ]; then
+    pass "Two-Stage p4: non-Stage-1 boot declines dispatch without invoking retired boot-state select"
+else
+    fail "Two-Stage p4: non-Stage-1 boot unexpectedly dispatched or invoked mzd-boot"
+fi
 
-# 3. 3x failed Slot B auto-rollback -> boots healthy Slot A via switch_root
-p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=rolled_back sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
-assert_eq "$p3_out" "PATH_A_DISPATCH: action=rolled_back slot=a mode=switch_root rootfs=${P3_DIR}/mnt/mzd-boot/slots/a/rootfs init=/sbin/init os=Greenlight 0.4.0" \
-    "Path A p3: 3x pending failure auto-rolls back to healthy Slot A"
-
-# 4. Stock default (`★` Favorites = Mazda Connect) dispatches stock_default, while menu-ran passes --force-custom
-p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=stock_default sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
-assert_eq "$p3_out" "PATH_A_DISPATCH: action=stock_default" \
-    "Path A p3: default_os=stock dispatches warm Stock boot"
-
-p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=stock_default sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-menu'")
-assert_eq "$p3_out" "PATH_A_DISPATCH: action=boot_slot slot=a mode=switch_root rootfs=${P3_DIR}/mnt/mzd-boot/slots/a/rootfs init=/sbin/init os=Greenlight 0.4.0" \
-    "Path A p3: menu-ran passes --force-custom so explicit Boot <OS> overrides Stock default"
-
-# 5. Recovery menu dispatch when no healthy fallback slot remains
-p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=recovery_menu sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
-assert_eq "$p3_out" "PATH_A_DISPATCH: action=recovery_menu failed_slot=a os=Greenlight 0.4.0" \
-    "Path A p3: unrecoverable slot dispatches Recovery Menu"
-
-# 6. Cmdline mzd_boot.skip_p3=1 and mzd_boot.live_usb=1 bypass Path A cleanly (0 ms)
-printf 'console=ttymxc1,115200 mzd_boot.skip_p3=1\n' > "${P3_DIR}/cmd-skip-p3"
+# 3. Cmdline mzd_boot.skip_p3=1 and mzd_boot.live_usb=1 bypass Path A cleanly (0 ms)
+printf 'console=ttymxc1,115200 mzd_boot.stage1_ver=2.0.0 mzd_boot.target=os mzd_boot.skip_p3=1\n' > "${P3_DIR}/cmd-skip-p3"
 rm -f "$P3_LOG"
 if ! MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${P3_DIR}/cmd-skip-p3'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'" && [ ! -e "$P3_LOG" ]; then
-    pass "Path A p3: cmdline mzd_boot.skip_p3=1 bypasses mmcblk0p3 dispatch cleanly"
+    pass "Two-Stage p4: cmdline mzd_boot.skip_p3=1 bypasses mmcblk0p4 dispatch cleanly"
 else
-    fail "Path A p3: mzd_boot.skip_p3=1 failed to bypass mmcblk0p3 dispatch"
+    fail "Two-Stage p4: mzd_boot.skip_p3=1 failed to bypass mmcblk0p4 dispatch"
 fi
 
-# 7. settle_path_a_boot_state invokes `boot-state settle` cleanly
-rm -f "$P3_LOG"
-if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; settle_path_a_boot_state /dev/null '${P3_DIR}/mnt' '${P3_MOCK}'" \
-    && grep -Fq "boot-state settle --state ${P3_DIR}/mnt/mzd-boot/boot-state.toml" "$P3_LOG"; then
-    pass "Path A p3: settle_path_a_boot_state invokes boot-state settle atomically"
-else
-    fail "Path A p3: settle_path_a_boot_state did not settle boot-state.toml"
-fi
-
-# 7b. P1-2: mount_ext4_p3_rw_for_settle falls back cleanly to ro -> remount,rw,sync when direct rw mount returns EBUSY after switch_root
-P3_MNT_LOG="${P3_DIR}/mount.log"
-rm -f "$P3_MNT_LOG"
-if sh -c "
-    mount() {
-        printf 'mount %s\n' \"\$*\" >> '${P3_MNT_LOG}'
-        case \"\$*\" in
-            *'-o rw,'*) return 32 ;;
-            *'-o ro,'*) return 0 ;;
-            *'-o remount,rw,sync'*) return 0 ;;
-        esac
-        return 1
-    }
-    umount() { printf 'umount %s\n' \"\$*\" >> '${P3_MNT_LOG}'; return 0; }
-    . '${INIT_DIR}/lib-runtime.sh'
-    mount_ext4_p3_rw_for_settle /dev/mmcblk0p3 /mnt/p3-settle
-" && grep -Fq 'mount -t ext4 -o ro,noatime,nosuid,nodev,noexec /dev/mmcblk0p3 /mnt/p3-settle' "$P3_MNT_LOG" \
-  && grep -Fq 'mount -o remount,rw,sync /mnt/p3-settle' "$P3_MNT_LOG"; then
-    pass "Path A p3 (P1-2): mount_ext4_p3_rw_for_settle handles switch_root EBUSY via ro -> remount,rw,sync"
-else
-    fail "Path A p3 (P1-2): mount_ext4_p3_rw_for_settle did not execute ro -> remount,rw,sync fallback ($(cat "$P3_MNT_LOG" 2>/dev/null || echo none))"
-fi
-
-rm -f "$P3_MNT_LOG"
-if ! sh -c "
-    mount() {
-        printf 'mount %s\n' \"\$*\" >> '${P3_MNT_LOG}'
-        case \"\$*\" in
-            *'-o rw,'*) return 32 ;;
-            *'-o ro,'*) return 0 ;;
-            *'-o remount,rw,sync'*) return 1 ;;
-        esac
-        return 1
-    }
-    umount() { printf 'umount %s\n' \"\$*\" >> '${P3_MNT_LOG}'; return 0; }
-    . '${INIT_DIR}/lib-runtime.sh'
-    mount_ext4_p3_rw_for_settle /dev/mmcblk0p3 /mnt/p3-settle
-" && grep -Fq 'umount /mnt/p3-settle' "$P3_MNT_LOG"; then
-    pass "Path A p3 (P1-2): failed remount,rw,sync unmounts ro mountpoint fail-closed"
-else
-    fail "Path A p3 (P1-2): failed remount,rw,sync did not clean up ro mountpoint"
-fi
-
-# 8. Static wiring in /init and settle-boot.sh
+# 4. Static wiring in /init and settle-boot.sh (MZB1 v2 sole settle authority; legacy boot-state settle retired)
 if grep -Fq 'try_path_a_mmcblk0p3_boot' "${INIT_DIR}/init" \
-    && grep -Fq 'settle_path_a_boot_state' "${INIT_DIR}/settle-boot.sh"; then
-    pass "Path A p3: /init and settle-boot.sh wire Path A dispatch and post-healthy settle"
+    && grep -Fq 'settle_mzb1_boot_state' "${INIT_DIR}/settle-boot.sh" \
+    && ! grep -Fq 'settle_path_a_boot_state' "${INIT_DIR}/settle-boot.sh" \
+    && ! grep -Fq 'settle_path_a_boot_state' "${INIT_DIR}/lib-runtime.sh"; then
+    pass "Two-Stage p4: /init and settle-boot.sh wire Stage 1 dispatch and MZB1 v2 settle (legacy boot-state settle retired)"
 else
-    fail "Path A p3: missing /init or settle-boot.sh Path A wiring"
+    fail "Two-Stage p4: missing /init or settle-boot.sh MZB1 v2 wiring or legacy settle still present"
 fi
 
-# 9. P0-1: Post-switch_root handoff preserves ffx00-stock.bin, stamps p3-booted guard,
-#    blocks menu & p3 re-entry even after parse_cmdline resets MZD_SKIP_P3_BOOT=0, and mounts
+# 5. P0-1: Post-switch_root handoff preserves ffx00-stock.bin, stamps p3-booted guard,
+#    blocks menu & p4 re-entry even after parse_cmdline resets MZD_SKIP_P3_BOOT=0, and mounts
 #    writable tmpfs on /run, /tmp, /var, /mnt!
 P3_SR_DIR="${P3_DIR}/p3-switch-root-p0-1"
 mkdir -p "${P3_SR_DIR}/lib/stock" "${P3_SR_DIR}/run-boot"
 printf 'TOOB_STOCK_3035_BYTES' > "${P3_SR_DIR}/lib/stock/ffx00-stock.bin"
 P3_RF_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-if sh -c ". '${INIT_DIR}/lib-runtime.sh'; prepare_p3_switch_root_handoff '${P3_SR_DIR}/lib/stock/ffx00-stock.bin' '${P3_SR_DIR}/run-boot' 'a' 'greenlight' '0.5.0' '${P3_RF_SHA}'" \
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; prepare_p3_switch_root_handoff '${P3_SR_DIR}/lib/stock/ffx00-stock.bin' '${P3_SR_DIR}/run-boot' 'os' 'greenlight' '0.5.0' '${P3_RF_SHA}'" \
     && cmp -s "${P3_SR_DIR}/lib/stock/ffx00-stock.bin" "${P3_SR_DIR}/run-boot/ffx00-stock.bin" \
-    && grep -Fxq 'slot=a' "${P3_SR_DIR}/run-boot/p3-booted" \
+    && grep -Fxq 'target=os' "${P3_SR_DIR}/run-boot/p3-booted" \
     && grep -Fxq 'OS_ID=greenlight' "${P3_SR_DIR}/run-boot/p3-booted" \
     && grep -Fxq 'OS_VERSION=0.5.0' "${P3_SR_DIR}/run-boot/p3-booted" \
     && grep -Fxq "ROOTFS_TAR_SHA256=${P3_RF_SHA}" "${P3_SR_DIR}/run-boot/p3-booted"; then
-    pass "Path A p3 (P0-1/P1-2): prepare_p3_switch_root_handoff preserves ffx00-stock.bin and stamps slot + OS_ID/OS_VERSION/ROOTFS_TAR_SHA256 in p3-booted"
+    pass "Two-Stage p4 (P0-1/P1-2): prepare_p3_switch_root_handoff preserves ffx00-stock.bin and stamps target + OS_ID/OS_VERSION/ROOTFS_TAR_SHA256 in p3-booted"
 else
-    fail "Path A p3 (P0-1/P1-2): prepare_p3_switch_root_handoff failed"
+    fail "Two-Stage p4 (P0-1/P1-2): prepare_p3_switch_root_handoff failed"
 fi
 
 # Legacy 3-arg call (empty OS_ID/OS_VERSION/ROOTFS_TAR_SHA256) MUST still exit 0, create p3-booted,
 # and leave zero leftover p3-booted.tmp (POSIX `if` exit status regression check)!
 P3_SR_EMPTY="${P3_DIR}/p3-switch-root-empty-id"
 mkdir -p "${P3_SR_EMPTY}/run-boot"
-if sh -c ". '${INIT_DIR}/lib-runtime.sh'; prepare_p3_switch_root_handoff '' '${P3_SR_EMPTY}/run-boot' 'a'" \
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; prepare_p3_switch_root_handoff '' '${P3_SR_EMPTY}/run-boot' 'os'" \
     && [ -f "${P3_SR_EMPTY}/run-boot/p3-booted" ] \
     && [ ! -e "${P3_SR_EMPTY}/run-boot/p3-booted.tmp" ] \
-    && grep -Fxq 'slot=a' "${P3_SR_EMPTY}/run-boot/p3-booted" \
+    && grep -Fxq 'target=os' "${P3_SR_EMPTY}/run-boot/p3-booted" \
     && ! grep -q '^OS_ID=\|^OS_VERSION=\|^ROOTFS_TAR_SHA256=' "${P3_SR_EMPTY}/run-boot/p3-booted"; then
-    pass "Path A p3 (P0-1/P1-2): prepare_p3_switch_root_handoff 3-arg empty-identity call exits 0 and creates clean p3-booted"
+    pass "Two-Stage p4 (P0-1/P1-2): prepare_p3_switch_root_handoff 3-arg empty-identity call exits 0 and creates clean p3-booted"
 else
-    fail "Path A p3 (P0-1/P1-2): prepare_p3_switch_root_handoff 3-arg empty-identity call failed"
+    fail "Two-Stage p4 (P0-1/P1-2): prepare_p3_switch_root_handoff 3-arg empty-identity call failed"
 fi
 
 # Fallback stock resolution when /lib/stock/ffx00-stock.bin was wiped by switch_root
@@ -3148,7 +3064,7 @@ sr_dev_line=$(grep -n 'mount --move /dev /newroot/dev' "${INIT_DIR}/lib-runtime.
 if printf '%s\n' "$bb_loop" | grep -Eq '(^|[[:space:]])switch_root([[:space:]]|;|$)' \
     && printf '%s\n' "$bb_loop" | grep -Eq '(^|[[:space:]])sha256sum([[:space:]]|;|$)' \
     && grep -Fq 'REQ_APPLETS_PYEOF' "$BUILD_IMG_SH" \
-    && grep -Fq 'exec /bin/busybox switch_root /newroot "$p3_init"' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq 'exec /bin/busybox switch_root /newroot "$s1_init"' "${INIT_DIR}/lib-runtime.sh" \
     && grep -Fq 'PATH_A_DISPATCH_FAIL: switch_root unavailable' "${INIT_DIR}/lib-runtime.sh" \
     && [ -n "$sr_run_line" ] && [ -n "$sr_dev_line" ] && [ "$sr_run_line" -lt "$sr_dev_line" ]; then
     pass "Path A p3: BusyBox stages & verifies switch_root + sha256sum and lib-runtime.sh guards exec switch_root cleanly"
@@ -3276,9 +3192,9 @@ NA_DIR="${TMP_ROOT}/next-action-init"
 NA_P3="${NA_DIR}/p3"
 NA_LOG="${NA_DIR}/menu.log"
 NA_EXISTED="${NA_DIR}/existed-during-menu"
-mkdir -p "${NA_P3}/mzd-boot" "${NA_DIR}/run"
+mkdir -p "${NA_P3}/mzd-boot/os" "${NA_DIR}/run"
 printf 'TOOB' > "${NA_DIR}/stock.bin"
-printf 'schema = 1\nactive_slot = "a"\n' > "${NA_P3}/mzd-boot/boot-state.toml"
+printf 'schema = 1\nname = "Greenlight"\n' > "${NA_P3}/mzd-boot/os/meta.toml"
 cat > "${NA_DIR}/mock-mzd-boot" << EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "${NA_LOG}"
@@ -3306,7 +3222,7 @@ na_live_after=$(MZD_P3_DIR_MODE=1 MOCK_TRIGGER_RC=1 sh -c "
     maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}'
     printf '%s\n' \"\$MZD_LIVE_USB_BOOT\"
 ")
-if grep -Fq "menu --initial-screen confirm-install --boot-state ${NA_P3}/mzd-boot/boot-state.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1" "$NA_LOG" \
+if grep -Fq "menu --initial-screen confirm-install --os-meta ${NA_P3}/mzd-boot/os/meta.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1" "$NA_LOG" \
     && ! grep -Fq -- "--check-trigger" "$NA_LOG" \
     && [ -f "${NA_DIR}/run/menu-ran" ] \
     && [ "$na_live_after" = "0" ]; then
@@ -3323,7 +3239,7 @@ for na_val in menu confirm-install confirm-restore; do
         . '${INIT_DIR}/lib-runtime.sh'
         maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}'
     "
-    if grep -Fq "menu --initial-screen ${na_val} --boot-state ${NA_P3}/mzd-boot/boot-state.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1" "$NA_LOG" \
+    if grep -Fq "menu --initial-screen ${na_val} --os-meta ${NA_P3}/mzd-boot/os/meta.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1" "$NA_LOG" \
         && [ ! -e "${NA_P3}/mzd-boot/next-action" ] \
         && [ ! -e "$NA_EXISTED" ] \
         && [ -f "${NA_DIR}/run/menu-ran" ]; then
@@ -3427,7 +3343,7 @@ for bs_cmd in "${BS_DIR}/cmd-car" "${BS_DIR}/cmd-legacy" "${BS_DIR}/cmd-near" "$
         . '${INIT_DIR}/lib-runtime.sh'
         maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}' '${bs_cmd}'
     "
-    if grep -Fq "menu --initial-screen menu --boot-state ${NA_P3}/mzd-boot/boot-state.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1" "$NA_LOG" \
+    if grep -Fq "menu --initial-screen menu --os-meta ${NA_P3}/mzd-boot/os/meta.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1" "$NA_LOG" \
         && ! grep -Fq -- "--bench-stdin" "$NA_LOG"; then
         pass "Bench stdin gate: $(basename "$bs_cmd") never passes --bench-stdin"
     else
@@ -3442,7 +3358,7 @@ MZD_P3_DIR_MODE=1 MOCK_TRIGGER_RC=0 sh -c "
     maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}' '${BS_DIR}/cmd-bench'
 "
 if grep -Fxq "menu --check-trigger" "$NA_LOG" \
-    && grep -Fxq "menu --boot-state ${NA_P3}/mzd-boot/boot-state.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1 --bench-stdin" "$NA_LOG"; then
+    && grep -Fxq "menu --os-meta ${NA_P3}/mzd-boot/os/meta.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1 --bench-stdin" "$NA_LOG"; then
     pass "Bench stdin gate: mzd.bench=1 passes --bench-stdin strictly to interactive mzd-boot menu (never --check-trigger)"
 else
     fail "Bench stdin gate: mzd.bench=1 menu argv mismatch (log=$(cat "$NA_LOG" 2>/dev/null))"
@@ -3454,7 +3370,7 @@ fi
 #     (3) 2-Hour Hotplug USB/SD Flight-Recorder Logging + 4 MiB RAM log caps + .prev coverage
 DP_DIR="${TMP_ROOT}/init-drive-polish"
 mkdir -p "${DP_DIR}/run-p3" "${DP_DIR}/run-legacy" "${DP_DIR}/run-sym"
-printf 'slot=a\n' > "${DP_DIR}/run-p3/p3-booted"
+printf 'target=os\n' > "${DP_DIR}/run-p3/p3-booted"
 ln -s "${DP_DIR}/run-p3/p3-booted" "${DP_DIR}/run-sym/p3-booted"
 printf 'console=ttymxc1,115200 mzd.direct_ibc=1\n' > "${DP_DIR}/cmd-ibc"
 printf 'console=ttymxc1,115200 greenlight.direct_ibc=1\n' > "${DP_DIR}/cmd-gl-ibc"
@@ -3489,21 +3405,21 @@ else
     fail "Drive polish (Item 2): /init Path A settle ordering/dedup failed (s1b=${DP_S1B_LINE} disc=${DP_DISC_LINE} s5f=${DP_S5F_LINE})"
 fi
 
-DP_P3_MNT="${DP_DIR}/p3-settle-mnt"
 DP_P3_EMPTY_DEV="${DP_DIR}/empty-dev"
-mkdir -p "${DP_P3_MNT}/mzd-boot" "${DP_P3_EMPTY_DEV}"
-printf 'schema = 1\nactive_slot = "a"\nboot_attempts = 1\n' > "${DP_P3_MNT}/mzd-boot/boot-state.toml"
+mkdir -p "${DP_P3_EMPTY_DEV}"
+: > "${DP_DIR}/boot1.img"
 printf 'ready\n' > "${DP_DIR}/healthy-ready"
 cat > "${DP_DIR}/mock-mzd-boot-settle" << EOF
 #!/bin/sh
-printf '%s\n' "\$*" > "${DP_DIR}/settle-args.log"
-[ "\$1" = "boot-state" ] && [ "\$2" = "settle" ] && exit 0
+printf '%s\n' "\$*" >> "${DP_DIR}/settle-args.log"
+[ "\$1" = "mzb1" ] && { [ "\$2" = "read" ] || [ "\$2" = "settle" ]; } && exit 0
 exit 1
 EOF
 chmod +x "${DP_DIR}/mock-mzd-boot-settle"
-DP_SETTLE_OUT=$(MZD_P3_DIR_MODE=1 \
-    MZD_P3_DEV=/dev/mmcblk0p3 \
-    MZD_P3_SETTLE_MNT="${DP_P3_MNT}" \
+rm -f "${DP_DIR}/settle-args.log"
+DP_SETTLE_OUT=$(MZD_P3_DEV=/dev/mmcblk0p4 \
+    MZD_BOOT1_DEV="${DP_DIR}/boot1.img" \
+    MZD_MZB1_ALLOW_REGULAR=1 \
     MZD_MENU_BIN="${DP_DIR}/mock-mzd-boot-settle" \
     MZD_HEALTH_FILE="${DP_DIR}/healthy-ready" \
     MZD_SETTLED_STAMP="${DP_DIR}/settled-stamp" \
@@ -3516,10 +3432,10 @@ if [ "$DP_SETTLE_RC" -eq 0 ] \
     && printf '%s\n' "$DP_SETTLE_OUT" | grep -Fq 'PATH_A_BOOT_SETTLE_OK:' \
     && ! printf '%s\n' "$DP_SETTLE_OUT" | grep -Fq 'BOOT_SETTLE_SKIPPED' \
     && [ -f "${DP_DIR}/settled-stamp" ] \
-    && grep -Fq "boot-state settle --state ${DP_P3_MNT}/mzd-boot/boot-state.toml" "${DP_DIR}/settle-args.log"; then
-    pass "Drive polish (Item 2): settle-boot.sh \"\" settles Path A immediately on ready and exits 0 with zero USB sticks"
+    && grep -Fq "mzb1 settle --boot1 ${DP_DIR}/boot1.img" "${DP_DIR}/settle-args.log"; then
+    pass "Drive polish (Item 2): settle-boot.sh \"\" settles MZB1 v2 immediately on ready and exits 0 with zero USB sticks"
 else
-    fail "Drive polish (Item 2): USB-less Path A settle failed (rc=${DP_SETTLE_RC} out=${DP_SETTLE_OUT})"
+    fail "Drive polish (Item 2): USB-less MZB1 v2 settle failed (rc=${DP_SETTLE_RC} out=${DP_SETTLE_OUT})"
 fi
 
 # 17c. Item 3 static wiring: 4 MiB supervise log caps (mzdd, mzd-guest, cprxd), 128M /tmp tmpfs,
@@ -3994,12 +3910,12 @@ else
     fail "Path A p3-persist (19b): mount_ext4_p3_rw_persist failed to unwind on remount error"
 fi
 
-# 19c. `init_path_a_p3_persistence` fresh Path A boot -> creates subdirs, pins CSPRNG PSK (never logged), Boot #2 reloads exact PSK + TZ
+# 19c. `init_path_a_p3_persistence` fresh Two-Stage boot -> creates subdirs, pins CSPRNG PSK (never logged), Boot #2 reloads exact PSK + TZ
 P3P_FRESH="${P3P_DIR}/fresh"
-mkdir -p "${P3P_FRESH}/p3/mzd-boot" "${P3P_FRESH}/run-boot" "${P3P_FRESH}/run-init" \
+mkdir -p "${P3P_FRESH}/p3/mzd-boot/os" "${P3P_FRESH}/run-boot" "${P3P_FRESH}/run-init" \
     "${P3P_FRESH}/bt" "${P3P_FRESH}/cp" "${P3P_FRESH}/mzd" "${P3P_FRESH}/sh"
-printf 'schema = 1\nactive_slot = "a"\n' > "${P3P_FRESH}/p3/mzd-boot/boot-state.toml"
-printf 'slot=a\nOS_ID=greenlight\n' > "${P3P_FRESH}/run-boot/p3-booted"
+printf 'schema = 1\nname = "Greenlight"\n' > "${P3P_FRESH}/p3/mzd-boot/os/meta.toml"
+printf 'target=os\nOS_ID=greenlight\n' > "${P3P_FRESH}/run-boot/p3-booted"
 
 P3P_OUT1=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_FRESH}/p3' '${P3P_FRESH}/run-boot' '${P3P_FRESH}/run-init' '${P3P_FRESH}/bt' '${P3P_FRESH}/cp' '${P3P_FRESH}/mzd' '${P3P_FRESH}/sh'" 2>&1)
 P3P_RC1=$?
@@ -4036,10 +3952,10 @@ fi
 
 # 19d. Pre-seeded UTC0 in /run/mzd-init/timezone is NEVER copied into persistent storage (zero UTC0 poison)
 P3P_MIG="${P3P_DIR}/no-utc0-poison"
-mkdir -p "${P3P_MIG}/p3/mzd-boot" "${P3P_MIG}/run-boot" "${P3P_MIG}/run-init" \
+mkdir -p "${P3P_MIG}/p3/mzd-boot/os" "${P3P_MIG}/run-boot" "${P3P_MIG}/run-init" \
     "${P3P_MIG}/bt" "${P3P_MIG}/cp" "${P3P_MIG}/mzd" "${P3P_MIG}/sh"
-printf 'schema = 1\nactive_slot = "a"\n' > "${P3P_MIG}/p3/mzd-boot/boot-state.toml"
-printf 'slot=a\n' > "${P3P_MIG}/run-boot/p3-booted"
+printf 'schema = 1\nname = "Greenlight"\n' > "${P3P_MIG}/p3/mzd-boot/os/meta.toml"
+printf 'target=os\n' > "${P3P_MIG}/run-boot/p3-booted"
 printf 'UTC0\n' > "${P3P_MIG}/run-init/timezone"
 P3P_MIG_OUT1=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_MIG}/p3' '${P3P_MIG}/run-boot' '${P3P_MIG}/run-init' '${P3P_MIG}/bt' '${P3P_MIG}/cp' '${P3P_MIG}/mzd' '${P3P_MIG}/sh'" 2>&1)
 P3P_MIG_RC1=$?
@@ -4052,13 +3968,13 @@ else
     fail "Path A p4-persist (19d): UTC0/boot1 guard mismatch (rc1=${P3P_MIG_RC1} out1=${P3P_MIG_OUT1})"
 fi
 
-# 19e. Fail-closed guards: Live-USB Try zero-write, missing p3-booted, missing boot-state.toml, symlinked persist/dest
+# 19e. Fail-closed guards: Live-USB Try zero-write, missing p3-booted, missing os/meta.toml, symlinked persist/dest
 P3P_GUARD_OK=1
 # (i) Live-USB Try (MZD_LIVE_USB_BOOT=1) MUST refuse with zero writes!
 P3P_TRY="${P3P_DIR}/try-zero-write"
-mkdir -p "${P3P_TRY}/p3/mzd-boot" "${P3P_TRY}/run-boot" "${P3P_TRY}/run-init" "${P3P_TRY}/bt" "${P3P_TRY}/cp" "${P3P_TRY}/mzd" "${P3P_TRY}/sh"
-printf 'schema = 1\n' > "${P3P_TRY}/p3/mzd-boot/boot-state.toml"
-printf 'slot=a\n' > "${P3P_TRY}/run-boot/p3-booted"
+mkdir -p "${P3P_TRY}/p3/mzd-boot/os" "${P3P_TRY}/run-boot" "${P3P_TRY}/run-init" "${P3P_TRY}/bt" "${P3P_TRY}/cp" "${P3P_TRY}/mzd" "${P3P_TRY}/sh"
+printf 'schema = 1\nname = "Greenlight"\n' > "${P3P_TRY}/p3/mzd-boot/os/meta.toml"
+printf 'target=os\n' > "${P3P_TRY}/run-boot/p3-booted"
 if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_LIVE_USB_BOOT=1; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh'" >/dev/null 2>&1 \
     || [ -e "${P3P_TRY}/p3/mzd-boot/persist" ] || [ -e "${P3P_TRY}/run-init/p3-persist-active" ]; then
     P3P_GUARD_OK=0
@@ -4069,88 +3985,56 @@ if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persi
     || [ -e "${P3P_TRY}/p3/mzd-boot/persist" ]; then
     P3P_GUARD_OK=0
 fi
-# (iii) Missing boot-state.toml MUST refuse loudly!
-printf 'slot=a\n' > "${P3P_TRY}/run-boot/p3-booted"
-rm -f "${P3P_TRY}/p3/mzd-boot/boot-state.toml"
+# (iii) Missing os/meta.toml (even if legacy boot-state.toml exists!) MUST refuse loudly!
+printf 'target=os\n' > "${P3P_TRY}/run-boot/p3-booted"
+rm -f "${P3P_TRY}/p3/mzd-boot/os/meta.toml"
+printf 'schema = 1\n' > "${P3P_TRY}/p3/mzd-boot/boot-state.toml"
 if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh'" >/dev/null 2>&1; then
     P3P_GUARD_OK=0
 fi
+rm -f "${P3P_TRY}/p3/mzd-boot/boot-state.toml"
 # (iv) Symlinked persist dir OR symlinked runtime destination MUST refuse loudly!
-printf 'schema = 1\n' > "${P3P_TRY}/p3/mzd-boot/boot-state.toml"
+printf 'schema = 1\nname = "Greenlight"\n' > "${P3P_TRY}/p3/mzd-boot/os/meta.toml"
 mkdir -p "${P3P_TRY}/evil-target"
 ln -s "${P3P_TRY}/evil-target" "${P3P_TRY}/p3/mzd-boot/persist"
-if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh' ''" >/dev/null 2>&1; then
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh'" >/dev/null 2>&1; then
     P3P_GUARD_OK=0
 fi
 rm -f "${P3P_TRY}/p3/mzd-boot/persist"
 rmdir "${P3P_TRY}/bt"
 ln -s "${P3P_TRY}/evil-target" "${P3P_TRY}/bt"
-if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh' ''" >/dev/null 2>&1; then
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh'" >/dev/null 2>&1; then
     P3P_GUARD_OK=0
 fi
 if [ "$P3P_GUARD_OK" -eq 1 ]; then
-    pass "Path A p3-persist (19e): fails closed on Live-USB Try (0 writes), missing p3-booted, missing boot-state.toml, and symlinks"
+    pass "Path A p4-persist (19e): fails closed on Live-USB Try (0 writes), missing p3-booted, missing os/meta.toml, and symlinks"
 else
-    fail "Path A p3-persist (19e): fail-closed guard matrix failed"
+    fail "Path A p4-persist (19e): fail-closed guard matrix failed"
 fi
 
-# 19f. `settle_path_a_boot_state` shared-superblock safety: reuses live RW `/mnt/p3-persist` directly with ZERO mount/remount,ro!
-P3P_SET_LIVE="${P3P_DIR}/live-settle"
-mkdir -p "${P3P_SET_LIVE}/mzd-boot"
-printf 'schema = 1\nactive_slot = "a"\nboot_attempts = 1\n' > "${P3P_SET_LIVE}/mzd-boot/boot-state.toml"
-P3P_SET_MOUNTS="${P3P_DIR}/live-settle-mounts"
-printf '/dev/mmcblk0p3 %s ext4 rw,nosuid,nodev,noexec,noatime,commit=1 0 0\n' "$P3P_SET_LIVE" > "$P3P_SET_MOUNTS"
-P3P_SET_LOG="${P3P_DIR}/live-settle.log"
-P3P_SET_BIN="${P3P_DIR}/mock-mzd-boot-live"
-cat > "$P3P_SET_BIN" << EOF
-#!/bin/sh
-printf 'mzd-boot %s\n' "\$*" >> "${P3P_SET_LOG}"
-[ "\$1" = "boot-state" ] && [ "\$2" = "settle" ] && exit 0
-exit 1
-EOF
-chmod 755 "$P3P_SET_BIN"
-if sh -c "
-    . '${INIT_DIR}/lib-runtime.sh'
-    mount() { printf 'UNEXPECTED_MOUNT %s\n' \"\$*\" >> '${P3P_SET_LOG}'; return 0; }
-    umount() { printf 'UNEXPECTED_UMOUNT %s\n' \"\$*\" >> '${P3P_SET_LOG}'; return 0; }
-    sync() { printf 'sync\n' >> '${P3P_SET_LOG}'; return 0; }
-    settle_path_a_boot_state /dev/mmcblk0p3 '${P3P_DIR}/unused-settle' '${P3P_SET_BIN}' '${P3P_SET_LIVE}' '${P3P_SET_MOUNTS}'
-" && grep -Fq "mzd-boot boot-state settle --state ${P3P_SET_LIVE}/mzd-boot/boot-state.toml" "$P3P_SET_LOG" \
-  && grep -Fxq 'sync' "$P3P_SET_LOG" \
-  && ! grep -Fq 'UNEXPECTED_MOUNT' "$P3P_SET_LOG" \
-  && ! grep -Fq 'UNEXPECTED_UMOUNT' "$P3P_SET_LOG"; then
-    pass "Path A p3-persist (19f): settle_path_a_boot_state reuses live RW /mnt/p3-persist directly with ZERO mount/remount,ro"
-else
-    fail "Path A p3-persist (19f): settle_path_a_boot_state did not safely reuse live persist mount ($(cat "$P3P_SET_LOG" 2>/dev/null || true))"
-fi
-
-# Missing boot-state.toml while p3-persist IS mounted RW MUST fail loudly without falling through to mount/remount,ro!
-rm -f "${P3P_SET_LIVE}/mzd-boot/boot-state.toml" "$P3P_SET_LOG"
-if ! sh -c "
-    . '${INIT_DIR}/lib-runtime.sh'
-    mount() { printf 'UNEXPECTED_MOUNT %s\n' \"\$*\" >> '${P3P_SET_LOG}'; return 0; }
-    settle_path_a_boot_state /dev/mmcblk0p3 '${P3P_DIR}/unused-settle' '${P3P_SET_BIN}' '${P3P_SET_LIVE}' '${P3P_SET_MOUNTS}'
-" 2>/dev/null && [ ! -e "$P3P_SET_LOG" ]; then
-    pass "Path A p3-persist (19f): missing boot-state.toml on live RW p3-persist fails closed without remount,ro fallback"
-else
-    fail "Path A p3-persist (19f): missing boot-state.toml fell through to mount/remount,ro!"
-fi
-
-# P2-1: Failing `mzd-boot boot-state settle` MUST surface stderr diagnostics (never swallow silently!)
-printf 'schema = 1\n' > "${P3P_SET_LIVE}/mzd-boot/boot-state.toml"
+# 19f. `settle_mzb1_boot_state` surfaces `mzd-boot mzb1 settle` stderr loudly and returns rc=2 when absent
+P3P_MZB1_IMG="${P3P_DIR}/mzb1-boot1.img"
+: > "$P3P_MZB1_IMG"
 P3P_SET_ERR_BIN="${P3P_DIR}/mock-mzd-boot-err"
 cat > "$P3P_SET_ERR_BIN" << 'EOF'
 #!/bin/sh
-echo "mock-settle-io-error-detail" >&2
+if [ "$1" = "mzb1" ] && [ "$2" = "read" ]; then
+    exit 0
+fi
+echo "mock-mzb1-settle-io-error-detail" >&2
 exit 1
 EOF
 chmod 755 "$P3P_SET_ERR_BIN"
 P3P_SET_ERR_RC=0
-P3P_SET_ERR_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; settle_path_a_boot_state /dev/mmcblk0p3 '${P3P_DIR}/unused-settle' '${P3P_SET_ERR_BIN}' '${P3P_SET_LIVE}' '${P3P_SET_MOUNTS}'" 2>&1) || P3P_SET_ERR_RC=$?
-if [ "$P3P_SET_ERR_RC" -ne 0 ] && printf '%s\n' "$P3P_SET_ERR_OUT" | grep -Fq 'mock-settle-io-error-detail'; then
-    pass "Path A p3-persist (19f/P2-1): settle_path_a_boot_state surfaces mzd-boot stderr diagnostics on failure"
+P3P_SET_ERR_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; settle_mzb1_boot_state '${P3P_SET_ERR_BIN}' '${P3P_MZB1_IMG}' 1" 2>&1) || P3P_SET_ERR_RC=$?
+P3P_SET_ABS_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; settle_mzb1_boot_state '${P3P_SET_ERR_BIN}' '${P3P_DIR}/missing-boot1.img' 1" >/dev/null 2>&1 || P3P_SET_ABS_RC=$?
+if [ "$P3P_SET_ERR_RC" -eq 1 ] \
+    && printf '%s\n' "$P3P_SET_ERR_OUT" | grep -Fq 'mock-mzb1-settle-io-error-detail' \
+    && [ "$P3P_SET_ABS_RC" -eq 2 ]; then
+    pass "Two-Stage MZB1 (19f): settle_mzb1_boot_state surfaces stderr loudly (rc=1) and returns rc=2 when boot1 absent"
 else
-    fail "Path A p3-persist (19f/P2-1): settle_path_a_boot_state swallowed stderr (rc=${P3P_SET_ERR_RC} out=${P3P_SET_ERR_OUT})"
+    fail "Two-Stage MZB1 (19f): settle_mzb1_boot_state mismatch (err_rc=${P3P_SET_ERR_RC} abs_rc=${P3P_SET_ABS_RC} out=${P3P_SET_ERR_OUT})"
 fi
 
 # 19g. `settle-boot.sh` Live-USB Try zero-write refusal & `/init` Path A p3-persist + zero-write wiring
@@ -4209,10 +4093,8 @@ else
     fail "Two-Stage p4 (20c): symlink/override check failed (sym_rc=${P4_SYM_RC} sym='${P4_SYM}' ovr='${P4_OVR}')"
 fi
 
-# 20d. Live RW /dev/mmcblk0p4 persistence mount & settle_path_a_boot_state
+# 20d. Live RW /dev/mmcblk0p4 persistence mount & retired legacy settle guard
 printf '/dev/mmcblk0p4 %s ext4 rw,nosuid,nodev,noexec,noatime 0 0\n' "${P4_DIR}/live-p4" > "${P4_DIR}/mounts"
-printf 'schema = 1\n' > "${P4_DIR}/live-p4/mzd-boot/boot-state.toml"
-P4_SET_LOG="${P4_DIR}/settle-p4.log"
 if sh -c "
     . '${INIT_DIR}/lib-runtime.sh'
     is_p3_persist_mounted_rw '${P4_DIR}/live-p4' '${P4_DIR}/mounts' /dev/mmcblk0p4 \
@@ -4223,59 +4105,48 @@ else
     fail "Two-Stage p4 (20d): is_p3_persist_mounted_rw device match failed for p4"
 fi
 
-if sh -c "
-    . '${INIT_DIR}/lib-runtime.sh'
-    mount() { printf 'UNEXPECTED_MOUNT\n' >> '${P4_SET_LOG}'; return 0; }
-    umount() { printf 'UNEXPECTED_UMOUNT\n' >> '${P4_SET_LOG}'; return 0; }
-    sync() { printf 'sync\n' >> '${P4_SET_LOG}'; return 0; }
-    settle_path_a_boot_state /dev/mmcblk0p4 '${P4_DIR}/unused' '${P3P_SET_BIN}' '${P4_DIR}/live-p4' '${P4_DIR}/mounts'
-" && grep -Fxq 'sync' "$P4_SET_LOG" \
-  && ! grep -Fq 'UNEXPECTED_MOUNT' "$P4_SET_LOG"; then
-    pass "Two-Stage p4 (20e): settle_path_a_boot_state settles directly on live RW /dev/mmcblk0p4 with zero remount,ro"
+if ! grep -Fq 'mount_ext4_p3_rw_for_settle' "${INIT_DIR}/lib-runtime.sh" \
+    && ! grep -Fq 'settle_path_a_boot_state' "${INIT_DIR}/lib-runtime.sh"; then
+    pass "Two-Stage p4 (20e): retired legacy boot-state settle helpers removed from lib-runtime.sh"
 else
-    fail "Two-Stage p4 (20e): settle_path_a_boot_state failed on /dev/mmcblk0p4"
+    fail "Two-Stage p4 (20e): retired legacy boot-state settle helpers still present in lib-runtime.sh"
 fi
 
 echo ""
-echo "[21/21] Stage 1 (#38) runtime integration (stage1_ver/slot switch_root + MZB1 settle + Live-USB guard)"
+echo "[21/21] Stage 1 (#38) Single-Slot MZB1 v2 runtime integration (stage1_ver/target switch_root + MZB1 settle + Live-USB guard)"
 
 S1_DIR="${TMP_ROOT}/stage1-runtime-test"
-mkdir -p "${S1_DIR}/p4/mzd-boot/slots/b/rootfs/sbin" "${S1_DIR}/run"
-printf '#!/bin/sh\nexit 0\n' > "${S1_DIR}/p4/mzd-boot/slots/b/rootfs/sbin/init"
-chmod +x "${S1_DIR}/p4/mzd-boot/slots/b/rootfs/sbin/init"
-cat > "${S1_DIR}/p4/mzd-boot/boot-state.toml" <<'S1_BS_EOF'
+mkdir -p "${S1_DIR}/p4/mzd-boot/os/rootfs/sbin" "${S1_DIR}/run"
+printf '#!/bin/sh\nexit 0\n' > "${S1_DIR}/p4/mzd-boot/os/rootfs/sbin/init"
+chmod +x "${S1_DIR}/p4/mzd-boot/os/rootfs/sbin/init"
+cat > "${S1_DIR}/p4/mzd-boot/os/meta.toml" <<'S1_META_EOF'
 schema = 1
-active_slot = "b"
-default_os = "custom"
-
-[slot_b]
-present = true
-os_id = "greenlight"
-os_name = "Greenlight"
-os_version = "2.5.0"
+id = "greenlight"
+name = "Greenlight"
+version = "2.5.0"
 rootfs_tar_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-S1_BS_EOF
-printf 'console=ttymxc1,115200 mzd_boot.stage1_ver=1.0.0 mzd_boot.slot=b mzd_boot.attempt=1/3\n' > "${S1_DIR}/cmdline-s1"
-printf 'console=ttymxc1,115200 mzd_boot.stage1_ver=1.0.0 mzd_boot.slot=z\n' > "${S1_DIR}/cmdline-badslot"
+S1_META_EOF
+printf 'console=ttymxc1,115200 mzd_boot.stage1_ver=2.0.0 mzd_boot.target=os mzd_boot.attempt=1/3\n' > "${S1_DIR}/cmdline-s1"
+printf 'console=ttymxc1,115200 mzd_boot.stage1_ver=2.0.0 mzd_boot.target=bogus\n' > "${S1_DIR}/cmdline-badtarget"
 
-# 21a. parse_cmdline extracts stage1_ver & slot=a|b and rejects invalid slot
+# 21a. parse_cmdline extracts stage1_ver & target=os|stage2|bench and rejects invalid target
 S1_PARSE=$(sh -c "
     . '${INIT_DIR}/lib-runtime.sh'
     parse_cmdline '${S1_DIR}/cmdline-s1'
-    printf 'ver=%s slot=%s\n' \"\$MZD_STAGE1_VER\" \"\$MZD_STAGE1_SLOT\"
+    printf 'ver=%s target=%s\n' \"\$MZD_STAGE1_VER\" \"\$MZD_STAGE1_TARGET\"
 ")
 S1_BAD=$(sh -c "
     . '${INIT_DIR}/lib-runtime.sh'
-    parse_cmdline '${S1_DIR}/cmdline-badslot'
-    printf 'ver=%s slot=%s\n' \"\$MZD_STAGE1_VER\" \"\$MZD_STAGE1_SLOT\"
+    parse_cmdline '${S1_DIR}/cmdline-badtarget'
+    printf 'ver=%s target=%s\n' \"\$MZD_STAGE1_VER\" \"\$MZD_STAGE1_TARGET\"
 ")
-if [ "$S1_PARSE" = "ver=1.0.0 slot=b" ] && [ "$S1_BAD" = "ver=1.0.0 slot=" ]; then
-    pass "Stage 1 runtime (21a): parse_cmdline extracts mzd_boot.stage1_ver & slot=a|b while rejecting invalid slot"
+if [ "$S1_PARSE" = "ver=2.0.0 target=os" ] && [ "$S1_BAD" = "ver=2.0.0 target=" ]; then
+    pass "Stage 1 runtime (21a): parse_cmdline extracts mzd_boot.stage1_ver & target=os while rejecting invalid target"
 else
     fail "Stage 1 runtime (21a): parse_cmdline mismatch (ok='${S1_PARSE}' bad='${S1_BAD}')"
 fi
 
-# 21b. maybe_run_early_boot_menu is a 0-ms no-op when Stage 1 already dispatched slot a|b
+# 21b. maybe_run_early_boot_menu is a 0-ms no-op when Stage 1 already dispatched target=os
 S1_MOCK_MENU="${S1_DIR}/mock-mzd-boot-no-call"
 cat > "$S1_MOCK_MENU" <<'S1_MC_EOF'
 #!/bin/sh
@@ -4296,21 +4167,21 @@ else
     fail "Stage 1 runtime (21b): maybe_run_early_boot_menu unexpectedly invoked mzd-boot ($(cat "$S1_CALL_LOG"))"
 fi
 
-# 21c. try_path_a_mmcblk0p3_boot dispatches Stage 1 slot directly (zero boot-state select!) & stamps p3-booted
+# 21c. try_path_a_mmcblk0p3_boot dispatches Stage 1 target=os directly & stamps p3-booted
 S1_DISP_OUT=$(S1_CALL_LOG="$S1_CALL_LOG" MZD_P3_DIR_MODE=1 sh -c "
     . '${INIT_DIR}/lib-runtime.sh'
     parse_cmdline '${S1_DIR}/cmdline-s1'
     try_path_a_mmcblk0p3_boot /dev/mmcblk0p4 '${S1_DIR}/p4' '${S1_MOCK_MENU}' '' '' '${S1_DIR}/run' '${S1_DIR}/cmdline-s1'
 ")
-if printf '%s\n' "$S1_DISP_OUT" | grep -Fq "PATH_A_DISPATCH: action=stage1_boot_slot slot=b stage1_ver=1.0.0 mode=switch_root" \
+if printf '%s\n' "$S1_DISP_OUT" | grep -Fq "PATH_A_DISPATCH: action=stage1_boot_os target=os stage1_ver=2.0.0 mode=switch_root" \
     && [ ! -s "$S1_CALL_LOG" ] \
-    && grep -Fxq "slot=b" "${S1_DIR}/run/p3-booted" \
+    && grep -Fxq "target=os" "${S1_DIR}/run/p3-booted" \
     && grep -Fxq "OS_ID=greenlight" "${S1_DIR}/run/p3-booted" \
     && grep -Fxq "OS_VERSION=2.5.0" "${S1_DIR}/run/p3-booted" \
     && grep -Fxq "ROOTFS_TAR_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "${S1_DIR}/run/p3-booted"; then
-    pass "Stage 1 runtime (21c): try_path_a_mmcblk0p3_boot dispatches Stage 1 slot b read-only and stamps full p3-booted identity"
+    pass "Stage 1 runtime (21c): try_path_a_mmcblk0p3_boot dispatches Stage 1 target=os read-only and stamps full p3-booted identity"
 else
-    fail "Stage 1 runtime (21c): Stage 1 slot dispatch failed (out='${S1_DISP_OUT}' p3-booted='$(cat "${S1_DIR}/run/p3-booted" 2>/dev/null)')"
+    fail "Stage 1 runtime (21c): Stage 1 OS dispatch failed (out='${S1_DISP_OUT}' p3-booted='$(cat "${S1_DIR}/run/p3-booted" 2>/dev/null)')"
 fi
 
 # 21d. settle-boot.sh settles MZB1 on healthy boot, fails loudly on settle error, and skips on Live-USB Try
@@ -4430,19 +4301,17 @@ fi
 
 # 21f: Minimal Stage 1 `slot-init` fast handoff + `--emit-slot-initramfs` fail-closed firmware check + init fast-boot invariants
 SI_MOCK="${TMP_ROOT}/slot-init-mock"
-mkdir -p "${SI_MOCK}/run" "${SI_MOCK}/p4/mzd-boot/slots/a/rootfs"
-printf '#!/bin/sh\nexit 0\n' > "${SI_MOCK}/p4/mzd-boot/slots/a/rootfs/init"
-chmod +x "${SI_MOCK}/p4/mzd-boot/slots/a/rootfs/init"
-cat > "${SI_MOCK}/p4/mzd-boot/boot-state.toml" << 'EOF'
-active_slot = "a"
-[slot_a]
-present = true
-os_id = "greenlight"
-os_name = "Greenlight"
-os_version = "2.0.0"
+mkdir -p "${SI_MOCK}/run" "${SI_MOCK}/p4/mzd-boot/os/rootfs"
+printf '#!/bin/sh\nexit 0\n' > "${SI_MOCK}/p4/mzd-boot/os/rootfs/init"
+chmod +x "${SI_MOCK}/p4/mzd-boot/os/rootfs/init"
+cat > "${SI_MOCK}/p4/mzd-boot/os/meta.toml" << 'EOF'
+schema = 1
+id = "greenlight"
+name = "Greenlight"
+version = "2.0.0"
 rootfs_tar_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 EOF
-printf 'console=ttymxc1,115200 rdinit=/init mzd_boot.stage1_ver=1.0.0 mzd_boot.slot=a\n' > "${SI_MOCK}/cmdline"
+printf 'console=ttymxc1,115200 rdinit=/init mzd_boot.stage1_ver=2.0.0 mzd_boot.target=os\n' > "${SI_MOCK}/cmdline"
 : > "${SI_MOCK}/dev-p4"
 
 SI_OUT=$(MZD_SLOT_INIT_TEST_MODE=1 \
@@ -4453,12 +4322,12 @@ SI_OUT=$(MZD_SLOT_INIT_TEST_MODE=1 \
     sh "${INIT_DIR}/slot-init" 2>&1)
 SI_RC=$?
 if [ "$SI_RC" -eq 0 ] \
-    && printf '%s\n' "$SI_OUT" | grep -Fq "PATH_A_DISPATCH: action=stage1_boot_slot slot=a stage1_ver=1.0.0 mode=switch_root" \
-    && grep -Fxq "slot=a" "${SI_MOCK}/run/p3-booted" \
+    && printf '%s\n' "$SI_OUT" | grep -Fq "PATH_A_DISPATCH: action=stage1_boot_os target=os stage1_ver=2.0.0 mode=switch_root" \
+    && grep -Fxq "target=os" "${SI_MOCK}/run/p3-booted" \
     && grep -Fxq "OS_ID=greenlight" "${SI_MOCK}/run/p3-booted" \
     && grep -Fxq "OS_VERSION=2.0.0" "${SI_MOCK}/run/p3-booted" \
     && grep -Fxq "ROOTFS_TAR_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "${SI_MOCK}/run/p3-booted"; then
-    pass "Stage 1 slot-init (21f-1): parses cmdline + boot-state.toml with zero awk and stamps p3-booted atomically"
+    pass "Stage 1 slot-init (21f-1): parses cmdline + flat os/meta.toml with zero awk and stamps p3-booted atomically"
 else
     fail "Stage 1 slot-init (21f-1): failed (rc=${SI_RC} out='${SI_OUT}')"
 fi
@@ -4694,6 +4563,7 @@ fi
 #       per-vfsmount `MNT_READONLY=1` on `/mnt/p3-persist` plus all 4 `/var/*` bind mounts!
 W7B_BB="${W7B_TMP}/busybox-vfs-sim"
 mkdir -p "${W7B_BB}/run-boot/p4-root" "${W7B_BB}/run-init" \
+    "${W7B_BB}/p3-mnt/mzd-boot/os" \
     "${W7B_BB}/p3-mnt/mzd-boot/persist/bluetooth" \
     "${W7B_BB}/p3-mnt/mzd-boot/persist/carplay" \
     "${W7B_BB}/p3-mnt/mzd-boot/persist/mzd/system" \
@@ -4701,8 +4571,8 @@ mkdir -p "${W7B_BB}/run-boot/p4-root" "${W7B_BB}/run-init" \
     "${W7B_BB}/p3-mnt/mzd-boot/persist/shaders" \
     "${W7B_BB}/p3-mnt/mzd-boot/persist/init" \
     "${W7B_BB}/bt" "${W7B_BB}/cp" "${W7B_BB}/mzd" "${W7B_BB}/sh"
-printf 'schema = 1\nactive_slot = "a"\n' > "${W7B_BB}/p3-mnt/mzd-boot/boot-state.toml"
-printf 'slot=a\n' > "${W7B_BB}/run-boot/p3-booted"
+printf 'schema = 1\nname = "Greenlight"\n' > "${W7B_BB}/p3-mnt/mzd-boot/os/meta.toml"
+printf 'target=os\n' > "${W7B_BB}/run-boot/p3-booted"
 printf 'StableCarPsk12345678\n' > "${W7B_BB}/p3-mnt/mzd-boot/persist/init/wifi-psk"
 W7B_BB_PM="${W7B_BB}/proc-mounts"
 W7B_BB_LOG="${W7B_BB}/mount-calls.log"

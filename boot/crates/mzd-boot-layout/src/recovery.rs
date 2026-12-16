@@ -14,14 +14,33 @@
 
 #![forbid(unsafe_code)]
 
-use crate::boot_state::{
+use crate::os_meta::{
     escape_toml, parse_quoted, parse_u32, parse_u64, strip_toml_comment, validate_sha256_hex,
-    BootStateError,
+    OsMetaError,
 };
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+
+/// Errors returned while parsing, validating, loading, saving, or planning `MZD_RECOVERY/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryError(pub String);
+
+impl fmt::Display for RecoveryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RecoveryError {}
+
+impl From<OsMetaError> for RecoveryError {
+    fn from(e: OsMetaError) -> Self {
+        Self(e.to_string())
+    }
+}
 
 /// Canonical directory created on removable USB/SD scratch media during Path A install/uninstall.
 pub const RECOVERY_DIR_NAME: &str = "MZD_RECOVERY";
@@ -74,7 +93,7 @@ pub enum RecoveryStage {
     InstallMbrPatched,
     /// Shrunk `p1` formatted via `mkfs.relfs`, extracted from `.tar`, `fsck.relfs` + 100% readback SHA-256 PASS.
     InstallP1RestoredVerified,
-    /// `mmcblk0p3` `ext4` formatted, factory backups archived, Slot A OS populated, `boot-state.toml` committed.
+    /// `mmcblk0p3` (Stage 2) and `mmcblk0p4` (`ext4`, `/mzd-boot/os/{boot,rootfs,meta.toml}`) populated.
     InstallP3Populated,
     /// Standalone `mzd-boot` flashed to `/dev/ffx00` via 3-step Stock-first sequence & verified.
     InstallMzdBootFlashed,
@@ -201,7 +220,7 @@ pub enum ResumeStep {
 }
 
 /// Compute the exact remaining idempotent steps to resume an interrupted Path A operation.
-pub fn plan_resume_steps(journal: &RecoveryJournal) -> Result<Vec<ResumeStep>, BootStateError> {
+pub fn plan_resume_steps(journal: &RecoveryJournal) -> Result<Vec<ResumeStep>, RecoveryError> {
     journal.validate()?;
     let steps = match (journal.operation, journal.stage) {
         (RecoveryOperation::Install, RecoveryStage::InstallBackupP1Started) => vec![
@@ -281,7 +300,7 @@ pub fn plan_resume_steps(journal: &RecoveryJournal) -> Result<Vec<ResumeStep>, B
         }
         (_, RecoveryStage::Completed) => vec![ResumeStep::CleanupRecoveryDir],
         (op, st) => {
-            return Err(BootStateError(format!(
+            return Err(RecoveryError(format!(
                 "mismatched recovery journal operation `{}` vs stage `{}`",
                 op.as_str(),
                 st.as_str()
@@ -310,11 +329,11 @@ pub enum MzdBootOverwritePlan {
 pub fn plan_mzd_boot_overwrite(
     installed_sha256: Option<&str>,
     target_sha256: &str,
-) -> Result<MzdBootOverwritePlan, BootStateError> {
-    validate_sha256_hex(target_sha256, "target_mzd_boot_sha256")?;
+) -> Result<MzdBootOverwritePlan, RecoveryError> {
+    validate_sha256_hex("target_mzd_boot_sha256", target_sha256)?;
     let target_norm = target_sha256.to_ascii_lowercase();
     if let Some(inst) = installed_sha256 {
-        validate_sha256_hex(inst, "installed_mzd_boot_sha256")?;
+        validate_sha256_hex("installed_mzd_boot_sha256", inst)?;
         let inst_norm = inst.to_ascii_lowercase();
         if inst_norm == target_norm {
             return Ok(MzdBootOverwritePlan::SkipIdentical {
@@ -355,29 +374,29 @@ impl RecoveryJournal {
         }
     }
 
-    pub fn validate(&self) -> Result<(), BootStateError> {
+    pub fn validate(&self) -> Result<(), RecoveryError> {
         if self.schema != RECOVERY_JOURNAL_SCHEMA {
-            return Err(BootStateError(format!(
+            return Err(RecoveryError(format!(
                 "unsupported recovery journal schema {} (expected {RECOVERY_JOURNAL_SCHEMA})",
                 self.schema
             )));
         }
         if self.os_name.len() > 64 || !self.os_name.is_ascii() {
-            return Err(BootStateError(
+            return Err(RecoveryError(
                 "recovery journal os_name must be ASCII <= 64 bytes".to_string(),
             ));
         }
         if let Some(ref s) = self.p1_tar_sha256 {
-            validate_sha256_hex(s, "p1_tar_sha256")?;
+            validate_sha256_hex("p1_tar_sha256", s)?;
         }
         if let Some(ref s) = self.p1_tree_sha256 {
-            validate_sha256_hex(s, "p1_tree_sha256")?;
+            validate_sha256_hex("p1_tree_sha256", s)?;
         }
         if let Some(ref s) = self.mbr_factory_sha256 {
-            validate_sha256_hex(s, "mbr_factory_sha256")?;
+            validate_sha256_hex("mbr_factory_sha256", s)?;
         }
         if let Some(ref s) = self.ffx00_sector0_sha256 {
-            validate_sha256_hex(s, "ffx00_sector0_sha256")?;
+            validate_sha256_hex("ffx00_sector0_sha256", s)?;
         }
         // Fail closed if stage claims backup was verified but SHA-256 digests are missing!
         if !matches!(
@@ -388,7 +407,7 @@ impl RecoveryJournal {
             || self.mbr_factory_sha256.is_none()
             || self.ffx00_sector0_sha256.is_none())
         {
-            return Err(BootStateError(format!(
+            return Err(RecoveryError(format!(
                 "stage `{}` requires verified p1_tar, p1_tree, mbr_factory, and ffx00_sector0 SHA-256 digests",
                 self.stage.as_str()
             )));
@@ -423,9 +442,9 @@ impl RecoveryJournal {
         out
     }
 
-    pub fn parse_toml(text: &str) -> Result<Self, BootStateError> {
+    pub fn parse_toml(text: &str) -> Result<Self, RecoveryError> {
         if text.len() as u64 > MAX_RECOVERY_JOURNAL_BYTES {
-            return Err(BootStateError(format!(
+            return Err(RecoveryError(format!(
                 "journal.toml exceeds maximum {MAX_RECOVERY_JOURNAL_BYTES} bytes"
             )));
         }
@@ -452,11 +471,11 @@ impl RecoveryJournal {
             }
             let (k_raw, v_raw) = line
                 .split_once('=')
-                .ok_or_else(|| BootStateError(format!("line {line_no}: expected `key = value`")))?;
+                .ok_or_else(|| RecoveryError(format!("line {line_no}: expected `key = value`")))?;
             let key = k_raw.trim();
             let val = v_raw.trim();
             if !seen.insert(key.to_string()) {
-                return Err(BootStateError(format!(
+                return Err(RecoveryError(format!(
                     "line {line_no}: duplicate key `{key}`"
                 )));
             }
@@ -465,13 +484,13 @@ impl RecoveryJournal {
                 "operation" => {
                     let s = parse_quoted(val, line_no, key)?;
                     operation = Some(RecoveryOperation::parse(&s).ok_or_else(|| {
-                        BootStateError(format!("line {line_no}: invalid operation `{s}`"))
+                        RecoveryError(format!("line {line_no}: invalid operation `{s}`"))
                     })?);
                 }
                 "stage" => {
                     let s = parse_quoted(val, line_no, key)?;
                     stage = Some(RecoveryStage::parse(&s).ok_or_else(|| {
-                        BootStateError(format!("line {line_no}: invalid stage `{s}`"))
+                        RecoveryError(format!("line {line_no}: invalid stage `{s}`"))
                     })?);
                 }
                 "os_name" => os_name = parse_quoted(val, line_no, key)?,
@@ -505,7 +524,7 @@ impl RecoveryJournal {
                 "target_p3_start" => target_p3_start = parse_u64(val, line_no, key)?,
                 "target_p3_sectors" => target_p3_sectors = parse_u64(val, line_no, key)?,
                 other => {
-                    return Err(BootStateError(format!(
+                    return Err(RecoveryError(format!(
                         "line {line_no}: unknown recovery journal key `{other}`"
                     )));
                 }
@@ -513,10 +532,9 @@ impl RecoveryJournal {
         }
 
         let journal = Self {
-            schema: schema.ok_or_else(|| BootStateError("missing `schema`".to_string()))?,
-            operation: operation
-                .ok_or_else(|| BootStateError("missing `operation`".to_string()))?,
-            stage: stage.ok_or_else(|| BootStateError("missing `stage`".to_string()))?,
+            schema: schema.ok_or_else(|| RecoveryError("missing `schema`".to_string()))?,
+            operation: operation.ok_or_else(|| RecoveryError("missing `operation`".to_string()))?,
+            stage: stage.ok_or_else(|| RecoveryError("missing `stage`".to_string()))?,
             os_name,
             p1_tar_sha256,
             p1_tree_sha256,
@@ -534,23 +552,23 @@ impl RecoveryJournal {
 }
 
 /// Read and validate `MZD_RECOVERY/journal.toml` (rejects symlinks & oversized files).
-pub fn load_recovery_journal(path: &Path) -> Result<RecoveryJournal, BootStateError> {
+pub fn load_recovery_journal(path: &Path) -> Result<RecoveryJournal, RecoveryError> {
     let meta = fs::symlink_metadata(path)
-        .map_err(|e| BootStateError(format!("lstat {}: {e}", path.display())))?;
+        .map_err(|e| RecoveryError(format!("lstat {}: {e}", path.display())))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(BootStateError(format!(
+        return Err(RecoveryError(format!(
             "recovery journal {} must be a regular non-symlink file",
             path.display()
         )));
     }
     if meta.len() > MAX_RECOVERY_JOURNAL_BYTES {
-        return Err(BootStateError(format!(
+        return Err(RecoveryError(format!(
             "recovery journal {} exceeds {MAX_RECOVERY_JOURNAL_BYTES} bytes",
             path.display()
         )));
     }
     let text = fs::read_to_string(path)
-        .map_err(|e| BootStateError(format!("read {}: {e}", path.display())))?;
+        .map_err(|e| RecoveryError(format!("read {}: {e}", path.display())))?;
     RecoveryJournal::parse_toml(&text)
 }
 
@@ -558,13 +576,13 @@ pub fn load_recovery_journal(path: &Path) -> Result<RecoveryJournal, BootStateEr
 pub fn save_recovery_journal_atomic(
     path: &Path,
     journal: &RecoveryJournal,
-) -> Result<(), BootStateError> {
+) -> Result<(), RecoveryError> {
     journal.validate()?;
     let parent = path
         .parent()
-        .ok_or_else(|| BootStateError(format!("journal path {} has no parent", path.display())))?;
+        .ok_or_else(|| RecoveryError(format!("journal path {} has no parent", path.display())))?;
     fs::create_dir_all(parent)
-        .map_err(|e| BootStateError(format!("create_dir_all {}: {e}", parent.display())))?;
+        .map_err(|e| RecoveryError(format!("create_dir_all {}: {e}", parent.display())))?;
     let tmp_path = parent.join(format!(".journal.toml.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_path);
     let data = journal.to_toml_string();
@@ -573,15 +591,15 @@ pub fn save_recovery_journal_atomic(
             .write(true)
             .create_new(true)
             .open(&tmp_path)
-            .map_err(|e| BootStateError(format!("create {}: {e}", tmp_path.display())))?;
+            .map_err(|e| RecoveryError(format!("create {}: {e}", tmp_path.display())))?;
         f.write_all(data.as_bytes())
-            .map_err(|e| BootStateError(format!("write {}: {e}", tmp_path.display())))?;
+            .map_err(|e| RecoveryError(format!("write {}: {e}", tmp_path.display())))?;
         f.sync_all()
-            .map_err(|e| BootStateError(format!("fsync {}: {e}", tmp_path.display())))?;
+            .map_err(|e| RecoveryError(format!("fsync {}: {e}", tmp_path.display())))?;
     }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        BootStateError(format!(
+        RecoveryError(format!(
             "rename {} -> {}: {e}",
             tmp_path.display(),
             path.display()

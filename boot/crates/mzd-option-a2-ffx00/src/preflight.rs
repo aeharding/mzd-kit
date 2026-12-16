@@ -250,6 +250,13 @@ pub fn verify_boot1_clean_canvas(
                 Boot1CanvasState::ExistingGreenlight(mzd_boot_layout::mzb1::MZB1_MAGIC),
             ));
         }
+        if mzd_boot_layout::mzb1_io::has_legacy_v1_mzb1_on_boot1(boot1_path, true).unwrap_or(false)
+        {
+            return Ok((
+                total,
+                Boot1CanvasState::ExistingGreenlight(mzd_boot_layout::mzb1::MZB1_MAGIC),
+            ));
+        }
     }
 
     Err(OptionA2Error::SafetyInterlock(format!(

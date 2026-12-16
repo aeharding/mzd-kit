@@ -81,6 +81,7 @@ pub(crate) struct LinuxWorkerArgs {
     pub(crate) vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
     pub(crate) vip_capture: Option<VipCaptureConfig>,
     pub(crate) stock_backup: PathBuf,
+    pub(crate) path_a_installed: bool,
     pub(crate) live_usb: bool,
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) wake: mzdd_core::server::WakeupHandle,
@@ -96,6 +97,7 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
         vip_tx_queue,
         vip_capture,
         stock_backup,
+        path_a_installed,
         live_usb,
         stop,
         wake,
@@ -443,7 +445,7 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
         match thread::Builder::new()
             .name("mzd-usb-probe".into())
             .spawn(move || {
-                let mut probe = usb_probe::UsbBundleProbe::new(stock_backup);
+                let mut probe = usb_probe::UsbBundleProbe::new(stock_backup, path_a_installed);
                 while !stop_bg.load(Ordering::Relaxed) {
                     if let Some(change) = probe.poll_once() {
                         push_hw_event(

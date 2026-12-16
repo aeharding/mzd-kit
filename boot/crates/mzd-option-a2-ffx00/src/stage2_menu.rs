@@ -1,32 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure-Stock-`3.0.35` Stage 2 interactive `mzd-boot` menu runner (`#37` Stage 2 PR-2).
+//! Pure-Stock-`3.0.35` Stage 2 interactive `mzd-boot` menu runner (`#37` + `#38` Single-Slot `MZB1 v2`).
 //!
 //! Drives the complete interactive [`mzd_boot_menu::state::MenuState`] state machine directly on
 //! Stock `3.0.35` `/dev/fb0` (`mzd_boot_menu::fbdev::Fb0Display` + `render`) in **ONE continuous
 //! zero-flicker `/dev/fb0` session** (no DRM-to-fb0 handover, no Linux 7 hop!):
 //! - `ConfirmInstall` -> `0%..100%` Path A Install -> `Install Complete`
 //! - `MainMenu` (`Boot <OS>`, `Boot Mazda Connect`, `★` Default toggle via [`BootControlStore`],
-//!   live USB `Update <OS>` A/B swap, `Try <OS>` via `oc_kexec_jump.ko`, `Restore Factory`
+//!   live USB single-slot atomic `Update <OS>`, `Try <OS>` via `oc_kexec_jump.ko`, `Restore Factory`
 //!   restoring `/dev/ffx00` Sector 0 FIRST per INV-05 -> expanding `relfs` `p1` -> removing
 //!   `p3`/`p4` -> `Restore Complete`)
 //! - `Recovery` & calm `Error` screens!
 //!
-//! [`BootControlStore`] abstracts boot-control persistence so `#38` Stage 1 `MZB1` (in
-//! `mmcblk0boot1`) plugs straight in once `mzb1.rs` lands without changing Stage 2 UI or dispatch.
+//! [`BootControlStore`] abstracts single-slot `MZB1 v2` (`mmcblk0boot1` sectors `1`/`5`) +
+//! immutable `p4:/mzd-boot/os/meta.toml` metadata for both live Stock `3.0.35` execution and
+//! deterministic offline tests.
 
-use mzd_boot_layout::boot_state::{
-    BOOT_STATE_REL_PATH, BootState, DefaultOs, SlotId, SlotMetadata, load_boot_state,
-    save_boot_state_atomic,
-};
 use mzd_boot_layout::classifier::{
     Boot1ProbeState, CmuStorageSnapshot, CmuStorageState, classify_cmu_storage,
 };
 use mzd_boot_layout::mzb1::{
-    MZB1_RC_STRIKE_EXHAUSTED, Mzb1Arbitration, Mzb1ControlBlock, Mzb1NextAction,
+    MZB1_RC_OS_LOAD_ERR, MZB1_RC_STRIKE_EXHAUSTED, Mzb1Arbitration, Mzb1ControlBlock,
+    Mzb1NextAction,
 };
 use mzd_boot_layout::mzb1_io::{
-    read_mzb1_from_boot1, update_mzb1_atomic_on_boot1, write_mzb1_atomic_to_boot1,
+    has_legacy_v1_mzb1_on_boot1, read_legacy_v1_mzb1_from_boot1, read_mzb1_from_boot1,
+    update_mzb1_atomic_on_boot1, write_mzb1_atomic_to_boot1,
 };
+use mzd_boot_layout::os_meta::{DefaultOs, OS_META_REL_PATH, OsMeta, load_os_meta};
 use mzd_boot_layout::recovery::{
     RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, load_recovery_journal,
 };
@@ -128,67 +128,117 @@ pub fn parse_stage1_cmdline_rc(cmdline: &str) -> Option<u32> {
         .and_then(|val| val.parse::<u32>().ok())
 }
 
-/// Return `true` when Stage 1 passed `mzd_boot.stage1_rc=2` (`MZB1_RC_STRIKE_EXHAUSTED`).
+/// Return `true` when Stage 1 passed `mzd_boot.stage1_rc=2` (`MZB1_RC_STRIKE_EXHAUSTED`) or
+/// `mzd_boot.stage1_rc=3` (`MZB1_RC_OS_LOAD_ERR`).
 pub fn cmdline_indicates_stage1_recovery(cmdline: &str) -> bool {
-    parse_stage1_cmdline_rc(cmdline) == Some(MZB1_RC_STRIKE_EXHAUSTED)
+    matches!(
+        parse_stage1_cmdline_rc(cmdline),
+        Some(MZB1_RC_STRIKE_EXHAUSTED | MZB1_RC_OS_LOAD_ERR)
+    )
+}
+
+/// Snapshot of single-slot OS metadata (`p4:/mzd-boot/os/meta.toml`) paired with live Stage 1
+/// boot-control policy from `MZB1 v2` (`/dev/mmcblk0boot1` sectors `1` & `5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage2BootSnapshot {
+    pub os_meta: Option<OsMeta>,
+    pub default_os: DefaultOs,
+    pub trial_pending: bool,
+    pub boot_attempts: u8,
+    pub max_attempts: u8,
+    pub mzd_boot_sha256: Option<String>,
+    /// True when `/dev/mmcblk0boot1` holds a valid retired legacy `MZB1 v1` block (`schema_ver=1`)
+    /// awaiting a seamless single-slot `v1 -> v2` in-place upgrade in Stage 2.
+    pub has_legacy_v1_mzb1: bool,
+}
+
+impl Stage2BootSnapshot {
+    /// True when this vehicle already has a Two-Stage installation (either current single-slot
+    /// `os/meta.toml` or a legacy `MZB1 v1` installation ready for in-place `v1 -> v2` upgrade).
+    pub const fn is_installed_two_stage(&self) -> bool {
+        self.os_meta.is_some() || self.has_legacy_v1_mzb1
+    }
+
+    /// True when a 3-strike trial exhausted `max_attempts` and should open Recovery.
+    pub const fn is_boot_loop_exhausted(&self) -> bool {
+        self.os_meta.is_some()
+            && self.trial_pending
+            && self.max_attempts > 0
+            && self.boot_attempts >= self.max_attempts
+    }
 }
 
 /// Abstract boot-control persistence store for Stage 2 `mzd-boot`.
 ///
-/// Implemented by [`Mzb1BootControlStore`] (`mmcblk0boot1` atomic alternating `MZB1` sectors `1`/`5`
-/// paired with `boot-state.toml` slot metadata on `mmcblk0p4`) and [`BootStateTomlStore`] (legacy
-/// 3-partition `boot-state.toml`-only fallback).
+/// Implemented by [`Mzb1BootControlStore`] (`mmcblk0boot1` atomic alternating `MZB1 v2` sectors
+/// `1`/`5` paired with immutable `p4:/mzd-boot/os/meta.toml` metadata).
 pub trait BootControlStore {
-    /// Load the current [`BootState`] (`Ok(None)` when no custom OS has been installed yet).
-    fn load(&self) -> Result<Option<BootState>, String>;
+    /// Load the current [`Stage2BootSnapshot`] (`Ok(None)` on a Bone-Stock car with neither
+    /// `os/meta.toml` nor `MZB1` on `boot1`).
+    fn load(&self) -> Result<Option<Stage2BootSnapshot>, String>;
 
     /// Persist a `★` Favorites power-on default toggle (`Custom` vs `Stock`) atomically.
     /// Must fail loudly (`Err`) if persistence cannot be durably committed so the UI reverts the
     /// star and shows `"Could not save default."`.
     fn save_default_os(&mut self, choice: DefaultOsChoice) -> Result<(), String>;
 
-    /// Persist a full [`BootState`] atomically (e.g. after A/B swap or slot update).
-    fn save_boot_state(&mut self, state: &BootState) -> Result<(), String>;
-
     /// Atomically read & remove any one-shot `next-action` boot intent before acting on it.
     fn consume_next_action(&mut self) -> Option<Stage2BootIntent>;
 
-    /// Optional live installed Stage 1 `MZD1` version string (e.g. `"1.0.0"`) read from `/dev/ffx00`.
+    /// Optional live installed Stage 1 `MZD1` version string (e.g. `"2.0.0"`) read from `/dev/ffx00`.
     fn installed_mzd_boot_version(&self) -> Option<String> {
         None
     }
 
-    /// Return `true` when a valid Stage 1 `MZB1` control block is present in `mmcblk0boot1`.
+    /// Return `true` when a valid Stage 1 `MZB1 v2` control block is present in `mmcblk0boot1`.
     fn has_valid_mzb1(&self) -> bool {
         false
     }
 
-    /// Arm Stage 1 `MZB1` to cold-boot the specified OS slot once (clearing `boot_attempts = 0` so
-    /// Recovery `Retry <OS>` works cleanly). Returns `Ok(true)` if `MZB1` was updated, `Ok(false)`
-    /// when `MZB1` is absent (legacy 3-partition mode).
-    fn prepare_stage1_boot_custom(&mut self, _slot: SlotId) -> Result<bool, String> {
+    /// Return `true` when either valid `MZB1 v2` OR a valid legacy `MZB1 v1` block (upgradeable
+    /// in-place to `v2`) is present in `mmcblk0boot1`.
+    fn has_valid_or_legacy_v1_mzb1(&self) -> bool {
+        self.has_valid_mzb1()
+    }
+
+    /// Arm Stage 1 `MZB1 v2` to cold-boot the installed single-slot OS once (clearing
+    /// `boot_attempts = 0` while preserving `trial_pending` so Recovery `Retry <OS>` keeps full
+    /// 3-strike protection). Returns `Ok(true)` if `MZB1 v2` was updated, `Ok(false)` when absent.
+    fn prepare_stage1_boot_custom(&mut self) -> Result<bool, String> {
         Ok(false)
     }
 
-    /// Arm Stage 1 `MZB1` to cold-boot factory Stock Mazda Connect once (`Mzb1NextAction::BootStock`).
-    /// Returns `Ok(true)` if `MZB1` was updated, `Ok(false)` when `MZB1` is absent.
+    /// Arm Stage 1 `MZB1 v2` to cold-boot factory Stock Mazda Connect once (`Mzb1NextAction::BootStock`).
+    /// Returns `Ok(true)` if `MZB1 v2` was updated, `Ok(false)` when absent.
     fn prepare_stage1_boot_stock(&mut self) -> Result<bool, String> {
         Ok(false)
     }
 }
 
-/// Atomic `boot-state.toml` implementation of [`BootControlStore`] rooted on the active OS data
-/// partition (`mmcblk0p4` in two-stage 4-partition layout, or legacy `mmcblk0p3`).
+/// Atomic `#38` Stage 1 `MZB1 v2` (`mmcblk0boot1` sectors `1` & `5`) + immutable
+/// `p4:/mzd-boot/os/meta.toml` implementation of [`BootControlStore`].
 #[derive(Debug, Clone)]
-pub struct BootStateTomlStore {
+pub struct Mzb1BootControlStore {
     data_root: PathBuf,
+    boot1_path: Option<PathBuf>,
+    ffx00_path: Option<PathBuf>,
+    allow_regular_boot1: bool,
     sync_on_write: bool,
 }
 
-impl BootStateTomlStore {
-    pub fn new(data_root: impl Into<PathBuf>, sync_on_write: bool) -> Self {
+impl Mzb1BootControlStore {
+    pub fn new(
+        data_root: impl Into<PathBuf>,
+        boot1_path: Option<PathBuf>,
+        ffx00_path: Option<PathBuf>,
+        allow_regular_boot1: bool,
+        sync_on_write: bool,
+    ) -> Self {
         Self {
             data_root: data_root.into(),
+            boot1_path,
+            ffx00_path,
+            allow_regular_boot1,
             sync_on_write,
         }
     }
@@ -197,53 +247,35 @@ impl BootStateTomlStore {
         &self.data_root
     }
 
-    pub fn boot_state_path(&self) -> PathBuf {
-        self.data_root.join(BOOT_STATE_REL_PATH)
+    pub fn os_meta_path(&self) -> PathBuf {
+        self.data_root.join(OS_META_REL_PATH)
     }
 
     pub fn next_action_path(&self) -> PathBuf {
         self.data_root.join(NEXT_ACTION_REL_PATH)
     }
-}
 
-impl BootControlStore for BootStateTomlStore {
-    fn load(&self) -> Result<Option<BootState>, String> {
-        let p = self.boot_state_path();
+    pub fn boot1_path(&self) -> Option<&Path> {
+        self.boot1_path.as_deref()
+    }
+
+    fn load_os_meta_opt(&self) -> Result<Option<OsMeta>, String> {
+        let p = self.os_meta_path();
         match fs::symlink_metadata(&p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("lstat {}: {e}", p.display())),
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(format!(
-                        "refusing non-regular boot-state file {}",
-                        p.display()
-                    ));
+                    return Err(format!("refusing non-regular os meta file {}", p.display()));
                 }
-                load_boot_state(&p)
+                load_os_meta(&p)
                     .map(Some)
                     .map_err(|e| format!("load {}: {e}", p.display()))
             }
         }
     }
 
-    fn save_default_os(&mut self, choice: DefaultOsChoice) -> Result<(), String> {
-        let Some(mut st) = self.load()? else {
-            return Err("no installed OS boot-state.toml to persist default_os".to_string());
-        };
-        st.default_os = choice_to_default_os(choice);
-        self.save_boot_state(&st)
-    }
-
-    fn save_boot_state(&mut self, state: &BootState) -> Result<(), String> {
-        let p = self.boot_state_path();
-        save_boot_state_atomic(&p, state).map_err(|e| format!("save {}: {e}", p.display()))?;
-        if self.sync_on_write {
-            mzd_boot_menu::hw_linux::sync_filesystems();
-        }
-        Ok(())
-    }
-
-    fn consume_next_action(&mut self) -> Option<Stage2BootIntent> {
+    fn consume_next_action_file(&self) -> Option<Stage2BootIntent> {
         let p = self.next_action_path();
         let meta = fs::symlink_metadata(&p).ok()?;
         let parsed = if !meta.file_type().is_symlink()
@@ -270,46 +302,6 @@ impl BootControlStore for BootStateTomlStore {
         }
         parsed
     }
-}
-
-/// Atomic `#38` Stage 1 `MZB1` (`mmcblk0boot1` sectors `1` & `5`) + `boot-state.toml` slot metadata
-/// implementation of [`BootControlStore`].
-///
-/// - When a valid `MZB1` control block exists in `mmcblk0boot1`, `MZB1` is the authoritative
-///   source of truth for `active_slot` / `pending_slot`, `default_os`, `boot_attempts`,
-///   `max_attempts`, and `next_action`, and every `★` toggle writes the opposite `MZB1` sector
-///   with CRC-32 + `fsync` + byte-exact readback FIRST (fail-closed!).
-/// - When `MZB1` is absent (pre-Two-Stage legacy 3-partition installs or Bone-Stock cars),
-///   transparently falls back to `inner` ([`BootStateTomlStore`]).
-#[derive(Debug, Clone)]
-pub struct Mzb1BootControlStore {
-    inner: BootStateTomlStore,
-    boot1_path: Option<PathBuf>,
-    ffx00_path: Option<PathBuf>,
-    allow_regular_boot1: bool,
-    sync_on_write: bool,
-}
-
-impl Mzb1BootControlStore {
-    pub fn new(
-        data_root: impl Into<PathBuf>,
-        boot1_path: Option<PathBuf>,
-        ffx00_path: Option<PathBuf>,
-        allow_regular_boot1: bool,
-        sync_on_write: bool,
-    ) -> Self {
-        Self {
-            inner: BootStateTomlStore::new(data_root, sync_on_write),
-            boot1_path,
-            ffx00_path,
-            allow_regular_boot1,
-            sync_on_write,
-        }
-    }
-
-    pub fn boot1_path(&self) -> Option<&Path> {
-        self.boot1_path.as_deref()
-    }
 
     pub fn read_mzb1(&self) -> Result<Option<Mzb1Arbitration>, String> {
         let Some(ref boot1) = self.boot1_path else {
@@ -319,6 +311,16 @@ impl Mzb1BootControlStore {
             return Ok(None);
         }
         read_mzb1_from_boot1(boot1, self.allow_regular_boot1).map_err(|e| e.to_string())
+    }
+
+    pub fn read_legacy_v1_mzb1(&self) -> Result<Option<Mzb1ControlBlock>, String> {
+        let Some(ref boot1) = self.boot1_path else {
+            return Ok(None);
+        };
+        if !boot1.exists() {
+            return Ok(None);
+        }
+        read_legacy_v1_mzb1_from_boot1(boot1, self.allow_regular_boot1)
     }
 
     pub fn write_mzb1_block(
@@ -362,84 +364,87 @@ impl Mzb1BootControlStore {
 }
 
 impl BootControlStore for Mzb1BootControlStore {
-    fn load(&self) -> Result<Option<BootState>, String> {
-        let mut st_opt = self.inner.load()?;
-        let mzb_opt = match self.read_mzb1() {
+    fn load(&self) -> Result<Option<Stage2BootSnapshot>, String> {
+        let os_meta = self.load_os_meta_opt()?;
+        let mzb_v2 = match self.read_mzb1() {
             Ok(opt) => opt,
             Err(e) => {
                 eprintln!("STAGE2_MZB1_READ_WARN: {e}");
                 None
             }
         };
-        if let Some(ref mut st) = st_opt {
-            if let Some(arb) = mzb_opt {
-                st.active_slot = arb.block.active_slot;
-                st.pending_slot = arb.block.pending_slot;
-                st.default_os = arb.block.default_os;
-                st.boot_attempts = u32::from(arb.block.boot_attempts);
-                st.max_attempts = u32::from(arb.block.max_attempts).max(1);
+        let legacy_v1 = if mzb_v2.is_none() {
+            match self.read_legacy_v1_mzb1() {
+                Ok(opt) => opt,
+                Err(e) => {
+                    eprintln!("STAGE2_MZB1_V1_READ_WARN: {e}");
+                    None
+                }
             }
-            if let Some(s1_info) = self.inspect_installed_stage1() {
-                st.mzd_boot_sha256 = Some(s1_info.sha256.to_string());
-            }
+        } else {
+            None
+        };
+        if os_meta.is_none() && mzb_v2.is_none() && legacy_v1.is_none() {
+            return Ok(None);
         }
-        Ok(st_opt)
+        let mzd_boot_sha256 = self
+            .inspect_installed_stage1()
+            .map(|info| info.sha256.to_string());
+        if let Some(arb) = mzb_v2 {
+            Ok(Some(Stage2BootSnapshot {
+                os_meta,
+                default_os: arb.block.default_os,
+                trial_pending: arb.block.trial_pending,
+                boot_attempts: arb.block.boot_attempts,
+                max_attempts: arb.block.max_attempts.max(1),
+                mzd_boot_sha256,
+                has_legacy_v1_mzb1: false,
+            }))
+        } else if let Some(v1_blk) = legacy_v1 {
+            Ok(Some(Stage2BootSnapshot {
+                os_meta,
+                default_os: v1_blk.default_os,
+                trial_pending: false,
+                boot_attempts: 0,
+                max_attempts: v1_blk.max_attempts.max(1),
+                mzd_boot_sha256,
+                has_legacy_v1_mzb1: true,
+            }))
+        } else {
+            Ok(Some(Stage2BootSnapshot {
+                os_meta,
+                default_os: DefaultOs::Custom,
+                trial_pending: false,
+                boot_attempts: 0,
+                max_attempts: mzd_boot_layout::mzb1::MZB1_DEFAULT_MAX_ATTEMPTS,
+                mzd_boot_sha256,
+                has_legacy_v1_mzb1: false,
+            }))
+        }
     }
 
     fn save_default_os(&mut self, choice: DefaultOsChoice) -> Result<(), String> {
-        let has_mzb1 = self.read_mzb1()?.is_some();
-        if has_mzb1 {
-            let boot1 = self
-                .boot1_path
-                .as_deref()
-                .ok_or_else(|| "boot1 path missing for MZB1 default_os update".to_string())?;
-            update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
-                let mut next = cur.clone();
-                next.default_os = choice_to_default_os(choice);
-                Ok(next)
-            })
-            .map_err(|e| format!("persist MZB1 default_os: {e}"))?;
-            if self.sync_on_write {
-                mzd_boot_menu::hw_linux::sync_filesystems();
-            }
-            // Keep boot-state.toml in sync when present, without hiding MZB1 success on RO fallback.
-            if self.inner.boot_state_path().is_file()
-                && let Err(e) = self.inner.save_default_os(choice)
-            {
-                eprintln!("STAGE2_BOOT_STATE_DEFAULT_SYNC_WARN: {e}");
-            }
-            Ok(())
-        } else {
-            self.inner.save_default_os(choice)
+        if self.read_mzb1()?.is_none() {
+            return Err("no valid MZB1 v2 control block to persist default_os".to_string());
         }
-    }
-
-    fn save_boot_state(&mut self, state: &BootState) -> Result<(), String> {
-        self.inner.save_boot_state(state)?;
-        if self.read_mzb1()?.is_some() {
-            let boot1 = self
-                .boot1_path
-                .as_deref()
-                .ok_or_else(|| "boot1 path missing for MZB1 state sync".to_string())?;
-            update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
-                let mut next = cur.clone();
-                next.active_slot = state.active_slot;
-                next.pending_slot = state.pending_slot;
-                next.default_os = state.default_os;
-                next.boot_attempts = state.boot_attempts.min(u32::from(u8::MAX)) as u8;
-                next.max_attempts = state.max_attempts.clamp(1, u32::from(u8::MAX)) as u8;
-                Ok(next)
-            })
-            .map_err(|e| format!("sync MZB1 boot_state: {e}"))?;
-            if self.sync_on_write {
-                mzd_boot_menu::hw_linux::sync_filesystems();
-            }
+        let boot1 = self
+            .boot1_path
+            .as_deref()
+            .ok_or_else(|| "boot1 path missing for MZB1 default_os update".to_string())?;
+        update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
+            let mut next = cur.clone();
+            next.default_os = choice_to_default_os(choice);
+            Ok(next)
+        })
+        .map_err(|e| format!("persist MZB1 default_os: {e}"))?;
+        if self.sync_on_write {
+            mzd_boot_menu::hw_linux::sync_filesystems();
         }
         Ok(())
     }
 
     fn consume_next_action(&mut self) -> Option<Stage2BootIntent> {
-        let file_intent = self.inner.consume_next_action();
+        let file_intent = self.consume_next_action_file();
         let mut mzb_intent = None;
         if let Ok(Some(arb)) = self.read_mzb1() {
             match arb.block.next_action {
@@ -477,42 +482,27 @@ impl BootControlStore for Mzb1BootControlStore {
         matches!(self.read_mzb1(), Ok(Some(_)))
     }
 
-    fn prepare_stage1_boot_custom(&mut self, slot: SlotId) -> Result<bool, String> {
+    fn has_valid_or_legacy_v1_mzb1(&self) -> bool {
+        matches!(self.read_mzb1(), Ok(Some(_))) || matches!(self.read_legacy_v1_mzb1(), Ok(Some(_)))
+    }
+
+    fn prepare_stage1_boot_custom(&mut self) -> Result<bool, String> {
         let Some(ref boot1) = self.boot1_path else {
             return Ok(false);
         };
         if self.read_mzb1()?.is_none() {
             return Ok(false);
         }
-        let updated = update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
+        update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
             let mut next = cur.clone();
-            if cur.pending_slot == Some(slot) && slot != cur.active_slot {
-                // Preserve unsettled `pending_slot` so Stage 1 boots `slot` with a fresh 3-strike
-                // budget while keeping automatic rollback to known-good `cur.active_slot`!
-                next.active_slot = cur.active_slot;
-                next.pending_slot = Some(slot);
-            } else {
-                next.active_slot = slot;
-                next.pending_slot = None;
-            }
+            // Preserve `trial_pending` so retrying an unsettled OS from Recovery keeps full
+            // 3-strike rollback protection, while resetting `boot_attempts = 0` for a fresh retry!
             next.boot_attempts = 0;
             next.next_action = Mzb1NextAction::BootCustomOnce;
             next.last_stage1_rc = 0;
             Ok(next)
         })
         .map_err(|e| format!("arm MZB1 BootCustomOnce: {e}"))?;
-        match self.inner.load() {
-            Ok(Some(mut st)) => {
-                st.active_slot = updated.block.active_slot;
-                st.pending_slot = updated.block.pending_slot;
-                st.boot_attempts = 0;
-                if let Err(e) = self.inner.save_boot_state(&st) {
-                    eprintln!("STAGE2_BOOT_STATE_SYNC_WARN: {e}");
-                }
-            }
-            Ok(None) => {}
-            Err(e) => eprintln!("STAGE2_BOOT_STATE_LOAD_WARN: {e}"),
-        }
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
         }
@@ -649,6 +639,9 @@ pub fn probe_boot1_state(boot1_path: Option<&Path>, allow_regular_file: bool) ->
     {
         return Boot1ProbeState::HasMzb1;
     }
+    if has_legacy_v1_mzb1_on_boot1(path, allow_regular_file).unwrap_or(false) {
+        return Boot1ProbeState::HasLegacyMzb1V1;
+    }
     if crate::mzf1::read_mzf1_anchor(path).ok().flatten().is_some() {
         return Boot1ProbeState::HasLegacyGreenlight;
     }
@@ -687,7 +680,7 @@ pub fn probe_cmu_storage_from_paths(
     })
 }
 
-/// Result of executing a mutating Stage 2 operation (First-Time Install, A/B Swap, Restore Factory).
+/// Result of executing a mutating Stage 2 operation (First-Time Install, Single-Slot Update, Restore Factory).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage2ActionOutcome {
     Succeeded {
@@ -702,7 +695,7 @@ pub enum Stage2ActionOutcome {
 /// Terminal exit reason of [`run_stage2_session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage2ExitReason {
-    BootedInstalled { slot: SlotId },
+    BootedInstalled,
     BootedStock,
     TriedUsb { os_name: String },
     RestartRequested,
@@ -735,7 +728,7 @@ pub trait Stage2HardwareOps {
         recovered_stock_toob: Option<&Path>,
     ) -> Stage2ActionOutcome;
 
-    fn execute_ab_update(
+    fn execute_os_update(
         &mut self,
         bundle: &UsbBundleInfo,
         usb_dev: Option<&Path>,
@@ -748,10 +741,9 @@ pub trait Stage2HardwareOps {
         scratch_dev: Option<&Path>,
     ) -> Stage2ActionOutcome;
 
-    fn boot_installed_slot(
+    fn boot_installed_os(
         &mut self,
-        slot: SlotId,
-        meta: &SlotMetadata,
+        meta: &OsMeta,
         store: &mut dyn BootControlStore,
     ) -> Result<(), String>;
 
@@ -769,7 +761,7 @@ pub trait Stage2HardwareOps {
 }
 
 /// Construct the initial [`MenuState`] from persisted [`BootControlStore`] metadata and session
-/// configuration (entering Recovery automatically when `boot_attempts >= max_attempts`).
+/// configuration (entering Recovery automatically when `trial_pending && boot_attempts >= max_attempts`).
 pub fn build_initial_menu_state(
     store: &dyn BootControlStore,
     cfg: &Stage2SessionConfig,
@@ -777,33 +769,26 @@ pub fn build_initial_menu_state(
     let loaded = match store.load() {
         Ok(opt) => opt,
         Err(e) => {
-            eprintln!("STAGE2_BOOT_STATE_LOAD_WARN: {e}");
+            eprintln!("STAGE2_OS_META_LOAD_WARN: {e}");
             None
         }
     };
 
-    let (installed_meta, default_os, mzd_boot_sha, failed_boot_loop) = match loaded {
-        Some(ref st) => {
-            let meta = st.slot(st.effective_slot());
-            let active_present = meta.present;
-            let boot_loop = active_present && st.boot_attempts >= st.max_attempts;
-            (
-                if active_present {
-                    Some(meta.clone())
-                } else {
-                    None
-                },
-                default_os_to_choice(st.default_os),
-                st.mzd_boot_sha256.clone(),
-                boot_loop,
-            )
-        }
-        None => (None, DefaultOsChoice::Custom, None, false),
-    };
+    let (installed_meta, is_installed_two_stage, default_os, mzd_boot_sha, failed_boot_loop) =
+        match loaded {
+            Some(ref snap) => (
+                snap.os_meta.clone(),
+                snap.is_installed_two_stage(),
+                default_os_to_choice(snap.default_os),
+                snap.mzd_boot_sha256.clone(),
+                snap.is_boot_loop_exhausted(),
+            ),
+            None => (None, false, DefaultOsChoice::Custom, None, false),
+        };
 
-    let installed_name_opt = installed_meta.as_ref().map(|m| m.os_name.as_str());
-    let installed_version = installed_meta.as_ref().and_then(|m| m.os_version.clone());
-    let is_first_time = installed_meta.is_none();
+    let installed_name_opt = installed_meta.as_ref().map(|m| m.name.as_str());
+    let installed_version = installed_meta.as_ref().and_then(|m| m.version.clone());
+    let is_first_time = !is_installed_two_stage;
     let effective_version = store
         .installed_mzd_boot_version()
         .map(|v| format!("v{v}"))
@@ -837,19 +822,18 @@ pub fn build_initial_menu_state(
 }
 
 fn refresh_menu_state_from_store(state: &mut MenuState, store: &dyn BootControlStore) {
-    if let Ok(Some(st)) = store.load() {
-        let meta = st.slot(st.effective_slot());
-        if meta.present {
-            state.installed_name = mzd_boot_menu::state::sanitize_os_label(
-                Some(&meta.os_name),
-                mzd_boot_menu::state::DEFAULT_INSTALLED_NAME,
-            );
-            state.installed_version = meta.os_version.clone();
-            state.installed_mzd_boot_sha256 = st.mzd_boot_sha256.clone();
-            state.default_os = default_os_to_choice(st.default_os);
-            state.is_first_time_install = false;
-            state.allow_uninstall = true;
-        }
+    if let Ok(Some(snap)) = store.load()
+        && let Some(meta) = snap.os_meta
+    {
+        state.installed_name = mzd_boot_menu::state::sanitize_os_label(
+            Some(&meta.name),
+            mzd_boot_menu::state::DEFAULT_INSTALLED_NAME,
+        );
+        state.installed_version = meta.version;
+        state.installed_mzd_boot_sha256 = snap.mzd_boot_sha256;
+        state.default_os = default_os_to_choice(snap.default_os);
+        state.is_first_time_install = false;
+        state.allow_uninstall = true;
     }
 }
 
@@ -969,22 +953,19 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
         match res.action {
             MenuAction::BootInstalled => {
                 let target = match store.load() {
-                    Ok(Some(st)) => {
-                        let slot = st.effective_slot();
-                        let meta = st.slot(slot).clone();
-                        if meta.present {
-                            Ok((slot, meta))
-                        } else {
-                            Err("active OS slot is empty".to_string())
-                        }
-                    }
-                    Ok(None) => Err("no installed OS found in boot-state.toml".to_string()),
+                    Ok(Some(snap)) => match snap.os_meta {
+                        Some(meta) => Ok(meta),
+                        None if snap.has_legacy_v1_mzb1 => Err(
+                            "legacy MZB1 v1 install detected; plug in an OS USB drive to upgrade to single-slot MZB1 v2"
+                                .to_string(),
+                        ),
+                        None => Err("no installed OS found in /mzd-boot/os/meta.toml".to_string()),
+                    },
+                    Ok(None) => Err("no installed OS found in /mzd-boot/os/meta.toml".to_string()),
                     Err(e) => Err(e),
                 };
-                match target.and_then(|(slot, meta)| {
-                    hw.boot_installed_slot(slot, &meta, store).map(|()| slot)
-                }) {
-                    Ok(slot) => return Ok(Stage2ExitReason::BootedInstalled { slot }),
+                match target.and_then(|meta| hw.boot_installed_os(&meta, store)) {
+                    Ok(()) => return Ok(Stage2ExitReason::BootedInstalled),
                     Err(e) => {
                         eprintln!("STAGE2_BOOT_INSTALLED_FAIL: {e}");
                         watch_removed_dev = None;
@@ -1043,7 +1024,7 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                         res.recovered_stock_toob.as_deref(),
                     )
                 } else {
-                    hw.execute_ab_update(&bundle, res.usb_dev.as_deref(), store)
+                    hw.execute_os_update(&bundle, res.usb_dev.as_deref(), store)
                 };
                 match outcome {
                     Stage2ActionOutcome::Succeeded { watched_dev } => {
@@ -1329,9 +1310,9 @@ pub mod linux_stage2 {
     use crate::WriteSafetyAuth;
     use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind, FbProgressSpec};
     use crate::path_a::{
-        PathAInstallOptions, PathAUninstallOptions, SlotOsInstallSpec, TwoStagePayloadSpec,
-        TwoStageSwapOptions, execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
-        execute_two_stage_ab_swap, p3_stage2_overlay_matches_sha256,
+        OsInstallSpec, PathAInstallOptions, PathAUninstallOptions, SingleSlotUpdateOptions,
+        TwoStagePayloadSpec, execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
+        execute_single_slot_update, p3_stage2_overlay_matches_sha256,
     };
     use crate::pid1_helper::linux_sys::{
         MS_NOATIME, MS_RDONLY, MS_REMOUNT, Pid1PathAOps, VipKeepaliveGuard,
@@ -1341,7 +1322,7 @@ pub mod linux_stage2 {
     use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind};
     use crate::sha256::Digest;
     use crate::tar_stream::measure_dir_tree;
-    use mzd_boot_layout::boot_state::SlotBootMode;
+    use mzd_boot_layout::os_meta::{OS_BOOT_DIR_REL_PATH, OS_DIR_REL_PATH};
     use mzd_boot_layout::recovery::{
         RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryStage, load_recovery_journal,
     };
@@ -2076,15 +2057,11 @@ pub mod linux_stage2 {
                 scratch_kind: ScratchMediaKind::UsbDrive,
                 min_scratch_free_bytes: MIN_SCRATCH_FREE_BYTES,
                 policy: ShrinkPolicy::default(),
-                os_spec: SlotOsInstallSpec {
+                os_spec: OsInstallSpec {
                     os_id: bundle.id.clone(),
                     os_name: bundle.name.clone(),
                     os_version: bundle.version.clone(),
-                    boot_mode: SlotBootMode::SwitchRoot,
                     rootfs_source,
-                    kexec_kernel: None,
-                    kexec_dtb: None,
-                    kexec_initramfs: None,
                     cmdline: bundle.cmdline.clone(),
                 },
                 two_stage: two_stage_spec,
@@ -2104,7 +2081,7 @@ pub mod linux_stage2 {
             umount_path(&scratch_str);
             self.active_usb_guard = None;
             // On success (`ActionComplete`), remount `p4`/`p3` strictly READ-ONLY so
-            // `refresh_menu_state_from_store` can read `boot-state.toml` while leaving ext4
+            // `refresh_menu_state_from_store` can read `os/meta.toml` while leaving ext4
             // 100% clean (`EXT4_VALID_FS=1`, zero dirty journal!) if the user power-cycles before
             // pressing Restart. On pre-write failure returning to MainMenu, remount RW so
             // interactive `★` default / Update actions remain usable.
@@ -2126,7 +2103,7 @@ pub mod linux_stage2 {
             }
         }
 
-        fn execute_ab_update(
+        fn execute_os_update(
             &mut self,
             bundle: &UsbBundleInfo,
             usb_dev: Option<&Path>,
@@ -2147,7 +2124,7 @@ pub mod linux_stage2 {
                 Ok(g) => g,
                 Err(e) => {
                     return Stage2ActionOutcome::Failed {
-                        err: format!("failed to start VIP SPI keepalive before A/B swap: {e}"),
+                        err: format!("failed to start VIP SPI keepalive before OS update: {e}"),
                         recovery_in_progress: false,
                     };
                 }
@@ -2168,24 +2145,20 @@ pub mod linux_stage2 {
                 done: false,
                 tip: None,
             });
-            let os_spec = SlotOsInstallSpec {
+            let os_spec = OsInstallSpec {
                 os_id: bundle.id.clone(),
                 os_name: bundle.name.clone(),
                 os_version: bundle.version.clone(),
-                boot_mode: SlotBootMode::SwitchRoot,
                 rootfs_source,
-                kexec_kernel: None,
-                kexec_dtb: None,
-                kexec_initramfs: None,
                 cmdline: bundle.cmdline.clone(),
             };
 
-            if !store.has_valid_mzb1() {
+            if !store.has_valid_or_legacy_v1_mzb1() {
                 self.reclaim_fb0_presenter(fb_prog);
                 self.active_usb_guard = None;
                 let _ = vip_guard.stop_and_join();
                 return Stage2ActionOutcome::Failed {
-                    err: "Two-Stage A/B swap requires valid MZB1 state on /dev/mmcblk0boot1"
+                    err: "Single-slot OS update requires valid MZB1 v2 (or upgradeable v1) state on /dev/mmcblk0boot1"
                         .to_string(),
                     recovery_in_progress: false,
                 };
@@ -2195,7 +2168,7 @@ pub mod linux_stage2 {
                 self.active_usb_guard = None;
                 let _ = vip_guard.stop_and_join();
                 return Stage2ActionOutcome::Failed {
-                    err: "Two-Stage A/B swap requires /dev/mmcblk0boot1".to_string(),
+                    err: "Single-slot OS update requires /dev/mmcblk0boot1".to_string(),
                     recovery_in_progress: false,
                 };
             };
@@ -2295,7 +2268,7 @@ pub mod linux_stage2 {
                 };
             }
 
-            let res = execute_two_stage_ab_swap(&TwoStageSwapOptions {
+            let res = execute_single_slot_update(&SingleSlotUpdateOptions {
                 p4_dir: self.paths.data_dir.clone(),
                 p3_dir: self.paths.p3_dir.clone(),
                 ffx00_path: self.paths.ffx00_path.clone(),
@@ -2540,46 +2513,31 @@ pub mod linux_stage2 {
             }
         }
 
-        fn boot_installed_slot(
+        fn boot_installed_os(
             &mut self,
-            slot: SlotId,
-            meta: &SlotMetadata,
+            _meta: &OsMeta,
             store: &mut dyn BootControlStore,
         ) -> Result<(), String> {
-            // Two-Stage #38 Stage 1 cold-boot handoff: when valid MZB1 exists and the canonical
-            // Stage 1 slot boot directory has zImage + board.dtb, arm MZB1 BootCustomOnce (with
-            // boot_attempts = 0 so Recovery Retry works cleanly) and cold-reboot into Stage 1!
-            let stage1_boot_dir = self
-                .paths
-                .data_dir
-                .join(format!("mzd-boot/slots/{}/boot", slot.as_str()));
-            let has_stage1_slot_boot = stage1_boot_dir.join("zImage").is_file()
+            // Two-Stage #38 Stage 1 cold-boot handoff: when valid MZB1 v2 exists and the canonical
+            // single-slot boot directory (`p4:/mzd-boot/os/boot/`) has zImage + board.dtb, arm
+            // MZB1 BootCustomOnce (with boot_attempts = 0 so Recovery Retry works cleanly) and
+            // cold-reboot into Stage 1!
+            let stage1_boot_dir = self.paths.data_dir.join(OS_BOOT_DIR_REL_PATH);
+            let has_stage1_os_boot = stage1_boot_dir.join("zImage").is_file()
                 && stage1_boot_dir.join("board.dtb").is_file();
-            if store.has_valid_mzb1()
-                && has_stage1_slot_boot
-                && store.prepare_stage1_boot_custom(slot)?
-            {
+            if store.has_valid_mzb1() && has_stage1_os_boot && store.prepare_stage1_boot_custom()? {
                 return self.reboot_system();
             }
 
-            let slot_root = self.paths.data_dir.join(&meta.rootfs_dir);
-            let boot_dir = if slot_root.join("cmu-boot.toml").is_file() {
-                slot_root
+            let os_dir = self.paths.data_dir.join(OS_DIR_REL_PATH);
+            let boot_dir = if os_dir.join("cmu-boot.toml").is_file() {
+                os_dir
             } else {
-                let parent = self
-                    .paths
-                    .data_dir
-                    .join(format!("mzd-boot/slots/{}", slot.as_str()));
-                if parent.join("cmu-boot.toml").is_file() {
-                    parent
-                } else {
-                    parent.join("boot")
-                }
+                stage1_boot_dir
             };
             if !boot_dir.join("cmu-boot.toml").is_file() {
                 return Err(format!(
-                    "installed slot {} missing cmu-boot.toml under {}",
-                    slot.as_str(),
+                    "installed OS missing boot payload under {}",
                     boot_dir.display()
                 ));
             }
@@ -2680,7 +2638,7 @@ pub mod linux_stage2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mzd_boot_layout::boot_state::{SlotBootMode, SlotId, SlotMetadata};
+    use mzd_boot_layout::os_meta::save_os_meta_atomic;
     use mzd_boot_menu::state::MenuInput;
     use std::collections::VecDeque;
 
@@ -2712,30 +2670,22 @@ mod tests {
         }
     }
 
-    fn sample_installed_boot_state(name: &str, ver: &str, attempts: u32) -> BootState {
-        let mut st = BootState::new_empty();
-        st.commit_slot_install(
-            SlotId::A,
-            SlotMetadata {
-                present: true,
-                os_id: Some("greenlight".to_string()),
-                os_name: name.to_string(),
-                os_version: Some(ver.to_string()),
-                boot_mode: SlotBootMode::SwitchRoot,
-                rootfs_dir: SlotId::A.default_rootfs_relpath().to_string(),
-                kernel_relpath: None,
-                dtb_relpath: None,
-                initramfs_relpath: None,
-                cmdline: None,
-                kernel_sha256: None,
-                rootfs_sha256: Some("b".repeat(64)),
-                rootfs_tar_sha256: None,
-            },
-            Some("a".repeat(64)),
-        )
-        .unwrap();
-        st.boot_attempts = attempts;
-        st
+    fn sample_installed_snapshot(name: &str, ver: &str, attempts: u8) -> Stage2BootSnapshot {
+        Stage2BootSnapshot {
+            os_meta: Some(OsMeta {
+                id: Some("greenlight".to_string()),
+                name: name.to_string(),
+                version: Some(ver.to_string()),
+                rootfs_tar_sha256: Some("b".repeat(64)),
+                mzd_boot_version: Some("2.0.0".to_string()),
+            }),
+            default_os: DefaultOs::Custom,
+            trial_pending: attempts > 0,
+            boot_attempts: attempts,
+            max_attempts: 3,
+            mzd_boot_sha256: Some("a".repeat(64)),
+            has_legacy_v1_mzb1: false,
+        }
     }
 
     fn sample_usb_bundle(name: &str, ver: &str) -> UsbBundleInfo {
@@ -2760,7 +2710,7 @@ mod tests {
     }
 
     struct InMemoryBootControlStore {
-        state: Option<BootState>,
+        state: Option<Stage2BootSnapshot>,
         next_action: Option<Stage2BootIntent>,
         fail_save_default: bool,
         saved_defaults: Vec<DefaultOsChoice>,
@@ -2776,7 +2726,7 @@ mod tests {
             }
         }
 
-        fn with_state(st: BootState) -> Self {
+        fn with_state(st: Stage2BootSnapshot) -> Self {
             Self {
                 state: Some(st),
                 next_action: None,
@@ -2787,7 +2737,7 @@ mod tests {
     }
 
     impl BootControlStore for InMemoryBootControlStore {
-        fn load(&self) -> Result<Option<BootState>, String> {
+        fn load(&self) -> Result<Option<Stage2BootSnapshot>, String> {
             Ok(self.state.clone())
         }
 
@@ -2802,11 +2752,6 @@ mod tests {
             } else {
                 Err("no boot state".to_string())
             }
-        }
-
-        fn save_boot_state(&mut self, state: &BootState) -> Result<(), String> {
-            self.state = Some(state.clone());
-            Ok(())
         }
 
         fn consume_next_action(&mut self) -> Option<Stage2BootIntent> {
@@ -2939,23 +2884,14 @@ mod tests {
             self.first_install_outcome.take().unwrap()
         }
 
-        fn execute_ab_update(
+        fn execute_os_update(
             &mut self,
             bundle: &UsbBundleInfo,
             _usb_dev: Option<&Path>,
-            store: &mut dyn BootControlStore,
+            _store: &mut dyn BootControlStore,
         ) -> Stage2ActionOutcome {
-            self.actions_log.push(format!("ab_update:{}", bundle.name));
-            let res = self.ab_update_outcome.take().unwrap();
-            if matches!(res, Stage2ActionOutcome::Succeeded { .. }) {
-                let updated = sample_installed_boot_state(
-                    &bundle.name,
-                    bundle.version.as_deref().unwrap_or("2.0.0"),
-                    0,
-                );
-                let _ = store.save_boot_state(&updated);
-            }
-            res
+            self.actions_log.push(format!("os_update:{}", bundle.name));
+            self.ab_update_outcome.take().unwrap()
         }
 
         fn execute_restore_factory(
@@ -2967,14 +2903,13 @@ mod tests {
             self.restore_outcome.take().unwrap()
         }
 
-        fn boot_installed_slot(
+        fn boot_installed_os(
             &mut self,
-            slot: SlotId,
-            meta: &SlotMetadata,
+            meta: &OsMeta,
             _store: &mut dyn BootControlStore,
         ) -> Result<(), String> {
             self.actions_log
-                .push(format!("boot_installed:{}:{}", slot.as_str(), meta.os_name));
+                .push(format!("boot_installed:{}", meta.name));
             self.boot_installed_result.clone()
         }
 
@@ -3052,8 +2987,8 @@ mod tests {
 
     #[test]
     fn stage2_main_menu_favorites_star_toggle_ab_update_try_and_restore_factory() {
-        // 1. ★ Favorites toggle persists via BootControlStore, then live USB A/B Update -> Complete -> Restart
-        let mut store = InMemoryBootControlStore::with_state(sample_installed_boot_state(
+        // 1. ★ Favorites toggle persists via BootControlStore, then live USB Single-Slot Update -> Complete -> Restart
+        let mut store = InMemoryBootControlStore::with_state(sample_installed_snapshot(
             "Greenlight",
             "1.0.0",
             0,
@@ -3068,7 +3003,7 @@ mod tests {
                 MenuInput::RotateCw, // focus=1 (Install Greenlight 2.1.0)
                 MenuInput::OkPress,  // ConfirmInstall
                 MenuInput::RotateCw, // focus=1 (Install)
-                MenuInput::OkPress,  // triggers A/B update
+                MenuInput::OkPress,  // triggers single-slot OS update
             ],
             Some("/dev/sda1"),
             None,
@@ -3087,14 +3022,10 @@ mod tests {
             run_stage2_session(&Stage2SessionConfig::default(), &mut store, &mut hw).unwrap();
         assert_eq!(exit, Stage2ExitReason::RestartRequested);
         assert_eq!(store.saved_defaults, vec![DefaultOsChoice::Stock]);
-        assert_eq!(hw.actions_log, vec!["ab_update:Greenlight", "reboot"]);
-        assert_eq!(
-            store.load().unwrap().unwrap().slot_a.os_version.as_deref(),
-            Some("2.1.0")
-        );
+        assert_eq!(hw.actions_log, vec!["os_update:Greenlight", "reboot"]);
 
         // 2. Try <OS> via oc_kexec_jump.ko
-        let mut store_try = InMemoryBootControlStore::with_state(sample_installed_boot_state(
+        let mut store_try = InMemoryBootControlStore::with_state(sample_installed_snapshot(
             "Greenlight",
             "1.0.0",
             0,
@@ -3119,7 +3050,7 @@ mod tests {
         );
 
         // 3. Restore Factory gated on 3 GB scratch media -> Restore Complete -> Restart
-        let mut store_rst = InMemoryBootControlStore::with_state(sample_installed_boot_state(
+        let mut store_rst = InMemoryBootControlStore::with_state(sample_installed_snapshot(
             "Greenlight",
             "1.0.0",
             0,
@@ -3166,7 +3097,7 @@ mod tests {
     #[test]
     fn stage2_recovery_and_error_screens_recover_cleanly_and_toml_store_is_atomic() {
         // 1. 3x failed boots automatically enter Recovery screen; OK boots Stock Mazda Connect!
-        let mut store_rec = InMemoryBootControlStore::with_state(sample_installed_boot_state(
+        let mut store_rec = InMemoryBootControlStore::with_state(sample_installed_snapshot(
             "Greenlight",
             "1.0.0",
             3,
@@ -3180,13 +3111,13 @@ mod tests {
         assert!(matches!(hw_rec.screens_seen[0], Screen::Recovery { .. }));
 
         // 2. Pre-write failure shows calm Error(can_return_to_menu=true) -> OK returns to Main -> Boot Stock!
-        let mut store_err = InMemoryBootControlStore::with_state(sample_installed_boot_state(
+        let mut store_err = InMemoryBootControlStore::with_state(sample_installed_snapshot(
             "Greenlight",
             "1.0.0",
             0,
         ));
         let mut hw_err = ScriptedStage2Hw::new();
-        hw_err.boot_installed_result = Err("corrupt slot kernel".to_string());
+        hw_err.boot_installed_result = Err("corrupt OS kernel".to_string());
         hw_err.push_inputs(vec![MenuInput::OkPress], None, None); // BootInstalled fails -> Error screen
         hw_err.push_inputs(
             vec![
@@ -3209,33 +3140,24 @@ mod tests {
             }
         ));
 
-        // 3. BootStateTomlStore atomic persistence + one-shot next-action consumption
-        let tmp = TempDir::new("toml-store");
-        let mut toml_store = BootStateTomlStore::new(tmp.path(), false);
-        assert!(toml_store.load().unwrap().is_none());
-        assert!(toml_store.save_default_os(DefaultOsChoice::Stock).is_err());
+        // 3. Mzb1BootControlStore empty load & one-shot next-action consumption
+        let tmp = TempDir::new("mzb1-empty-store");
+        let mut empty_store = Mzb1BootControlStore::new(tmp.path(), None, None, true, false);
+        assert!(empty_store.load().unwrap().is_none());
+        assert!(empty_store.save_default_os(DefaultOsChoice::Stock).is_err());
 
-        let initial = sample_installed_boot_state("Greenlight", "2.0.0", 0);
-        toml_store.save_boot_state(&initial).unwrap();
-        toml_store
-            .save_default_os(DefaultOsChoice::Stock)
-            .expect("persist default_os=stock");
-        assert_eq!(
-            toml_store.load().unwrap().unwrap().default_os,
-            DefaultOs::Stock
-        );
-
-        let na_path = toml_store.next_action_path();
+        fs::create_dir_all(tmp.path().join("mzd-boot")).unwrap();
+        let na_path = empty_store.next_action_path();
         fs::write(&na_path, "confirm-restore\n").unwrap();
         assert_eq!(
-            toml_store.consume_next_action(),
+            empty_store.consume_next_action(),
             Some(Stage2BootIntent::ConfirmRestore)
         );
         assert!(
             !na_path.exists(),
             "next-action must be unlinked immediately"
         );
-        assert_eq!(toml_store.consume_next_action(), None);
+        assert_eq!(empty_store.consume_next_action(), None);
 
         // Helper contracts (Two-Stage p4-only; legacy 3-part p3-as-OS-data is retired!)
         assert_eq!(select_stage2_os_data_dev(true), Some("/dev/mmcblk0p4"));
@@ -3247,10 +3169,8 @@ mod tests {
         assert!(try_args.contains(&"--no-bootloop-track".to_string()));
         assert!(!try_args.contains(&"--kexec-module".to_string()));
 
-        let boot_args = build_stage2_boot_installed_args(
-            Path::new("/tmp/mzd-data/mzd-boot/slots/a/boot"),
-            None,
-        );
+        let boot_args =
+            build_stage2_boot_installed_args(Path::new("/tmp/mzd-data/mzd-boot/os/boot"), None);
         assert_eq!(boot_args[0], "boot");
         assert!(boot_args.contains(&"--no-bootloop-track".to_string()));
         assert!(!boot_args.contains(&"--kexec-module".to_string()));
@@ -3353,9 +3273,11 @@ mod tests {
 
         // Already-installed car launched from Stock Mazda Connect (`cancel_exits_to_stock = true`)
         // with `--initial-screen confirm-install`: pressing Exit/Cancel returns to Mazda Connect!
-        let mut installed_store = InMemoryBootControlStore::with_state(
-            sample_installed_boot_state("Greenlight", "2.0.0", 0),
-        );
+        let mut installed_store = InMemoryBootControlStore::with_state(sample_installed_snapshot(
+            "Greenlight",
+            "2.0.0",
+            0,
+        ));
         let mut hw_cancel_stock = ScriptedStage2Hw::new();
         let usb_bundle_for_cancel = sample_usb_bundle("Greenlight", "2.1.0");
         hw_cancel_stock
@@ -3403,9 +3325,15 @@ mod tests {
         let boot1 = tmp.path().join("boot1.img");
         fs::write(&boot1, vec![0u8; 4 * 1024 * 1024]).unwrap();
 
-        // Seed boot-state.toml + MZB1 on boot1
-        let st = sample_installed_boot_state("Greenlight", "2.3.0", 0);
-        save_boot_state_atomic(&data_root.join(BOOT_STATE_REL_PATH), &st).unwrap();
+        // Seed immutable p4:/mzd-boot/os/meta.toml + MZB1 v2 on boot1
+        let meta = OsMeta {
+            id: Some("greenlight".to_string()),
+            name: "Greenlight".to_string(),
+            version: Some("2.3.0".to_string()),
+            rootfs_tar_sha256: Some("b".repeat(64)),
+            mzd_boot_version: Some("2.0.0".to_string()),
+        };
+        save_os_meta_atomic(&data_root.join(OS_META_REL_PATH), &meta).unwrap();
 
         let mut store =
             Mzb1BootControlStore::new(&data_root, Some(boot1.clone()), None, true, false);
@@ -3413,8 +3341,7 @@ mod tests {
 
         let mzb_init = Mzb1ControlBlock {
             seq: 1,
-            active_slot: SlotId::A,
-            pending_slot: None,
+            trial_pending: false,
             default_os: DefaultOs::Custom,
             next_action: Mzb1NextAction::BootMenu,
             boot_attempts: 0,
@@ -3429,7 +3356,7 @@ mod tests {
         };
         store
             .write_mzb1_block(&mzb_init)
-            .expect("write initial MZB1");
+            .expect("write initial MZB1 v2");
         assert!(store.has_valid_mzb1());
 
         // ★ toggle persists atomically to opposite boot1 sector!
@@ -3455,47 +3382,29 @@ mod tests {
             Mzb1NextAction::None
         );
 
-        // prepare_stage1_boot_custom clears boot_attempts=0 & sets BootCustomOnce
-        assert!(store.prepare_stage1_boot_custom(SlotId::B).unwrap());
-        let arb_c = store.read_mzb1().unwrap().unwrap();
-        assert_eq!(arb_c.block.active_slot, SlotId::B);
-        assert_eq!(arb_c.block.pending_slot, None);
-        assert_eq!(arb_c.block.boot_attempts, 0);
-        assert_eq!(arb_c.block.next_action, Mzb1NextAction::BootCustomOnce);
-
-        // P1-1 regression: when MZB1 has an unsettled `pending_slot = Some(B)` while `active_slot = A`,
-        // `load()` MUST preserve BOTH `active_slot = A` and `pending_slot = Some(B)` (`effective_slot() == B`),
-        // AND `prepare_stage1_boot_custom(SlotId::B)` MUST NOT permanently promote `B` (must preserve
-        // `active_slot = A`, `pending_slot = Some(B)` so 3-strike rollback to `A` stays intact!).
-        let mzb_pending = Mzb1ControlBlock {
-            active_slot: SlotId::A,
-            pending_slot: Some(SlotId::B),
-            boot_attempts: 1,
+        // prepare_stage1_boot_custom clears boot_attempts=0, preserves trial_pending, & sets BootCustomOnce
+        let mzb_trial = Mzb1ControlBlock {
+            trial_pending: true,
+            boot_attempts: 2,
             max_attempts: 3,
             next_action: Mzb1NextAction::BootMenu,
-            ..arb_c.block.clone()
+            ..store.read_mzb1().unwrap().unwrap().block
         };
         store
-            .write_mzb1_block(&mzb_pending)
-            .expect("write unsettled pending MZB1");
-        let loaded_pending = store.load().unwrap().unwrap();
-        assert_eq!(loaded_pending.active_slot, SlotId::A);
-        assert_eq!(loaded_pending.pending_slot, Some(SlotId::B));
-        assert_eq!(loaded_pending.effective_slot(), SlotId::B);
-        assert_eq!(loaded_pending.boot_attempts, 1);
+            .write_mzb1_block(&mzb_trial)
+            .expect("write unsettled trial MZB1 v2");
+        let loaded_trial = store.load().unwrap().unwrap();
+        assert!(loaded_trial.trial_pending);
+        assert_eq!(loaded_trial.boot_attempts, 2);
 
-        assert!(store.prepare_stage1_boot_custom(SlotId::B).unwrap());
-        let arb_keep_pending = store.read_mzb1().unwrap().unwrap();
-        assert_eq!(arb_keep_pending.block.active_slot, SlotId::A);
-        assert_eq!(arb_keep_pending.block.pending_slot, Some(SlotId::B));
-        assert_eq!(arb_keep_pending.block.boot_attempts, 0);
+        assert!(store.prepare_stage1_boot_custom().unwrap());
+        let arb_keep_trial = store.read_mzb1().unwrap().unwrap();
+        assert!(arb_keep_trial.block.trial_pending);
+        assert_eq!(arb_keep_trial.block.boot_attempts, 0);
         assert_eq!(
-            arb_keep_pending.block.next_action,
+            arb_keep_trial.block.next_action,
             Mzb1NextAction::BootCustomOnce
         );
-        let synced_bs = store.load().unwrap().unwrap();
-        assert_eq!(synced_bs.active_slot, SlotId::A);
-        assert_eq!(synced_bs.pending_slot, Some(SlotId::B));
 
         // prepare_stage1_boot_stock sets BootStock
         assert!(store.prepare_stage1_boot_stock().unwrap());
@@ -3504,13 +3413,16 @@ mod tests {
             Mzb1NextAction::BootStock
         );
 
-        // parse_stage1_cmdline_rc detects strike exhaustion (rc=2)
+        // parse_stage1_cmdline_rc detects strike exhaustion (rc=2) and OS load error (rc=3)
         assert_eq!(
             parse_stage1_cmdline_rc("console=ttymxc1,115200 mzd_boot.stage1_rc=2"),
             Some(2)
         );
         assert!(cmdline_indicates_stage1_recovery(
-            "rdinit=/mzd-boot mzd_boot.stage1_ver=1.0.0 mzd_boot.stage1_rc=2"
+            "rdinit=/mzd-boot mzd_boot.stage1_ver=2.0.0 mzd_boot.stage1_rc=2"
+        ));
+        assert!(cmdline_indicates_stage1_recovery(
+            "rdinit=/mzd-boot mzd_boot.stage1_ver=2.0.0 mzd_boot.stage1_rc=3"
         ));
         assert!(!cmdline_indicates_stage1_recovery(
             "rdinit=/mzd-boot mzd_boot.stage1_rc=0"
@@ -3617,7 +3529,7 @@ mod tests {
         );
 
         // 2. Installed car Restore Factory with 10,999 mV refuses -> Back to Menu -> Boot Stock!
-        let mut store_rst = InMemoryBootControlStore::with_state(sample_installed_boot_state(
+        let mut store_rst = InMemoryBootControlStore::with_state(sample_installed_snapshot(
             "Greenlight",
             "2.0.0",
             0,
@@ -3767,7 +3679,6 @@ mod tests {
             &boot1,
             &Mzb1ControlBlock {
                 seq: 1,
-                active_slot: SlotId::A,
                 p3_start_lba: plan.installed.p3.start_sector,
                 p3_sectors: plan.installed.p3.sector_count,
                 p4_start_lba: plan.installed.p4.start_sector,

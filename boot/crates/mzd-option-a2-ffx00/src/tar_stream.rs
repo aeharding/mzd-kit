@@ -146,7 +146,7 @@ pub enum TarTreePolicy {
     /// Strict policy for Stock `mmcblk0p1` RelFS backup/restore: forbids absolute symlinks,
     /// `..`-escaping symlinks, and all special file nodes (char/block/FIFO/socket).
     Strict,
-    /// OS rootfs staging policy for `mmcblk0p3/mzd-boot/slots/{a,b}/rootfs`: allows rootfs-internal
+    /// OS rootfs staging policy for `mmcblk0p4/mzd-boot/os/rootfs`: allows rootfs-internal
     /// absolute symlinks (e.g. `/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3`, `/run/dbus`) while
     /// still rejecting `..` traversal & NULs, and skips special device nodes (since kernel
     /// `devtmpfs` populates `/dev` dynamically at boot, P0-4).

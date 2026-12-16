@@ -160,10 +160,6 @@ fn forbidden_targets_and_safety_interlocks_fail_closed() {
     // Verify helper self-check for 2-entry Stage 1 TOOB builder
     let built = build_option_a2_toob_sector(76 * 1024, 152, 24).unwrap();
     assert_eq!(parse_toob_sector(&built).unwrap().entries.len(), 2);
-
-    // Verify pure-Rust CPIO helper rejects path traversal
-    assert!(option_a2_ffx00::cpio::build_stock_cpio_trailer(b"abc", "../etc/passwd").is_err());
-    assert!(option_a2_ffx00::cpio::build_stock_cpio_trailer(b"abc", "/abs/path").is_err());
 }
 
 #[test]

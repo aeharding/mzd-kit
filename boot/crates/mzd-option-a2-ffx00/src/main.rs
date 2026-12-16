@@ -1166,7 +1166,7 @@ fn cmd_path_a_uninstall(args: &[String]) -> i32 {
                 }
                 "--os-id" => {
                     let raw = next_val(args, &mut i, "--os-id")?;
-                    if !mzd_boot_layout::boot_state::is_valid_os_id(&raw) {
+                    if !mzd_boot_layout::os_meta::is_valid_os_id(&raw) {
                         return Err(format!("invalid --os-id `{raw}`"));
                     }
                     os_id = Some(raw);
@@ -1283,7 +1283,7 @@ fn cmd_path_a_uninstall(args: &[String]) -> i32 {
 
 fn cmd_stage2_menu(args: &[String]) -> i32 {
     use option_a2_ffx00::stage2_menu::{
-        BootStateTomlStore, Stage2InitialScreen, Stage2SessionConfig, build_initial_menu_state,
+        Mzb1BootControlStore, Stage2InitialScreen, Stage2SessionConfig, build_initial_menu_state,
     };
 
     let mut initial_screen = Stage2InitialScreen::Menu;
@@ -1336,7 +1336,13 @@ fn cmd_stage2_menu(args: &[String]) -> i32 {
         bench_stdin,
         ..Stage2SessionConfig::default()
     };
-    let mut store = BootStateTomlStore::new(&data_dir, !dry_run);
+    let mut store = Mzb1BootControlStore::new(
+        &data_dir,
+        boot1_path.clone(),
+        Some(ffx00_path.clone()),
+        dry_run,
+        !dry_run,
+    );
 
     if dry_run {
         let state = build_initial_menu_state(&store, &cfg);

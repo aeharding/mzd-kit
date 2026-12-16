@@ -6,14 +6,14 @@
 # early-probe `/lib/firmware/**` for WL1285Q Wi-Fi/BT, CODA960 VPU, SDMA, and regulatory.db).
 # Zero `lib-runtime.sh` sourcing, zero `awk` forks, zero `hwclock`/`debugfs`/`ip link`:
 #   1. Mounts `/proc`, `/sys`, `/dev`, `/run` (tmpfs).
-#   2. Parses `mzd_boot.slot={a|b}` & `mzd_boot.stage1_ver=` from `/proc/cmdline`.
+#   2. Parses `mzd_boot.target=os` & `mzd_boot.stage1_ver=` from `/proc/cmdline`.
 #   3. Waits strictly for `/dev/mmcblk0p4` at 5 ms cadence (0 ms when already ready; never falls
 #      back to 16 MiB kernel-RO Stage 2 `/dev/mmcblk0p3`).
 #   4. Mounts the OS/persist partition ONCE strictly READ-ONLY at `/run/mzd-boot/p4-root`
 #      (`ro,noatime,nodiratime,nosuid,nodev` — 0 eMMC writes, ~15 ms on clean ACC-OFF!),
-#      bind-mounts `slots/<slot>/rootfs` strictly READ-ONLY (`MNT_READONLY`) onto `/newroot`,
+#      bind-mounts `mzd-boot/os/rootfs` strictly READ-ONLY (`MNT_READONLY`) onto `/newroot`,
 #      stamps `/run/mzd-boot/p3-booted`, moves `/proc /sys /run /dev` into `/newroot/*`, and
-#      `exec switch_root`s directly into the slot's `/init` (which adopts `/run/mzd-boot/p4-root`
+#      `exec switch_root`s directly into the OS `/init` (which adopts `/run/mzd-boot/p4-root`
 #      RO at `/mnt/p3-persist`, launches `mzdd` + `mzd-guest` immediately, and promotes `p4`
 #      + persist bind mounts RW asynchronously in parallel with EGL bring-up!).
 
@@ -88,18 +88,20 @@ if [ "$S1_TEST_MODE" != "1" ]; then
     _slot_mounted /run || mount -t tmpfs -o size=32M,mode=0755 tmpfs /run 2>/dev/null || true
 fi
 
-S1_SLOT=""
+S1_TARGET=""
 S1_VER=""
 if [ -r "$S1_PROC_CMDLINE" ]; then
     IFS= read -r S1_CMDLINE < "$S1_PROC_CMDLINE" || S1_CMDLINE=""
     for _tok in $S1_CMDLINE; do
         case "$_tok" in
-            mzd_boot.slot=a|mzd_boot.slot=b) S1_SLOT="${_tok#mzd_boot.slot=}" ;;
+            mzd_boot.target=os|mzd_boot.target=stage2|mzd_boot.target=bench)
+                S1_TARGET="${_tok#mzd_boot.target=}"
+                ;;
             mzd_boot.stage1_ver=*) S1_VER="${_tok#mzd_boot.stage1_ver=}" ;;
         esac
     done
 fi
-[ -n "$S1_SLOT" ] || S1_SLOT="a"
+[ -n "$S1_TARGET" ] || S1_TARGET="os"
 
 # 0 ms fast-path when p4 is already enumerated; else 5 ms poll up to 3 s (strictly p4-only).
 S1_DATA_DEV=""
@@ -139,9 +141,9 @@ if [ "$S1_TEST_MODE" != "1" ]; then
     fi
 fi
 
-S1_ROOTFS="${S1_P4_MNT}/mzd-boot/slots/${S1_SLOT}/rootfs"
+S1_ROOTFS="${S1_P4_MNT}/mzd-boot/os/rootfs"
 if [ -L "$S1_ROOTFS" ] || [ ! -d "$S1_ROOTFS" ]; then
-    _slot_fail "stage1 missing slot rootfs ${S1_ROOTFS}"
+    _slot_fail "stage1 missing OS rootfs ${S1_ROOTFS}"
 fi
 
 S1_INIT=""
@@ -153,30 +155,20 @@ for _cand in /sbin/init /init; do
 done
 [ -n "$S1_INIT" ] || _slot_fail "stage1 missing executable init under ${S1_ROOTFS}"
 
-# Pure POSIX shell parse of `[slot_<a|b>]` OS identity from boot-state.toml (0 forks!).
+# Pure POSIX shell parse of immutable flat `mzd-boot/os/meta.toml` (0 forks!).
 S1_OS_ID=""
 S1_OS_VER=""
 S1_RF_SHA=""
 S1_OS_LABEL=""
-S1_STATE="${S1_P4_MNT}/mzd-boot/boot-state.toml"
-if [ -f "$S1_STATE" ] && [ ! -L "$S1_STATE" ] && [ -r "$S1_STATE" ]; then
-    _sec=""
-    _target="slot_${S1_SLOT}"
+S1_META="${S1_P4_MNT}/mzd-boot/os/meta.toml"
+if [ -f "$S1_META" ] && [ ! -L "$S1_META" ] && [ -r "$S1_META" ]; then
     while IFS= read -r _line || [ -n "$_line" ]; do
         _line="${_line%%#*}"
         # Trim leading/trailing whitespace
         _line="${_line#"${_line%%[! 	]*}"}"
         _line="${_line%"${_line##*[! 	]}"}"
         case "$_line" in
-            "") continue ;;
-            \[*\])
-                _sec="${_line#\[}"
-                _sec="${_sec%\]}"
-                continue
-                ;;
-        esac
-        [ "$_sec" = "$_target" ] || continue
-        case "$_line" in
+            ""|\[*\]) continue ;;
             *=*)
                 _k="${_line%%=*}"
                 _v="${_line#*=}"
@@ -186,23 +178,23 @@ if [ -f "$S1_STATE" ] && [ ! -L "$S1_STATE" ] && [ -r "$S1_STATE" ]; then
                     \"*\") _v="${_v#\"}"; _v="${_v%\"}" ;;
                 esac
                 case "$_k" in
-                    os_id) S1_OS_ID="$_v" ;;
-                    os_version) S1_OS_VER="$_v" ;;
+                    id) S1_OS_ID="$_v" ;;
+                    version) S1_OS_VER="$_v" ;;
                     rootfs_tar_sha256) S1_RF_SHA="$_v" ;;
-                    os_name) S1_OS_LABEL="$_v" ;;
+                    name) S1_OS_LABEL="$_v" ;;
                 esac
                 ;;
         esac
-    done < "$S1_STATE"
+    done < "$S1_META"
 fi
 
-echo "PATH_A_DISPATCH: action=stage1_boot_slot slot=${S1_SLOT} stage1_ver=${S1_VER} mode=switch_root rootfs=${S1_ROOTFS} init=${S1_INIT} os=${S1_OS_LABEL}"
+echo "PATH_A_DISPATCH: action=stage1_boot_os target=${S1_TARGET} stage1_ver=${S1_VER} mode=switch_root rootfs=${S1_ROOTFS} init=${S1_INIT} os=${S1_OS_LABEL}"
 
 # Atomically stamp `/run/mzd-boot/p3-booted` before switch_root.
 S1_BOOTED_TMP="${S1_RUN_BOOT}/p3-booted.tmp"
 rm -f "$S1_BOOTED_TMP" 2>/dev/null || true
 {
-    printf 'slot=%s\n' "$S1_SLOT"
+    printf 'target=%s\n' "$S1_TARGET"
     if [ -n "$S1_OS_ID" ]; then printf 'OS_ID=%s\n' "$S1_OS_ID"; fi
     if [ -n "$S1_OS_VER" ]; then printf 'OS_VERSION=%s\n' "$S1_OS_VER"; fi
     if [ -n "$S1_RF_SHA" ]; then printf 'ROOTFS_TAR_SHA256=%s\n' "$S1_RF_SHA"; fi

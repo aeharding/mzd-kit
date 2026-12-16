@@ -598,7 +598,9 @@ fn detect_boot1_factory_fill(file: &File, size: u64, path: &Path) -> Result<u8, 
         let mut s5 = [0u8; mzd_boot_layout::mzb1::MZB1_SIZE];
         read_exact_at(file, &mut s1, mzd_boot_layout::mzb1::MZB1_OFFSET_A, path).is_ok()
             && read_exact_at(file, &mut s5, mzd_boot_layout::mzb1::MZB1_OFFSET_B, path).is_ok()
-            && mzd_boot_layout::mzb1::Mzb1ControlBlock::arbitrate(&s1, &s5).is_ok()
+            && (mzd_boot_layout::mzb1::Mzb1ControlBlock::arbitrate(&s1, &s5).is_ok()
+                || mzd_boot_layout::mzb1::is_legacy_v1_sector(&s1)
+                || mzd_boot_layout::mzb1::is_legacy_v1_sector(&s5))
     };
     if &first4 != b"GLC1" && !has_valid_mzb1 {
         return Err(OptionA2Error::SafetyInterlock(format!(

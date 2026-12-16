@@ -562,41 +562,47 @@ pub(crate) fn syncfs_dir(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn path_a_p3_root_has_boot_state(p3_root: &Path) -> bool {
-    let mb_dir = p3_root.join("mzd-boot");
+pub(crate) fn path_a_p4_root_has_os_meta(p4_root: &Path) -> bool {
+    let mb_dir = p4_root.join("mzd-boot");
     if !std::fs::symlink_metadata(&mb_dir)
         .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
     {
         return false;
     }
-    let bs = mb_dir.join("boot-state.toml");
-    std::fs::symlink_metadata(&bs)
+    let os_dir = mb_dir.join("os");
+    if !std::fs::symlink_metadata(&os_dir)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+    {
+        return false;
+    }
+    let meta = os_dir.join("meta.toml");
+    std::fs::symlink_metadata(&meta)
         .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
 }
 
-pub(crate) fn path_a_p3_has_boot_state() -> bool {
+pub(crate) fn path_a_p4_has_os_meta() -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::ffi::CString;
         let Some(data_dev) = resolve_active_path_a_dev() else {
             return false;
         };
-        // Fast 0-ms check when Path A ext4 persistence is live (RO or RW) at `/mnt/p3-persist`.
+        // Fast 0-ms check when Two-Stage ext4 persistence is live (RO or RW) at `/mnt/p3-persist`.
         if is_p3_persist_mounted() {
-            return path_a_p3_root_has_boot_state(Path::new(PATH_A_PERSIST_MNT));
+            return path_a_p4_root_has_os_meta(Path::new(PATH_A_PERSIST_MNT));
         }
-        // Fast 0-ms check when already booted from internal Path A `mmcblk0p4`/`mmcblk0p3`.
+        // Fast 0-ms check when already booted from internal Two-Stage `mmcblk0p4`.
         if std::fs::symlink_metadata(PATH_A_P3_BOOTED_MARKER)
             .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
         {
             return true;
         }
-        // Two-Stage #38: valid MZB1 on boot1 confirms installed Path A / Stage 1 even in Try mode.
+        // Two-Stage #38: valid MZB1 v2 on boot1 confirms installed Two-Stage even in Try mode.
         if is_mzb1_active() {
             return true;
         }
-        // Live-USB Try mode on a Path A car: briefly mount active data partition strictly read-only
-        // to check for `/mzd-boot/boot-state.toml`, then unconditionally unmount.
+        // Live-USB Try mode on a Two-Stage car: briefly mount active data partition strictly
+        // read-only to check for `/mzd-boot/os/meta.toml`, then unconditionally unmount.
         let mnt_dir = Path::new(PATH_A_PROBE_MNT);
         if let Some(parent) = mnt_dir.parent() {
             if let Ok(pm) = std::fs::symlink_metadata(parent) {
@@ -648,7 +654,7 @@ pub(crate) fn path_a_p3_has_boot_state() -> bool {
             }
         }
         let _guard = ProbeMountGuard(cmnt);
-        path_a_p3_root_has_boot_state(mnt_dir)
+        path_a_p4_root_has_os_meta(mnt_dir)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -737,9 +743,9 @@ fn write_next_action_on_data_partition(data_dev: &str, valid: &str) -> Result<()
             remount_p3_persist_rw()?;
         }
         let persist_root = Path::new(PATH_A_PERSIST_MNT);
-        if !path_a_p3_root_has_boot_state(persist_root) {
+        if !path_a_p4_root_has_os_meta(persist_root) {
             return Err(format!(
-                "live persist mount {PATH_A_PERSIST_MNT} is missing /mzd-boot/boot-state.toml"
+                "live persist mount {PATH_A_PERSIST_MNT} is missing /mzd-boot/os/meta.toml"
             ));
         }
         write_path_a_next_action_atomic(persist_root, valid)?;
@@ -898,7 +904,7 @@ fn request_path_a_next_action(action: &str) -> Result<(), String> {
 }
 
 pub(crate) fn invoke_boot_menu(stock_backup: &Path) {
-    if path_a_p3_has_boot_state() {
+    if path_a_p4_has_os_meta() {
         if let Err(e) = request_path_a_next_action("menu") {
             eprintln!("mzdd: Path A boot menu handoff failed (refusing inline fallback): {e}");
         }
@@ -963,7 +969,7 @@ pub(crate) fn invoke_reboot_stock(
     flight: &mut mzdd_core::flight::FlightRecorder,
     now_ms: u64,
 ) {
-    let p4_available = path_a_p3_has_boot_state();
+    let p4_available = path_a_p4_has_os_meta();
     match choose_reboot_stock_plan(p4_available, live_usb) {
         RebootStockPlan::PathANextAction => {
             eprintln!("mzdd: reboot-stock via Two-Stage MZB1 next-action=boot-stock (live_usb={live_usb})");
@@ -1027,7 +1033,7 @@ pub(crate) fn invoke_reboot_stock(
 }
 
 pub(crate) fn invoke_uninstall() {
-    if path_a_p3_has_boot_state() {
+    if path_a_p4_has_os_meta() {
         if let Err(e) = request_path_a_next_action("confirm-restore") {
             eprintln!(
                 "mzdd: Two-Stage restore-factory handoff failed (refusing inline fallback): {e}"
@@ -1051,7 +1057,7 @@ pub(crate) fn invoke_usb_update(req: &UsbUpdateRequest, stock_backup: &Path) {
             let _ = spawn_and_wait_logged(MZD_BOOT_BIN, &args);
         }
         UsbUpdateMode::Install => {
-            if path_a_p3_has_boot_state() {
+            if path_a_p4_has_os_meta() {
                 if let Err(e) = request_path_a_next_action("confirm-install") {
                     eprintln!(
                         "mzdd: Two-Stage confirm-install handoff failed (refusing inline fallback): {e}"
@@ -1256,10 +1262,10 @@ mod tests {
             RebootStockPlan::Unavailable
         );
 
-        // `path_a_p3_root_has_boot_state` returns true ONLY for regular non-symlink
-        // `mzd-boot/boot-state.toml` (empty/partial p3 partition fails closed).
+        // `path_a_p4_root_has_os_meta` returns true ONLY for regular non-symlink
+        // `mzd-boot/os/meta.toml` (empty/partial p4 partition or symlinked os/ fails closed).
         let base = std::env::temp_dir().join(format!(
-            "mzdd-p3-probe-test-{}-{}",
+            "mzdd-p4-probe-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1267,20 +1273,39 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&base).unwrap();
-        assert!(!path_a_p3_root_has_boot_state(&base));
+        assert!(!path_a_p4_root_has_os_meta(&base));
         let mb = base.join("mzd-boot");
         std::fs::create_dir_all(&mb).unwrap();
-        assert!(!path_a_p3_root_has_boot_state(&base));
+        assert!(!path_a_p4_root_has_os_meta(&base));
+        // Legacy `boot-state.toml` alone MUST NOT pass!
+        std::fs::write(mb.join("boot-state.toml"), b"schema = 1\n").unwrap();
+        assert!(!path_a_p4_root_has_os_meta(&base));
+        let os_dir = mb.join("os");
+        #[cfg(unix)]
+        {
+            let outside_dir = base.join("outside-os");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::fs::write(outside_dir.join("meta.toml"), b"schema = 1\n").unwrap();
+            std::os::unix::fs::symlink(&outside_dir, &os_dir).unwrap();
+            assert!(!path_a_p4_root_has_os_meta(&base));
+            std::fs::remove_file(&os_dir).unwrap();
+        }
+        std::fs::create_dir_all(&os_dir).unwrap();
+        assert!(!path_a_p4_root_has_os_meta(&base));
         #[cfg(unix)]
         {
             let target = base.join("outside.toml");
             std::fs::write(&target, b"schema = 1\n").unwrap();
-            std::os::unix::fs::symlink(&target, mb.join("boot-state.toml")).unwrap();
-            assert!(!path_a_p3_root_has_boot_state(&base));
-            std::fs::remove_file(mb.join("boot-state.toml")).unwrap();
+            std::os::unix::fs::symlink(&target, os_dir.join("meta.toml")).unwrap();
+            assert!(!path_a_p4_root_has_os_meta(&base));
+            std::fs::remove_file(os_dir.join("meta.toml")).unwrap();
         }
-        std::fs::write(mb.join("boot-state.toml"), b"schema = 1\n").unwrap();
-        assert!(path_a_p3_root_has_boot_state(&base));
+        std::fs::write(
+            os_dir.join("meta.toml"),
+            b"schema = 1\nname = \"Greenlight\"\n",
+        )
+        .unwrap();
+        assert!(path_a_p4_root_has_os_meta(&base));
         let _ = std::fs::remove_dir_all(&base);
     }
 

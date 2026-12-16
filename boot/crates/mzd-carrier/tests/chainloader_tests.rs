@@ -5456,41 +5456,7 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
     assert!(env_txt.contains("GL_FH_RESTORE_ERASED_FILL=1\n"));
     assert!(env_txt.contains(&format!("GL_FH_EXPECTED_STOCK_SHA256={stock_sha}\n")));
 
-    // 2. Update (Split-TOOB) flash-helper initrd
-    let upd_kern = synthetic_zimage_bytes(b"LINUX7-UPDATE-V2");
-    let upd_ir = vec![0x28u8, 0xb5, 0x2f, 0xfd, 1, 2, 3, 4, 5, 6, 7, 8];
-    let upd_k_sha = Sha256::hash_bytes(&upd_kern);
-    let upd_i_sha = Sha256::hash_bytes(&upd_ir);
-
-    let upd_res = build_flash_helper_initrd(&FlashHelperBuildInputs {
-        stock_initrd: &stock_initrd,
-        factory_sector0: &extracted.factory_sector0,
-        option_a2_bin: &fake_elf,
-        action: FlashHelperAction::Update {
-            kernel: upd_kern.clone(),
-            initramfs: Some(upd_ir.clone()),
-            target_cmdline: "greenlight.direct_ibc=1 ver=2".to_string(),
-            expected_kernel_sha256: upd_k_sha,
-            expected_initramfs_sha256: Some(upd_i_sha),
-            embed_stock_cpio: true,
-            os_name: Some("MyOS".to_string()),
-        },
-        expected_stock_sha256: Some(stock_sha),
-    })
-    .expect("build update initrd");
-    let (u_entries, u_end) = parse_newc(&upd_res.initrd);
-    assert_eq!(&upd_res.initrd[u_end..], stock_initrd.as_slice());
-    let umap: std::collections::HashMap<_, _> =
-        u_entries.into_iter().map(|(k, m, d)| (k, (m, d))).collect();
-    assert_eq!(umap["gl-fh/kernel.dtb"].1, upd_kern);
-    assert_eq!(umap["gl-fh/initramfs.bin"].1, upd_ir);
-    let uenv = std::str::from_utf8(&umap["gl-fh/action.env"].1).unwrap();
-    assert!(uenv.contains("GL_FH_ACTION=update\n"));
-    assert!(uenv.contains("GL_FH_CMDLINE=greenlight.direct_ibc=1 ver=2\n"));
-    assert!(uenv.contains(&format!("GL_FH_KERNEL_SHA256={upd_k_sha}\n")));
-    assert!(uenv.contains(&format!("GL_FH_INITRAMFS_SHA256={upd_i_sha}\n")));
-
-    // 3. Fail-closed rejections: non-ELF binary, bad sector 0, tampered SHA, unsafe cmdline
+    // 2. Fail-closed rejections: non-ELF binary, bad sector 0
     assert!(matches!(
         build_flash_helper_initrd(&FlashHelperBuildInputs {
             stock_initrd: &stock_initrd,
@@ -5512,54 +5478,13 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
         validate_factory_sector0_for_helper(&bad_s0),
         Err(KexecStockError::InvalidInput(_))
     ));
-    let wrong_sha = Sha256::hash_bytes(b"wrong");
-    assert!(matches!(
-        build_flash_helper_initrd(&FlashHelperBuildInputs {
-            stock_initrd: &stock_initrd,
-            factory_sector0: &extracted.factory_sector0,
-            option_a2_bin: &fake_elf,
-            action: FlashHelperAction::Update {
-                kernel: upd_kern.clone(),
-                initramfs: None,
-                target_cmdline: "greenlight.direct_ibc=1".to_string(),
-                expected_kernel_sha256: wrong_sha,
-                expected_initramfs_sha256: None,
-                embed_stock_cpio: true,
-                os_name: None,
-            },
-            expected_stock_sha256: None,
-        }),
-        Err(KexecStockError::IntegrityMismatch(_))
-    ));
-    assert!(matches!(
-        build_flash_helper_initrd(&FlashHelperBuildInputs {
-            stock_initrd: &stock_initrd,
-            factory_sector0: &extracted.factory_sector0,
-            option_a2_bin: &fake_elf,
-            action: FlashHelperAction::Update {
-                kernel: upd_kern.clone(),
-                initramfs: None,
-                target_cmdline: "greenlight.direct_ibc=1;rm -rf /".to_string(),
-                expected_kernel_sha256: upd_k_sha,
-                expected_initramfs_sha256: None,
-                embed_stock_cpio: true,
-                os_name: None,
-            },
-            expected_stock_sha256: None,
-        }),
-        Err(KexecStockError::InvalidInput(_))
-    ));
 
-    // 4. CLI E2E `--dry-run` for locked Uninstall & Split-TOOB Update invocations!
+    // 3. CLI E2E `--dry-run` for locked Uninstall & fail-closed rejection of retired update/path-a-install!
     let work = TempDir::new("kexec-stock-fh-cli");
     let toob_path = work.path().join("ffx00-stock.bin");
     let a2_path = work.path().join("option-a2-ffx00");
-    let k_path = work.path().join("zImage-v2-dtb");
-    let ir_path = work.path().join("initramfs-v2.cpio.zst");
     fs::write(&toob_path, &toob_img).unwrap();
     fs::write(&a2_path, &fake_elf).unwrap();
-    fs::write(&k_path, &upd_kern).unwrap();
-    fs::write(&ir_path, &upd_ir).unwrap();
 
     let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let out_un = Command::new(bin)
@@ -5585,53 +5510,25 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
     assert!(stdout_un.contains("flash_helper_action=uninstall"));
     assert!(stdout_un.contains("segments=4"));
 
-    let out_up = Command::new(bin)
-        .args([
-            "kexec-stock",
-            "--ffx00-image",
-            toob_path.to_str().unwrap(),
-            "--flash-helper-action",
-            "update",
-            "--kernel",
-            k_path.to_str().unwrap(),
-            "--initramfs",
-            ir_path.to_str().unwrap(),
-            "--cmdline",
-            "greenlight.direct_ibc=1 ver=2",
-            "--expected-kernel-sha256",
-            &upd_k_sha.to_string(),
-            "--expected-initramfs-sha256",
-            &upd_i_sha.to_string(),
-            "--option-a2-bin",
-            a2_path.to_str().unwrap(),
-            "--dry-run",
-        ])
-        .output()
-        .expect("run kexec-stock update dry-run");
-    assert!(
-        out_up.status.success(),
-        "update dry-run failed: {}",
-        String::from_utf8_lossy(&out_up.stderr)
-    );
-    let stdout_up = String::from_utf8_lossy(&out_up.stdout);
-    assert!(stdout_up.contains("flash_helper_action=update"));
-    assert!(stdout_up.contains("segments=4"));
-
-    // Fail-closed: update missing --expected-kernel-sha256 rejected with exit 1.
-    let bad_cli = Command::new(bin)
-        .args([
-            "kexec-stock",
-            "--ffx00-image",
-            toob_path.to_str().unwrap(),
-            "--flash-helper-action",
-            "update",
-            "--kernel",
-            k_path.to_str().unwrap(),
-            "--dry-run",
-        ])
-        .output()
-        .expect("run bad update CLI");
-    assert_eq!(bad_cli.status.code(), Some(1));
+    // Fail-closed: retired Split-TOOB `update` and legacy `path-a-install` actions rejected with exit 1!
+    for retired in ["update", "path-a-install"] {
+        let bad_cli = Command::new(bin)
+            .args([
+                "kexec-stock",
+                "--ffx00-image",
+                toob_path.to_str().unwrap(),
+                "--flash-helper-action",
+                retired,
+                "--dry-run",
+            ])
+            .output()
+            .expect("run retired flash-helper CLI");
+        assert_eq!(bad_cli.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&bad_cli.stderr).contains("retired"),
+            "expected retired error for {retired}"
+        );
+    }
 }
 
 #[test]
@@ -5691,7 +5588,7 @@ fn vault_stage_prefers_mzd_vault_and_falls_back_to_legacy() {
 }
 
 #[test]
-fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
+fn flash_helper_initrd_builds_path_a_uninstall_overlay_and_rejects_bad_scratch_dev() {
     use mzd_carrier::flash_helper::{
         FlashHelperAction, FlashHelperBuildInputs, build_flash_helper_initrd,
     };
@@ -5710,65 +5607,8 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
     let stock_initrd = vec![
         0x1fu8, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    let kern = vec![0x55u8; 4096];
-    let ir = vec![0x66u8; 2048];
-    let k_sha = Sha256::hash_bytes(&kern);
-    let ir_sha = Sha256::hash_bytes(&ir);
 
-    // 1. PathAInstall overlay
-    let res_i = build_flash_helper_initrd(&FlashHelperBuildInputs {
-        stock_initrd: &stock_initrd,
-        factory_sector0: &s0,
-        option_a2_bin: &fake_elf,
-        action: FlashHelperAction::PathAInstall {
-            kernel: kern.clone(),
-            initramfs: ir.clone(),
-            target_cmdline: "mzd.direct_ibc=1".to_string(),
-            expected_kernel_sha256: k_sha,
-            expected_initramfs_sha256: ir_sha,
-            rootfs_rel: "rootfs.tar".to_string(),
-            expected_rootfs_sha256: Some(ir_sha),
-            os_id: Some("greenlight".to_string()),
-            os_name: Some("Greenlight".to_string()),
-            os_version: Some("0.5.0".to_string()),
-            scratch_dev: Some("/dev/sda1".to_string()),
-        },
-        expected_stock_sha256: None,
-    })
-    .expect("build PathAInstall overlay");
-    let txt_i = String::from_utf8_lossy(&res_i.initrd[..res_i.overlay_bytes]);
-    assert!(txt_i.contains("GL_FH_ACTION=path-a-install"));
-    assert!(txt_i.contains("GL_FH_ROOTFS_REL=rootfs.tar"));
-    assert!(txt_i.contains(&format!("GL_FH_ROOTFS_SHA256={ir_sha}")));
-    assert!(txt_i.contains("GL_FH_OS_ID=greenlight"));
-    assert!(txt_i.contains("GL_FH_OS_VERSION=0.5.0"));
-    assert!(txt_i.contains("GL_FH_SCRATCH_DEV=/dev/sda1"));
-
-    // Reject traversal rootfs_rel & unsafe scratch_dev!
-    assert!(
-        build_flash_helper_initrd(&FlashHelperBuildInputs {
-            stock_initrd: &stock_initrd,
-            factory_sector0: &s0,
-            option_a2_bin: &fake_elf,
-            action: FlashHelperAction::PathAInstall {
-                kernel: kern,
-                initramfs: ir,
-                target_cmdline: "mzd.direct_ibc=1".to_string(),
-                expected_kernel_sha256: k_sha,
-                expected_initramfs_sha256: ir_sha,
-                rootfs_rel: "../escape".to_string(),
-                expected_rootfs_sha256: None,
-                os_id: None,
-                os_name: None,
-                os_version: None,
-                scratch_dev: None,
-            },
-            expected_stock_sha256: None,
-        })
-        .is_err()
-    );
-
-    // 2. PathAUninstall overlay
+    // 1. PathAUninstall overlay
     let res_u = build_flash_helper_initrd(&FlashHelperBuildInputs {
         stock_initrd: &stock_initrd,
         factory_sector0: &s0,
@@ -5784,30 +5624,20 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
     assert!(txt_u.contains("GL_FH_ACTION=path-a-uninstall"));
     assert!(txt_u.contains("GL_FH_SCRATCH_DEV=/dev/sdb1"));
 
-    // P1-2 Trap B: ensure_internal_fastboot_cmdline strips live flags & always appends direct_ibc=1
-    let res_norm = build_flash_helper_initrd(&FlashHelperBuildInputs {
-        stock_initrd: &stock_initrd,
-        factory_sector0: &s0,
-        option_a2_bin: &fake_elf,
-        action: FlashHelperAction::PathAInstall {
-            kernel: vec![0x55u8; 4096],
-            initramfs: vec![0x66u8; 2048],
-            target_cmdline: "console=ttymxc1,115200 mzd_boot.live_usb=1 mzd_boot.stock_pid1=1"
-                .to_string(),
-            expected_kernel_sha256: k_sha,
-            expected_initramfs_sha256: ir_sha,
-            rootfs_rel: "rootfs".to_string(),
-            expected_rootfs_sha256: None,
-            os_id: None,
-            os_name: Some("Greenlight".to_string()),
-            os_version: None,
-            scratch_dev: None,
-        },
-        expected_stock_sha256: None,
-    })
-    .expect("build normalized PathAInstall overlay");
-    let txt_norm = String::from_utf8_lossy(&res_norm.initrd[..res_norm.overlay_bytes]);
-    assert!(txt_norm.contains("GL_FH_CMDLINE=console=ttymxc1,115200 mzd.direct_ibc=1\n"));
+    // 2. Unsafe scratch_dev fails closed!
+    assert!(
+        build_flash_helper_initrd(&FlashHelperBuildInputs {
+            stock_initrd: &stock_initrd,
+            factory_sector0: &s0,
+            option_a2_bin: &fake_elf,
+            action: FlashHelperAction::PathAUninstall {
+                os_name: None,
+                scratch_dev: Some("/dev/mmcblk0p1".to_string()),
+            },
+            expected_stock_sha256: None,
+        })
+        .is_err()
+    );
 }
 
 #[test]

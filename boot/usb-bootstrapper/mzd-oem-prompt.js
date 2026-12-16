@@ -532,13 +532,8 @@
         button1: { label: "Cancel", appData: "back" },
         button2: { label: "Install", appData: "confirm_install" }
       };
-      var isFirstPathA = installMode === "path-a-install";
-      var cBody = isFirstPathA
-        ? "Prepares internal storage and installs " + osName + ".\nOriginal Mazda system stays backed up on USB."
-        : "Replaces Mazda Connect at startup.\nOriginal system stays backed up.";
-      var pSub = isFirstPathA
-        ? "Do not turn off the car or remove USB/SD.\nPress brake or open driver door every 5 mins."
-        : "Do not turn off the car or remove USB/SD.";
+      var cBody = "Replaces Mazda Connect at startup.\nOriginal system stays backed up.";
+      var pSub = "Do not turn off the car or remove USB/SD.";
       openDialog(
         fw,
         "Install " + osName + "?",

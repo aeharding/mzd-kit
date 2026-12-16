@@ -735,7 +735,7 @@ pub enum MenuAction {
     TryUsb(Box<UsbBundleInfo>),
     InstallUsb(Box<UsbBundleInfo>),
     UninstallStock,
-    /// User toggled the power-on default OS via `★` Favorites; persist to `boot-state.toml` and stay in menu!
+    /// User toggled the power-on default OS via `★` Favorites; persist to `MZB1 v2` on `boot1` and stay in menu!
     PersistDefaultOs(DefaultOsChoice),
     /// Driver confirmed `[Restart]` on `Screen::ActionComplete` or `Screen::Error`.
     Restart,

@@ -91,9 +91,9 @@ if [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
     fi
 fi
 
-# 1b. Stage 1 MZB1 (`mmcblk0boot1` sectors 1/5) + Path A internal (`mmcblk0p4` two-stage or
-#     legacy `mmcblk0p3`) A/B boot-state settle (reuses live RW `/mnt/p3-persist` directly when
-#     mounted so `SB_RDONLY` is never re-enabled).
+# 1b. Stage 1 `MZB1 v2` (`mmcblk0boot1` sectors 1/5) atomic healthy-boot settle.
+#     `MZB1 v2` is the sole mutable boot-control authority (clears `trial_pending`, resets
+#     `boot_attempts = 0`, zero ext4 writes).
 MZB1_SETTLE_RC=2
 if [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
     settle_mzb1_boot_state "${MZD_MENU_BIN:-/bin/mzd-boot}" "${MZD_BOOT1_DEV:-/dev/mmcblk0boot1}" "${MZD_MZB1_ALLOW_REGULAR:-0}"
@@ -105,26 +105,12 @@ if [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
 fi
 
 PATH_A_DEV=$(resolve_path_a_data_dev /dev/mmcblk0p4 2>/dev/null || printf '%s\n' "${MZD_P3_DEV:-/dev/mmcblk0p4}")
-PATH_A_SETTLED=0
-# On Two-Stage (`#37 + #38`) cars, `MZB1` on `/dev/mmcblk0boot1` is the single mutable
-# boot-control authority: skip legacy `boot-state settle` when `MZB1` settled (`MZB1_SETTLE_RC=0`)
-# so a Stage 1 3-strike rollback (which never writes ext4) cannot have its stale `pending_slot`
-# in `boot-state.toml` mistakenly promoted!
-if [ "$MZB1_SETTLE_RC" -ne 0 ] && [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ] \
-    && { [ "${MZD_P3_DIR_MODE:-0}" = "1" ] || [ -b "$PATH_A_DEV" ] || is_p3_persist_mounted "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS" "$PATH_A_DEV"; }; then
-    if settle_path_a_boot_state "$PATH_A_DEV" "${MZD_P3_SETTLE_MNT:-/mnt/p3-settle}" "${MZD_MENU_BIN:-/bin/mzd-boot}" "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS"; then
-        PATH_A_SETTLED=1
-    fi
-fi
-
-if [ "$MZB1_SETTLE_RC" -eq 0 ] || [ "$PATH_A_SETTLED" -eq 1 ]; then
+if [ "$MZB1_SETTLE_RC" -eq 0 ]; then
     mkdir -p "$(dirname "$SETTLED_STAMP")" 2>/dev/null || true
-    printf 'status=settled\np3_dev=%s\nmzb1=%s\n' "$PATH_A_DEV" "$([ "$MZB1_SETTLE_RC" -eq 0 ] && echo 1 || echo 0)" > "$SETTLED_STAMP"
+    printf 'status=settled\np3_dev=%s\nmzb1=1\n' "$PATH_A_DEV" > "$SETTLED_STAMP"
     boot_stage "path_a_boot_settled"
-    echo "PATH_A_BOOT_SETTLE_OK: dev=$PATH_A_DEV mzb1=$([ "$MZB1_SETTLE_RC" -eq 0 ] && echo 1 || echo 0)"
-    if [ -z "$BOOT_DEV" ] || is_path_a_p3_booted "${MZD_BOOT_RUN_DIR:-/run/mzd-boot}" || [ "$MZB1_SETTLE_RC" -eq 0 ]; then
-        exit 0
-    fi
+    echo "PATH_A_BOOT_SETTLE_OK: dev=$PATH_A_DEV mzb1=1"
+    exit 0
 fi
 
 # 2. Locate mzd-carrier binary (exec-capable regular files only; never execute from noexec CMUBOOT in mount mode)

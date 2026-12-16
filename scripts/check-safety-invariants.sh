@@ -1088,7 +1088,9 @@ fi
 
 for safe_boot_src in \
   "boot/crates/mzd-boot-layout/src/lib.rs" \
-  "boot/crates/mzd-boot-layout/src/boot_state.rs" \
+  "boot/crates/mzd-boot-layout/src/os_meta.rs" \
+  "boot/crates/mzd-boot-layout/src/mzb1.rs" \
+  "boot/crates/mzd-boot-layout/src/mzb1_io.rs" \
   "boot/crates/mzd-boot-layout/src/classifier.rs" \
   "boot/crates/mzd-boot-layout/src/recovery.rs" \
   "boot/crates/mzd-boot-layout/src/two_stage_mbr.rs" \

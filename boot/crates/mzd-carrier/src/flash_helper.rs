@@ -35,8 +35,6 @@ use crate::sha256::{Digest, Sha256};
 pub const DEFAULT_OPTION_A2_BIN_PATH: &str = "/bin/option-a2-ffx00";
 /// Default embedded Stock 3.0.35 `0..=7,783` backup path unpacked by Split-TOOB.
 pub const DEFAULT_EMBEDDED_STOCK_PATH: &str = "/lib/stock/ffx00-stock.bin";
-/// Default Linux 7 `type=2` cmdline written during Stage-0 Safe Updates.
-pub const DEFAULT_UPDATE_CMDLINE: &str = "greenlight.direct_ibc=1";
 /// PID-1 executable path invoked via `rdinit=/gl-flash-helper`.
 pub const FLASH_HELPER_INIT_PATH: &str = "/gl-flash-helper";
 /// Stage 2 interactive PID-1 executable path inside `stage2-overlay.cpio[.gz]`.
@@ -47,10 +45,6 @@ pub const FLASH_HELPER_DATA_DIR: &str = "/gl-fh";
 pub const MAX_OPTION_A2_BIN_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum bounded size for `stage2-overlay.cpio[.gz]` (`12 MiB`).
 pub const MAX_STAGE2_OVERLAY_BYTES: u64 = 12 * 1024 * 1024;
-/// Maximum bounded size for an update kernel payload (`18 MiB`).
-pub const MAX_UPDATE_KERNEL_BYTES: u64 = 18 * 1024 * 1024;
-/// Maximum bounded size for an update initramfs payload (`16 MiB`).
-pub const MAX_UPDATE_INITRAMFS_BYTES: u64 = 16 * 1024 * 1024;
 
 const CPIO_NEWC_HDR_LEN: usize = 110;
 const CPIO_MODE_DIR: u32 = 0o040_755;
@@ -58,6 +52,9 @@ const CPIO_MODE_REG_RO: u32 = 0o100_444;
 const CPIO_MODE_REG_EXEC: u32 = 0o100_755;
 
 /// Requested flash-helper operation inside the `~4 s` Stock 3.0.35 PID-1 helper environment.
+///
+/// Retired legacy Split-TOOB `update` and 3-partition `path-a-install` actions are removed;
+/// installs and updates run exclusively inside Pure-Stock-`3.0.35` Stage 2 (`stage2-menu`).
 #[derive(Debug, Clone)]
 pub enum FlashHelperAction {
     /// Restore factory Stock 3.0.35 sector 0 (optionally refilling `8,192..44,680` with `0xfe`
@@ -66,33 +63,6 @@ pub enum FlashHelperAction {
         restore_erased_fill: bool,
         scrub_boot1: bool,
         os_name: Option<String>,
-    },
-    /// Execute Stage-0 Safe Update (`--allow-upgrade`: revert Sector 0 -> Stock, write new
-    /// Single-TOOB or Split-TOOB payloads from RAM, verify SHA-256 readback, flip Sector 0).
-    Update {
-        kernel: Vec<u8>,
-        initramfs: Option<Vec<u8>>,
-        target_cmdline: String,
-        expected_kernel_sha256: Digest,
-        expected_initramfs_sha256: Option<Digest>,
-        embed_stock_cpio: bool,
-        os_name: Option<String>,
-    },
-    /// Execute Path A first-time `mmcblk0p1` shrink + `mmcblk0p3` creation + Slot A install +
-    /// standalone `mzd-boot` flash (or automatic `MZD_RECOVERY/` resume) strictly as Stock 3.0.35
-    /// PID 1 (zero JCI/`sm`/`gracenote_server` contention, continuous VIP `0x0030` + `DO_WDI`).
-    PathAInstall {
-        kernel: Vec<u8>,
-        initramfs: Vec<u8>,
-        target_cmdline: String,
-        expected_kernel_sha256: Digest,
-        expected_initramfs_sha256: Digest,
-        rootfs_rel: String,
-        expected_rootfs_sha256: Option<Digest>,
-        os_id: Option<String>,
-        os_name: Option<String>,
-        os_version: Option<String>,
-        scratch_dev: Option<String>,
     },
     /// Execute Option 2A full Uninstall (or `MZD_RECOVERY/` resume) back to 0-byte-diff factory
     /// Stock (Sector 0 first -> tail `0xFE` -> exact 512 B MBR -> full `p1` restore -> `boot1`
@@ -126,91 +96,6 @@ pub struct FlashHelperBuildResult {
 
 const fn align4(n: usize) -> usize {
     (n + 3) & !3
-}
-
-/// Normalize a target `/dev/ffx00` `type=2` cmdline for internal Fast-Boot (P1-2 Trap B):
-/// - Strips transient Live-USB / one-shot handoff flags (`mzd_boot.live_usb=1`,
-///   `mzd_boot.stock_pid1=1`, `mzd_boot.skip_p3=1`) so internal cold boots never inherit them.
-/// - Guarantees either `mzd.direct_ibc=1` or `greenlight.direct_ibc=1` is present (appending
-///   `mzd.direct_ibc=1` if neither is set, or falling back to [`DEFAULT_UPDATE_CMDLINE`] when
-///   empty) so internal Fast-Boot keeps 0 ms USB polling overhead.
-pub fn ensure_internal_fastboot_cmdline(raw: Option<&str>) -> String {
-    let mut tokens: Vec<&str> = raw
-        .unwrap_or("")
-        .split_whitespace()
-        .filter(|t| {
-            !matches!(
-                *t,
-                "mzd_boot.live_usb=1"
-                    | "mzd_boot.stock_pid1=1"
-                    | "mzd_boot.skip_p3=1"
-                    | "mzd_boot.confirm_install=1"
-            )
-        })
-        .collect();
-    if tokens.is_empty() {
-        return DEFAULT_UPDATE_CMDLINE.to_string();
-    }
-    let has_direct_ibc = tokens
-        .iter()
-        .any(|t| matches!(*t, "mzd.direct_ibc=1" | "greenlight.direct_ibc=1"));
-    if !has_direct_ibc {
-        tokens.push("mzd.direct_ibc=1");
-    }
-    tokens.join(" ")
-}
-
-fn validate_printable_cmdline(s: &str, label: &str) -> Result<(), KexecStockError> {
-    if s.is_empty() || s.len() >= 512 {
-        return Err(KexecStockError::InvalidInput(format!(
-            "{label} length {} outside [1, 511]",
-            s.len()
-        )));
-    }
-    if s.bytes().any(|b| {
-        !(0x20..=0x7e).contains(&b)
-            || matches!(b, b'\'' | b'"' | b'`' | b'$' | b'\\' | b';' | b'|' | b'&')
-    }) {
-        return Err(KexecStockError::InvalidInput(format!(
-            "{label} contains unsafe or non-printable characters"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_safe_rel_dir(raw: &str, label: &str) -> Result<(), KexecStockError> {
-    if raw.is_empty()
-        || raw.len() > 128
-        || raw.starts_with('/')
-        || raw.ends_with('/')
-        || raw.contains('\\')
-        || raw.bytes().any(|b| !(0x20..=0x7e).contains(&b))
-        || raw
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(KexecStockError::InvalidInput(format!(
-            "invalid {label} `{raw}` (must be a clean relative path)"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_os_id_hint(raw: &str) -> Result<String, KexecStockError> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    let valid = !bytes.is_empty()
-        && bytes.len() <= 48
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_');
-    if !valid {
-        return Err(KexecStockError::InvalidInput(format!(
-            "invalid --os-id `{trimmed}` (expected [a-z0-9][a-z0-9_-]{{0,47}})"
-        )));
-    }
-    Ok(trimmed.to_string())
 }
 
 fn validate_scratch_dev_hint(raw: &str) -> Result<(), KexecStockError> {
@@ -373,7 +258,7 @@ pub fn build_flash_helper_initrd(
         })
     };
 
-    let update_payloads: Option<(&[u8], Option<&[u8]>)> = match &inputs.action {
+    match &inputs.action {
         FlashHelperAction::Uninstall {
             restore_erased_fill,
             scrub_boot1,
@@ -388,160 +273,6 @@ pub fn build_flash_helper_initrd(
             if let Some(name) = sanitize_os_name(os_name) {
                 env_lines.push(format!("GL_FH_OS_NAME={name}"));
             }
-            None
-        }
-        FlashHelperAction::Update {
-            kernel,
-            initramfs,
-            target_cmdline,
-            expected_kernel_sha256,
-            expected_initramfs_sha256,
-            embed_stock_cpio,
-            os_name,
-        } => {
-            if !*embed_stock_cpio {
-                return Err(KexecStockError::InvalidInput(
-                    "embed_stock_cpio = true is mandatory so Zero-USB Uninstall stays intact"
-                        .to_string(),
-                ));
-            }
-            if kernel.is_empty() || kernel.len() as u64 > MAX_UPDATE_KERNEL_BYTES {
-                return Err(KexecStockError::InvalidInput(format!(
-                    "update kernel size {} outside [1, {MAX_UPDATE_KERNEL_BYTES}]",
-                    kernel.len()
-                )));
-            }
-            validate_printable_cmdline(target_cmdline, "update target cmdline")?;
-            let effective_cmdline = ensure_internal_fastboot_cmdline(Some(target_cmdline));
-            validate_printable_cmdline(&effective_cmdline, "update effective cmdline")?;
-            let actual_k = Sha256::hash_bytes(kernel);
-            if actual_k != *expected_kernel_sha256 {
-                return Err(KexecStockError::IntegrityMismatch(format!(
-                    "update kernel SHA-256 mismatch (got {actual_k}, expected {expected_kernel_sha256})"
-                )));
-            }
-            if let Some(ir) = initramfs {
-                if ir.is_empty() || ir.len() as u64 > MAX_UPDATE_INITRAMFS_BYTES {
-                    return Err(KexecStockError::InvalidInput(format!(
-                        "update initramfs size {} outside [1, {MAX_UPDATE_INITRAMFS_BYTES}]",
-                        ir.len()
-                    )));
-                }
-                let exp_i = expected_initramfs_sha256.ok_or_else(|| {
-                    KexecStockError::InvalidInput(
-                        "update with initramfs requires --expected-initramfs-sha256".to_string(),
-                    )
-                })?;
-                let actual_i = Sha256::hash_bytes(ir);
-                if actual_i != exp_i {
-                    return Err(KexecStockError::IntegrityMismatch(format!(
-                        "update initramfs SHA-256 mismatch (got {actual_i}, expected {exp_i})"
-                    )));
-                }
-            } else if expected_initramfs_sha256.is_some() {
-                return Err(KexecStockError::InvalidInput(
-                    "--expected-initramfs-sha256 provided without --initramfs".to_string(),
-                ));
-            }
-            env_lines.push("GL_FH_ACTION=update".to_string());
-            env_lines.push(format!("GL_FH_CMDLINE={effective_cmdline}"));
-            env_lines.push(format!(
-                "GL_FH_KERNEL_PATH={FLASH_HELPER_DATA_DIR}/kernel.dtb"
-            ));
-            env_lines.push(format!("GL_FH_KERNEL_SHA256={expected_kernel_sha256}"));
-            env_lines.push("GL_FH_EMBED_STOCK=1".to_string());
-            if let Some(name) = sanitize_os_name(os_name) {
-                env_lines.push(format!("GL_FH_OS_NAME={name}"));
-            }
-            if let (Some(_), Some(exp_i)) = (initramfs, expected_initramfs_sha256) {
-                env_lines.push(format!(
-                    "GL_FH_INITRAMFS_PATH={FLASH_HELPER_DATA_DIR}/initramfs.bin"
-                ));
-                env_lines.push(format!("GL_FH_INITRAMFS_SHA256={exp_i}"));
-            }
-            Some((kernel.as_slice(), initramfs.as_deref()))
-        }
-        FlashHelperAction::PathAInstall {
-            kernel,
-            initramfs,
-            target_cmdline,
-            expected_kernel_sha256,
-            expected_initramfs_sha256,
-            rootfs_rel,
-            expected_rootfs_sha256,
-            os_id,
-            os_name,
-            os_version,
-            scratch_dev,
-        } => {
-            validate_safe_rel_dir(rootfs_rel, "rootfs_rel")?;
-            if expected_rootfs_sha256.is_some() && !rootfs_rel.ends_with(".tar") {
-                return Err(KexecStockError::InvalidInput(
-                    "expected_rootfs_sha256 requires a .tar rootfs_rel path".to_string(),
-                ));
-            }
-            if let Some(dev) = scratch_dev {
-                validate_scratch_dev_hint(dev)?;
-            }
-            if kernel.is_empty() || kernel.len() as u64 > MAX_UPDATE_KERNEL_BYTES {
-                return Err(KexecStockError::InvalidInput(format!(
-                    "path-a-install kernel size {} outside [1, {MAX_UPDATE_KERNEL_BYTES}]",
-                    kernel.len()
-                )));
-            }
-            if initramfs.is_empty() || initramfs.len() as u64 > MAX_UPDATE_INITRAMFS_BYTES {
-                return Err(KexecStockError::InvalidInput(format!(
-                    "path-a-install initramfs size {} outside [1, {MAX_UPDATE_INITRAMFS_BYTES}]",
-                    initramfs.len()
-                )));
-            }
-            validate_printable_cmdline(target_cmdline, "path-a-install target cmdline")?;
-            let effective_cmdline = ensure_internal_fastboot_cmdline(Some(target_cmdline));
-            validate_printable_cmdline(&effective_cmdline, "path-a-install effective cmdline")?;
-            let actual_k = Sha256::hash_bytes(kernel);
-            if actual_k != *expected_kernel_sha256 {
-                return Err(KexecStockError::IntegrityMismatch(format!(
-                    "path-a-install kernel SHA-256 mismatch (got {actual_k}, expected {expected_kernel_sha256})"
-                )));
-            }
-            let actual_i = Sha256::hash_bytes(initramfs);
-            if actual_i != *expected_initramfs_sha256 {
-                return Err(KexecStockError::IntegrityMismatch(format!(
-                    "path-a-install initramfs SHA-256 mismatch (got {actual_i}, expected {expected_initramfs_sha256})"
-                )));
-            }
-            env_lines.push("GL_FH_ACTION=path-a-install".to_string());
-            env_lines.push(format!("GL_FH_CMDLINE={effective_cmdline}"));
-            env_lines.push(format!(
-                "GL_FH_KERNEL_PATH={FLASH_HELPER_DATA_DIR}/kernel.dtb"
-            ));
-            env_lines.push(format!("GL_FH_KERNEL_SHA256={expected_kernel_sha256}"));
-            env_lines.push(format!(
-                "GL_FH_INITRAMFS_PATH={FLASH_HELPER_DATA_DIR}/initramfs.bin"
-            ));
-            env_lines.push(format!(
-                "GL_FH_INITRAMFS_SHA256={expected_initramfs_sha256}"
-            ));
-            env_lines.push("GL_FH_EMBED_STOCK=1".to_string());
-            env_lines.push(format!("GL_FH_ROOTFS_REL={rootfs_rel}"));
-            if let Some(rf_sha) = expected_rootfs_sha256 {
-                env_lines.push(format!("GL_FH_ROOTFS_SHA256={rf_sha}"));
-            }
-            if let Some(raw_id) = os_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let valid_id = validate_os_id_hint(raw_id)?;
-                env_lines.push(format!("GL_FH_OS_ID={valid_id}"));
-            }
-            if let Some(name) = sanitize_os_name(os_name) {
-                env_lines.push(format!("GL_FH_OS_NAME={name}"));
-            }
-            if let Some(ver) = sanitize_os_name(os_version) {
-                let capped: String = ver.chars().take(24).collect();
-                env_lines.push(format!("GL_FH_OS_VERSION={capped}"));
-            }
-            if let Some(dev) = scratch_dev {
-                env_lines.push(format!("GL_FH_SCRATCH_DEV={dev}"));
-            }
-            Some((kernel.as_slice(), Some(initramfs.as_slice())))
         }
         FlashHelperAction::PathAUninstall {
             os_name,
@@ -557,15 +288,11 @@ pub fn build_flash_helper_initrd(
             if let Some(dev) = scratch_dev {
                 env_lines.push(format!("GL_FH_SCRATCH_DEV={dev}"));
             }
-            None
         }
-    };
+    }
     let action_env = format!("{}\n", env_lines.join("\n"));
 
-    let extra_cap = update_payloads
-        .map(|(k, i)| k.len() + i.map_or(0, |x| x.len()))
-        .unwrap_or(0);
-    let mut overlay = Vec::with_capacity(inputs.option_a2_bin.len() + extra_cap + 4096);
+    let mut overlay = Vec::with_capacity(inputs.option_a2_bin.len() + 4096);
     let mut ino = 1u32;
     let mut add = |mode: u32, nlink: u32, name: &str, data: &[u8]| {
         append_newc_entry(&mut overlay, ino, mode, nlink, name, data);
@@ -592,13 +319,6 @@ pub fn build_flash_helper_initrd(
         "gl-fh/action.env",
         action_env.as_bytes(),
     );
-
-    if let Some((kern_bytes, initrd_opt)) = update_payloads {
-        add(CPIO_MODE_REG_RO, 1, "gl-fh/kernel.dtb", kern_bytes);
-        if let Some(ir_bytes) = initrd_opt {
-            add(CPIO_MODE_REG_RO, 1, "gl-fh/initramfs.bin", ir_bytes);
-        }
-    }
     append_newc_entry(&mut overlay, 0, 0, 1, "TRAILER!!!", &[]);
 
     let pad_len = align4(overlay.len()) - overlay.len();

@@ -592,6 +592,15 @@ fn unescape_mount_path(s: &str) -> String {
     out
 }
 
+/// Decide whether `EvtUsbBundleReady.can_install` should be advertised:
+/// true on installed Two-Stage cars (`path_a_installed == true`, where factory Mazda Connect is
+/// preserved on kernel-RO `p3:/mzd-boot/factory/`) OR when an explicit Split-TOOB backup file
+/// verifies cleanly.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn resolve_usb_bundle_can_install(stock_backup: &Path, path_a_installed: bool) -> bool {
+    path_a_installed || mzdd_core::power::verify_stock_backup(stock_backup)
+}
+
 /// Stateful Linux removable-USB OS bundle monitor with negative caching and read-only mounts.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct UsbBundleProbe {
@@ -599,6 +608,7 @@ pub struct UsbBundleProbe {
     mount_root: PathBuf,
     mzd_boot_bin: PathBuf,
     stock_backup: PathBuf,
+    path_a_installed: bool,
     booted_os: BootedOsIdentity,
     negative_cache: HashSet<String>,
     active: Option<ActiveUsbMount>,
@@ -615,16 +625,25 @@ struct ActiveUsbMount {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl UsbBundleProbe {
-    pub fn new(stock_backup: PathBuf) -> Self {
-        Self::with_booted_os(stock_backup, BootedOsIdentity::load_default())
+    pub fn new(stock_backup: PathBuf, path_a_installed: bool) -> Self {
+        Self::with_booted_os(
+            stock_backup,
+            path_a_installed,
+            BootedOsIdentity::load_default(),
+        )
     }
 
-    pub fn with_booted_os(stock_backup: PathBuf, booted_os: BootedOsIdentity) -> Self {
+    pub fn with_booted_os(
+        stock_backup: PathBuf,
+        path_a_installed: bool,
+        booted_os: BootedOsIdentity,
+    ) -> Self {
         Self {
             sys_block_dir: PathBuf::from(DEFAULT_SYS_BLOCK_DIR),
             mount_root: PathBuf::from(DEFAULT_USB_MOUNT_ROOT),
             mzd_boot_bin: PathBuf::from(DEFAULT_MZD_BOOT_BIN),
             stock_backup,
+            path_a_installed,
             booted_os,
             negative_cache: HashSet::new(),
             active: None,
@@ -661,7 +680,7 @@ impl UsbBundleProbe {
         let existing_mounts = fs::read_to_string("/proc/mounts")
             .map(|s| parse_proc_mounts(&s))
             .unwrap_or_default();
-        let can_install = mzdd_core::power::verify_stock_backup(&self.stock_backup);
+        let can_install = resolve_usb_bundle_can_install(&self.stock_backup, self.path_a_installed);
 
         for cand in candidates {
             if self.negative_cache.contains(&cand.device_key) {
@@ -1205,7 +1224,9 @@ tmpfs /run tmpfs rw 0 0\n";
         let guest_toml = root.join("guest.toml");
         fs::write(
             &p3_booted,
-            format!("slot=a\nOS_ID=greenlight\nOS_VERSION=0.5.0\nROOTFS_TAR_SHA256={sha_upper}\n"),
+            format!(
+                "target=os\nOS_ID=greenlight\nOS_VERSION=0.5.0\nROOTFS_TAR_SHA256={sha_upper}\n"
+            ),
         )
         .unwrap();
         fs::write(
@@ -1256,7 +1277,7 @@ tmpfs /run tmpfs rw 0 0\n";
         assert!(!booted.matches_bundle(&b_no_sha));
 
         // Fallback to `/etc/mzd/guest.toml` when `p3-booted` only stamps `ROOTFS_TAR_SHA256`.
-        fs::write(&p3_booted, format!("slot=a\nROOTFS_TAR_SHA256={sha}\n")).unwrap();
+        fs::write(&p3_booted, format!("target=os\nROOTFS_TAR_SHA256={sha}\n")).unwrap();
         fs::write(
             &guest_toml,
             "[guest]\nid = \"greenlight\"\nversion = \"0.5.0\"\n",
@@ -1276,5 +1297,18 @@ tmpfs /run tmpfs rw 0 0\n";
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usb_bundle_can_install_succeeds_on_installed_two_stage_without_split_toob_backup() {
+        let missing = Path::new("/nonexistent/mzd-stock-backup-missing.bin");
+        assert!(
+            resolve_usb_bundle_can_install(missing, true),
+            "installed Two-Stage car must advertise can_install=true even without /lib/stock/ffx00-stock.bin"
+        );
+        assert!(
+            !resolve_usb_bundle_can_install(missing, false),
+            "car with neither Two-Stage install nor stock backup must fail closed (can_install=false)"
+        );
     }
 }

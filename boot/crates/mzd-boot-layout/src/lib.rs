@@ -15,11 +15,11 @@
 
 #![forbid(unsafe_code)]
 
-pub mod boot_state;
 pub mod classifier;
 pub mod mzb1;
 pub mod mzb1_io;
 pub mod mzd1;
+pub mod os_meta;
 pub mod recovery;
 pub mod two_stage_mbr;
 

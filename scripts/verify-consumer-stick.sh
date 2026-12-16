@@ -169,6 +169,7 @@ MZD1_HDR_OFF = 0x40
 MZD1_HDR_LEN = 64
 MZD1_STUB_OFF = 0x80
 MZD1_ZIMAGE_MAGIC = 0x016F2818
+MZD1_MIN_ABI_VER = 2
 MAX_STAGE2_OVERLAY_BYTES = 12 * 1024 * 1024
 MAX_SLOT_INITRAMFS_BYTES = 64 * 1024 * 1024
 
@@ -1564,8 +1565,11 @@ def verify_mzd1_stage1_file(path, label):
     if hdr_len != MZD1_HDR_LEN:
         fail(f"{label}: MZD1 bad hdr_len={hdr_len} (expected {MZD1_HDR_LEN})")
         return
-    if abi_ver == 0:
-        fail(f"{label}: MZD1 invalid abi_ver=0")
+    if abi_ver < MZD1_MIN_ABI_VER:
+        fail(
+            f"{label}: MZD1 abi_ver={abi_ver} < {MZD1_MIN_ABI_VER} "
+            f"(Single-Slot MZB1 v2 Stage 1 required)"
+        )
         return
     if payload_len != n:
         fail(f"{label}: MZD1 payload_len={payload_len} != image length {n}")
