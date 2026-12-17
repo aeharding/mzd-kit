@@ -5947,7 +5947,28 @@ W17_CPRX_FLUSHED=0
 grep -Fq 'SETUP_AUDIO_FAILED' "${W17_DIAG}/usb/mzd-drive-logs/latest/logs/cprxd.log" 2>/dev/null && W17_CPRX_FLUSHED=1
 
 # Append final marker line and send SIGTERM -> must fast-flush WITHOUT heavy_probe reason=shutdown,
-# stamp drive-diag-flushed, and clean up drive-diag.pid!
+# First verify non-exiting SIGUSR1 fast flush (cancelled ACC-OFF / starter crank-sag):
+# stamps drive-diag-flushed, captures new log line, skips shutdown heavy probe, AND STAYS ALIVE!
+printf 'SIGUSR1_QUIESCE_LINE\n' >> "${W17_DIAG}/logs/init.log"
+rm -f "${W17_DIAG}/run/drive-diag-flushed"
+kill -USR1 "$W17_DIAG_PID" 2>/dev/null || true
+W17_USR1_OK=0
+w17_w=0
+while [ "$w17_w" -lt 40 ]; do
+    if [ -f "${W17_DIAG}/run/drive-diag-flushed" ] \
+        && grep -Fq 'SIGUSR1_QUIESCE_LINE' "${W17_DIAG}/usb/mzd-drive-logs/latest/logs/init.log" 2>/dev/null; then
+        W17_USR1_OK=1
+        break
+    fi
+    usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+    w17_w=$((w17_w + 1))
+done
+W17_ALIVE_AFTER_USR1=0
+kill -0 "$W17_DIAG_PID" 2>/dev/null && W17_ALIVE_AFTER_USR1=1
+
+# Now send SIGTERM and verify fast shutdown flush (captures final line, skips heavy shutdown probe,
+# stamps fresh drive-diag-flushed, and cleans up drive-diag.pid)!
+rm -f "${W17_DIAG}/run/drive-diag-flushed"
 printf 'FINAL_PRE_REBOOT_LINE\n' >> "${W17_DIAG}/logs/init.log"
 kill -TERM "$W17_DIAG_PID" 2>/dev/null || true
 wait "$W17_DIAG_PID" 2>/dev/null || true
@@ -5957,17 +5978,20 @@ grep -Fq 'heavy_probe reason=shutdown' "${W17_DIAG}/usb/mzd-drive-logs/latest/bt
 
 if grep -Fq 'flush_ticks=20 active_flush_ticks=20' "$W17_DIAG_OUT" \
     && [ "$W17_PID_VAL" = "$W17_DIAG_PID" ] \
+    && [ "$W17_USR1_OK" -eq 1 ] \
+    && [ "$W17_ALIVE_AFTER_USR1" -eq 1 ] \
     && [ ! -e "${W17_DIAG}/run/drive-diag.pid" ] \
     && [ -f "${W17_DIAG}/run/drive-diag-flushed" ] && [ ! -L "${W17_DIAG}/run/drive-diag-flushed" ] \
     && grep -Fq 'mzd_boot.target=os' "${W17_DIAG}/usb/mzd-drive-logs/latest/cmdline.txt" \
     && grep -Fq 'coda-video' "${W17_DIAG}/usb/mzd-drive-logs/latest/interrupts.txt" \
     && grep -Fq 'BOOT_STAGE init_start 450000' "${W17_DIAG}/usb/mzd-drive-logs/latest/logs/init.log" \
+    && grep -Fq 'SIGUSR1_QUIESCE_LINE' "${W17_DIAG}/usb/mzd-drive-logs/latest/logs/init.log" \
     && grep -Fq 'FINAL_PRE_REBOOT_LINE' "${W17_DIAG}/usb/mzd-drive-logs/latest/logs/init.log" \
     && [ "$W17_CPRX_FLUSHED" -eq 1 ] \
     && [ "$W17_HAS_SHUTDOWN_HEAVY" -eq 0 ]; then
-    pass "Wave 17C drive-diag.sh (21n-2): 5s flush defaults, drive-diag.pid + cleanup, cmdline/interrupts/init.log, cprxd audio trigger, & fast SIGTERM flush verified"
+    pass "Wave 17C drive-diag.sh (21n-2): 5s flush defaults, drive-diag.pid + cleanup, cmdline/interrupts/init.log, cprxd audio trigger, non-exiting SIGUSR1 flush, & fast SIGTERM flush verified"
 else
-    fail "Wave 17C drive-diag.sh (21n-2): failed (pid='${W17_PID_VAL}/${W17_DIAG_PID}' cprx=${W17_CPRX_FLUSHED} shut_heavy=${W17_HAS_SHUTDOWN_HEAVY} flushed=$([ -f "${W17_DIAG}/run/drive-diag-flushed" ] && echo 1 || echo 0))"
+    fail "Wave 17C drive-diag.sh (21n-2): failed (pid='${W17_PID_VAL}/${W17_DIAG_PID}' usr1=${W17_USR1_OK} alive=${W17_ALIVE_AFTER_USR1} cprx=${W17_CPRX_FLUSHED} shut_heavy=${W17_HAS_SHUTDOWN_HEAVY} flushed=$([ -f "${W17_DIAG}/run/drive-diag-flushed" ] && echo 1 || echo 0))"
 fi
 
 # 21n-3: Dormant `--auto-scan` `drive-diag.sh` writes `drive-diag.pid` and on `SIGTERM` stamps
@@ -5989,15 +6013,32 @@ while [ "$w17_w" -lt 40 ] && [ ! -f "${W17_DORM}/run/drive-diag.pid" ]; do
 done
 W17_DORM_PID_VAL=""
 [ -f "${W17_DORM}/run/drive-diag.pid" ] && IFS= read -r W17_DORM_PID_VAL < "${W17_DORM}/run/drive-diag.pid" || true
+# First verify dormant SIGUSR1 stamps drive-diag-flushed immediately with 0 USB writes & stays alive!
+kill -USR1 "$W17_DORM_PID" 2>/dev/null || true
+W17_DORM_USR1=0
+w17_w=0
+while [ "$w17_w" -lt 40 ]; do
+    if [ -f "${W17_DORM}/run/drive-diag-flushed" ]; then
+        W17_DORM_USR1=1
+        break
+    fi
+    usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+    w17_w=$((w17_w + 1))
+done
+W17_DORM_ALIVE=0
+kill -0 "$W17_DORM_PID" 2>/dev/null && W17_DORM_ALIVE=1
+rm -f "${W17_DORM}/run/drive-diag-flushed"
 kill -TERM "$W17_DORM_PID" 2>/dev/null || true
 wait "$W17_DORM_PID" 2>/dev/null || true
 if [ "$W17_DORM_PID_VAL" = "$W17_DORM_PID" ] \
+    && [ "$W17_DORM_USR1" -eq 1 ] \
+    && [ "$W17_DORM_ALIVE" -eq 1 ] \
     && [ ! -e "${W17_DORM}/run/drive-diag.pid" ] \
     && [ -f "${W17_DORM}/run/drive-diag-flushed" ] \
     && [ ! -d "${W17_DORM}/usb/mzd-drive-logs" ]; then
-    pass "Wave 17C dormant drive-diag.sh SIGTERM (21n-3): exits immediately on SIGTERM, stamps drive-diag-flushed, cleans PID, and performs 0 USB writes"
+    pass "Wave 17C dormant drive-diag.sh SIGUSR1/SIGTERM (21n-3): SIGUSR1 stamps flushed & stays alive; SIGTERM exits cleanly with 0 USB writes"
 else
-    fail "Wave 17C dormant drive-diag.sh SIGTERM (21n-3): failed (pid='${W17_DORM_PID_VAL}/${W17_DORM_PID}' flushed=$([ -f "${W17_DORM}/run/drive-diag-flushed" ] && echo 1 || echo 0))"
+    fail "Wave 17C dormant drive-diag.sh SIGUSR1/SIGTERM (21n-3): failed (pid='${W17_DORM_PID_VAL}/${W17_DORM_PID}' usr1=${W17_DORM_USR1} alive=${W17_DORM_ALIVE} flushed=$([ -f "${W17_DORM}/run/drive-diag-flushed" ] && echo 1 || echo 0))"
 fi
 
 # 21n-4: `boot_stage()` logs directly to `MZD_INIT_LOG` when set (0 extra forks) and skips symlinks!
@@ -6095,6 +6136,30 @@ W17_CPRX_AFTER_F3=$(cat "${W17_RT_BOOT}/logs/cprxd.log" 2>/dev/null || true)
 W17_CPRX_LATEST_F3=$(cat "${W17_RT_LATEST}/logs/cprxd.log" 2>/dev/null || true)
 W17_OFF_F3=$(cat "${W17_RT}/offsets/off.logs__cprxd.log" 2>/dev/null || true)
 
+# Flush 4: simulate partial/mismatched destination failure (`latest` replaced by symlink so
+# `_ap_ok=0`) -> must invalidate cached offset so Flush 5 performs clean atomic full resync
+# and Flush 6 re-locks in-place incremental delta append!
+rm -f "${W17_RT_LATEST}/logs/cprxd.log"
+ln -s "${W17_RT}/decoy" "${W17_RT_LATEST}/logs/cprxd.log"
+printf 'LINE4_PARTIAL\n' >> "${W17_RT}/logs/cprxd.log"
+_w17_rt_flush >/dev/null 2>&1
+W17_OFF_INVALIDATED=0
+[ ! -e "${W17_RT}/offsets/off.logs__cprxd.log" ] && W17_OFF_INVALIDATED=1
+
+# Flush 5: remove symlink -> atomic `full` resync repairs both destinations & re-seeds offset!
+rm -f "${W17_RT_LATEST}/logs/cprxd.log"
+_w17_rt_flush >/dev/null 2>&1
+W17_INO_RELOCK_BEFORE=$(stat -c '%i' "${W17_RT_BOOT}/logs/cprxd.log" 2>/dev/null || stat -f '%i' "${W17_RT_BOOT}/logs/cprxd.log")
+W17_OFF_F5=$(cat "${W17_RT}/offsets/off.logs__cprxd.log" 2>/dev/null || true)
+
+# Flush 6: append new delta -> cleanly re-locked into in-place delta append (same inode!)
+printf 'LINE6_RELOCKED\n' >> "${W17_RT}/logs/cprxd.log"
+_w17_rt_flush >/dev/null 2>&1
+W17_INO_RELOCK_AFTER=$(stat -c '%i' "${W17_RT_BOOT}/logs/cprxd.log" 2>/dev/null || stat -f '%i' "${W17_RT_BOOT}/logs/cprxd.log")
+W17_CPRX_AFTER_F6=$(cat "${W17_RT_BOOT}/logs/cprxd.log" 2>/dev/null || true)
+W17_CPRX_LATEST_F6=$(cat "${W17_RT_LATEST}/logs/cprxd.log" 2>/dev/null || true)
+W17_EXP_F6=$(printf 'ROTATED_FRESH\nLINE4_PARTIAL\nLINE6_RELOCKED')
+
 W17_EXP_F2=$(printf 'LINE1_INITIAL\nLINE2_DELTA_APPEND')
 if printf '%s\n' "$W17_RT_OUT1" | grep -Fq 'max_boots=50' \
     && grep -Fq 'LOG_COPY_MAX_BYTES=33554432' "${INIT_DIR}/drive-diag.sh" \
@@ -6110,10 +6175,15 @@ if printf '%s\n' "$W17_RT_OUT1" | grep -Fq 'max_boots=50' \
     && [ "$W17_CPRX_LATEST_F2" = "$W17_EXP_F2" ] \
     && [ "$W17_CPRX_AFTER_F3" = "ROTATED_FRESH" ] \
     && [ "$W17_CPRX_LATEST_F3" = "ROTATED_FRESH" ] \
-    && [ "$W17_OFF_F3" = "14" ]; then
-    pass "Wave 17C road-trip rolling logs (21n-5): MAX_BOOT_DIRS=50, 32 MiB/16 MiB caps, <64 MiB disk-space pruning, incremental delta append (0 B on unchanged!), & shrink/rotation fallback verified"
+    && [ "$W17_OFF_F3" = "14" ] \
+    && [ "$W17_OFF_INVALIDATED" -eq 1 ] \
+    && [ "$W17_OFF_F5" = "28" ] \
+    && [ "$W17_INO_RELOCK_BEFORE" = "$W17_INO_RELOCK_AFTER" ] \
+    && [ "$W17_CPRX_AFTER_F6" = "$W17_EXP_F6" ] \
+    && [ "$W17_CPRX_LATEST_F6" = "$W17_EXP_F6" ]; then
+    pass "Wave 17C road-trip rolling logs (21n-5): MAX_BOOT_DIRS=50, 32 MiB/16 MiB caps, <64 MiB pruning, incremental delta append (0 B unchanged!), shrink fallback, & partial-dst invalidation/relock verified"
 else
-    fail "Wave 17C road-trip rolling logs (21n-5): failed (cmd_mt=${W17_MT_CMD_BEFORE}/${W17_MT_CMD_AFTER} dbus_mt=${W17_MT_DBUS_BEFORE}/${W17_MT_DBUS_AFTER} ino=${W17_INO_CPRX_BEFORE}/${W17_INO_CPRX_AFTER} f2='${W17_CPRX_AFTER_F2}' f3='${W17_CPRX_AFTER_F3}' off3='${W17_OFF_F3}' b1=$([ -d "${W17_RT}/usb/mzd-drive-logs/boot-001" ] && echo 1 || echo 0))"
+    fail "Wave 17C road-trip rolling logs (21n-5): failed (cmd_mt=${W17_MT_CMD_BEFORE}/${W17_MT_CMD_AFTER} dbus_mt=${W17_MT_DBUS_BEFORE}/${W17_MT_DBUS_AFTER} ino=${W17_INO_CPRX_BEFORE}/${W17_INO_CPRX_AFTER} inv=${W17_OFF_INVALIDATED} off5='${W17_OFF_F5}' relock=${W17_INO_RELOCK_BEFORE}/${W17_INO_RELOCK_AFTER} f6='${W17_CPRX_AFTER_F6}')"
 fi
 
 echo ""

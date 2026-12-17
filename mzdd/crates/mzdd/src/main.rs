@@ -47,14 +47,15 @@ use path_a::{
     dump_flight_recorder_to_tmp, invoke_boot_menu, invoke_reboot_stock, invoke_uninstall,
     invoke_usb_update, is_p3_persist_active, is_p3_persist_rw_ready, path_a_p4_has_os_meta,
     query_p3_persist_avail_bytes, quiesce_p3_persist_ro_for_powerdown, read_pid_file_safe,
-    resume_p3_persist_rw_after_cancelled_powerdown, signal_drive_diag_for_flush,
-    stop_hostapd_for_acc_off, wait_drive_diag_flushed, wait_pid_gone, BOOT_MENU_RAN_MARKER,
-    DRIVE_DIAG_FLUSHED_PATH, DRIVE_DIAG_FLUSH_WAIT_MS, DRIVE_DIAG_PID_PATH,
-    FLIGHT_RECORDER_TMP_PATH, PATH_A_P4_RW_READY_MARKER, PATH_A_PERSIST_MNT,
+    resume_p3_persist_rw_after_cancelled_powerdown, signal_drive_diag_for_quiesce,
+    spawn_wifi_ap_recovery_after_cancelled_acc_off, stop_hostapd_for_acc_off,
+    wait_drive_diag_flushed, wait_pid_gone, BOOT_MENU_RAN_MARKER, DRIVE_DIAG_FLUSHED_PATH,
+    DRIVE_DIAG_FLUSH_WAIT_MS, DRIVE_DIAG_PID_PATH, FLIGHT_RECORDER_TMP_PATH,
+    PATH_A_P4_RW_READY_MARKER, PATH_A_PERSIST_MNT,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use workers::{spawn_linux_workers, LinuxWorkerArgs};
@@ -62,6 +63,240 @@ use workers::{spawn_linux_workers, LinuxWorkerArgs};
 const RUNTIME_STOCK_BACKUP_FALLBACK: &str = "/run/mzd-boot/ffx00-stock.bin";
 const P3_GUEST_QUOTA_CAP_BYTES: u64 = 256 * 1024 * 1024;
 const P3_GUEST_QUOTA_FALLBACK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// System side-effect seam for [`PowerTeardownController`] so ACC-OFF teardown, final powerdown,
+/// and cancelled-ACC-OFF / starter-crank-sag recovery symmetry are exhaustively unit-tested.
+trait PowerTeardownOps {
+    fn stop_hostapd(&mut self) -> Option<libc::pid_t>;
+    fn bring_wlan0_down(&mut self) -> Result<bool, String>;
+    fn recover_wifi_ap_async(
+        &mut self,
+        prev_hostapd_pid: Option<libc::pid_t>,
+        recover_gen: Arc<AtomicU64>,
+        expected_gen: u64,
+    ) -> bool;
+    fn has_drive_diag_pid(&mut self) -> bool;
+    fn dump_flight_recorder(&mut self, flight: &mzdd_core::flight::FlightRecorder) -> bool;
+    fn signal_drive_diag_quiesce(&mut self) -> Option<libc::pid_t>;
+    fn wait_drive_diag_flushed(&mut self, pid: Option<libc::pid_t>) -> bool;
+    fn quiesce_p3_persist_ro(&mut self) -> bool;
+    fn resume_p3_persist_rw(&mut self) -> bool;
+}
+
+struct RealPowerTeardownOps;
+
+impl PowerTeardownOps for RealPowerTeardownOps {
+    fn stop_hostapd(&mut self) -> Option<libc::pid_t> {
+        stop_hostapd_for_acc_off()
+    }
+
+    fn bring_wlan0_down(&mut self) -> Result<bool, String> {
+        bring_wlan0_down_ioctl()
+    }
+
+    fn recover_wifi_ap_async(
+        &mut self,
+        prev_hostapd_pid: Option<libc::pid_t>,
+        recover_gen: Arc<AtomicU64>,
+        expected_gen: u64,
+    ) -> bool {
+        spawn_wifi_ap_recovery_after_cancelled_acc_off(prev_hostapd_pid, recover_gen, expected_gen)
+    }
+
+    fn has_drive_diag_pid(&mut self) -> bool {
+        read_pid_file_safe(Path::new(DRIVE_DIAG_PID_PATH)).is_some()
+    }
+
+    fn dump_flight_recorder(&mut self, flight: &mzdd_core::flight::FlightRecorder) -> bool {
+        dump_flight_recorder_to_tmp(flight, Path::new(FLIGHT_RECORDER_TMP_PATH))
+    }
+
+    fn signal_drive_diag_quiesce(&mut self) -> Option<libc::pid_t> {
+        signal_drive_diag_for_quiesce(
+            Path::new(DRIVE_DIAG_PID_PATH),
+            Path::new(DRIVE_DIAG_FLUSHED_PATH),
+        )
+    }
+
+    fn wait_drive_diag_flushed(&mut self, pid: Option<libc::pid_t>) -> bool {
+        wait_drive_diag_flushed(
+            pid,
+            Path::new(DRIVE_DIAG_FLUSHED_PATH),
+            DRIVE_DIAG_FLUSH_WAIT_MS,
+        )
+    }
+
+    fn quiesce_p3_persist_ro(&mut self) -> bool {
+        quiesce_p3_persist_ro_for_powerdown()
+    }
+
+    fn resume_p3_persist_rw(&mut self) -> bool {
+        resume_p3_persist_rw_after_cancelled_powerdown()
+    }
+}
+
+/// Coordinates all stateful ACC-OFF teardown & recovery resources (`hostapd`/`wlan0`, `drive-diag.sh`
+/// non-exiting `SIGUSR1` fast USB flush, and `p3` ext4 RO quiesce) through explicit, symmetrical
+/// transitions so cancelled ACC-OFF / starter crank-sag (> 500 ms) can NEVER leave Wi-Fi AP,
+/// road-trip USB logging, or `p3` persistence stranded!
+struct PowerTeardownController<O: PowerTeardownOps = RealPowerTeardownOps> {
+    ops: O,
+    quiesced: bool,
+    ap_torn_down: bool,
+    stopped_hostapd_pid: Option<libc::pid_t>,
+    pending_diag_pid: Option<libc::pid_t>,
+    p3_quiesced_ro: bool,
+    ap_recover_gen: Arc<AtomicU64>,
+}
+
+impl PowerTeardownController<RealPowerTeardownOps> {
+    fn new() -> Self {
+        Self::with_ops(RealPowerTeardownOps)
+    }
+}
+
+impl<O: PowerTeardownOps> PowerTeardownController<O> {
+    fn with_ops(ops: O) -> Self {
+        Self {
+            ops,
+            quiesced: false,
+            ap_torn_down: false,
+            stopped_hostapd_pid: None,
+            pending_diag_pid: None,
+            p3_quiesced_ro: false,
+            ap_recover_gen: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Trigger immediate ACC-OFF AP teardown (`hostapd` SIGTERM + `wlan0` down) and non-exiting
+    /// `drive-diag.sh` `SIGUSR1` fast flush (keeping `drive-diag.sh` alive for crank-sag recovery!).
+    /// Returns `true` if quiesce freshly ran on this call (idempotent if already quiesced).
+    fn enter_quiesce(
+        &mut self,
+        flight: &mut mzdd_core::flight::FlightRecorder,
+        now_ms: u64,
+    ) -> bool {
+        if self.quiesced {
+            return false;
+        }
+        self.quiesced = true;
+        // Invalidate any in-flight `mzd-ap-recover` thread from a prior OFF->ON bounce!
+        self.ap_recover_gen.fetch_add(1, Ordering::AcqRel);
+
+        let hostapd_pid = self.ops.stop_hostapd();
+        flight.record(
+            now_ms,
+            "power",
+            &format!("acc_off_hostapd_stop pid={hostapd_pid:?}"),
+        );
+        let wlan_res = self.ops.bring_wlan0_down();
+        flight.record(
+            now_ms,
+            "power",
+            &format!("acc_off_wlan0_down res={wlan_res:?}"),
+        );
+        self.stopped_hostapd_pid = hostapd_pid;
+        self.ap_torn_down = hostapd_pid.is_some() || matches!(wlan_res, Ok(true));
+
+        let has_diag_pid = self.ops.has_drive_diag_pid();
+        flight.record(
+            now_ms,
+            "power",
+            &format!("acc_off_diag_flush sigusr1 has_pid={has_diag_pid}"),
+        );
+        if has_diag_pid && !self.ops.dump_flight_recorder(flight) {
+            eprintln!(
+                "mzdd: WARNING: failed to dump flight recorder to {FLIGHT_RECORDER_TMP_PATH} on ACC-OFF quiesce"
+            );
+        }
+        self.pending_diag_pid = if has_diag_pid {
+            self.ops.signal_drive_diag_quiesce()
+        } else {
+            None
+        };
+        true
+    }
+
+    /// Symmetrically restore Wi-Fi AP (`hostapd` + `wlan0`) and `p3` ext4 RW whenever ACC-OFF
+    /// shutdown is cancelled (starter crank-sag > 500 ms, ignition OFF->ON, or late ACC-ON after
+    /// Stealth Pre-Wake). `drive-diag.sh` received `SIGUSR1` (not `SIGTERM`), so it stays alive!
+    fn recover_on_acc_on(
+        &mut self,
+        acc_active: bool,
+        should_resume_p3: bool,
+        flight: &mut mzdd_core::flight::FlightRecorder,
+        now_ms: u64,
+    ) {
+        if acc_active && self.quiesced {
+            self.quiesced = false;
+            self.pending_diag_pid = None;
+            let prev_pid = self.stopped_hostapd_pid.take();
+            let need_ap = self.ap_torn_down;
+            self.ap_torn_down = false;
+            if need_ap {
+                let expected_gen = self.ap_recover_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let spawned = self.ops.recover_wifi_ap_async(
+                    prev_pid,
+                    Arc::clone(&self.ap_recover_gen),
+                    expected_gen,
+                );
+                flight.record(
+                    now_ms,
+                    "power",
+                    &format!("acc_off_ap_recover spawned={spawned} gen={expected_gen}"),
+                );
+            }
+        }
+        if self.p3_quiesced_ro && should_resume_p3 && self.ops.resume_p3_persist_rw() {
+            self.p3_quiesced_ro = false;
+            flight.record(now_ms, "power", "acc_off_p3_rw_resumed");
+        }
+    }
+
+    /// Step 1 of final pre-powerdown durability barrier: ensures AP teardown ran, dumps the real
+    /// flight recorder & flushes final Guest/cprxd logs to USB (`<= 800 ms` via non-exiting
+    /// `SIGUSR1` so even late ACC-ON after `PowerHold(false)` keeps logging alive!).
+    fn prepare_powerdown_diag(
+        &mut self,
+        quiesced_this_tick: bool,
+        flight: &mut mzdd_core::flight::FlightRecorder,
+        now_ms: u64,
+    ) {
+        let just_quiesced = self.enter_quiesce(flight, now_ms) || quiesced_this_tick;
+        let wait_pid = if just_quiesced {
+            self.pending_diag_pid.take()
+        } else if self.ops.has_drive_diag_pid() {
+            // Re-dump flight recorder & send fresh SIGUSR1 to capture final Guest/cprxd shutdown
+            // logs emitted between `T=500 ms` quiesce and `PowerdownReady`!
+            if !self.ops.dump_flight_recorder(flight) {
+                eprintln!(
+                    "mzdd: WARNING: failed to dump flight recorder to {FLIGHT_RECORDER_TMP_PATH} before powerdown"
+                );
+            }
+            self.pending_diag_pid = None;
+            self.ops.signal_drive_diag_quiesce()
+        } else {
+            self.pending_diag_pid.take()
+        };
+
+        if let Some(dpid) = wait_pid {
+            let flushed = self.ops.wait_drive_diag_flushed(Some(dpid));
+            flight.record(
+                now_ms,
+                "power",
+                &format!("acc_off_diag_flush done={flushed} pid={dpid}"),
+            );
+        }
+    }
+
+    /// Step 2 of final pre-powerdown durability barrier (strictly after `flush_persistence()` and
+    /// strictly before VIP `PowerdownReady` / `PowerHold(false)`): remounts `p3` ext4 RO.
+    fn quiesce_p3_for_powerdown(&mut self, live_usb: bool) {
+        if !live_usb && !self.p3_quiesced_ro && self.ops.quiesce_p3_persist_ro() {
+            self.p3_quiesced_ro = true;
+        }
+    }
+}
 #[cfg(test)]
 const GUEST_READY_MARKER_NAME: &str = "guest-ready";
 const REVERSE_EARLY_MARKER_NAME: &str = "reverse-early";
@@ -622,9 +857,7 @@ fn main() {
     let vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(VIP_TX_QUEUE_CAP)));
     let mut vip_tx_drops: u64 = 0;
-    let mut p3_quiesced_ro = false;
-    let mut acc_off_teardown_done = false;
-    let mut pending_acc_off_diag_pid: Option<libc::pid_t> = None;
+    let mut power_teardown = PowerTeardownController::new();
     let mut p3_rw_ready = !p3_persist_active || is_p3_persist_rw_ready();
     server.set_defer_hw_prefs(!p3_rw_ready);
     let mut last_rw_ready_check_ms: u64 = 0;
@@ -849,16 +1082,11 @@ fn main() {
         if agg.lvds_wake_requested {
             lvds_wake_gen.fetch_add(1, Ordering::Release);
         }
-        if !server.engine.power.quiescing && server.engine.power.acc_on {
-            acc_off_teardown_done = false;
-            pending_acc_off_diag_pid = None;
-        }
         // Offload normal `hw-prefs.cfg` detents asynchronously (0 us reactor stall!).
-        // Strictly when ACC-OFF / powerdown / explicit sync is pending, run immediate AP/CarPlay
-        // teardown (`hostapd` SIGTERM + `wlan0` down ioctl + `drive-diag.sh` fast USB flush),
-        // synchronous durability barrier + clean RO ext4 quiesce BEFORE enqueuing VIP TX frames so
-        // `PowerdownReady` / `PowerHold(false)` NEVER reach the VIP MCU before USB diag flush and
-        // ext4 commits clear `needs_recovery`!
+        // Coordinate ACC-OFF AP teardown (`hostapd`/`wlan0`), non-exiting `drive-diag.sh` SIGUSR1
+        // USB flush, cancelled-ACC-OFF / starter crank-sag recovery, and pre-powerdown `p3` ext4 RO
+        // quiesce symmetrically through `PowerTeardownController` strictly BEFORE enqueuing VIP
+        // `PowerdownReady` / `PowerHold(false)` frames!
         let shutdown_requested = agg
             .hal_events
             .iter()
@@ -870,45 +1098,24 @@ fn main() {
                     | mzdd_core::bus::HwBusCommand::PowerHold(false)
             )
         });
-        if (shutdown_requested || powerdown_pending) && !acc_off_teardown_done {
-            acc_off_teardown_done = true;
-            let hostapd_pid = stop_hostapd_for_acc_off();
-            server.engine.flight.record(
-                now_ms,
-                "power",
-                &format!("acc_off_hostapd_stop pid={hostapd_pid:?}"),
-            );
-            let wlan_res = bring_wlan0_down_ioctl();
-            server.engine.flight.record(
-                now_ms,
-                "power",
-                &format!("acc_off_wlan0_down res={wlan_res:?}"),
-            );
-            let has_diag_pid = read_pid_file_safe(Path::new(DRIVE_DIAG_PID_PATH)).is_some();
-            server.engine.flight.record(
-                now_ms,
-                "power",
-                &format!("acc_off_diag_flush signal has_pid={has_diag_pid}"),
-            );
-            if has_diag_pid {
-                let _ = dump_flight_recorder_to_tmp(
-                    &server.engine.flight,
-                    Path::new(FLIGHT_RECORDER_TMP_PATH),
-                );
-            }
-            pending_acc_off_diag_pid = signal_drive_diag_for_flush(Path::new(DRIVE_DIAG_PID_PATH));
-        }
         let power_hold_resumed = agg
             .bus_tx
             .iter()
             .any(|c| matches!(c, mzdd_core::bus::HwBusCommand::PowerHold(true)));
-        if p3_quiesced_ro
-            && !powerdown_pending
-            && (power_hold_resumed || agg.persist_hw_prefs || agg.sync_guest_storage)
-            && resume_p3_persist_rw_after_cancelled_powerdown()
-        {
-            p3_quiesced_ro = false;
+        let acc_active = !server.engine.power.quiescing && server.engine.power.acc_on;
+        if !powerdown_pending {
+            power_teardown.recover_on_acc_on(
+                acc_active,
+                power_hold_resumed || agg.persist_hw_prefs || agg.sync_guest_storage,
+                &mut server.engine.flight,
+                now_ms,
+            );
         }
+        let quiesced_this_tick = if shutdown_requested {
+            power_teardown.enter_quiesce(&mut server.engine.flight, now_ms)
+        } else {
+            false
+        };
         // On steady-state Path A RO-boot, `MzdRuntimeServer` defers early `hw-prefs.cfg` writes in
         // RAM (covering BOTH HAL-socket commands and VIP/SWC bus updates) while `/init` finishes
         // background `p4` RO -> RW promotion so startup `SetBrightness`/`SetNightMode` commands
@@ -935,30 +1142,17 @@ fn main() {
             }
         }
         if powerdown_pending {
-            if let Some(dpid) = pending_acc_off_diag_pid.take() {
-                let flushed = wait_drive_diag_flushed(
-                    Some(dpid),
-                    Path::new(DRIVE_DIAG_FLUSHED_PATH),
-                    DRIVE_DIAG_FLUSH_WAIT_MS,
-                );
-                server.engine.flight.record(
-                    now_ms,
-                    "power",
-                    &format!("acc_off_diag_flush done={flushed} pid={dpid}"),
-                );
-            }
-        }
-        if agg.sync_guest_storage || powerdown_pending {
+            power_teardown.prepare_powerdown_diag(
+                quiesced_this_tick,
+                &mut server.engine.flight,
+                now_ms,
+            );
+            server.flush_persistence(&mut agg);
+            power_teardown.quiesce_p3_for_powerdown(live_usb);
+        } else if agg.sync_guest_storage {
             server.flush_persistence(&mut agg);
         } else if agg.persist_hw_prefs {
             server.submit_hw_prefs_async(&mut agg);
-        }
-        if powerdown_pending
-            && !live_usb
-            && !p3_quiesced_ro
-            && quiesce_p3_persist_ro_for_powerdown()
-        {
-            p3_quiesced_ro = true;
         }
         if !agg.bus_tx.is_empty() || !vip_direct_tx.is_empty() {
             if let Ok(mut txq) = vip_tx_queue.lock() {
@@ -1635,5 +1829,173 @@ mod tests {
         );
         #[cfg(not(target_os = "linux"))]
         assert_eq!(resolve_gnss_dev_path(None), None);
+    }
+
+    #[derive(Default)]
+    struct MockPowerTeardownOps {
+        hostapd_pid: Option<libc::pid_t>,
+        wlan0_was_up: bool,
+        diag_pid: Option<libc::pid_t>,
+        dump_ok: bool,
+        events: Vec<String>,
+        last_recover_gen: Option<(Arc<AtomicU64>, u64)>,
+        last_dump_contents: Option<String>,
+    }
+
+    impl PowerTeardownOps for MockPowerTeardownOps {
+        fn stop_hostapd(&mut self) -> Option<libc::pid_t> {
+            self.events
+                .push(format!("stop_hostapd:{:?}", self.hostapd_pid));
+            self.hostapd_pid
+        }
+
+        fn bring_wlan0_down(&mut self) -> Result<bool, String> {
+            self.events
+                .push(format!("wlan0_down:{}", self.wlan0_was_up));
+            Ok(self.wlan0_was_up)
+        }
+
+        fn recover_wifi_ap_async(
+            &mut self,
+            prev_hostapd_pid: Option<libc::pid_t>,
+            recover_gen: Arc<AtomicU64>,
+            expected_gen: u64,
+        ) -> bool {
+            self.events.push(format!(
+                "recover_ap:prev={prev_hostapd_pid:?}:gen={expected_gen}"
+            ));
+            self.last_recover_gen = Some((recover_gen, expected_gen));
+            true
+        }
+
+        fn has_drive_diag_pid(&mut self) -> bool {
+            self.diag_pid.is_some()
+        }
+
+        fn dump_flight_recorder(&mut self, flight: &mzdd_core::flight::FlightRecorder) -> bool {
+            self.events.push(format!("dump_flight:{}", self.dump_ok));
+            self.last_dump_contents = Some(flight.dump_text());
+            self.dump_ok
+        }
+
+        fn signal_drive_diag_quiesce(&mut self) -> Option<libc::pid_t> {
+            self.events
+                .push(format!("diag_sigusr1:{:?}", self.diag_pid));
+            self.diag_pid
+        }
+
+        fn wait_drive_diag_flushed(&mut self, pid: Option<libc::pid_t>) -> bool {
+            self.events.push(format!("diag_wait:{pid:?}"));
+            true
+        }
+
+        fn quiesce_p3_persist_ro(&mut self) -> bool {
+            self.events.push("p3_ro".to_owned());
+            true
+        }
+
+        fn resume_p3_persist_rw(&mut self) -> bool {
+            self.events.push("p3_rw".to_owned());
+            true
+        }
+    }
+
+    #[test]
+    fn power_teardown_controller_recovers_wifi_ap_and_keeps_diag_alive_on_cancelled_acc_off() {
+        let ops = MockPowerTeardownOps {
+            hostapd_pid: Some(412),
+            wlan0_was_up: true,
+            diag_pid: Some(508),
+            dump_ok: true,
+            ..Default::default()
+        };
+        let mut ctrl = PowerTeardownController::with_ops(ops);
+        let mut flight = mzdd_core::flight::FlightRecorder::default();
+
+        // 1. Starter crank-sag > 500 ms -> ShutdownRequested triggers AP teardown + non-exiting SIGUSR1.
+        assert!(ctrl.enter_quiesce(&mut flight, 500));
+        assert!(
+            !ctrl.enter_quiesce(&mut flight, 600),
+            "enter_quiesce must be idempotent"
+        );
+        assert_eq!(
+            ctrl.ops.events,
+            vec![
+                "stop_hostapd:Some(412)",
+                "wlan0_down:true",
+                "dump_flight:true",
+                "diag_sigusr1:Some(508)",
+            ]
+        );
+
+        // 2. ACC returns ON at T=900 ms -> Wi-Fi AP recovers symmetrically; drive-diag stays alive!
+        ctrl.ops.events.clear();
+        ctrl.recover_on_acc_on(true, true, &mut flight, 900);
+        assert_eq!(ctrl.ops.events, vec!["recover_ap:prev=Some(412):gen=2"]);
+        let (gen_arc, expected_gen) = ctrl.ops.last_recover_gen.clone().unwrap();
+        assert_eq!(gen_arc.load(Ordering::Acquire), expected_gen);
+
+        // 3. Rapid double-bounce OFF again -> increments recover_gen, invalidating in-flight AP thread!
+        ctrl.ops.events.clear();
+        assert!(ctrl.enter_quiesce(&mut flight, 1_400));
+        assert_ne!(
+            gen_arc.load(Ordering::Acquire),
+            expected_gen,
+            "second ACC-OFF must invalidate prior in-flight AP recovery generation"
+        );
+
+        // 4. Guest emits shutdown log between T=1400 and T=2400 -> powerdown_pending re-dumps real
+        //    flight recorder, triggers fresh SIGUSR1, waits, & quiesces p3 RO!
+        flight.record(2_000, "guest", "guest_shutdown_ack");
+        ctrl.ops.events.clear();
+        ctrl.prepare_powerdown_diag(false, &mut flight, 2_400);
+        ctrl.quiesce_p3_for_powerdown(false);
+        assert_eq!(
+            ctrl.ops.events,
+            vec![
+                "dump_flight:true",
+                "diag_sigusr1:Some(508)",
+                "diag_wait:Some(508)",
+                "p3_ro",
+            ]
+        );
+        assert!(
+            ctrl.ops
+                .last_dump_contents
+                .as_deref()
+                .unwrap_or("")
+                .contains("guest_shutdown_ack"),
+            "final pre-powerdown dump must contain real flight recorder events"
+        );
+
+        // 5. Late ACC-ON even AFTER PowerHold(false) restores BOTH Wi-Fi AP and p3 RW!
+        ctrl.ops.events.clear();
+        ctrl.recover_on_acc_on(true, true, &mut flight, 2_900);
+        assert_eq!(
+            ctrl.ops.events,
+            vec!["recover_ap:prev=Some(412):gen=4", "p3_rw"]
+        );
+    }
+
+    #[test]
+    fn power_teardown_controller_skips_ap_recovery_when_hostapd_never_started() {
+        let ops = MockPowerTeardownOps {
+            hostapd_pid: None,
+            wlan0_was_up: false,
+            diag_pid: None,
+            dump_ok: true,
+            ..Default::default()
+        };
+        let mut ctrl = PowerTeardownController::with_ops(ops);
+        let mut flight = mzdd_core::flight::FlightRecorder::default();
+
+        assert!(ctrl.enter_quiesce(&mut flight, 400));
+        ctrl.ops.events.clear();
+        ctrl.recover_on_acc_on(true, false, &mut flight, 800);
+        assert!(
+            ctrl.ops.events.is_empty(),
+            "must not race /init to launch hostapd when AP was never up: {:?}",
+            ctrl.ops.events
+        );
     }
 }

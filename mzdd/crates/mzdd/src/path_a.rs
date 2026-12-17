@@ -9,10 +9,19 @@ use mzdd_core::power::verify_stock_backup;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const BOOT_MENU_RAN_MARKER: &str = "/run/mzd-boot/menu-ran";
 pub(crate) const HOSTAPD_PID_PATH: &str = "/run/mzd-init/hostapd.pid";
+pub(crate) const HOSTAPD_BIN_PATH: &str = "/usr/sbin/hostapd";
+pub(crate) const HOSTAPD_CONF_PATH: &str = "/tmp/hostapd.conf";
+pub(crate) const HOSTAPD_LOG_PATH: &str = "/tmp/hostapd.log";
+pub(crate) const HOSTAPD_CTRL_SOCK_PATH: &str = "/var/run/hostapd/wlan0";
+pub(crate) const BUSYBOX_BIN_PATH: &str = "/bin/busybox";
+pub(crate) const IW_BIN_PATH: &str = "/usr/bin/iw";
+pub(crate) const WIFI_AP_IP_CIDR: &str = "192.168.100.1/24";
 pub(crate) const DRIVE_DIAG_PID_PATH: &str = "/run/mzd-init/drive-diag.pid";
 pub(crate) const DRIVE_DIAG_FLUSHED_PATH: &str = "/run/mzd-init/drive-diag-flushed";
 pub(crate) const FLIGHT_RECORDER_TMP_PATH: &str = "/tmp/mzdd-flight-recorder.txt";
@@ -184,16 +193,28 @@ pub(crate) fn read_pid_file_safe(path: &Path) -> Option<libc::pid_t> {
     Some(pid)
 }
 
-/// Send `SIGTERM` to a daemon identified by a regular non-symlink PID file (`read_pid_file_safe`).
-/// Returns `Some(pid)` when `kill(pid, SIGTERM)` succeeded, `None` if absent/invalid/already gone.
-pub(crate) fn stop_process_from_pidfile(path: &Path) -> Option<libc::pid_t> {
+/// Returns `true` strictly when `path` exists as a regular non-symlink file.
+pub(crate) fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+}
+
+/// Send `sig` to a daemon identified by a regular non-symlink PID file (`read_pid_file_safe`).
+/// Returns `Some(pid)` when `kill(pid, sig)` succeeded, `None` if absent/invalid/already gone.
+pub(crate) fn signal_process_from_pidfile(path: &Path, sig: libc::c_int) -> Option<libc::pid_t> {
     let pid = read_pid_file_safe(path)?;
-    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    let rc = unsafe { libc::kill(pid, sig) };
     if rc == 0 {
         Some(pid)
     } else {
         None
     }
+}
+
+/// Send `SIGTERM` to a daemon identified by a regular non-symlink PID file (`read_pid_file_safe`).
+/// Returns `Some(pid)` when `kill(pid, SIGTERM)` succeeded, `None` if absent/invalid/already gone.
+pub(crate) fn stop_process_from_pidfile(path: &Path) -> Option<libc::pid_t> {
+    signal_process_from_pidfile(path, libc::SIGTERM)
 }
 
 /// Immediately signal `hostapd` (`SIGTERM` -> 802.11 Deauth to connected phones) on ACC-OFF.
@@ -204,11 +225,17 @@ pub(crate) fn stop_hostapd_for_acc_off() -> Option<libc::pid_t> {
 /// Bring `wlan0` down directly via `SIOCSIFFLAGS` clearing `IFF_UP` (zero shell fork!).
 /// Returns `Ok(true)` if `IFF_UP` was cleared, `Ok(false)` if already down or interface absent.
 pub(crate) fn bring_wlan0_down_ioctl() -> Result<bool, String> {
-    bring_iface_down_ioctl("wlan0")
+    set_iface_up_ioctl("wlan0", false)
+}
+
+/// Bring `wlan0` up directly via `SIOCSIFFLAGS` setting `IFF_UP` (zero shell fork!).
+/// Returns `Ok(true)` if `IFF_UP` was set, `Ok(false)` if already up or interface absent.
+pub(crate) fn bring_wlan0_up_ioctl() -> Result<bool, String> {
+    set_iface_up_ioctl("wlan0", true)
 }
 
 #[cfg(target_os = "linux")]
-fn bring_iface_down_ioctl(ifname: &str) -> Result<bool, String> {
+fn set_iface_up_ioctl(ifname: &str, up: bool) -> Result<bool, String> {
     if ifname.is_empty() || ifname.len() >= libc::IFNAMSIZ || ifname.contains('\0') {
         return Err(format!("invalid interface name: {ifname:?}"));
     }
@@ -243,14 +270,20 @@ fn bring_iface_down_ioctl(ifname: &str) -> Result<bool, String> {
         return Err(format!("SIOCGIFFLAGS({ifname}): {err}"));
     }
     let cur_flags = unsafe { ifr.ifr_ifru.ifru_flags };
-    if (cur_flags & (libc::IFF_UP as libc::c_short)) == 0 {
+    let is_up = (cur_flags & (libc::IFF_UP as libc::c_short)) != 0;
+    if is_up == up {
         return Ok(false);
     }
-    ifr.ifr_ifru.ifru_flags = cur_flags & !(libc::IFF_UP as libc::c_short);
+    ifr.ifr_ifru.ifru_flags = if up {
+        cur_flags | (libc::IFF_UP as libc::c_short)
+    } else {
+        cur_flags & !(libc::IFF_UP as libc::c_short)
+    };
     let src = unsafe { libc::ioctl(guard.0, libc::SIOCSIFFLAGS as _, &mut ifr) };
     if src != 0 {
+        let label = if up { "IFF_UP" } else { "~IFF_UP" };
         return Err(format!(
-            "SIOCSIFFLAGS({ifname}, ~IFF_UP): {}",
+            "SIOCSIFFLAGS({ifname}, {label}): {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -258,8 +291,159 @@ fn bring_iface_down_ioctl(ifname: &str) -> Result<bool, String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn bring_iface_down_ioctl(_ifname: &str) -> Result<bool, String> {
+fn set_iface_up_ioctl(_ifname: &str, _up: bool) -> Result<bool, String> {
     Ok(false)
+}
+
+fn remove_non_symlink_if_exists(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() && !meta.file_type().is_dir() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Symmetrical Wi-Fi AP recovery after a cancelled ACC-OFF (e.g. Mazda starter crank-sag > 500 ms,
+/// ignition OFF->ON within VIP hold window, or late ACC-ON after Stealth Pre-Wake).
+///
+/// Runs on a short-lived background thread (`mzd-ap-recover`) so `mzdd`'s main reactor loop never
+/// stalls on `hostapd` firmware bring-up (~750 ms). Guards against double-bounce OFF->ON->OFF races
+/// via `recover_gen`: if a newer ACC-OFF incremented `recover_gen` while `hostapd` was starting,
+/// tears the AP back down immediately!
+pub(crate) fn spawn_wifi_ap_recovery_after_cancelled_acc_off(
+    prev_hostapd_pid: Option<libc::pid_t>,
+    recover_gen: Arc<AtomicU64>,
+    expected_gen: u64,
+) -> bool {
+    if !is_regular_non_symlink_file(Path::new(HOSTAPD_BIN_PATH))
+        || !is_regular_non_symlink_file(Path::new(HOSTAPD_CONF_PATH))
+    {
+        return false;
+    }
+    match std::thread::Builder::new()
+        .name("mzd-ap-recover".to_owned())
+        .spawn(move || {
+            recover_wifi_ap_blocking(prev_hostapd_pid, &recover_gen, expected_gen);
+        }) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("mzdd: WARNING: failed to spawn mzd-ap-recover thread: {e}");
+            false
+        }
+    }
+}
+
+fn recover_wifi_ap_blocking(
+    prev_hostapd_pid: Option<libc::pid_t>,
+    recover_gen: &AtomicU64,
+    expected_gen: u64,
+) {
+    // 1. Wait briefly for prior `hostapd` SIGTERM exit so nl80211 AP interface & control socket
+    //    are completely released before relaunching (bounded 500 ms + SIGKILL fallback).
+    if let Some(pid) = prev_hostapd_pid {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !is_pid_gone_or_zombie(pid) && Instant::now() < deadline {
+            if recover_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !is_pid_gone_or_zombie(pid) {
+            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+            let kill_deadline = Instant::now() + Duration::from_millis(100);
+            while !is_pid_gone_or_zombie(pid) && Instant::now() < kill_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    if recover_gen.load(Ordering::Acquire) != expected_gen {
+        return;
+    }
+    if !is_regular_non_symlink_file(Path::new(HOSTAPD_BIN_PATH))
+        || !is_regular_non_symlink_file(Path::new(HOSTAPD_CONF_PATH))
+    {
+        return;
+    }
+
+    // 2. Clean stale PID/control socket files (non-symlink only) and re-assert IPv6 nodad + IFF_UP.
+    remove_non_symlink_if_exists(Path::new(HOSTAPD_PID_PATH));
+    remove_non_symlink_if_exists(Path::new(HOSTAPD_CTRL_SOCK_PATH));
+    for sysctl in [
+        "/proc/sys/net/ipv6/conf/wlan0/dad_transmits",
+        "/proc/sys/net/ipv6/conf/wlan0/accept_dad",
+    ] {
+        if is_regular_non_symlink_file(Path::new(sysctl)) {
+            let _ = std::fs::write(sysctl, b"0\n");
+        }
+    }
+    if let Err(e) = bring_wlan0_up_ioctl() {
+        eprintln!("mzdd: WARNING: AP recovery failed to raise wlan0 IFF_UP: {e}");
+    }
+
+    // 3. Relaunch `hostapd -B` cleanly (reaped via `.status()`, stdout/stderr appended to
+    //    non-symlink `/tmp/hostapd.log` or `/dev/null` so background daemon never holds a pipe).
+    let open_log = || -> Stdio {
+        let log_path = Path::new(HOSTAPD_LOG_PATH);
+        let symlink_safe = std::fs::symlink_metadata(log_path)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .unwrap_or(true);
+        if symlink_safe {
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+            {
+                return Stdio::from(f);
+            }
+        }
+        Stdio::null()
+    };
+    match Command::new(HOSTAPD_BIN_PATH)
+        .args(["-B", "-P", HOSTAPD_PID_PATH, HOSTAPD_CONF_PATH])
+        .stdin(Stdio::null())
+        .stdout(open_log())
+        .stderr(open_log())
+        .status()
+    {
+        Ok(st) if st.success() => {
+            // 4. Re-assert static AP IPv4 (`192.168.100.1/24`) & disable power_save on `wlan0`.
+            if is_regular_non_symlink_file(Path::new(BUSYBOX_BIN_PATH)) {
+                let ip_args = [
+                    "ip".to_owned(),
+                    "addr".to_owned(),
+                    "replace".to_owned(),
+                    WIFI_AP_IP_CIDR.to_owned(),
+                    "dev".to_owned(),
+                    "wlan0".to_owned(),
+                ];
+                let _ = spawn_and_wait_logged(BUSYBOX_BIN_PATH, &ip_args);
+            }
+            if is_regular_non_symlink_file(Path::new(IW_BIN_PATH)) {
+                let iw_args = [
+                    "dev".to_owned(),
+                    "wlan0".to_owned(),
+                    "set".to_owned(),
+                    "power_save".to_owned(),
+                    "off".to_owned(),
+                ];
+                let _ = spawn_and_wait_logged(IW_BIN_PATH, &iw_args);
+            }
+            eprintln!("mzdd: Wi-Fi AP recovered after cancelled ACC-OFF");
+        }
+        Ok(st) => {
+            eprintln!("mzdd: WARNING: AP recovery hostapd exited non-zero: {st}");
+        }
+        Err(e) => {
+            eprintln!("mzdd: WARNING: AP recovery failed to launch hostapd: {e}");
+        }
+    }
+
+    // 5. Double-bounce race guard: if ACC dropped OFF *again* while `hostapd -B` was booting,
+    //    immediately tear the AP back down so RF stays off!
+    if recover_gen.load(Ordering::Acquire) != expected_gen {
+        let _ = stop_hostapd_for_acc_off();
+        let _ = bring_wlan0_down_ioctl();
+    }
 }
 
 /// Atomically dump `mzdd`'s 64 KiB Flight Recorder to tmpfs (`path`) before signaling `drive-diag.sh`
@@ -323,9 +507,24 @@ pub(crate) fn is_pid_gone_or_zombie(pid: libc::pid_t) -> bool {
     false
 }
 
-/// Signal `drive-diag.sh` (`SIGTERM`) for an immediate fast USB shutdown flush.
-/// Returns `Some(pid)` if signaled, `None` if absent (`0 ms` overhead when not running).
-pub(crate) fn signal_drive_diag_for_flush(pid_path: &Path) -> Option<libc::pid_t> {
+/// Signal `drive-diag.sh` (`SIGUSR1`) for a fast NON-EXITING USB flush (clears any stale
+/// `flushed_path` first so `wait_drive_diag_flushed` waits strictly for the new flush!). Keeps
+/// `drive-diag.sh` alive across cancelled ACC-OFF / starter crank-sag so road-trip logging never dies!
+pub(crate) fn signal_drive_diag_for_quiesce(
+    pid_path: &Path,
+    flushed_path: &Path,
+) -> Option<libc::pid_t> {
+    remove_non_symlink_if_exists(flushed_path);
+    signal_process_from_pidfile(pid_path, libc::SIGUSR1)
+}
+
+/// Signal `drive-diag.sh` (`SIGTERM`) for an exiting fast USB shutdown flush (pre-reboot).
+/// Clears any stale `flushed_path` first. Returns `Some(pid)` if signaled, `None` if absent.
+pub(crate) fn signal_drive_diag_for_shutdown(
+    pid_path: &Path,
+    flushed_path: &Path,
+) -> Option<libc::pid_t> {
+    remove_non_symlink_if_exists(flushed_path);
     stop_process_from_pidfile(pid_path)
 }
 
@@ -1347,10 +1546,17 @@ fn prepare_and_hardware_reboot<F: FnMut()>(
     );
     // 1. Pre-dump final flight recorder into RAM tmpfs & fast-flush `drive-diag.sh` (<= 800 ms,
     //    0 ms when absent/dormant) so zero real-car pre-reboot logs are lost!
-    if read_pid_file_safe(Path::new(DRIVE_DIAG_PID_PATH)).is_some() {
-        let _ = dump_flight_recorder_to_tmp(flight, Path::new(FLIGHT_RECORDER_TMP_PATH));
+    if read_pid_file_safe(Path::new(DRIVE_DIAG_PID_PATH)).is_some()
+        && !dump_flight_recorder_to_tmp(flight, Path::new(FLIGHT_RECORDER_TMP_PATH))
+    {
+        eprintln!(
+            "mzdd: WARNING: failed to dump flight recorder to {FLIGHT_RECORDER_TMP_PATH} before reboot ({reason})"
+        );
     }
-    let diag_pid = signal_drive_diag_for_flush(Path::new(DRIVE_DIAG_PID_PATH));
+    let diag_pid = signal_drive_diag_for_shutdown(
+        Path::new(DRIVE_DIAG_PID_PATH),
+        Path::new(DRIVE_DIAG_FLUSHED_PATH),
+    );
     let diag_flushed = wait_drive_diag_flushed(
         diag_pid,
         Path::new(DRIVE_DIAG_FLUSHED_PATH),
@@ -2006,15 +2212,26 @@ tmpfs /var tmpfs rw,relatime,size=65536k 0 0
         assert!(!dump_flight_recorder_to_tmp(&flight, &fr_sym));
         assert!(!base.join("fr-target.txt").exists());
 
-        // 4. `wait_drive_diag_flushed`: None returns immediately; real child trapping SIGTERM
-        //    and stamping `flushed_path` wakes cleanly well inside 800 ms!
+        // 4. `signal_drive_diag_for_quiesce` (SIGUSR1) clears stale marker, flushes, & keeps
+        //    child ALIVE for road-trip continuity; `signal_drive_diag_for_shutdown` (SIGTERM)
+        //    clears stale marker, flushes, & exits cleanly well inside 800 ms!
         let flushed = base.join("drive-diag-flushed");
         assert!(wait_drive_diag_flushed(None, &flushed, 800));
+        std::fs::write(&flushed, b"stale\n").unwrap();
 
         let mut child = Command::new("/bin/sh")
             .args([
                 "-c",
-                "trap 'kill $sp 2>/dev/null; printf 1 > \"$1\"; exit 0' TERM; sleep 10 & sp=$!; wait $sp",
+                "stop=0; fl=0; sp=''; \
+                 trap 'fl=1; [ -n \"$sp\" ] && kill $sp 2>/dev/null' USR1; \
+                 trap 'stop=1; [ -n \"$sp\" ] && kill $sp 2>/dev/null' TERM; \
+                 while [ \"$stop\" -eq 0 ]; do \
+                   sleep 10 & sp=$!; wait $sp 2>/dev/null || true; sp=''; \
+                   if [ \"$fl\" -eq 1 ] && [ \"$stop\" -eq 0 ]; then \
+                     fl=0; printf usr1 > \"$1\"; \
+                   fi; \
+                 done; \
+                 printf term > \"$1\"; exit 0",
                 "sh",
                 flushed.to_str().unwrap(),
             ])
@@ -2026,19 +2243,37 @@ tmpfs /var tmpfs rw,relatime,size=65536k 0 0
         let cpid = child.id() as libc::pid_t;
         let child_pid_file = base.join("child.pid");
         std::fs::write(&child_pid_file, format!("{cpid}\n")).unwrap();
-        // Give sh ~30 ms to install trap before SIGTERM
+        // Give sh ~40 ms to install traps before SIGUSR1
         std::thread::sleep(Duration::from_millis(40));
-        let sig_pid = signal_drive_diag_for_flush(&child_pid_file);
-        assert_eq!(sig_pid, Some(cpid));
+
+        let usr1_pid = signal_drive_diag_for_quiesce(&child_pid_file, &flushed);
+        assert_eq!(usr1_pid, Some(cpid));
         let t0 = Instant::now();
-        let ok = wait_drive_diag_flushed(sig_pid, &flushed, 800);
-        let _ = child.wait();
-        assert!(ok, "wait_drive_diag_flushed must observe child exit/marker");
+        let ok_usr1 = wait_drive_diag_flushed(usr1_pid, &flushed, 800);
+        assert!(ok_usr1, "SIGUSR1 quiesce flush must stamp fresh marker");
         assert!(
             t0.elapsed() < Duration::from_millis(700),
-            "fast flush wait took {:?}",
+            "SIGUSR1 flush wait took {:?}",
             t0.elapsed()
         );
+        assert_eq!(std::fs::read_to_string(&flushed).unwrap(), "usr1");
+        assert!(
+            !is_pid_gone_or_zombie(cpid),
+            "drive-diag child must STAY ALIVE across SIGUSR1 cancelled ACC-OFF!"
+        );
+
+        let term_pid = signal_drive_diag_for_shutdown(&child_pid_file, &flushed);
+        assert_eq!(term_pid, Some(cpid));
+        let t1 = Instant::now();
+        let ok_term = wait_drive_diag_flushed(term_pid, &flushed, 800);
+        let _ = child.wait();
+        assert!(ok_term, "SIGTERM shutdown flush must observe exit/marker");
+        assert!(
+            t1.elapsed() < Duration::from_millis(700),
+            "SIGTERM flush wait took {:?}",
+            t1.elapsed()
+        );
+        assert_eq!(std::fs::read_to_string(&flushed).unwrap(), "term");
 
         let _ = std::fs::remove_dir_all(&base);
     }

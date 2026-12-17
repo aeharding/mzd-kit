@@ -215,6 +215,7 @@ has_diag_marker() {
 }
 
 STOP_REQ=0
+FLUSH_REQ=0
 SLEEP_PID=""
 LOCK_HELD=0
 MOUNTED_BY_US=0
@@ -319,21 +320,57 @@ _count_cprxd_audio_events() {
     esac
 }
 
+stamp_flushed_marker() {
+    if [ -n "$FLUSHED_MARKER" ] && [ ! -L "$FLUSHED_MARKER" ]; then
+        _fm_dir=$(dirname "$FLUSHED_MARKER")
+        mkdir -p "$_fm_dir" 2>/dev/null || true
+        _fm_tmp="${FLUSHED_MARKER}.tmp.$$"
+        rm -f "$_fm_tmp" 2>/dev/null || true
+        if printf '1\n' > "$_fm_tmp" 2>/dev/null; then
+            mv -f "$_fm_tmp" "$FLUSHED_MARKER" 2>/dev/null || rm -f "$_fm_tmp" 2>/dev/null || true
+        else
+            rm -f "$_fm_tmp" 2>/dev/null || true
+        fi
+    fi
+}
+
+handle_usr1_flush() {
+    while [ "$FLUSH_REQ" -eq 1 ] && [ "$STOP_REQ" -eq 0 ]; do
+        FLUSH_REQ=0
+        if [ "$DIAG_ATTACHED" -eq 1 ]; then
+            FAST_SHUTDOWN=1
+            append_telemetry_sample
+            flush_if_attached || true
+            FAST_SHUTDOWN=0
+        fi
+    done
+    # Only stamp `drive-diag-flushed` here if `SIGTERM` hasn't superseded us (if `STOP_REQ=1`,
+    # the final shutdown exit path stamps the marker strictly after its last flush completes!).
+    if [ "$STOP_REQ" -eq 0 ]; then
+        stamp_flushed_marker
+    fi
+}
+
 on_term() {
     STOP_REQ=1
     [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true
 }
+on_usr1() {
+    FLUSH_REQ=1
+    [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true
+}
 trap on_term TERM INT HUP
+trap on_usr1 USR1
 trap cleanup_mount EXIT
 
 dormant_sleep() {
-    [ "$STOP_REQ" -eq 0 ] || return 0
+    [ "$STOP_REQ" -eq 0 ] && [ "$FLUSH_REQ" -eq 0 ] || return 0
     if [ -n "$DORMANT_POLL_US" ] && [ "$DORMANT_POLL_US" -gt 0 ] 2>/dev/null; then
         usleep "$DORMANT_POLL_US" 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
     else
         sleep "$DORMANT_SLEEP_S" &
         SLEEP_PID=$!
-        if [ "$STOP_REQ" -ne 0 ]; then
+        if [ "$STOP_REQ" -ne 0 ] || [ "$FLUSH_REQ" -ne 0 ]; then
             kill "$SLEEP_PID" 2>/dev/null || true
         fi
         wait "$SLEEP_PID" 2>/dev/null || true
@@ -1116,11 +1153,14 @@ stage_append_only_log() {
     _sa_dst="$STAGE_DIR/full/$_sa_rel"
     mkdir -p "$(dirname "$_sa_dst")" 2>/dev/null || true
     copy_bounded_log "$_sa_src" "$_sa_dst" "$_sa_max"
-    _sa_new_off="$_sa_cur"
-    if [ "$_sa_cur" -gt "$_sa_max" ]; then
+    # Measure exact staged size AFTER copy_bounded_log so concurrent daemon appends between
+    # initial _file_size and copy_bounded_log never leave cached offset < staged USB bytes!
+    _sa_copied=$(_file_size "$_sa_dst")
+    _sa_new_off="$_sa_copied"
+    if [ "$_sa_cur" -gt "$_sa_max" ] || [ "$_sa_copied" -ge "$_sa_max" ]; then
         _sa_new_off="-1"
     fi
-    printf 'full|%s|%s|%s|%s|%s|%s\n' "$_sa_rel" "$_sa_key" "$_sa_cur" "$_sa_new_off" "$_sa_max" "$_sa_src" >> "$STAGE_DIR/.append-plan"
+    printf 'full|%s|%s|%s|%s|%s|%s\n' "$_sa_rel" "$_sa_key" "$_sa_copied" "$_sa_new_off" "$_sa_max" "$_sa_src" >> "$STAGE_DIR/.append-plan"
     return 0
 }
 
@@ -1481,6 +1521,10 @@ flush_snapshot_to_dir() {
             _apply_append_entry_to_dst "$latest_dst" "$_ap_mode" "$_ap_rel" "$_ap_p3" "$_ap_p4" "$_ap_max" "$_ap_src" || _ap_ok=0
             if [ "$_ap_ok" -eq 1 ]; then
                 _write_cached_offset "$_ap_key" "$_ap_p4"
+            else
+                # Invalidate cached offset on partial/mismatched write or live-growth fallback so
+                # the next flush performs one clean atomic `full` resync and re-locks delta append!
+                _write_cached_offset "$_ap_key" "-1"
             fi
         done < "$STAGE_DIR/.append-plan"
     fi
@@ -1829,15 +1873,26 @@ fi
 #      zero `dd|od|awk`, zero `iw`/`wlcore`, zero `bluetoothctl`/`i2cdump`) until `MZD_DRIVE_DIAG`
 #      attaches mid-drive, then arms immediately with an `attach` snapshot & flush!
 #    - Active armed mode (DIAG_ATTACHED=1): 250 ms Reverse-edge + crash + first-audio watcher,
-#      10 s RAM telemetry, 120 s idle / 180 s active-audio USB flush (deferred while Reverse
-#      active), and clean detach back to dormant mode on unplug!
+#      10 s RAM telemetry, 5 s USB flush (deferred while Reverse active), non-exiting `SIGUSR1`
+#      fast flush (survives cancelled ACC-OFF / starter crank-sag!), final `SIGTERM` flush, and
+#      clean detach back to dormant mode on unplug!
 telem_ticks=0
 flush_ticks=0
 cprxd_ticks=0
 while [ "$STOP_REQ" -eq 0 ]; do
+    if [ "$FLUSH_REQ" -eq 1 ]; then
+        handle_usr1_flush
+        telem_ticks=0
+        flush_ticks=0
+        [ "$STOP_REQ" -eq 0 ] || break
+    fi
     if [ "$AUTO_SCAN" -eq 1 ] && [ "$DIAG_ATTACHED" -eq 0 ]; then
         dormant_sleep
         [ "$STOP_REQ" -eq 0 ] || break
+        if [ "$FLUSH_REQ" -eq 1 ]; then
+            handle_usr1_flush
+            continue
+        fi
         if ! is_reverse_fast_active && try_attach_diag_target; then
             DIAG_ATTACHED=1
             echo "DRIVE_DIAG_HOTPLUG_ARMED: target=${USB_DIR:-$BOOT_DEV}"
@@ -1866,6 +1921,12 @@ while [ "$STOP_REQ" -eq 0 ]; do
 
     usleep "$POLL_INTERVAL_US" 2>/dev/null || sleep 0.25 2>/dev/null || sleep 1
     [ "$STOP_REQ" -eq 0 ] || break
+    if [ "$FLUSH_REQ" -eq 1 ]; then
+        handle_usr1_flush
+        telem_ticks=0
+        flush_ticks=0
+        continue
+    fi
 
     # Mid-drive unplug handling (AUTO_SCAN=1): detach & drop straight back to dormant mode!
     if [ "$AUTO_SCAN" -eq 1 ] && ! is_diag_target_present; then
@@ -1971,15 +2032,5 @@ if [ "$DIAG_ATTACHED" -eq 1 ]; then
     append_telemetry_sample
     flush_if_attached || true
 fi
-if [ -n "$FLUSHED_MARKER" ] && [ ! -L "$FLUSHED_MARKER" ]; then
-    _fm_dir=$(dirname "$FLUSHED_MARKER")
-    mkdir -p "$_fm_dir" 2>/dev/null || true
-    _fm_tmp="${FLUSHED_MARKER}.tmp.$$"
-    rm -f "$_fm_tmp" 2>/dev/null || true
-    if printf '1\n' > "$_fm_tmp" 2>/dev/null; then
-        mv -f "$_fm_tmp" "$FLUSHED_MARKER" 2>/dev/null || rm -f "$_fm_tmp" 2>/dev/null || true
-    else
-        rm -f "$_fm_tmp" 2>/dev/null || true
-    fi
-fi
+stamp_flushed_marker
 exit 0
