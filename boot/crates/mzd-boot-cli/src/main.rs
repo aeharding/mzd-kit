@@ -1480,6 +1480,15 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                 Screen::ActionComplete {
                     kind: CompleteKind::Install,
                     media_removed: media_removed_override,
+                    auto_restart_s: Some(mzd_boot_menu::state::DEFAULT_COMPLETE_AUTO_RESTART_S),
+                },
+                None,
+            ),
+            "complete-update" => (
+                Screen::ActionComplete {
+                    kind: CompleteKind::Update,
+                    media_removed: media_removed_override,
+                    auto_restart_s: Some(mzd_boot_menu::state::DEFAULT_COMPLETE_AUTO_RESTART_S),
                 },
                 None,
             ),
@@ -1487,6 +1496,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                 Screen::ActionComplete {
                     kind: CompleteKind::Restore,
                     media_removed: media_removed_override,
+                    auto_restart_s: None,
                 },
                 None,
             ),

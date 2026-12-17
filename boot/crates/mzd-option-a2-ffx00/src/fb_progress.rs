@@ -95,11 +95,12 @@ pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usiz
 }
 
 /// Completion confirm screen shown in Stock `3.0.35` PID-1 after Install or Restore Factory
-/// finishes so the driver removes the USB/SD drive BEFORE restarting.
+/// finishes (Restore requires USB/SD removal; Install auto-restarts in 3 s or on OK).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FbCompleteSpec {
     pub kind: FbProgressKind,
     pub media_removed: bool,
+    pub auto_restart_s: Option<u8>,
 }
 
 /// Calm driver-facing copy for a PID-1 Install or Restore Factory error screen (zero raw errno or
@@ -176,7 +177,13 @@ pub fn classify_pid1_error(
 /// Render the calm 800×480 `Install Complete` / `Restore Complete` screen via `mzd-boot-menu`.
 pub fn render_complete_frame(spec: &FbCompleteSpec) -> Vec<u32> {
     let version = concat!("v", env!("CARGO_PKG_VERSION"));
-    render_standalone_complete(spec.kind.to_complete_kind(), spec.media_removed, version).pixels
+    render_standalone_complete(
+        spec.kind.to_complete_kind(),
+        spec.media_removed,
+        spec.auto_restart_s,
+        version,
+    )
+    .pixels
 }
 
 /// Render a calm, explicit 800×480 error screen via `mzd-boot-menu`.
@@ -300,22 +307,34 @@ mod tests {
         });
         assert_ne!(f0, f50);
 
-        // Complete screen renders distinct USB-present vs USB-removed frames for Install & Restore
-        let ci_wait = render_complete_frame(&FbCompleteSpec {
+        // Complete screen renders distinct auto-restart Install vs amber-gated Restore frames!
+        let ci_3s = render_complete_frame(&FbCompleteSpec {
             kind: FbProgressKind::Installing,
             media_removed: false,
+            auto_restart_s: Some(3),
         });
-        let ci_done = render_complete_frame(&FbCompleteSpec {
+        let ci_1s = render_complete_frame(&FbCompleteSpec {
             kind: FbProgressKind::Installing,
-            media_removed: true,
+            media_removed: false,
+            auto_restart_s: Some(1),
         });
         let cr_wait = render_complete_frame(&FbCompleteSpec {
             kind: FbProgressKind::Uninstalling,
             media_removed: false,
+            auto_restart_s: None,
         });
-        assert_eq!(ci_wait.len(), FB_W * FB_H);
-        assert_ne!(ci_wait, ci_done);
-        assert_ne!(ci_wait, cr_wait);
+        let cr_done = render_complete_frame(&FbCompleteSpec {
+            kind: FbProgressKind::Uninstalling,
+            media_removed: true,
+            auto_restart_s: None,
+        });
+        assert_eq!(ci_3s.len(), FB_W * FB_H);
+        assert!(!ci_3s.contains(&COL_AMBER));
+        assert!(cr_wait.contains(&COL_AMBER));
+        assert!(!cr_done.contains(&COL_AMBER));
+        assert_ne!(ci_3s, ci_1s);
+        assert_ne!(ci_3s, cr_wait);
+        assert_ne!(cr_wait, cr_done);
 
         // Error screen classification: pre-write vs mid-write recovery guidance
         let pre = classify_pid1_error(FbProgressKind::Installing, "not enough free space", false);

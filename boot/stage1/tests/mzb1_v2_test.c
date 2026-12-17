@@ -434,13 +434,112 @@ static void test_bt_mac_le_parser(void)
 	}
 }
 
+static void test_ibc_stock_tokens_and_back_window_policy(void)
+{
+	struct mzb1_block b;
+	char buf[128];
+	char small[24];
+	size_t n;
+
+	/* 1. VIP Back edge helper accepts BOTH 0x00B3 and 0x009B, rejects unrelated IDs */
+	EXPECT(mzd_vip_is_back_edge(0x00B3U), "0x00B3 must match Back edge");
+	EXPECT(mzd_vip_is_back_edge(0x009BU), "0x009B must match Back edge");
+	EXPECT(!mzd_vip_is_back_edge(0x0030U), "0x0030 must not match Back edge");
+	EXPECT(!mzd_vip_is_back_edge(0x00ABU), "0x00AB OK must not match Back edge");
+
+	/* 2. SRC_SRSR warm-reset classification: cold POR (0x01, IBC 0x0EFD) = false;
+	 *    WDOG1 (0x10 / 0x11), warm_boot (0x08), WDOG3 (0x40), or kexec (0xFFFFFFFF) = true */
+	EXPECT(!mzd_src_srsr_is_warm_reset(0x00000001U, 0x00000EFDU),
+	       "cold 12V POR + IBC mach_id must NOT be warm reset");
+	EXPECT(!mzd_src_srsr_is_warm_reset(0x00000000U, 0x00000EFDU),
+	       "zero SRSR + IBC mach_id must NOT be warm reset");
+	EXPECT(mzd_src_srsr_is_warm_reset(0x00000010U, 0x00000EFDU),
+	       "WDOG1 reset bit 4 must be warm reset");
+	EXPECT(mzd_src_srsr_is_warm_reset(0x00000011U, 0x00000EFDU),
+	       "sticky POR + WDOG1 must be warm reset");
+	EXPECT(mzd_src_srsr_is_warm_reset(0x00000008U, 0x00000EFDU),
+	       "warm_boot bit 3 must be warm reset");
+	EXPECT(mzd_src_srsr_is_warm_reset(0x00000040U, 0x00000EFDU),
+	       "WDOG3 bit 6 must be warm reset");
+	EXPECT(mzd_src_srsr_is_warm_reset(0x00000001U, 0xFFFFFFFFU),
+	       "kexec entry_r1=0xFFFFFFFF must be warm reset");
+
+	/* 3. Back window policy: ZERO ms tax on cold Greenlight boot; opens on Stock default OR warm reset */
+	b = make_settled_default();
+	EXPECT(!mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, false, false),
+	       "cold Greenlight boot MUST NOT open 900ms window (0ms cold-boot tax)");
+	EXPECT(mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, true, false),
+	       "warm reset on Custom default with NONE action MUST open Back window");
+	EXPECT(!mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, true, true),
+	       "already-seen Back edge MUST skip Back window");
+
+	b.default_os = MZB1_DEFAULT_STOCK;
+	EXPECT(mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, false, false),
+	       "cold Stock default MUST open Back window");
+	EXPECT(mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, true, false),
+	       "warm Stock default MUST open Back window");
+
+	/* Explicit one-shot intents skip 900ms delay (BootMenu / BootStock / BootCustomOnce / InstallComplete) */
+	b.next_action = MZB1_ACTION_BOOT_MENU;
+	EXPECT(!mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, true, false),
+	       "BootMenu one-shot skips Back window");
+	b.next_action = MZB1_ACTION_BOOT_STOCK;
+	EXPECT(!mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, true, false),
+	       "BootStock one-shot skips Back window");
+	b.next_action = MZB1_ACTION_BOOT_CUSTOM_ONCE;
+	EXPECT(!mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, true, false),
+	       "BootCustomOnce one-shot skips Back window");
+	b.next_action = MZB1_ACTION_INSTALL_COMPLETE;
+	EXPECT(!mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, true, false),
+	       "InstallComplete one-shot skips Back window");
+	b.next_action = MZB1_ACTION_NONE;
+	b.min_stage1_abi = MZB1_STAGE1_ABI_V2 + 1U;
+	EXPECT(!mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, true, false),
+	       "ABI-too-old skips Back window");
+	EXPECT(!mzd_stage1_should_open_back_window(NULL, MZB1_STAGE1_ABI_V2, true, false),
+	       "NULL block skips Back window");
+
+	/* 4. IBC stock cmdline token preservation (appends dynamic tokens, skips dupes & non-IBC tokens) */
+	snprintf(buf, sizeof(buf), "console=ttymxc1,115200 ibc=0.0.0 root=/dev/ram0");
+	n = mzd_append_ibc_stock_tokens(
+		buf, sizeof(buf),
+		"quiet ibc=1.68.21 ibs=1.68.10 BOOTSEL=0x00 ibcinfo=NA_4A foo=bar ibs=dup");
+	EXPECT(n == 3U, "appends ibs=, BOOTSEL=, ibcinfo= while deduping ibc= and duplicate ibs=");
+	EXPECT(strcmp(buf,
+		      "console=ttymxc1,115200 ibc=0.0.0 root=/dev/ram0 ibs=1.68.10 BOOTSEL=0x00 ibcinfo=NA_4A") == 0,
+	       "exact preserved IBC stock cmdline");
+
+	/* Rejects empty-value prefixes (e.g. "ibc=") and control chars, never overflows small buffers */
+	snprintf(small, sizeof(small), "root=/dev/ram0");
+	n = mzd_append_ibc_stock_tokens(small, sizeof(small), "ibc= ibs=1.2\x01 BOOTSEL=1 ibcinfo=TOOLONGVALUE");
+	EXPECT(n == 0U, "empty-value/control/overflowing tokens are rejected cleanly");
+	EXPECT(strcmp(small, "root=/dev/ram0") == 0, "small buffer untouched on overflow");
+
+	/* Exact fit into empty dst without leading space */
+	small[0] = '\0';
+	n = mzd_append_ibc_stock_tokens(small, sizeof(small), "BOOTSEL=0x01 ibc=1.68");
+	EXPECT(n == 2U, "two tokens fit exact small buffer");
+	EXPECT(strcmp(small, "BOOTSEL=0x01 ibc=1.68") == 0, "no leading space on empty dst");
+
+	/* First token fits, second overflowing token stops cleanly without partial copy */
+	snprintf(small, sizeof(small), "root");
+	n = mzd_append_ibc_stock_tokens(small, sizeof(small), "ibc=1.68 ibcinfo=TOOLONGVALUE");
+	EXPECT(n == 1U, "only first fitting token appended");
+	EXPECT(strcmp(small, "root ibc=1.68") == 0, "no truncated trailing token");
+
+	EXPECT(mzd_append_ibc_stock_tokens(NULL, 16U, "ibc=1.68") == 0U, "NULL dst safe");
+	EXPECT(mzd_append_ibc_stock_tokens(small, 0U, "ibc=1.68") == 0U, "zero dst_sz safe");
+	EXPECT(mzd_append_ibc_stock_tokens(small, sizeof(small), NULL) == 0U, "NULL src safe");
+}
+
 int main(void)
 {
 	test_golden_crc_and_validation();
 	test_legacy_v1_detection();
 	test_12_case_state_machine_truth_table();
 	test_bt_mac_le_parser();
-	printf("MZB1_V2_C11_TESTS_OK: golden_crc=0x%08x cases=12 legacy_v1=PASS bt_mac_le=PASS\n",
+	test_ibc_stock_tokens_and_back_window_policy();
+	printf("MZB1_V2_C11_TESTS_OK: golden_crc=0x%08x cases=12 legacy_v1=PASS bt_mac_le=PASS stock_parity_back=PASS\n",
 	       MZB1_GOLDEN_V2_CRC32);
 	return 0;
 }

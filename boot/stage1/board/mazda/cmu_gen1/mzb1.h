@@ -393,4 +393,177 @@ static inline bool mzd_parse_bt_mac_le(const char *s, u8 out_le[6])
 	return true;
 }
 
+/* ============================================================================
+ * Stage 1 Stock Handoff Parity & Edge-Aware Back-Key Policy (Pure C11)
+ * ============================================================================ */
+
+#define MZD_VIP_MSG_BACK_DEV		0x009BU
+#define MZD_VIP_MSG_BACK_CMD		0x00B3U
+
+/* i.MX6Q SRC_SRSR warm-reset cause bits: warm_boot(3), wdog_rst_b(4), wdog3_rst_b(6). */
+#define MZD_SRC_SRSR_WARM_MASK		((1U << 3) | (1U << 4) | (1U << 6))
+
+/*
+ * Renesas VIP 0x00B3 / 0x009B Back-key frames are strictly edge-only: accept
+ * BOTH press (rx[3] != 0) AND release (rx[3] == 0) edges so holding Back before
+ * boot and releasing, OR tapping Back during Stage 1, both trigger Stage 2.
+ */
+static inline bool mzd_vip_is_back_edge(u16 msg_id)
+{
+	return msg_id == MZD_VIP_MSG_BACK_CMD || msg_id == MZD_VIP_MSG_BACK_DEV;
+}
+
+static inline bool mzd_src_srsr_is_warm_reset(u32 srsr, u32 entry_r1)
+{
+	return (srsr & MZD_SRC_SRSR_WARM_MASK) != 0U || entry_r1 == 0xFFFFFFFFU;
+}
+
+/*
+ * Open a bounded ~900 ms live VIP Back-key drain window ONLY when:
+ *   - Back edge has not already been seen,
+ *   - Stage 1 ABI is sufficient and no explicit one-shot next_action is armed, AND
+ *   - Either default_os == Stock (where Stage 1 Back is the primary escape back to
+ *     mzd-boot) OR this is a warm reset (e.g. Nav+Back+Mute / WDOG1 restart).
+ *
+ * Cold 12V Greenlight boot (default_os == Custom, next_action == NONE, cold POR)
+ * returns false -> strictly 0.000 ms added cold-boot tax!
+ */
+static inline bool mzd_stage1_should_open_back_window(const struct mzb1_block *cur,
+						      u32 stage1_abi,
+						      bool is_warm_reset,
+						      bool back_seen)
+{
+	if (!cur || back_seen)
+		return false;
+	if (cur->min_stage1_abi > stage1_abi)
+		return false;
+	if (cur->next_action != MZB1_ACTION_NONE)
+		return false;
+	return cur->default_os == MZB1_DEFAULT_STOCK || is_warm_reset;
+}
+
+static inline bool mzd_is_ascii_space(char c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static inline size_t mzd_ibc_token_prefix_len(const char *tok, size_t tok_len)
+{
+	static const char *const prefixes[] = {
+		"ibc=",
+		"ibs=",
+		"BOOTSEL=",
+		"ibcinfo=",
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+		size_t plen = strlen(prefixes[i]);
+
+		if (tok_len > plen && memcmp(tok, prefixes[i], plen) == 0)
+			return plen;
+	}
+	return 0U;
+}
+
+static inline bool mzd_cmdline_has_prefix(const char *cmd, const char *prefix,
+					  size_t prefix_len)
+{
+	const char *p = cmd;
+
+	if (!cmd || !prefix || prefix_len == 0U)
+		return false;
+
+	while (*p) {
+		const char *start;
+		size_t len;
+
+		while (*p && mzd_is_ascii_space(*p))
+			p++;
+		if (!*p)
+			break;
+		start = p;
+		while (*p && !mzd_is_ascii_space(*p))
+			p++;
+		len = (size_t)(p - start);
+		if (len >= prefix_len && memcmp(start, prefix, prefix_len) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Preserve dynamic IBC 1.68.21 ATAG_CMDLINE tokens (ibc=, ibs=, BOOTSEL=,
+ * ibcinfo=) onto a plain Stock Mazda Connect cmdline buffer without duplicating
+ * tokens already present or overflowing dst_sz.
+ * Returns the number of tokens appended.
+ */
+static inline size_t mzd_append_ibc_stock_tokens(char *dst, size_t dst_sz,
+						 const char *ibc_cmdline)
+{
+	const char *p = ibc_cmdline;
+	size_t cur_len;
+	size_t added = 0U;
+
+	if (!dst || dst_sz == 0U || !ibc_cmdline)
+		return 0U;
+
+	cur_len = 0U;
+	while (cur_len < dst_sz && dst[cur_len] != '\0')
+		cur_len++;
+	if (cur_len >= dst_sz) {
+		dst[dst_sz - 1U] = '\0';
+		return 0U;
+	}
+
+	while (*p) {
+		const char *start;
+		size_t tok_len, plen, i, sep, need;
+		bool printable = true;
+
+		while (*p && mzd_is_ascii_space(*p))
+			p++;
+		if (!*p)
+			break;
+		start = p;
+		while (*p && !mzd_is_ascii_space(*p))
+			p++;
+		tok_len = (size_t)(p - start);
+
+		plen = mzd_ibc_token_prefix_len(start, tok_len);
+		if (plen == 0U)
+			continue;
+
+		for (i = 0; i < tok_len; i++) {
+			u8 ch = (u8)start[i];
+
+			if (ch < 0x21U || ch > 0x7EU) {
+				printable = false;
+				break;
+			}
+		}
+		if (!printable)
+			continue;
+
+		if (mzd_cmdline_has_prefix(dst, start, plen))
+			continue;
+
+		sep = (cur_len > 0U) ? 1U : 0U;
+		if (tok_len >= dst_sz || sep > (dst_sz - 1U - tok_len))
+			break;
+		need = cur_len + sep + tok_len;
+		if (need >= dst_sz)
+			break;
+
+		if (sep)
+			dst[cur_len++] = ' ';
+		memcpy(dst + cur_len, start, tok_len);
+		cur_len += tok_len;
+		dst[cur_len] = '\0';
+		added++;
+	}
+
+	return added;
+}
+
 #endif /* __MZD_STAGE1_MZB1_H */

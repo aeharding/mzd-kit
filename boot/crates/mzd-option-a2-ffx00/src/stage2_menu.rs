@@ -31,8 +31,8 @@ use mzd_boot_layout::recovery::{
     RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, load_recovery_journal,
 };
 use mzd_boot_menu::state::{
-    CompleteKind, DEFAULT_RECOVERY_COUNTDOWN_S, DefaultOsChoice, ErrorScreenKind, InitialScreen,
-    MenuAction, MenuState, Screen, UsbBundleInfo,
+    CompleteKind, DEFAULT_COMPLETE_AUTO_RESTART_S, DEFAULT_RECOVERY_COUNTDOWN_S, DefaultOsChoice,
+    ErrorScreenKind, InitialScreen, MenuAction, MenuState, Screen, UsbBundleInfo,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -1027,17 +1027,21 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                     hw.execute_os_update(&bundle, res.usb_dev.as_deref(), store)
                 };
                 match outcome {
-                    Stage2ActionOutcome::Succeeded { watched_dev } => {
+                    Stage2ActionOutcome::Succeeded { watched_dev: _ } => {
                         refresh_menu_state_from_store(&mut state, store);
-                        // No-deadlock fallback: if no removable device handle is available to watch,
-                        // initialize media_removed = true so Restart is immediately active.
-                        let removed = watched_dev
-                            .as_deref()
-                            .is_none_or(|d| hw.is_media_removed(d));
-                        watch_removed_dev = watched_dev;
+                        // Both First-Time Install and OS Update commit `MZB1_ACTION_INSTALL_COMPLETE`
+                        // which boots directly into the installed custom OS (NOT Stock Mazda Connect),
+                        // and `mzdd` suppresses identical-bundle USB prompts — so we auto-restart in
+                        // 3 s (with immediate OK override) without forcing USB unplug!
+                        watch_removed_dev = None;
                         state.screen = Screen::ActionComplete {
-                            kind: CompleteKind::Install,
-                            media_removed: removed,
+                            kind: if is_first_time {
+                                CompleteKind::Install
+                            } else {
+                                CompleteKind::Update
+                            },
+                            media_removed: true,
+                            auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
                         };
                     }
                     Stage2ActionOutcome::Failed {
@@ -1088,6 +1092,7 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                         state.screen = Screen::ActionComplete {
                             kind: CompleteKind::Restore,
                             media_removed: removed,
+                            auto_restart_s: None,
                         };
                     }
                     Stage2ActionOutcome::Failed {
@@ -1310,9 +1315,10 @@ pub mod linux_stage2 {
     use crate::WriteSafetyAuth;
     use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind, FbProgressSpec};
     use crate::path_a::{
-        OsInstallSpec, PathAInstallOptions, PathAUninstallOptions, SingleSlotUpdateOptions,
-        TwoStagePayloadSpec, execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
-        execute_single_slot_update, p3_stage2_overlay_matches_sha256,
+        OsInstallSpec, PathAInstallOptions, PathAProgressPhase, PathAUninstallOptions,
+        ProgressEmitKind, ProgressEmitThrottle, SingleSlotUpdateOptions, TwoStagePayloadSpec,
+        execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
+        execute_single_slot_update_with_progress, p3_stage2_overlay_matches_sha256,
     };
     use crate::pid1_helper::linux_sys::{
         MS_NOATIME, MS_RDONLY, MS_REMOUNT, Pid1PathAOps, VipKeepaliveGuard,
@@ -1340,6 +1346,7 @@ pub mod linux_stage2 {
     };
     use std::process::Command;
     use std::time::Duration;
+    use std::time::Instant;
 
     fn probe_emmc_total_sectors_linux(emmc_path: &Path) -> u64 {
         if let Some(name) = emmc_path.file_name().and_then(|n| n.to_str())
@@ -2135,16 +2142,53 @@ pub mod linux_stage2 {
                 bundle.version.as_deref(),
             );
             let mut fb_prog = self.ensure_fb0_presenter();
-            fb_prog.present_detailed(&FbProgressSpec {
-                kind: FbProgressKind::Installing,
-                os_name: &os_label,
-                pct: 35,
-                step_label: "Installing",
-                eta_label: Some("Less than 1 min remaining"),
-                multi_minute_p1_copy: false,
-                done: false,
-                tip: None,
-            });
+            let mut throttle =
+                ProgressEmitThrottle::with_visual_interval(Duration::from_millis(250));
+            let emit_update_progress = |fb_prog: &mut Fb0ProgressPresenter,
+                                        throttle: &mut ProgressEmitThrottle,
+                                        phase: PathAProgressPhase,
+                                        pct: u8| {
+                let eta_label = if matches!(phase, PathAProgressPhase::Done) || pct == 0 {
+                    None
+                } else {
+                    Some("Less than 1 min remaining")
+                };
+                let (kind, mono_pct) =
+                    throttle.classify_monotonic(phase, pct, eta_label, false, Instant::now());
+                match kind {
+                    ProgressEmitKind::Skip => {}
+                    ProgressEmitKind::SerialHeartbeatOnly => {
+                        println!(
+                            "GL_FLASH_HELPER_PROGRESS: phase=\"{}\" pct={mono_pct}% (heartbeat)",
+                            phase.label()
+                        );
+                    }
+                    ProgressEmitKind::FullUiAndSerial => {
+                        println!(
+                            "GL_FLASH_HELPER_PROGRESS: phase=\"{}\" pct={mono_pct}%",
+                            phase.label()
+                        );
+                        fb_prog.present_detailed(&FbProgressSpec {
+                            kind: FbProgressKind::Installing,
+                            os_name: &os_label,
+                            pct: mono_pct,
+                            step_label: phase.label(),
+                            eta_label,
+                            multi_minute_p1_copy: false,
+                            done: matches!(phase, PathAProgressPhase::Done),
+                            tip: None,
+                        });
+                    }
+                }
+            };
+            // Paint 0% immediately so OS Update glides smoothly from 0% -> 100% (never jumping
+            // straight from 35% to 100%!).
+            emit_update_progress(
+                &mut fb_prog,
+                &mut throttle,
+                PathAProgressPhase::Preparing,
+                0,
+            );
             let os_spec = OsInstallSpec {
                 os_id: bundle.id.clone(),
                 os_name: bundle.name.clone(),
@@ -2268,25 +2312,41 @@ pub mod linux_stage2 {
                 };
             }
 
-            let res = execute_single_slot_update(&SingleSlotUpdateOptions {
-                p4_dir: self.paths.data_dir.clone(),
-                p3_dir: self.paths.p3_dir.clone(),
-                ffx00_path: self.paths.ffx00_path.clone(),
-                boot1_path: boot1_path.clone(),
-                auth: self.paths.auth,
-                os_spec,
-                slot_kernel_path: bundle.kernel_path.clone(),
-                slot_dtb_path: bundle.dtb_path.clone(),
-                slot_initramfs_path: slot_ir,
-                slot_cmdline: bundle.cmdline.clone(),
-                stage1_bin_path: s1_path,
-                expected_stage1_sha256: s1_sha,
-                stage2_overlay_path: ov_path,
-                expected_stage2_overlay_sha256: ov_sha,
-                expected_stock_sha256: self.paths.expected_stock_sha256,
-                allow_p3_overlay_refresh: p3_cleanup != P3RwCleanup::None
-                    || self.paths.p3_dir == self.paths.data_dir,
-            });
+            let res = execute_single_slot_update_with_progress(
+                &SingleSlotUpdateOptions {
+                    p4_dir: self.paths.data_dir.clone(),
+                    p3_dir: self.paths.p3_dir.clone(),
+                    ffx00_path: self.paths.ffx00_path.clone(),
+                    boot1_path: boot1_path.clone(),
+                    auth: self.paths.auth,
+                    os_spec,
+                    slot_kernel_path: bundle.kernel_path.clone(),
+                    slot_dtb_path: bundle.dtb_path.clone(),
+                    slot_initramfs_path: slot_ir,
+                    slot_cmdline: bundle.cmdline.clone(),
+                    stage1_bin_path: s1_path,
+                    expected_stage1_sha256: s1_sha,
+                    stage2_overlay_path: ov_path,
+                    expected_stage2_overlay_sha256: ov_sha,
+                    expected_stock_sha256: self.paths.expected_stock_sha256,
+                    allow_p3_overlay_refresh: p3_cleanup != P3RwCleanup::None
+                        || self.paths.p3_dir == self.paths.data_dir,
+                },
+                |phase, pct| {
+                    // Hold 100% Done until post-update p3/p4 RO remount completes below!
+                    let capped_pct = if matches!(phase, PathAProgressPhase::Done) {
+                        98
+                    } else {
+                        pct.min(98)
+                    };
+                    let eff_phase = if matches!(phase, PathAProgressPhase::Done) {
+                        PathAProgressPhase::Finalizing
+                    } else {
+                        phase
+                    };
+                    emit_update_progress(&mut fb_prog, &mut throttle, eff_phase, capped_pct);
+                },
+            );
 
             match p3_cleanup {
                 P3RwCleanup::RemountRo => {
@@ -2325,16 +2385,7 @@ pub mod linux_stage2 {
                 {
                     eprintln!("STAGE2_ACTION_COMPLETE_DATA_RO_WARN: {data_dev} -> {data_str}: {e}");
                 }
-                fb_prog.present_detailed(&FbProgressSpec {
-                    kind: FbProgressKind::Installing,
-                    os_name: &os_label,
-                    pct: 100,
-                    step_label: "Complete",
-                    eta_label: None,
-                    multi_minute_p1_copy: false,
-                    done: true,
-                    tip: None,
-                });
+                emit_update_progress(&mut fb_prog, &mut throttle, PathAProgressPhase::Done, 100);
             }
             self.reclaim_fb0_presenter(fb_prog);
             self.active_usb_guard = None;
@@ -2959,14 +3010,10 @@ mod tests {
             Some("/dev/sda1"),
             Some("/dev/sda1"),
         );
-        // Step 2: ActionComplete(Install) enforces hard USB-removal gate: OK while plugged is
-        // ignored, then WatchedMediaRemoved unlocks Restart -> OK -> Restart!
+        // Step 2: ActionComplete(Install) auto-restarts in 3 s (or immediate OK) WITHOUT requiring
+        // physical USB unplug (MZB1_ACTION_INSTALL_COMPLETE boots straight into custom OS)!
         hw.push_inputs(
-            vec![
-                MenuInput::OkPress, // ignored while USB still plugged!
-                MenuInput::WatchedMediaRemoved,
-                MenuInput::OkPress, // unlocked after pull!
-            ],
+            vec![MenuInput::Tick1s, MenuInput::Tick1s, MenuInput::Tick1s],
             None,
             None,
         );
@@ -2980,14 +3027,16 @@ mod tests {
             hw.screens_seen.last(),
             Some(Screen::ActionComplete {
                 kind: CompleteKind::Install,
-                media_removed: false,
+                media_removed: true,
+                auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
             })
         ));
     }
 
     #[test]
     fn stage2_main_menu_favorites_star_toggle_ab_update_try_and_restore_factory() {
-        // 1. ★ Favorites toggle persists via BootControlStore, then live USB Single-Slot Update -> Complete -> Restart
+        // 1. ★ Favorites toggle persists via BootControlStore, then live USB Single-Slot Update ->
+        //    Update Complete (3s auto-restart / immediate OK, no forced USB unplug) -> Restart!
         let mut store = InMemoryBootControlStore::with_state(sample_installed_snapshot(
             "Greenlight",
             "1.0.0",
@@ -2999,30 +3048,33 @@ mod tests {
             vec![
                 MenuInput::RotateCw, // focus=1 (Boot Mazda Connect)
                 MenuInput::Favorite, // toggles ★ default -> Stock!
+                // UsbInserted preserves cursor on Boot Mazda Connect (focus=1 -> focus=3 = 1+2)!
                 MenuInput::UsbInserted(Box::new(update_usb)),
-                MenuInput::RotateCw, // focus=1 (Install Greenlight 2.1.0)
-                MenuInput::OkPress,  // ConfirmInstall
-                MenuInput::RotateCw, // focus=1 (Install)
-                MenuInput::OkPress,  // triggers single-slot OS update
+                MenuInput::RotateCcw, // focus=2 (Boot Greenlight)
+                MenuInput::RotateCcw, // focus=1 (Install Greenlight 2.1.0)
+                MenuInput::OkPress,   // ConfirmInstall
+                MenuInput::RotateCw,  // focus=1 (Install)
+                MenuInput::OkPress,   // triggers single-slot OS update
             ],
             Some("/dev/sda1"),
             None,
         );
-        hw.push_inputs(
-            vec![
-                MenuInput::OkPress, // ignored while USB still plugged!
-                MenuInput::WatchedMediaRemoved,
-                MenuInput::OkPress, // unlocked after pull!
-            ],
-            None,
-            None,
-        );
+        // Immediate OK on ActionComplete(Update) restarts cleanly even while USB stays plugged in!
+        hw.push_inputs(vec![MenuInput::OkPress], None, None);
 
         let exit =
             run_stage2_session(&Stage2SessionConfig::default(), &mut store, &mut hw).unwrap();
         assert_eq!(exit, Stage2ExitReason::RestartRequested);
         assert_eq!(store.saved_defaults, vec![DefaultOsChoice::Stock]);
         assert_eq!(hw.actions_log, vec!["os_update:Greenlight", "reboot"]);
+        assert!(matches!(
+            hw.screens_seen.last(),
+            Some(Screen::ActionComplete {
+                kind: CompleteKind::Update,
+                media_removed: true,
+                auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
+            })
+        ));
 
         // 2. Try <OS> via oc_kexec_jump.ko
         let mut store_try = InMemoryBootControlStore::with_state(sample_installed_snapshot(

@@ -376,6 +376,7 @@ pub struct ProgressEmitThrottle {
     last_multi_minute: Option<bool>,
     last_ui_emit: Option<Instant>,
     last_serial_emit: Option<Instant>,
+    visual_interval: Option<std::time::Duration>,
 }
 
 impl ProgressEmitThrottle {
@@ -386,6 +387,20 @@ impl ProgressEmitThrottle {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a throttle with a custom minimum intra-phase visual redraw interval (e.g. `250 ms`
+    /// for fast single-slot OS updates while keeping `500 ms` default for multi-minute `p1` ops).
+    pub fn with_visual_interval(interval: std::time::Duration) -> Self {
+        Self {
+            visual_interval: Some(interval),
+            ..Self::default()
+        }
+    }
+
+    fn effective_visual_interval(&self) -> std::time::Duration {
+        self.visual_interval
+            .unwrap_or(Self::MIN_VISUAL_REDRAW_INTERVAL)
     }
 
     /// Classify emission cadence while clamping `pct` monotonically (`>= max_pct` seen so far).
@@ -411,9 +426,10 @@ impl ProgressEmitThrottle {
 
         if visual_changed {
             let immediate = phase_or_mode_changed || boundary_pct_changed;
-            let ui_ready = self.last_ui_emit.is_none_or(|prev| {
-                now.saturating_duration_since(prev) >= Self::MIN_VISUAL_REDRAW_INTERVAL
-            });
+            let min_interval = self.effective_visual_interval();
+            let ui_ready = self
+                .last_ui_emit
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= min_interval);
             if immediate || ui_ready {
                 self.last_phase = Some(phase);
                 self.last_pct = Some(clamped);
@@ -954,7 +970,12 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                         OptionA2Error::IntegrityMismatch(format!("stage1_bin MZD1 verify: {e}"))
                     })?;
                 let stage1_ver = stage1_hdr.semver_string();
-                let _ = stage_os_into_dir(
+                let mut emit_stage = |phase: PathAProgressPhase, pct: u8| {
+                    let rem = if pct >= 89 { 10 } else { 18 };
+                    let eta = overall_eta.on_milestone_remaining_secs(rem);
+                    ops.on_progress(phase, pct, Some(&eta), true);
+                };
+                let _ = stage_os_into_dir_with_progress(
                     &p4,
                     OS_DIR_REL_PATH,
                     &opts.os_spec,
@@ -963,6 +984,13 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     ts.slot_initramfs_path.as_deref(),
                     ts.slot_cmdline.as_deref(),
                     Some(&stage1_ver),
+                    StageProgressRange {
+                        extract_start: 84,
+                        extract_end: 88,
+                        verify_end: 90,
+                        boot_pct: 90,
+                    },
+                    &mut emit_stage,
                 )?;
 
                 journal.stage = RecoveryStage::InstallP3Populated;
@@ -1655,6 +1683,21 @@ pub fn update_stage1_bootloader(
 pub fn execute_single_slot_update(
     opts: &SingleSlotUpdateOptions,
 ) -> Result<SingleSlotUpdateReport, OptionA2Error> {
+    execute_single_slot_update_with_progress(opts, |_, _| {})
+}
+
+/// Progress-reporting variant of [`execute_single_slot_update`]: emits strictly monotonic
+/// `(PathAProgressPhase, pct)` snapshots from `0%` (`Preparing`) through chunked `rootfs.tar`
+/// extraction (`5%..68%`), readback tree verification (`68%..84%`), boot-file & atomic swap
+/// (`86%`), optional Stage 1 update (`90%`), `MZB1 v2` finalize (`95%`), and `100%` (`Done`).
+pub fn execute_single_slot_update_with_progress<F>(
+    opts: &SingleSlotUpdateOptions,
+    mut on_progress: F,
+) -> Result<SingleSlotUpdateReport, OptionA2Error>
+where
+    F: FnMut(PathAProgressPhase, u8),
+{
+    on_progress(PathAProgressPhase::Preparing, 0);
     if opts.allow_p3_overlay_refresh
         && opts.stage2_overlay_path.is_some()
         && opts.stage1_bin_path.is_none()
@@ -1665,6 +1708,7 @@ pub fn execute_single_slot_update(
         ));
     }
 
+    on_progress(PathAProgressPhase::Verifying, 2);
     let existing_v2 = read_mzb1_from_boot1(&opts.boot1_path, opts.auth.allow_regular_file)
         .map_err(OptionA2Error::Io)?;
     let (upgraded_from_v1, v1_template) = if existing_v2.is_some() {
@@ -1714,10 +1758,11 @@ pub fn execute_single_slot_update(
         staged_mzd_boot_ver = Some(live_s1.header.semver_string());
     }
 
+    on_progress(PathAProgressPhase::Preparing, 4);
     ensure_persist_dirs(&opts.p4_dir)?;
     let _ = recover_interrupted_os_swap(&opts.p4_dir)?;
 
-    let (os_meta, rootfs_tree_sha) = stage_os_into_dir(
+    let (os_meta, rootfs_tree_sha) = stage_os_into_dir_with_progress(
         &opts.p4_dir,
         OS_NEXT_DIR_REL_PATH,
         &opts.os_spec,
@@ -1726,6 +1771,13 @@ pub fn execute_single_slot_update(
         opts.slot_initramfs_path.as_deref(),
         opts.slot_cmdline.as_deref(),
         staged_mzd_boot_ver.as_deref(),
+        StageProgressRange {
+            extract_start: 5,
+            extract_end: 68,
+            verify_end: 84,
+            boot_pct: 86,
+        },
+        &mut on_progress,
     )?;
 
     let mzd_boot_dir = opts.p4_dir.join("mzd-boot");
@@ -1734,6 +1786,7 @@ pub fn execute_single_slot_update(
     let os_prev = opts.p4_dir.join(OS_PREV_DIR_REL_PATH);
 
     // Flush staged `os.next/` durably BEFORE touching the live `os/` directory!
+    on_progress(PathAProgressPhase::InstallingOs, 88);
     sync_os_partition_durable(&mzd_boot_dir);
 
     let had_prev_os = fs::symlink_metadata(&os_dir).is_ok();
@@ -1762,6 +1815,7 @@ pub fn execute_single_slot_update(
 
     let mut mzd_boot_flash = None;
     if let Some(ref s1_path) = opts.stage1_bin_path {
+        on_progress(PathAProgressPhase::UpdatingBootloader, 90);
         let factory_s0 = read_prefix_512(&opts.p3_dir.join(FACTORY_SECTOR0_REL_PATH))?;
         let ov_arg = if opts.allow_p3_overlay_refresh {
             opts.stage2_overlay_path.as_deref().map(|ov| {
@@ -1791,6 +1845,7 @@ pub fn execute_single_slot_update(
         });
     }
 
+    on_progress(PathAProgressPhase::Finalizing, 95);
     if let Some(mut v2_from_v1) = v1_template {
         v2_from_v1.trial_pending = true;
         v2_from_v1.boot_attempts = 0;
@@ -1822,6 +1877,7 @@ pub fn execute_single_slot_update(
     cleaned_legacy_slots |= remove_dir_or_file_nofollow(&mzd_boot_dir.join("boot-state.toml"))?;
     sync_os_partition_durable(&mzd_boot_dir);
 
+    on_progress(PathAProgressPhase::Done, 100);
     Ok(SingleSlotUpdateReport {
         os_meta,
         rootfs_sha256: rootfs_tree_sha.to_string(),
@@ -2208,6 +2264,28 @@ fn read_verified_512_backup(
     Ok(bytes)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StageProgressRange {
+    extract_start: u8,
+    extract_end: u8,
+    verify_end: u8,
+    boot_pct: u8,
+}
+
+fn lerp_pct(start: u8, end: u8, done: u64, total: u64) -> u8 {
+    if end <= start {
+        return start;
+    }
+    let frac = if total == 0 {
+        1.0
+    } else {
+        (done as f64 / total as f64).clamp(0.0, 1.0)
+    };
+    let span = f64::from(end - start);
+    (f64::from(start) + frac * span).round() as u8
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn stage_os_into_dir(
     p4_dir: &Path,
@@ -2219,35 +2297,88 @@ fn stage_os_into_dir(
     cmdline: Option<&str>,
     mzd_boot_version: Option<&str>,
 ) -> Result<(OsMeta, Digest), OptionA2Error> {
+    let mut noop = |_, _| {};
+    stage_os_into_dir_with_progress(
+        p4_dir,
+        os_rel,
+        spec,
+        kernel_path,
+        dtb_path,
+        initramfs_path,
+        cmdline,
+        mzd_boot_version,
+        StageProgressRange {
+            extract_start: 5,
+            extract_end: 68,
+            verify_end: 84,
+            boot_pct: 86,
+        },
+        &mut noop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_os_into_dir_with_progress(
+    p4_dir: &Path,
+    os_rel: &str,
+    spec: &OsInstallSpec,
+    kernel_path: &Path,
+    dtb_path: &Path,
+    initramfs_path: Option<&Path>,
+    cmdline: Option<&str>,
+    mzd_boot_version: Option<&str>,
+    range: StageProgressRange,
+    on_progress: &mut dyn FnMut(PathAProgressPhase, u8),
+) -> Result<(OsMeta, Digest), OptionA2Error> {
     let os_dir = p4_dir.join(os_rel);
     let rootfs_dst = os_dir.join("rootfs");
     remove_dir_or_file_nofollow(&os_dir)?;
     fs::create_dir_all(&rootfs_dst)
         .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", rootfs_dst.display())))?;
 
+    on_progress(PathAProgressPhase::InstallingOs, range.extract_start);
     let (rootfs_tree_sha, rootfs_tar_sha) = match &spec.rootfs_source {
         RootfsSource::Directory(src_dir) => {
             // Stream via tar into a temp archive and extract into `rootfs_dst` so permissions,
             // symlinks, and canonical `tree_sha256` verification are 100% uniform!
             let tmp_tar = p4_dir.join(format!("mzd-boot/.os-stage-{}.tar", std::process::id()));
             let _ = fs::remove_file(&tmp_tar);
+            let mid = range
+                .extract_start
+                .saturating_add((range.extract_end.saturating_sub(range.extract_start)) / 2);
             let rep = archive_dir_to_tar_with_policy(
                 src_dir,
                 &tmp_tar,
                 TarTreePolicy::OsRootfs,
-                |_, _| {},
+                |done, total| {
+                    on_progress(
+                        PathAProgressPhase::InstallingOs,
+                        lerp_pct(range.extract_start, mid, done, total),
+                    );
+                },
             )?;
             let ext_res = extract_tar_to_dir_with_policy(
                 &tmp_tar,
                 &rootfs_dst,
                 Some(rep.tar_sha256),
                 TarTreePolicy::OsRootfs,
-                |_, _| {},
+                |done, total| {
+                    on_progress(
+                        PathAProgressPhase::InstallingOs,
+                        lerp_pct(mid, range.extract_end, done, total),
+                    );
+                },
             );
             let _ = fs::remove_file(&tmp_tar);
             ext_res?;
+            on_progress(PathAProgressPhase::Verifying, range.extract_end);
             let verify =
-                hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |_, _| {})?;
+                hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |done, total| {
+                    on_progress(
+                        PathAProgressPhase::Verifying,
+                        lerp_pct(range.extract_end, range.verify_end, done, total),
+                    );
+                })?;
             if verify.tree_sha256 != rep.tree_sha256 {
                 return Err(OptionA2Error::IntegrityMismatch(
                     "OS rootfs readback SHA-256 mismatch".to_string(),
@@ -2266,7 +2397,12 @@ fn stage_os_into_dir(
                 &rootfs_dst,
                 *expected_sha256,
                 TarTreePolicy::OsRootfs,
-                |_, _| {},
+                |done, total| {
+                    on_progress(
+                        PathAProgressPhase::InstallingOs,
+                        lerp_pct(range.extract_start, range.extract_end, done, total),
+                    );
+                },
             )?;
             if ext.extracted_files == 0 {
                 return Err(OptionA2Error::InvalidInput(format!(
@@ -2274,12 +2410,19 @@ fn stage_os_into_dir(
                     path.display()
                 )));
             }
+            on_progress(PathAProgressPhase::Verifying, range.extract_end);
             let verify =
-                hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |_, _| {})?;
+                hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |done, total| {
+                    on_progress(
+                        PathAProgressPhase::Verifying,
+                        lerp_pct(range.extract_end, range.verify_end, done, total),
+                    );
+                })?;
             (verify.tree_sha256, Some(ext.tar_sha256))
         }
     };
 
+    on_progress(PathAProgressPhase::InstallingOs, range.boot_pct);
     stage_os_boot_files(
         os_dir.as_path(),
         kernel_path,
@@ -4442,6 +4585,131 @@ mod tests {
             fs::read(boot_dir.join("initramfs.cpio.lz4")).unwrap(),
             lz4_legacy
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_slot_update_with_progress_emits_smooth_monotonic_zero_to_hundred() {
+        let root = std::env::temp_dir().join(format!(
+            "mzd-a2-update-progress-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let p4_dir = root.join("p4");
+        let p3_dir = root.join("p3");
+        let src_rootfs = root.join("src-rootfs");
+        fs::create_dir_all(src_rootfs.join("bin")).unwrap();
+        fs::create_dir_all(src_rootfs.join("lib")).unwrap();
+        // Multi-chunk (> 256 KiB) rootfs so tar extraction and tree hashing fire multiple chunks!
+        fs::write(src_rootfs.join("bin/app"), vec![0x42u8; 160 * 1024]).unwrap();
+        fs::write(src_rootfs.join("lib/data.bin"), vec![0x7au8; 160 * 1024]).unwrap();
+
+        let tar_path = root.join("rootfs.tar");
+        let tar_rep = archive_dir_to_tar_with_policy(
+            &src_rootfs,
+            &tar_path,
+            TarTreePolicy::OsRootfs,
+            |_, _| {},
+        )
+        .unwrap();
+
+        let zimg_path = root.join("zImage");
+        let mut zimg = vec![0u8; 64];
+        zimg[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+        zimg[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        zimg[0x2c..0x30].copy_from_slice(&64u32.to_le_bytes());
+        fs::write(&zimg_path, &zimg).unwrap();
+
+        let dtb_path = root.join("board.dtb");
+        let mut dtb = vec![0u8; 64];
+        dtb[0..4].copy_from_slice(&FDT_MAGIC_BE);
+        dtb[4..8].copy_from_slice(&64u32.to_be_bytes());
+        fs::write(&dtb_path, &dtb).unwrap();
+
+        let boot1_path = root.join("boot1.img");
+        fs::write(&boot1_path, vec![0x00u8; 1024 * 1024]).unwrap();
+        let initial_blk = Mzb1ControlBlock::default();
+        write_mzb1_atomic_to_boot1(&boot1_path, &initial_blk, true).unwrap();
+
+        let ffx_path = root.join("ffx00.img");
+        fs::write(&ffx_path, vec![0xfeu8; 4096]).unwrap();
+
+        let mut events: Vec<(PathAProgressPhase, u8)> = Vec::new();
+        let rep = execute_single_slot_update_with_progress(
+            &SingleSlotUpdateOptions {
+                p4_dir: p4_dir.clone(),
+                p3_dir,
+                ffx00_path: ffx_path,
+                boot1_path,
+                auth: WriteSafetyAuth {
+                    allow_regular_file: true,
+                    ..WriteSafetyAuth::default()
+                },
+                os_spec: OsInstallSpec {
+                    os_id: Some("greenlight".to_string()),
+                    os_name: "Greenlight".to_string(),
+                    os_version: Some("2.2.0".to_string()),
+                    rootfs_source: RootfsSource::TarFile {
+                        path: tar_path,
+                        expected_sha256: Some(tar_rep.tar_sha256),
+                    },
+                    cmdline: None,
+                },
+                slot_kernel_path: zimg_path,
+                slot_dtb_path: dtb_path,
+                slot_initramfs_path: None,
+                slot_cmdline: None,
+                stage1_bin_path: None,
+                expected_stage1_sha256: None,
+                stage2_overlay_path: None,
+                expected_stage2_overlay_sha256: None,
+                expected_stock_sha256: None,
+                allow_p3_overlay_refresh: false,
+            },
+            |phase, pct| events.push((phase, pct)),
+        )
+        .expect("single-slot update with progress ok");
+
+        assert_eq!(rep.os_meta.version.as_deref(), Some("2.2.0"));
+        assert_eq!(events.first(), Some(&(PathAProgressPhase::Preparing, 0)));
+        assert_eq!(events.last(), Some(&(PathAProgressPhase::Done, 100)));
+        // Strictly monotonic percentages and genuine intermediate updates during extract + verify!
+        let mut prev = 0u8;
+        let mut distinct_mid = std::collections::BTreeSet::new();
+        for &(_, pct) in &events {
+            assert!(
+                pct >= prev,
+                "progress regressed: {pct} < {prev} in {events:?}"
+            );
+            prev = pct;
+            if pct > 5 && pct < 95 {
+                distinct_mid.insert(pct);
+            }
+        }
+        assert!(
+            distinct_mid.len() >= 5,
+            "expected smooth intermediate progress points between 5% and 95%, got {distinct_mid:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(p, _)| *p == PathAProgressPhase::InstallingOs)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(p, _)| *p == PathAProgressPhase::Verifying)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(p, _)| *p == PathAProgressPhase::Finalizing)
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

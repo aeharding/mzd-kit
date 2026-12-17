@@ -15,8 +15,9 @@ use crate::fdt::{patch_fdt_chosen, read_chosen_bootargs};
 use crate::manifest::{parse_manifest, LiveUsbManifest, MAX_MANIFEST_BYTES};
 use crate::sha256::{Digest, Sha256};
 use crate::toob::{
-    extract_stock_from_toob_image, read_regular_bounded, read_virtual_file_bounded, O_CLOEXEC_FLAG,
-    O_NOFOLLOW_FLAG, TOOB_SECTOR_SIZE,
+    extract_stock_from_toob_image, read_regular_bounded, read_regular_bounded_cancellable,
+    read_virtual_file_bounded, stream_hash_regular_bounded_cancellable, StreamedArtifactHash,
+    O_CLOEXEC_FLAG, O_NOFOLLOW_FLAG, TOOB_SECTOR_SIZE,
 };
 use crate::zimage::{
     splice_zimage_with_dtb, validate_zimage_header, MAX_ZIMAGE_BYTES, MIN_ZIMAGE_BYTES,
@@ -25,6 +26,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// ARMv7 page alignment required by Linux `kernel/kexec_core.c`.
@@ -408,6 +410,7 @@ pub enum KexecError {
     Io(String),
     Syscall(String),
     UnsupportedHost(String),
+    Cancelled,
 }
 
 impl fmt::Display for KexecError {
@@ -418,6 +421,7 @@ impl fmt::Display for KexecError {
             Self::Io(s) => write!(f, "kexec I/O error: {s}"),
             Self::Syscall(s) => write!(f, "kexec syscall failed: {s}"),
             Self::UnsupportedHost(s) => write!(f, "unsupported host: {s}"),
+            Self::Cancelled => write!(f, "kexec verification cancelled"),
         }
     }
 }
@@ -988,12 +992,8 @@ fn read_gpio_with_polarity(
     parse_gpio_value(raw, active_low)
 }
 
-/// Read a relative path strictly beneath `root`, verifying NO path component is a symlink.
-fn read_artifact_under_root(
-    root: &Path,
-    rel: &Path,
-    max_bytes: u64,
-) -> Result<Vec<u8>, KexecError> {
+/// Resolve a relative path strictly beneath `root`, verifying NO path component is a symlink.
+fn resolve_artifact_under_root(root: &Path, rel: &Path) -> Result<PathBuf, KexecError> {
     let mut cur = root.to_path_buf();
     for comp in rel.components() {
         match comp {
@@ -1016,8 +1016,54 @@ fn read_artifact_under_root(
             }
         }
     }
+    Ok(cur)
+}
+
+/// Read a relative path strictly beneath `root`, verifying NO path component is a symlink.
+fn read_artifact_under_root(
+    root: &Path,
+    rel: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, KexecError> {
+    let cur = resolve_artifact_under_root(root, rel)?;
     read_regular_bounded(&cur, max_bytes)
         .map_err(|e| KexecError::Io(format!("read Live-USB artifact {}: {e}", cur.display())))
+}
+
+fn read_artifact_under_root_cancellable(
+    root: &Path,
+    rel: &Path,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, KexecError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(KexecError::Cancelled);
+    }
+    let cur = resolve_artifact_under_root(root, rel)?;
+    match read_regular_bounded_cancellable(&cur, max_bytes, cancel)
+        .map_err(|e| KexecError::Io(format!("read Live-USB artifact {}: {e}", cur.display())))?
+    {
+        Some(bytes) => Ok(bytes),
+        None => Err(KexecError::Cancelled),
+    }
+}
+
+fn stream_hash_artifact_under_root_cancellable(
+    root: &Path,
+    rel: &Path,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+) -> Result<StreamedArtifactHash, KexecError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(KexecError::Cancelled);
+    }
+    let cur = resolve_artifact_under_root(root, rel)?;
+    match stream_hash_regular_bounded_cancellable(&cur, max_bytes, cancel)
+        .map_err(|e| KexecError::Io(format!("read Live-USB artifact {}: {e}", cur.display())))?
+    {
+        Some(info) => Ok(info),
+        None => Err(KexecError::Cancelled),
+    }
 }
 
 /// Check whether a non-symlink regular file exists directly inside `dir`.
@@ -1376,6 +1422,19 @@ pub fn ensure_internal_fastboot_cmdline(raw: Option<&str>) -> String {
 /// checks SHA-256 digests, ARMv7 `zImage` magic/size, and FDT v17 structure with zero
 /// assumptions about `mzdd`, `libmzd`, or guest userspace.
 pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecError> {
+    let never_cancel = AtomicBool::new(false);
+    verify_os_bundle_cancellable(boot_dir, &never_cancel)
+}
+
+/// Cancellable variant of [`verify_os_bundle`] polling `cancel` between 64 KiB read chunks so
+/// async USB scanners abort cleanly within `< 5 ms` when the user selects a menu action mid-hash.
+pub fn verify_os_bundle_cancellable(
+    boot_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<VerifiedBundleReport, KexecError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(KexecError::Cancelled);
+    }
     let dir_meta = fs::symlink_metadata(boot_dir)
         .map_err(|e| KexecError::Io(format!("lstat {}: {e}", boot_dir.display())))?;
     if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
@@ -1395,8 +1454,13 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         )));
     }
 
-    let manifest_bytes = read_regular_bounded(&manifest_path, MAX_MANIFEST_BYTES)
-        .map_err(|e| KexecError::Io(format!("read cmu-boot.toml: {e}")))?;
+    let manifest_bytes =
+        match read_regular_bounded_cancellable(&manifest_path, MAX_MANIFEST_BYTES, cancel)
+            .map_err(|e| KexecError::Io(format!("read cmu-boot.toml: {e}")))?
+        {
+            Some(b) => b,
+            None => return Err(KexecError::Cancelled),
+        };
     let manifest_str = std::str::from_utf8(&manifest_bytes)
         .map_err(|e| KexecError::InvalidInput(format!("cmu-boot.toml is not valid UTF-8: {e}")))?;
     let manifest = parse_manifest(manifest_str)
@@ -1405,19 +1469,32 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
     let (kexec_module_bytes, kexec_module_sha256) =
         match (&manifest.kexec_module, &manifest.kexec_module_sha256) {
             (Some(rel), Some(expected)) => {
-                let buf = read_artifact_under_root(boot_dir, rel, MAX_KEXEC_MODULE_BYTES)?;
-                let actual_m = Sha256::hash_bytes(&buf);
-                if actual_m != *expected {
+                let info = stream_hash_artifact_under_root_cancellable(
+                    boot_dir,
+                    rel,
+                    MAX_KEXEC_MODULE_BYTES,
+                    cancel,
+                )?;
+                if info.digest != *expected {
                     return Err(KexecError::IntegrityMismatch(format!(
-                        "kexec_module SHA-256 mismatch: got {actual_m}, expected {expected}"
+                        "kexec_module SHA-256 mismatch: got {}, expected {expected}",
+                        info.digest
                     )));
                 }
-                (Some(buf.len()), Some(actual_m.to_hex()))
+                (Some(info.bytes), Some(info.digest.to_hex()))
             }
             _ => (None, None),
         };
 
-    let kernel = read_artifact_under_root(boot_dir, &manifest.kernel, MAX_ZIMAGE_BYTES as u64)?;
+    let kernel = read_artifact_under_root_cancellable(
+        boot_dir,
+        &manifest.kernel,
+        MAX_ZIMAGE_BYTES as u64,
+        cancel,
+    )?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(KexecError::Cancelled);
+    }
     let actual_k = Sha256::hash_bytes(&kernel);
     if actual_k != manifest.kernel_sha256 {
         return Err(KexecError::IntegrityMismatch(format!(
@@ -1427,7 +1504,15 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
     }
     validate_zimage_header(&kernel).map_err(|e| KexecError::InvalidInput(e.to_string()))?;
 
-    let dtb = read_artifact_under_root(boot_dir, &manifest.dtb, MAX_LINUX_DTB_BYTES as u64)?;
+    let dtb = read_artifact_under_root_cancellable(
+        boot_dir,
+        &manifest.dtb,
+        MAX_LINUX_DTB_BYTES as u64,
+        cancel,
+    )?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(KexecError::Cancelled);
+    }
     let actual_d = Sha256::hash_bytes(&dtb);
     if actual_d != manifest.dtb_sha256 {
         return Err(KexecError::IntegrityMismatch(format!(
@@ -1441,14 +1526,19 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
     let (initramfs_bytes, initramfs_sha256) =
         match (&manifest.initramfs, &manifest.initramfs_sha256) {
             (Some(rel), Some(expected)) => {
-                let buf = read_artifact_under_root(boot_dir, rel, MAX_LINUX_INITRD_BYTES as u64)?;
-                let actual_i = Sha256::hash_bytes(&buf);
-                if actual_i != *expected {
+                let info = stream_hash_artifact_under_root_cancellable(
+                    boot_dir,
+                    rel,
+                    MAX_LINUX_INITRD_BYTES as u64,
+                    cancel,
+                )?;
+                if info.digest != *expected {
                     return Err(KexecError::IntegrityMismatch(format!(
-                        "initramfs SHA-256 mismatch: got {actual_i}, expected {expected}"
+                        "initramfs SHA-256 mismatch: got {}, expected {expected}",
+                        info.digest
                     )));
                 }
-                (Some(buf.len()), Some(actual_i.to_hex()))
+                (Some(info.bytes), Some(info.digest.to_hex()))
             }
             _ => (None, None),
         };
@@ -1456,11 +1546,15 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
     let (stage1_bin_bytes, stage1_bin_sha256, stage1_version) =
         match (&manifest.stage1_bin, &manifest.stage1_bin_sha256) {
             (Some(rel), Some(expected)) => {
-                let buf = read_artifact_under_root(
+                let buf = read_artifact_under_root_cancellable(
                     boot_dir,
                     rel,
                     mzd_boot_layout::mzd1::MZD1_MAX_BYTES as u64,
+                    cancel,
                 )?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(KexecError::Cancelled);
+                }
                 let actual_s1 = Sha256::hash_bytes(&buf);
                 if actual_s1 != *expected {
                     return Err(KexecError::IntegrityMismatch(format!(
@@ -1484,20 +1578,25 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         &manifest.stage2_overlay_sha256,
     ) {
         (Some(rel), Some(expected)) => {
-            let buf = read_artifact_under_root(boot_dir, rel, MAX_STAGE2_OVERLAY_BYTES)?;
-            let actual_ov = Sha256::hash_bytes(&buf);
-            if actual_ov != *expected {
+            let info = stream_hash_artifact_under_root_cancellable(
+                boot_dir,
+                rel,
+                MAX_STAGE2_OVERLAY_BYTES,
+                cancel,
+            )?;
+            if info.digest != *expected {
                 return Err(KexecError::IntegrityMismatch(format!(
-                    "stage2_overlay SHA-256 mismatch: got {actual_ov}, expected {expected}"
+                    "stage2_overlay SHA-256 mismatch: got {}, expected {expected}",
+                    info.digest
                 )));
             }
-            if !has_valid_initramfs_magic(&buf, false) {
+            if !has_valid_initramfs_magic(&info.prefix[..info.prefix_len], false) {
                 return Err(KexecError::InvalidInput(format!(
                     "stage2_overlay {} must be gzip or uncompressed newc CPIO (Stock 3.0.35 compatible)",
                     rel.display()
                 )));
             }
-            (Some(buf.len()), Some(actual_ov.to_hex()))
+            (Some(info.bytes), Some(info.digest.to_hex()))
         }
         _ => (None, None),
     };
@@ -1505,20 +1604,25 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
     let (slot_initramfs_bytes, slot_initramfs_sha256) =
         match (&manifest.slot_initramfs, &manifest.slot_initramfs_sha256) {
             (Some(rel), Some(expected)) => {
-                let buf = read_artifact_under_root(boot_dir, rel, MAX_LINUX_INITRD_BYTES as u64)?;
-                let actual_si = Sha256::hash_bytes(&buf);
-                if actual_si != *expected {
+                let info = stream_hash_artifact_under_root_cancellable(
+                    boot_dir,
+                    rel,
+                    MAX_LINUX_INITRD_BYTES as u64,
+                    cancel,
+                )?;
+                if info.digest != *expected {
                     return Err(KexecError::IntegrityMismatch(format!(
-                        "slot_initramfs SHA-256 mismatch: got {actual_si}, expected {expected}"
+                        "slot_initramfs SHA-256 mismatch: got {}, expected {expected}",
+                        info.digest
                     )));
                 }
-                if !has_valid_initramfs_magic(&buf, true) {
+                if !has_valid_initramfs_magic(&info.prefix[..info.prefix_len], true) {
                     return Err(KexecError::InvalidInput(format!(
                         "slot_initramfs {} missing lz4-legacy/zstd/gzip/newc CPIO magic",
                         rel.display()
                     )));
                 }
-                (Some(buf.len()), Some(actual_si.to_hex()))
+                (Some(info.bytes), Some(info.digest.to_hex()))
             }
             _ => (None, None),
         };
@@ -2755,5 +2859,25 @@ mod tests {
         assert!(has_valid_initramfs_magic(&gzip, false));
         // Linux CONFIG_RD_LZ4 requires legacy framing (`lz4 -l`), never standard frame magic
         assert!(!has_valid_initramfs_magic(&lz4_standard_frame, true));
+    }
+
+    #[test]
+    fn verify_os_bundle_cancellable_honors_cancel_flag_and_matches_standard_verify() {
+        let dir = temp_dir("verify-cancel");
+        let _ = fs::remove_dir_all(&dir);
+        write_sample_usb(&dir);
+
+        let never_cancel = AtomicBool::new(false);
+        let rep_std = verify_os_bundle(&dir).expect("standard verify");
+        let rep_can =
+            verify_os_bundle_cancellable(&dir, &never_cancel).expect("uncancelled verify");
+        assert_eq!(rep_std, rep_can);
+
+        let cancelled = AtomicBool::new(true);
+        let err = verify_os_bundle_cancellable(&dir, &cancelled)
+            .expect_err("cancelled verify must abort immediately");
+        assert_eq!(err, KexecError::Cancelled);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

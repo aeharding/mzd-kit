@@ -22,6 +22,8 @@ pub const DEFAULT_INSTALLED_NAME: &str = DEFAULT_UNNAMED_OS;
 pub const DEFAULT_USB_NAME: &str = DEFAULT_UNNAMED_OS;
 /// Default Crash Recovery countdown before booting stock Mazda Connect (seconds).
 pub const DEFAULT_RECOVERY_COUNTDOWN_S: u8 = 12;
+/// Default auto-restart countdown shown on `Install Complete` / `Update Complete` (seconds).
+pub const DEFAULT_COMPLETE_AUTO_RESTART_S: u8 = 3;
 
 /// Maximum combined display label length (`32` name + `1` space + `24` version).
 pub const MAX_DISPLAY_LABEL_LEN: usize = 57;
@@ -179,10 +181,11 @@ impl ScratchIssue {
     }
 }
 
-/// Completion screen kind shown after a successful Install or Restore Factory.
+/// Completion screen kind shown after a successful Install, Update, or Restore Factory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompleteKind {
     Install,
+    Update,
     Restore,
 }
 
@@ -190,16 +193,34 @@ impl CompleteKind {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Install => "Install Complete",
+            Self::Update => "Update Complete",
             Self::Restore => "Restore Complete",
         }
     }
 
-    pub const fn prompt_text(self, media_removed: bool) -> &'static str {
-        match (self, media_removed) {
-            (Self::Install, false) => "Unplug USB drive to restart.",
-            (Self::Restore, false) => "Unplug USB/SD drive to restart.",
-            (Self::Install, true) => "USB drive removed.",
-            (Self::Restore, true) => "Drive removed.",
+    /// True iff this completion screen MUST hard-gate restart on physical USB/SD removal.
+    ///
+    /// Restore Factory boots back into Stock Mazda Connect where leaving an installer USB
+    /// plugged in would re-trigger `jci-autoupdate`. Install and Update boot directly into
+    /// the installed custom OS (`MZB1_ACTION_INSTALL_COMPLETE`), where `mzdd` suppresses
+    /// identical-bundle USB prompts, so a calm auto-restart without forcing unplug is safe.
+    pub const fn requires_media_removal(self) -> bool {
+        matches!(self, Self::Restore)
+    }
+
+    /// Single-line status copy rendered under the completion title (strictly ASCII `0x20..=0x7e`).
+    pub fn prompt_text(self, media_removed: bool, auto_restart_s: Option<u8>) -> String {
+        if self.requires_media_removal() {
+            if media_removed {
+                "Drive removed.".to_string()
+            } else {
+                "Unplug USB/SD drive to restart.".to_string()
+            }
+        } else if let Some(secs) = auto_restart_s {
+            let s = secs.max(1);
+            format!("Restarting in {s}s...")
+        } else {
+            "Press OK to restart.".to_string()
         }
     }
 }
@@ -504,10 +525,12 @@ pub enum Screen {
         pct_override: Option<u8>,
         eta_secs_override: Option<u16>,
     },
-    /// Post-action completion screen prompting the driver to unplug USB and press OK to restart.
+    /// Post-action completion screen: Restore Factory requires unplugging USB/SD before Restart;
+    /// Install/Update show a calm auto-restart countdown (with immediate OK override).
     ActionComplete {
         kind: CompleteKind,
         media_removed: bool,
+        auto_restart_s: Option<u8>,
     },
     /// Calm error screen explaining safety state and offering Back to Menu or Restart.
     Error {
@@ -884,6 +907,11 @@ impl MenuState {
         kind: CompleteKind,
         media_removed: bool,
     ) -> Self {
+        let auto_restart_s = if kind.requires_media_removal() {
+            None
+        } else {
+            Some(DEFAULT_COMPLETE_AUTO_RESTART_S)
+        };
         Self {
             version: version.into(),
             installed_name: DEFAULT_INSTALLED_NAME.to_string(),
@@ -902,6 +930,7 @@ impl MenuState {
             screen: Screen::ActionComplete {
                 kind,
                 media_removed,
+                auto_restart_s,
             },
         }
     }
@@ -1207,31 +1236,53 @@ impl MenuState {
                 MenuAction::None
             }
             MenuInput::WatchedMediaRemoved => {
-                if let Screen::ActionComplete { kind, .. } = self.screen {
+                if let Screen::ActionComplete {
+                    kind,
+                    auto_restart_s,
+                    ..
+                } = self.screen
+                {
                     self.screen = Screen::ActionComplete {
                         kind,
                         media_removed: true,
+                        auto_restart_s,
                     };
                 }
                 MenuAction::None
             }
             MenuInput::Tick1s => {
-                if let Screen::Recovery {
-                    focus,
-                    countdown_s,
-                    paused,
-                } = self.screen
-                {
-                    if !paused {
-                        if countdown_s <= 1 {
-                            return MenuAction::BootStock;
+                match self.screen {
+                    Screen::Recovery {
+                        focus,
+                        countdown_s,
+                        paused,
+                    } => {
+                        if !paused {
+                            if countdown_s <= 1 {
+                                return MenuAction::BootStock;
+                            }
+                            self.screen = Screen::Recovery {
+                                focus,
+                                countdown_s: countdown_s - 1,
+                                paused: false,
+                            };
                         }
-                        self.screen = Screen::Recovery {
-                            focus,
-                            countdown_s: countdown_s - 1,
-                            paused: false,
+                    }
+                    Screen::ActionComplete {
+                        kind,
+                        media_removed,
+                        auto_restart_s: Some(secs),
+                    } if !kind.requires_media_removal() || media_removed => {
+                        if secs <= 1 {
+                            return MenuAction::Restart;
+                        }
+                        self.screen = Screen::ActionComplete {
+                            kind,
+                            media_removed,
+                            auto_restart_s: Some(secs - 1),
                         };
                     }
+                    _ => {}
                 }
                 MenuAction::None
             }
@@ -1240,8 +1291,21 @@ impl MenuState {
                 // Intentionally only transition from `Main` -> `MainWithUsb`; `Recovery` keeps
                 // its 12s auto-rescue countdown active so a forgotten USB stick cannot disarm
                 // automatic crash-loop fallback to Mazda Connect.
-                if matches!(self.screen, Screen::Main { .. }) {
+                // If the driver already scrolled off row 0 on `Main` (e.g. to "Boot Mazda Connect"
+                // or "Restore Factory") while async USB verification was running, shift `focus`
+                // down by `usb_rows` so their highlighted row never jumps out from under them.
+                if let Screen::Main { focus } = self.screen {
+                    let usb_rows = if self.allow_install { 2 } else { 1 };
+                    let shifted = if focus > 0 {
+                        focus.saturating_add(usb_rows)
+                    } else {
+                        0
+                    };
                     self.screen = Screen::MainWithUsb { focus: 0 };
+                    let max_idx = self.row_count().saturating_sub(1);
+                    self.screen = Screen::MainWithUsb {
+                        focus: shifted.min(max_idx),
+                    };
                 } else if let Screen::ConfirmInstall { focus, return_to } = self.screen {
                     let max_idx = self.row_count().saturating_sub(1);
                     if focus > max_idx {
@@ -1508,8 +1572,12 @@ impl MenuState {
                 _ => MenuAction::Dismiss,
             },
             Screen::Progress { .. } => MenuAction::None,
-            Screen::ActionComplete { media_removed, .. } => {
-                if media_removed {
+            Screen::ActionComplete {
+                kind,
+                media_removed,
+                ..
+            } => {
+                if !kind.requires_media_removal() || media_removed {
                     MenuAction::Restart
                 } else {
                     MenuAction::None
@@ -1535,7 +1603,14 @@ impl MenuState {
     pub fn input_needs_reverse_check(&self, input: &MenuInput) -> bool {
         match input {
             MenuInput::OkPress | MenuInput::Back => true,
-            MenuInput::Tick1s => matches!(self.screen, Screen::Recovery { paused: false, .. }),
+            MenuInput::Tick1s => matches!(
+                self.screen,
+                Screen::Recovery { paused: false, .. }
+                    | Screen::ActionComplete {
+                        auto_restart_s: Some(_),
+                        ..
+                    }
+            ),
             _ => false,
         }
     }
@@ -2395,32 +2470,103 @@ mod tests {
         st.handle_input(MenuInput::RotateCw);
         assert!(st.status_notice.is_none());
 
-        // ActionComplete enforces hard USB-removal gate (OK ignored while media_removed=false),
-        // unlocks live on WatchedMediaRemoved, and still honors FMVSS 111 Reverse interlock!
-        let mut done = MenuState::new_complete("v0.4.0", CompleteKind::Install, false);
-        assert_eq!(done.handle_input(MenuInput::Back), MenuAction::None);
+        // ActionComplete(Restore) enforces hard USB/SD-removal gate (OK & Tick1s ignored while
+        // media_removed=false), unlocks live on WatchedMediaRemoved, and still honors FMVSS 111
+        // Reverse interlock!
+        let mut restore_done = MenuState::new_complete("v0.4.0", CompleteKind::Restore, false);
+        assert_eq!(restore_done.handle_input(MenuInput::Back), MenuAction::None);
         assert_eq!(
-            done.handle_input(MenuInput::OkPress),
+            restore_done.handle_input(MenuInput::Tick1s),
             MenuAction::None,
-            "Restart MUST stay gated while USB drive is still plugged in"
+            "Restore Complete MUST NOT auto-restart while USB/SD is still plugged in"
         );
-        done.handle_input(MenuInput::WatchedMediaRemoved);
         assert_eq!(
-            done.screen,
+            restore_done.handle_input(MenuInput::OkPress),
+            MenuAction::None,
+            "Restore Complete Restart MUST stay gated while USB/SD drive is still plugged in"
+        );
+        restore_done.handle_input(MenuInput::WatchedMediaRemoved);
+        assert_eq!(
+            restore_done.screen,
             Screen::ActionComplete {
-                kind: CompleteKind::Install,
-                media_removed: true
+                kind: CompleteKind::Restore,
+                media_removed: true,
+                auto_restart_s: None,
             }
         );
         assert_eq!(
-            done.handle_input_with_reverse_guard(MenuInput::OkPress, true),
+            restore_done.handle_input_with_reverse_guard(MenuInput::OkPress, true),
             MenuAction::None,
             "FMVSS 111 Reverse interlock MUST block Restart while in Reverse"
         );
         assert_eq!(
-            done.handle_input_with_reverse_guard(MenuInput::OkPress, false),
+            restore_done.handle_input_with_reverse_guard(MenuInput::OkPress, false),
             MenuAction::Restart
         );
+
+        // ActionComplete(Install / Update) does NOT require USB unplug: starts a 3s auto-restart
+        // countdown, allows immediate OK restart even while media_removed=false, and honors
+        // FMVSS 111 Reverse interlock on BOTH Tick1s auto-restart and OK press!
+        for kind in [CompleteKind::Install, CompleteKind::Update] {
+            let mut done = MenuState::new_complete("v0.4.0", kind, false);
+            assert_eq!(
+                done.screen,
+                Screen::ActionComplete {
+                    kind,
+                    media_removed: false,
+                    auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
+                }
+            );
+            assert!(done.input_needs_reverse_check(&MenuInput::Tick1s));
+            assert_eq!(
+                done.handle_input_with_reverse_guard(MenuInput::OkPress, true),
+                MenuAction::None,
+                "FMVSS 111 Reverse interlock MUST block immediate OK Restart"
+            );
+            assert_eq!(done.handle_input(MenuInput::Tick1s), MenuAction::None);
+            assert_eq!(
+                done.screen,
+                Screen::ActionComplete {
+                    kind,
+                    media_removed: false,
+                    auto_restart_s: Some(2),
+                }
+            );
+            assert_eq!(done.handle_input(MenuInput::Tick1s), MenuAction::None);
+            assert_eq!(
+                done.screen,
+                Screen::ActionComplete {
+                    kind,
+                    media_removed: false,
+                    auto_restart_s: Some(1),
+                }
+            );
+            // Reverse engaged on final tick holds at 1s and suppresses Restart!
+            let (act, sup, changed) = done.handle_input_with_change_report(MenuInput::Tick1s, true);
+            assert_eq!(act, MenuAction::None);
+            assert_eq!(sup, Some(MenuAction::Restart));
+            assert!(!changed);
+            assert_eq!(
+                done.screen,
+                Screen::ActionComplete {
+                    kind,
+                    media_removed: false,
+                    auto_restart_s: Some(1),
+                }
+            );
+            // Clearing Reverse lets final tick auto-restart cleanly!
+            assert_eq!(
+                done.handle_input_with_reverse_guard(MenuInput::Tick1s, false),
+                MenuAction::Restart
+            );
+
+            // Immediate OK press restarts right away without waiting for 3s or USB unplug!
+            let mut fast_ok = MenuState::new_complete("v0.4.0", kind, false);
+            assert_eq!(
+                fast_ok.handle_input_with_reverse_guard(MenuInput::OkPress, false),
+                MenuAction::Restart
+            );
+        }
 
         // Error screen with can_return_to_menu=true returns to Main on OK or Back
         let mut err_menu =
@@ -2521,5 +2667,56 @@ mod tests {
         assert!(!rec.input_needs_reverse_check(&MenuInput::Tick1s));
         let (act, _, changed_idle) = rec.handle_input_with_change_report(MenuInput::Tick1s, false);
         assert_eq!((act, changed_idle), (MenuAction::None, false));
+    }
+
+    #[test]
+    fn usb_inserted_preserves_cursor_focus_when_user_scrolled_off_row_zero() {
+        // 1. User idle on row 0 (`Boot Greenlight`) -> USB arrival focuses row 0 (`Try USB`)
+        let mut st_idle = MenuState::new_main("v2.0.0", Some("Greenlight"), None, true, true);
+        st_idle.handle_input(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))));
+        assert_eq!(st_idle.screen, Screen::MainWithUsb { focus: 0 });
+
+        // 2. User already scrolled to row 1 (`Boot Mazda Connect`) with allow_install=true
+        //    (`usb_rows = 2`) -> focus shifts cleanly to row 3 (`Boot Mazda Connect`)!
+        let mut st_stock = MenuState::new_main("v2.0.0", Some("Greenlight"), None, true, true);
+        st_stock.handle_input(MenuInput::RotateCw);
+        assert_eq!(st_stock.screen, Screen::Main { focus: 1 });
+        st_stock.handle_input(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))));
+        assert_eq!(st_stock.screen, Screen::MainWithUsb { focus: 3 });
+        assert_eq!(
+            st_stock.handle_input(MenuInput::OkPress),
+            MenuAction::BootStock
+        );
+
+        // 3. User already scrolled to row 2 (`Restore Factory`) with allow_install=true
+        //    -> focus shifts cleanly to row 4 (`Restore Factory`)!
+        let mut st_restore = MenuState::new_main("v2.0.0", Some("Greenlight"), None, true, true);
+        st_restore.handle_input(MenuInput::RotateCw);
+        st_restore.handle_input(MenuInput::RotateCw);
+        assert_eq!(st_restore.screen, Screen::Main { focus: 2 });
+        st_restore.handle_input(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))));
+        assert_eq!(st_restore.screen, Screen::MainWithUsb { focus: 4 });
+        assert_eq!(
+            st_restore.handle_input(MenuInput::OkPress),
+            MenuAction::None
+        );
+        assert_eq!(
+            st_restore.screen,
+            Screen::ConfirmUninstall {
+                focus: 0,
+                return_to: ReturnScreen::MainWithUsb
+            }
+        );
+
+        // 4. allow_install=false (`usb_rows = 1`) -> row 1 (`Boot Mazda Connect`) shifts to row 2!
+        let mut st_try_only = MenuState::new_main("v2.0.0", Some("Greenlight"), None, false, true);
+        st_try_only.handle_input(MenuInput::RotateCw);
+        assert_eq!(st_try_only.screen, Screen::Main { focus: 1 });
+        st_try_only.handle_input(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))));
+        assert_eq!(st_try_only.screen, Screen::MainWithUsb { focus: 2 });
+        assert_eq!(
+            st_try_only.handle_input(MenuInput::OkPress),
+            MenuAction::BootStock
+        );
     }
 }

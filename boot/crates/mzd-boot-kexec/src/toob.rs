@@ -16,9 +16,10 @@ use mzd_boot_layout::{
     MbrPartition, MBR_ENTRY_SIZE, MBR_SIGNATURE, MBR_SIG_OFFSET, MBR_TABLE_OFFSET, SECTOR_SIZE,
 };
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `"TOOB"` little-endian magic in sector 0 of `/dev/ffx00`.
 pub const TOOB_MAGIC: u32 = 0x424f_4f54;
@@ -100,8 +101,7 @@ impl BootloaderPreflightReport {
     }
 }
 
-/// Open and read a bounded regular file with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
-pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ToobError> {
+fn open_regular_bounded_ro(path: &Path, max_bytes: u64) -> Result<(File, u64), ToobError> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -126,24 +126,116 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Toob
             path.display()
         )));
     }
-    if meta.len() > max_bytes {
+    let len = meta.len();
+    if len > max_bytes {
         return Err(ToobError(format!(
-            "{} is {} bytes (exceeds limit {max_bytes})",
-            path.display(),
-            meta.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(meta.len() as usize);
-    file.take(max_bytes + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| ToobError(format!("read {}: {e}", path.display())))?;
-    if out.len() as u64 > max_bytes {
-        return Err(ToobError(format!(
-            "{} grew past {max_bytes} bytes during read",
+            "{} is {len} bytes (exceeds limit {max_bytes})",
             path.display()
         )));
     }
-    Ok(out)
+    Ok((file, len))
+}
+
+/// Open and read a bounded regular file with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, polling
+/// `cancel` every 64 KiB so interactive UI cancellation aborts slow USB reads in `< 5 ms`.
+/// Returns `Ok(None)` iff cancelled before completion.
+pub fn read_regular_bounded_cancellable(
+    path: &Path,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, ToobError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let (mut file, initial_len) = open_regular_bounded_ro(path, max_bytes)?;
+    let mut out = Vec::with_capacity(initial_len as usize);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| ToobError(format!("read {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        if (out.len() as u64).saturating_add(n as u64) > max_bytes {
+            return Err(ToobError(format!(
+                "{} grew past {max_bytes} bytes during read",
+                path.display()
+            )));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(Some(out))
+}
+
+/// Streaming summary returned by [`stream_hash_regular_bounded_cancellable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamedArtifactHash {
+    pub bytes: usize,
+    pub digest: Digest,
+    pub prefix: [u8; 16],
+    pub prefix_len: usize,
+}
+
+/// Stream-hash a bounded regular file (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC`) in 64 KiB chunks
+/// without buffering multi-MiB payloads in RAM, polling `cancel` between every chunk.
+/// Returns `Ok(None)` iff cancelled before completion.
+pub fn stream_hash_regular_bounded_cancellable(
+    path: &Path,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+) -> Result<Option<StreamedArtifactHash>, ToobError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let (mut file, _initial_len) = open_regular_bounded_ro(path, max_bytes)?;
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    let mut prefix = [0u8; 16];
+    let mut prefix_len = 0usize;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| ToobError(format!("read {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(ToobError(format!(
+                "{} grew past {max_bytes} bytes during read",
+                path.display()
+            )));
+        }
+        if prefix_len < prefix.len() {
+            let take = (prefix.len() - prefix_len).min(n);
+            prefix[prefix_len..prefix_len + take].copy_from_slice(&chunk[..take]);
+            prefix_len += take;
+        }
+        hasher.update(&chunk[..n]);
+    }
+    let bytes = usize::try_from(total)
+        .map_err(|_| ToobError(format!("{} exceeds addressable size", path.display())))?;
+    Ok(Some(StreamedArtifactHash {
+        bytes,
+        digest: hasher.finalize(),
+        prefix,
+        prefix_len,
+    }))
+}
+
+/// Open and read a bounded regular file with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
+pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ToobError> {
+    let never_cancel = AtomicBool::new(false);
+    read_regular_bounded_cancellable(path, max_bytes, &never_cancel)?
+        .ok_or_else(|| ToobError(format!("read {} unexpectedly cancelled", path.display())))
 }
 
 /// Open and read a bounded Linux virtual file (`/sys/*` kernfs or `/proc/*` procfs) with

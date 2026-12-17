@@ -2495,27 +2495,41 @@ pub(crate) mod linux_sys {
         kind: FbProgressKind,
         scratch_dev: Option<&str>,
     ) -> ! {
-        let disk_sys = scratch_dev
-            .and_then(scratch_disk_sysfs_path)
-            .or_else(find_present_removable_usb_sysfs_path);
-        // No-deadlock fallback: if no removable sysfs disk handle exists (or SD card ejected from
-        // Mazda's permanent HS-COMBO reader leaving size == 0), unlock Restart immediately.
-        let mut media_removed = disk_sys
-            .as_ref()
-            .is_none_or(|p| mzd_boot_menu::hw_linux::is_removable_disk_sysfs_absent_or_empty(p));
+        let require_unplug = matches!(kind, FbProgressKind::Uninstalling);
+        let disk_sys = if require_unplug {
+            scratch_dev
+                .and_then(scratch_disk_sysfs_path)
+                .or_else(find_present_removable_usb_sysfs_path)
+        } else {
+            None
+        };
+        // Restore Factory requires physical USB/SD unplug (with no-deadlock fallback if no sysfs
+        // handle exists); Install boots directly into custom OS via `MZB1_ACTION_INSTALL_COMPLETE`
+        // so it shows a calm 3 s auto-restart countdown (with immediate OK override).
+        let mut media_removed = !require_unplug
+            || disk_sys.as_ref().is_none_or(|p| {
+                mzd_boot_menu::hw_linux::is_removable_disk_sysfs_absent_or_empty(p)
+            });
+        let mut auto_restart_s = if require_unplug {
+            None
+        } else {
+            Some(mzd_boot_menu::state::DEFAULT_COMPLETE_AUTO_RESTART_S)
+        };
         fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
             kind,
             media_removed,
+            auto_restart_s,
         });
         println!("GL_FLASH_HELPER_WAIT_CONFIRM: kind=complete");
 
         let bench_stdin = enable_bench_stdin_nonblock();
+        let mut last_tick = Instant::now();
         if let Some(ref guard) = vip_guard {
             let mut baseline = guard.ok_press_count();
             loop {
                 if !media_removed {
-                    // Hard USB/SD-removal gate: ignore OK presses while the media is still
-                    // inserted and advance baseline so buffered clicks never auto-fire on pull.
+                    // Hard USB/SD-removal gate (Restore Factory): ignore OK presses while media is
+                    // still inserted and advance baseline so buffered clicks never auto-fire on pull.
                     baseline = guard.ok_press_count();
                     if let Some(ref p) = disk_sys
                         && mzd_boot_menu::hw_linux::is_removable_disk_sysfs_absent_or_empty(p)
@@ -2524,12 +2538,37 @@ pub(crate) mod linux_sys {
                         fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
                             kind,
                             media_removed: true,
+                            auto_restart_s: None,
                         });
                     }
-                } else if guard.ok_press_count() > baseline
-                    || (bench_stdin && poll_bench_stdin_enter())
-                {
-                    break;
+                } else {
+                    let cur_ok = guard.ok_press_count();
+                    let ok_triggered =
+                        cur_ok > baseline || (bench_stdin && poll_bench_stdin_enter());
+                    if ok_triggered {
+                        baseline = cur_ok;
+                        if !mzd_boot_menu::hw_linux::is_reverse_gpio_engaged() {
+                            break;
+                        }
+                    }
+                    if let Some(secs) = auto_restart_s
+                        && Instant::now().saturating_duration_since(last_tick)
+                            >= Duration::from_secs(1)
+                    {
+                        last_tick = Instant::now();
+                        if secs <= 1 {
+                            if !mzd_boot_menu::hw_linux::is_reverse_gpio_engaged() {
+                                break;
+                            }
+                        } else {
+                            auto_restart_s = Some(secs - 1);
+                            fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
+                                kind,
+                                media_removed,
+                                auto_restart_s,
+                            });
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -2537,7 +2576,7 @@ pub(crate) mod linux_sys {
             // No VIP keepalive thread (legacy fast single-sector path): keep readable briefly,
             // well inside the 20 s cold-boot VIP watchdog window.
             let started = Instant::now();
-            while Instant::now().saturating_duration_since(started) < Duration::from_secs(4) {
+            while Instant::now().saturating_duration_since(started) < Duration::from_secs(3) {
                 if bench_stdin && poll_bench_stdin_enter() {
                     break;
                 }

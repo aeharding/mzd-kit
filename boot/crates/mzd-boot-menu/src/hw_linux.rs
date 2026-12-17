@@ -1940,10 +1940,133 @@ where
     }
 }
 
+/// Non-blocking single-shot background worker handle with cooperative cancellation and
+/// guaranteed thread join (`try_take` never blocks the VIP SPI / Commander UI event loop).
+pub struct NonBlockingJob<T: Send + 'static> {
+    rx: std::sync::mpsc::Receiver<T>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    name: &'static str,
+}
+
+impl<T: Send + 'static> NonBlockingJob<T> {
+    pub fn spawn<W>(name: &'static str, work: W) -> Result<Self, String>
+    where
+        W: FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> T + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<T>(1);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = std::sync::Arc::clone(&cancel);
+        let handle = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let val = work(cancel_worker);
+                let _ = tx.send(val);
+            })
+            .map_err(|e| format!("spawn {name} worker thread failed: {e}"))?;
+        Ok(Self {
+            rx,
+            cancel,
+            handle: Some(handle),
+            name,
+        })
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Strictly non-blocking completion poll (`0` blocking waits).
+    /// Returns `None` while the worker is still running; joins the thread cleanly once finished.
+    pub fn try_take(&mut self) -> Option<Result<T, String>> {
+        match self.rx.try_recv() {
+            Ok(val) => {
+                let joined = self.join_handle();
+                Some(joined.map(|()| val))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let _ = self.join_handle();
+                Some(Err(format!(
+                    "{} worker terminated without returning a result",
+                    self.name
+                )))
+            }
+        }
+    }
+
+    /// Wait for the worker to finish while invoking `on_keepalive` every `tick` (keeping VIP
+    /// `0x0030` + `DO_WDI` continuously fed), optionally signaling cooperative cancellation first.
+    pub fn join_with_keepalive<K>(
+        mut self,
+        cancel_first: bool,
+        tick: Duration,
+        mut on_keepalive: K,
+    ) -> Result<T, String>
+    where
+        K: FnMut(),
+    {
+        if cancel_first {
+            self.request_cancel();
+        }
+        let step = if tick.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            tick
+        };
+        let res = loop {
+            on_keepalive();
+            match self.rx.recv_timeout(step) {
+                Ok(val) => break Ok(val),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(format!(
+                        "{} worker terminated without returning a result",
+                        self.name
+                    ));
+                }
+            }
+        };
+        match self.join_handle() {
+            Ok(()) => res,
+            Err(err) => Err(err),
+        }
+    }
+
+    fn join_handle(&mut self) -> Result<(), String> {
+        if let Some(h) = self.handle.take() {
+            h.join()
+                .map_err(|_| format!("{} worker thread panicked", self.name))?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: Send + 'static> Drop for NonBlockingJob<T> {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.join_handle();
+    }
+}
+
+/// Return `true` iff FMVSS 111 Reverse gear is engaged (fails closed `true` on corrupt state).
+pub fn is_reverse_gpio_engaged() -> bool {
+    mzd_boot_kexec::kexec::probe_reverse_engaged(None, None).unwrap_or(true)
+}
+
+/// True iff `LiveScratchScanner` is permitted to run RW `>= 3 GiB` scratch probes on `screen`.
+/// Gated strictly to `Screen::ConfirmUninstall` so `Main` / `MainWithUsb` / `ConfirmInstall`
+/// perform strictly ZERO RW mounts, ZERO FAT32 `statvfs` scans, and ZERO `.mzd-boot-probe` fsyncs!
+pub fn should_poll_scratch_scanner(allow_uninstall: bool, screen: &crate::state::Screen) -> bool {
+    allow_uninstall && matches!(screen, crate::state::Screen::ConfirmUninstall { .. })
+}
+
 #[cfg(target_os = "linux")]
 mod linux_hw {
     use super::*;
-    use mzd_boot_kexec::kexec::{probe_reverse_engaged, verify_os_bundle};
+    use mzd_boot_kexec::kexec::{verify_os_bundle_cancellable, KexecError};
     use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
     use std::fs::{self, File, OpenOptions};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -1951,25 +2074,21 @@ mod linux_hw {
     use std::path::Path;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    /// Compile-time capability token minted ONLY inside [`run_blocking_io_with_keepalive`].
+    /// Compile-time capability token minted ONLY inside worker spawn helpers.
     /// Required by every blocking USB/scratch I/O primitive so calling any blocking USB/scratch
-    /// filesystem probe directly on the VIP SPI keepalive thread is a compile-time error.
+    /// filesystem probe directly on the VIP SPI UI thread is a compile-time error.
     struct KeepaliveWorkerToken(());
 
-    fn run_blocking_io_with_keepalive<T, W, K>(
-        tick: Duration,
-        work: W,
-        on_keepalive: K,
-    ) -> Result<T, String>
+    fn spawn_blocking_io_job<T, W>(name: &'static str, work: W) -> Result<NonBlockingJob<T>, String>
     where
         T: Send + 'static,
-        W: FnOnce(KeepaliveWorkerToken) -> T + Send + 'static,
-        K: FnMut(),
+        W: FnOnce(KeepaliveWorkerToken, Arc<AtomicBool>) -> T + Send + 'static,
     {
-        run_with_keepalive(tick, move || work(KeepaliveWorkerToken(())), on_keepalive)
+        NonBlockingJob::spawn(name, move |cancel| work(KeepaliveWorkerToken(()), cancel))
     }
 
     fn stage_usb_stock_toob_fallback_blocking(
@@ -3019,11 +3138,7 @@ mod linux_hw {
     }
 
     fn is_reverse_gpio_engaged() -> bool {
-        // Delegate to Layer-0 `probe_reverse_engaged`: honors `/run/mzd-boot/reverse-active`,
-        // Stock `/sys/class/gpio/Reverse/value` (active-low), and mainline Linux 7
-        // `/sys/class/gpio/gpio43/value` (active-HIGH `DI_VIP_SHIFTR`, auto-checking sibling
-        // `active_low`). Fails CLOSED (`true`) on corrupt state.
-        probe_reverse_engaged(None, None).unwrap_or(true)
+        super::is_reverse_gpio_engaged()
     }
 
     struct VipSpiDevice {
@@ -3072,12 +3187,38 @@ mod linux_hw {
         }
     }
 
+    enum UsbProbeOutcome {
+        Verified {
+            info: Box<UsbBundleInfo>,
+            recovered_stock_toob: Option<PathBuf>,
+        },
+        NotBundle,
+        Cancelled,
+    }
+
+    enum UsbScanEvent {
+        Inserted {
+            info: Box<UsbBundleInfo>,
+            recovered_stock_toob: Option<PathBuf>,
+        },
+        Removed,
+    }
+
+    struct UsbInFlight {
+        dev: String,
+        job: NonBlockingJob<UsbProbeOutcome>,
+    }
+
     /// Live removable USB `/dev/sd*` scanner (read-only mount, ignores music/charging USBs).
+    /// Runs slow USB 2.0 `mount()` + SHA-256 `verify_os_bundle_cancellable()` + optional stock
+    /// TOOB staging asynchronously on a cancellable background worker so the Commander UI loop
+    /// experiences **0 ms** scroll/input stall.
     pub(super) struct LiveUsbScanner {
         mount_dir: PathBuf,
         mounted_dev: Option<String>,
         ignored_devs: Vec<String>,
         current_bundle: Option<UsbBundleInfo>,
+        in_flight: Option<UsbInFlight>,
     }
 
     impl LiveUsbScanner {
@@ -3094,6 +3235,7 @@ mod linux_hw {
                 mounted_dev: None,
                 ignored_devs: Vec::new(),
                 current_bundle: None,
+                in_flight: None,
             }
         }
 
@@ -3205,7 +3347,12 @@ mod linux_hw {
                 mounted_dev: Some(dev.to_string()),
                 ignored_devs: Vec::new(),
                 current_bundle: None,
+                in_flight: None,
             }
+        }
+
+        fn is_busy(&self) -> bool {
+            self.in_flight.is_some()
         }
 
         fn mounted_dev(&self) -> Option<&str> {
@@ -3217,21 +3364,29 @@ mod linux_hw {
         }
 
         fn probe_usb_partition_blocking(
-            _worker: KeepaliveWorkerToken,
+            worker: KeepaliveWorkerToken,
             dev: &str,
             mount_dir: &Path,
-        ) -> Option<UsbBundleInfo> {
+            stock_toob_fallback_dst: Option<&Path>,
+            cancel: &AtomicBool,
+        ) -> UsbProbeOutcome {
+            if cancel.load(Ordering::Relaxed) {
+                return UsbProbeOutcome::Cancelled;
+            }
             let Ok(csrc) = CString::new(dev.as_bytes()) else {
                 eprintln!("MZD_BOOT_USB_MOUNT_SKIP: dev={dev} (invalid device path)");
-                return None;
+                return UsbProbeOutcome::NotBundle;
             };
             let Ok(ctgt) = CString::new(mount_dir.to_string_lossy().as_bytes()) else {
                 eprintln!("MZD_BOOT_USB_MOUNT_SKIP: dev={dev} (invalid mount dir)");
-                return None;
+                return UsbProbeOutcome::NotBundle;
             };
             let mut mounted = false;
             let mut mount_errs = Vec::new();
             for fstype in ["vfat", "ext4"] {
+                if cancel.load(Ordering::Relaxed) {
+                    return UsbProbeOutcome::Cancelled;
+                }
                 let Ok(cfs) = CString::new(fstype) else {
                     continue;
                 };
@@ -3256,16 +3411,23 @@ mod linux_hw {
                     "MZD_BOOT_USB_MOUNT_SKIP: dev={dev} ({})",
                     mount_errs.join(", ")
                 );
-                return None;
+                return UsbProbeOutcome::NotBundle;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                umount2_detach_best_effort(mount_dir);
+                return UsbProbeOutcome::Cancelled;
             }
             let cand_root = mount_dir.to_path_buf();
             let cand_sub = mount_dir.join("boot");
             let t0 = Instant::now();
-            let verified = verify_os_bundle(&cand_root)
+            let verified = verify_os_bundle_cancellable(&cand_root, cancel)
                 .map(|r| (cand_root, r))
                 .or_else(|root_err| {
+                    if matches!(root_err, KexecError::Cancelled) {
+                        return Err(root_err);
+                    }
                     if cand_sub.join("cmu-boot.toml").is_file() {
-                        verify_os_bundle(&cand_sub).map(|r| (cand_sub, r))
+                        verify_os_bundle_cancellable(&cand_sub, cancel).map(|r| (cand_sub, r))
                     } else {
                         Err(root_err)
                     }
@@ -3273,10 +3435,20 @@ mod linux_hw {
             let elapsed_ms = t0.elapsed().as_millis();
             match verified {
                 Ok((dir, rep)) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        umount2_detach_best_effort(mount_dir);
+                        return UsbProbeOutcome::Cancelled;
+                    }
                     eprintln!(
                         "MZD_BOOT_USB_VERIFIED: dev={} name={} ms={}",
                         dev, rep.name, elapsed_ms
                     );
+                    let recovered_stock_toob = stock_toob_fallback_dst
+                        .and_then(|dst| stage_usb_stock_toob_fallback_blocking(worker, &dir, dst));
+                    if cancel.load(Ordering::Relaxed) {
+                        umount2_detach_best_effort(mount_dir);
+                        return UsbProbeOutcome::Cancelled;
+                    }
                     let two_stage = match (
                         rep.stage1_bin_path,
                         rep.stage1_bin_sha256,
@@ -3297,24 +3469,35 @@ mod linux_hw {
                         }
                         _ => None,
                     };
-                    Some(UsbBundleInfo {
-                        bundle_dir: dir.clone(),
-                        id: rep.id,
-                        name: rep.name,
-                        version: rep.version,
-                        kernel_path: dir.join(&rep.kernel_path),
-                        kernel_sha256: rep.kernel_sha256.to_string(),
-                        dtb_path: dir.join(&rep.dtb_path),
-                        dtb_sha256: rep.dtb_sha256.to_string(),
-                        initramfs_path: rep.initramfs_path.map(|p| dir.join(p)),
-                        initramfs_sha256: rep.initramfs_sha256.map(|d| d.to_string()),
-                        two_stage,
-                        rootfs_tar_sha256: rep.rootfs_tar_sha256.map(|d| d.to_string()),
-                        cmdline: rep.cmdline,
-                        bundled_mzd_boot_sha256: rep.mzd_boot_payload_sha256,
-                        bundled_mzd_boot_version: rep.mzd_boot_version,
-                        install_tips: load_optional_install_tips(&dir),
-                    })
+                    UsbProbeOutcome::Verified {
+                        info: Box::new(UsbBundleInfo {
+                            bundle_dir: dir.clone(),
+                            id: rep.id,
+                            name: rep.name,
+                            version: rep.version,
+                            kernel_path: dir.join(&rep.kernel_path),
+                            kernel_sha256: rep.kernel_sha256.to_string(),
+                            dtb_path: dir.join(&rep.dtb_path),
+                            dtb_sha256: rep.dtb_sha256.to_string(),
+                            initramfs_path: rep.initramfs_path.map(|p| dir.join(p)),
+                            initramfs_sha256: rep.initramfs_sha256.map(|d| d.to_string()),
+                            two_stage,
+                            rootfs_tar_sha256: rep.rootfs_tar_sha256.map(|d| d.to_string()),
+                            cmdline: rep.cmdline,
+                            bundled_mzd_boot_sha256: rep.mzd_boot_payload_sha256,
+                            bundled_mzd_boot_version: rep.mzd_boot_version,
+                            install_tips: load_optional_install_tips(&dir),
+                        }),
+                        recovered_stock_toob,
+                    }
+                }
+                Err(KexecError::Cancelled) => {
+                    eprintln!(
+                        "MZD_BOOT_USB_VERIFY_CANCELLED: dev={} ms={}",
+                        dev, elapsed_ms
+                    );
+                    umount2_detach_best_effort(mount_dir);
+                    UsbProbeOutcome::Cancelled
                 }
                 Err(err) => {
                     eprintln!(
@@ -3323,63 +3506,201 @@ mod linux_hw {
                     );
                     // Not a valid OS USB stick (e.g. music/charging) -> immediately unmount!
                     umount2_detach_best_effort(mount_dir);
-                    None
+                    UsbProbeOutcome::NotBundle
                 }
             }
         }
 
-        fn poll_with_keepalive<K: FnMut()>(&mut self, mut keepalive: K) -> Option<MenuInput> {
+        fn apply_outcome(
+            &mut self,
+            dev: String,
+            outcome: Result<UsbProbeOutcome, String>,
+        ) -> (Option<UsbScanEvent>, bool) {
+            match outcome {
+                Ok(UsbProbeOutcome::Verified {
+                    info,
+                    recovered_stock_toob,
+                }) => {
+                    self.mounted_dev = Some(dev);
+                    self.current_bundle = Some((*info).clone());
+                    (
+                        Some(UsbScanEvent::Inserted {
+                            info,
+                            recovered_stock_toob,
+                        }),
+                        false,
+                    )
+                }
+                Ok(UsbProbeOutcome::NotBundle) => {
+                    self.ignored_devs.push(dev);
+                    (None, true)
+                }
+                Ok(UsbProbeOutcome::Cancelled) => (None, false),
+                Err(worker_err) => {
+                    eprintln!("MZD_BOOT_USB_VERIFY_WORKER_ERR: dev={dev} err={worker_err}");
+                    // Clean up RCU-safely if worker panicked post-mount.
+                    umount2_detach_best_effort(&self.mount_dir);
+                    self.ignored_devs.push(dev);
+                    (None, true)
+                }
+            }
+        }
+
+        /// Strictly non-blocking check on an in-flight USB worker (`0` blocking waits, `0` sysfs
+        /// reads). Returns `(event, probe_next_immediately)`.
+        fn try_collect_in_flight(&mut self) -> (Option<UsbScanEvent>, bool) {
+            let Some(mut active) = self.in_flight.take() else {
+                return (None, false);
+            };
+            match active.job.try_take() {
+                None => {
+                    self.in_flight = Some(active);
+                    (None, false)
+                }
+                Some(outcome) => self.apply_outcome(active.dev, outcome),
+            }
+        }
+
+        /// Non-blocking scan step: collects any completed job, detects unplug of an active USB
+        /// mount, and (when `allow_spawn` is true and idle) spawns at most ONE background probe
+        /// job before returning immediately with **0 ms** UI stall.
+        fn poll_nonblocking(
+            &mut self,
+            stock_toob_fallback_dst: Option<&Path>,
+            allow_spawn: bool,
+        ) -> (Option<UsbScanEvent>, bool) {
+            let (ev, probe_next) = self.try_collect_in_flight();
+            if ev.is_some() || self.in_flight.is_some() {
+                return (ev, probe_next);
+            }
+
             let parts = Self::list_removable_usb_parts();
             self.ignored_devs.retain(|d| parts.contains(d));
 
             if let Some(ref active) = self.mounted_dev {
                 if !parts.contains(active) {
                     self.unmount_current();
-                    return Some(MenuInput::UsbRemoved);
+                    return (Some(UsbScanEvent::Removed), false);
                 }
             }
-            if self.current_bundle.is_some() {
-                return None;
+            if self.current_bundle.is_some() || !allow_spawn {
+                return (None, false);
+            }
+            if !self.prepare_mount_dir() {
+                return (None, false);
             }
 
-            if !self.prepare_mount_dir() {
-                return None;
-            }
             for dev in parts {
                 if self.ignored_devs.contains(&dev) {
                     continue;
                 }
                 let dev_owned = dev.clone();
                 let mount_dir_owned = self.mount_dir.clone();
-                match run_blocking_io_with_keepalive(
-                    Duration::from_millis(40),
-                    move |worker| {
-                        Self::probe_usb_partition_blocking(worker, &dev_owned, &mount_dir_owned)
-                    },
-                    &mut keepalive,
-                ) {
-                    Ok(Some(info)) => {
-                        self.mounted_dev = Some(dev);
-                        self.current_bundle = Some(info.clone());
-                        return Some(MenuInput::UsbInserted(Box::new(info)));
+                let fallback_owned = stock_toob_fallback_dst.map(Path::to_path_buf);
+                match spawn_blocking_io_job("mzd-usb-io", move |worker, cancel| {
+                    Self::probe_usb_partition_blocking(
+                        worker,
+                        &dev_owned,
+                        &mount_dir_owned,
+                        fallback_owned.as_deref(),
+                        &cancel,
+                    )
+                }) {
+                    Ok(job) => {
+                        self.in_flight = Some(UsbInFlight { dev, job });
                     }
-                    Ok(None) => {
-                        self.ignored_devs.push(dev);
-                    }
-                    Err(worker_err) => {
-                        eprintln!("MZD_BOOT_USB_VERIFY_WORKER_ERR: dev={dev} err={worker_err}");
-                        // Clean up RCU-safely if worker panicked post-mount.
-                        umount2_detach_best_effort(&self.mount_dir);
+                    Err(e) => {
+                        eprintln!("MZD_BOOT_USB_VERIFY_WORKER_ERR: dev={dev} err={e}");
                         self.ignored_devs.push(dev);
                     }
                 }
+                break;
+            }
+            (None, false)
+        }
+
+        /// Synchronous keepalive-fed USB scan (used strictly pre-paint on `ConfirmInstall`
+        /// direct-entry settle and `check_early_boot_trigger_linux`, never inside the live UI
+        /// event loop).
+        fn poll_with_keepalive<K: FnMut()>(
+            &mut self,
+            stock_toob_fallback_dst: Option<&Path>,
+            mut keepalive: K,
+        ) -> Option<UsbScanEvent> {
+            let parts = Self::list_removable_usb_parts();
+            self.ignored_devs.retain(|d| parts.contains(d));
+
+            if let Some(ref active) = self.mounted_dev {
+                if !parts.contains(active) {
+                    self.unmount_current();
+                    return Some(UsbScanEvent::Removed);
+                }
+            }
+            if self.current_bundle.is_some() {
+                return None;
+            }
+            if !self.prepare_mount_dir() {
+                return None;
+            }
+
+            for dev in parts {
+                if self.ignored_devs.contains(&dev) {
+                    continue;
+                }
+                let dev_owned = dev.clone();
+                let mount_dir_owned = self.mount_dir.clone();
+                let fallback_owned = stock_toob_fallback_dst.map(Path::to_path_buf);
+                let job = match spawn_blocking_io_job("mzd-usb-io", move |worker, cancel| {
+                    Self::probe_usb_partition_blocking(
+                        worker,
+                        &dev_owned,
+                        &mount_dir_owned,
+                        fallback_owned.as_deref(),
+                        &cancel,
+                    )
+                }) {
+                    Ok(job) => job,
+                    Err(worker_err) => {
+                        eprintln!("MZD_BOOT_USB_VERIFY_WORKER_ERR: dev={dev} err={worker_err}");
+                        self.ignored_devs.push(dev);
+                        continue;
+                    }
+                };
+                let outcome =
+                    job.join_with_keepalive(false, Duration::from_millis(40), &mut keepalive);
+                let (ev, _) = self.apply_outcome(dev, outcome);
+                if ev.is_some() {
+                    return ev;
+                }
             }
             None
+        }
+
+        /// Cooperatively cancel any in-flight USB probe worker, feed keepalive while joining, and
+        /// unmount cleanly if the cancelled worker completed just before noticing cancellation.
+        fn cancel_and_join_with_keepalive<K: FnMut()>(&mut self, keepalive: K) {
+            if let Some(active) = self.in_flight.take() {
+                let res =
+                    active
+                        .job
+                        .join_with_keepalive(true, Duration::from_millis(40), keepalive);
+                if matches!(res, Ok(UsbProbeOutcome::Verified { .. }) | Err(_)) {
+                    umount2_detach_best_effort(&self.mount_dir);
+                }
+            }
         }
     }
 
     impl Drop for LiveUsbScanner {
         fn drop(&mut self) {
+            if let Some(active) = self.in_flight.take() {
+                let res = active
+                    .job
+                    .join_with_keepalive(true, Duration::from_millis(10), || {});
+                if matches!(res, Ok(UsbProbeOutcome::Verified { .. }) | Err(_)) {
+                    umount2_detach_best_effort(&self.mount_dir);
+                }
+            }
             self.unmount_current();
         }
     }
@@ -3391,14 +3712,14 @@ mod linux_hw {
         //    on slow USB sticks while verifying!)
         let mut scanner = LiveUsbScanner::new();
         let mut last_wdi = Instant::now();
-        let usb_ev = scanner.poll_with_keepalive(|| {
+        let usb_ev = scanner.poll_with_keepalive(None, || {
             let now = Instant::now();
             if now.saturating_duration_since(last_wdi) >= Duration::from_millis(350) {
                 kick_hw_wdi();
                 last_wdi = now;
             }
         });
-        if let Some(MenuInput::UsbInserted(info)) = usb_ev {
+        if let Some(UsbScanEvent::Inserted { info, .. }) = usb_ev {
             // Unmount cleanly here; menu will remount on entry.
             return Ok((true, Some(*info)));
         }
@@ -3550,18 +3871,29 @@ mod linux_hw {
         w_ok
     }
 
+    struct ScratchInFlight {
+        dev: String,
+        kind: ScratchMedia,
+        is_active_usb: bool,
+        job: NonBlockingJob<ProbeScratchResult>,
+    }
+
     /// Live removable USB/SD scratch scanner for Option 2A Uninstall (`>= 3 GiB` free + write-test,
     /// detecting RO/exFAT/NTFS/low-space SD cards explicitly so the driver gets clear guidance and
     /// coordinating cleanly with `LiveUsbScanner`'s RO mount so an inserted OS USB stick never hits `-EBUSY`).
+    /// Strictly non-blocking (`try_recv()`) and gated strictly to `Screen::ConfirmUninstall`.
     struct LiveScratchScanner {
         mount_dir: PathBuf,
         ready_dev: Option<(String, ScratchMedia)>,
         rejected_devs: Vec<(String, Option<ScratchIssue>)>,
+        busy_backoff: Vec<(String, Instant)>,
         last_issue: Option<ScratchIssue>,
+        in_flight: Option<ScratchInFlight>,
     }
 
     impl LiveScratchScanner {
         const MIN_FREE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+        const BUSY_BACKOFF: Duration = Duration::from_secs(2);
 
         fn new() -> Self {
             let mount_dir = if Path::new("/run").is_dir() {
@@ -3573,7 +3905,9 @@ mod linux_hw {
                 mount_dir,
                 ready_dev: None,
                 rejected_devs: Vec::new(),
+                busy_backoff: Vec::new(),
                 last_issue: None,
+                in_flight: None,
             }
         }
 
@@ -3780,19 +4114,124 @@ mod linux_hw {
             res
         }
 
+        fn is_busy(&self) -> bool {
+            self.in_flight.is_some()
+        }
+
         fn active_dev(&self) -> Option<&str> {
             self.ready_dev.as_ref().map(|(d, _)| d.as_str())
         }
 
-        fn poll_with_keepalive<K: FnMut()>(
+        fn emit_updated_issue(&mut self, out: &mut Vec<MenuInput>) {
+            let next_issue = self.rejected_devs.iter().filter_map(|(_, iss)| *iss).next();
+            if next_issue != self.last_issue {
+                self.last_issue = next_issue;
+                out.push(MenuInput::ScratchIssueChanged(next_issue));
+            }
+        }
+
+        fn apply_probe_result(
+            &mut self,
+            dev: String,
+            kind: ScratchMedia,
+            is_active_usb: bool,
+            outcome: Result<ProbeScratchResult, String>,
+            out: &mut Vec<MenuInput>,
+        ) -> bool {
+            let probe_res = match outcome {
+                Ok(res) => res,
+                Err(worker_err) => {
+                    eprintln!("MZD_BOOT_SCRATCH_PROBE_WORKER_ERR: dev={dev} err={worker_err}");
+                    if !is_active_usb {
+                        umount2_detach_best_effort(&self.mount_dir);
+                    }
+                    ProbeScratchResult::NotSuitable
+                }
+            };
+            match probe_res {
+                ProbeScratchResult::Ready => {
+                    self.ready_dev = Some((dev, kind));
+                    self.last_issue = None;
+                    out.push(MenuInput::ScratchMediaChanged(Some(kind)));
+                    false
+                }
+                ProbeScratchResult::UnsupportedFs(fs_kind) => {
+                    let issue = (kind == ScratchMedia::SdCard).then_some(match fs_kind {
+                        UnsupportedFsKind::Exfat => ScratchIssue::ExfatSd,
+                        UnsupportedFsKind::Ntfs => ScratchIssue::NtfsSd,
+                        UnsupportedFsKind::Unformatted => ScratchIssue::UnformattedSd,
+                    });
+                    self.rejected_devs.push((dev, issue));
+                    self.emit_updated_issue(out);
+                    true
+                }
+                ProbeScratchResult::InsufficientSpace => {
+                    let issue =
+                        (kind == ScratchMedia::SdCard).then_some(ScratchIssue::InsufficientSpaceSd);
+                    self.rejected_devs.push((dev, issue));
+                    self.emit_updated_issue(out);
+                    true
+                }
+                ProbeScratchResult::WriteProtected => {
+                    let issue = (kind == ScratchMedia::SdCard).then_some(ScratchIssue::ReadOnlySd);
+                    self.rejected_devs.push((dev, issue));
+                    self.emit_updated_issue(out);
+                    true
+                }
+                ProbeScratchResult::NotSuitable => {
+                    self.rejected_devs.push((dev, None));
+                    self.emit_updated_issue(out);
+                    true
+                }
+                ProbeScratchResult::Busy => {
+                    // Never permanently blacklist a transiently busy device; back off 2 s.
+                    let until = Instant::now() + Self::BUSY_BACKOFF;
+                    self.busy_backoff.retain(|(d, _)| d != &dev);
+                    self.busy_backoff.push((dev, until));
+                    true
+                }
+            }
+        }
+
+        /// Strictly non-blocking check on an in-flight scratch probe worker (`0` blocking waits).
+        /// Returns `true` if a non-Ready result arrived so the next candidate can start promptly.
+        fn try_collect_in_flight(&mut self, out: &mut Vec<MenuInput>) -> bool {
+            let Some(mut active) = self.in_flight.take() else {
+                return false;
+            };
+            match active.job.try_take() {
+                None => {
+                    self.in_flight = Some(active);
+                    false
+                }
+                Some(outcome) => self.apply_probe_result(
+                    active.dev,
+                    active.kind,
+                    active.is_active_usb,
+                    outcome,
+                    out,
+                ),
+            }
+        }
+
+        /// Strictly non-blocking scratch probe step (spawns at most ONE background worker and
+        /// returns immediately with **0 ms** UI stall).
+        fn poll_nonblocking(
             &mut self,
             active_usb_mount: Option<(&str, &Path)>,
             out: &mut Vec<MenuInput>,
-            mut keepalive: K,
         ) {
+            let _ = self.try_collect_in_flight(out);
+            if self.in_flight.is_some() {
+                return;
+            }
+
+            let now = Instant::now();
             let parts = Self::list_removable_parts();
             self.rejected_devs
                 .retain(|(d, _)| parts.iter().any(|(p, _, _)| p == d));
+            self.busy_backoff
+                .retain(|(d, until)| *until > now && parts.iter().any(|(p, _, _)| p == d));
 
             if let Some((ref active_dev, _)) = self.ready_dev {
                 if !parts.iter().any(|(p, _, ro)| p == active_dev && !ro) {
@@ -3804,7 +4243,9 @@ mod linux_hw {
             }
 
             for (dev, kind, ro) in &parts {
-                if self.rejected_devs.iter().any(|(d, _)| d == dev) {
+                if self.rejected_devs.iter().any(|(d, _)| d == dev)
+                    || self.busy_backoff.iter().any(|(d, _)| d == dev)
+                {
                     continue;
                 }
                 if *ro {
@@ -3823,64 +4264,54 @@ mod linux_hw {
                 let dev_owned = dev.clone();
                 let active_usb_owned =
                     active_usb_mount.map(|(d, p)| (d.to_string(), p.to_path_buf()));
-                let probe_res = match run_blocking_io_with_keepalive(
-                    Duration::from_millis(40),
-                    move |worker| {
-                        let active_ref = active_usb_owned
-                            .as_ref()
-                            .map(|(d, p)| (d.as_str(), p.as_path()));
-                        Self::probe_rw_3gib_at(worker, &mount_dir_owned, &dev_owned, active_ref)
-                    },
-                    &mut keepalive,
-                ) {
-                    Ok(res) => res,
-                    Err(worker_err) => {
-                        eprintln!("MZD_BOOT_SCRATCH_PROBE_WORKER_ERR: dev={dev} err={worker_err}");
-                        if !is_active_usb {
-                            umount2_detach_best_effort(&self.mount_dir);
-                        }
-                        ProbeScratchResult::NotSuitable
-                    }
-                };
-                match probe_res {
-                    ProbeScratchResult::Ready => {
-                        self.ready_dev = Some((dev.clone(), *kind));
-                        self.last_issue = None;
-                        out.push(MenuInput::ScratchMediaChanged(Some(*kind)));
-                        return;
-                    }
-                    ProbeScratchResult::UnsupportedFs(fs_kind) => {
-                        let issue = (*kind == ScratchMedia::SdCard).then_some(match fs_kind {
-                            UnsupportedFsKind::Exfat => ScratchIssue::ExfatSd,
-                            UnsupportedFsKind::Ntfs => ScratchIssue::NtfsSd,
-                            UnsupportedFsKind::Unformatted => ScratchIssue::UnformattedSd,
+                match spawn_blocking_io_job("mzd-scratch-io", move |worker, _cancel| {
+                    let active_ref = active_usb_owned
+                        .as_ref()
+                        .map(|(d, p)| (d.as_str(), p.as_path()));
+                    Self::probe_rw_3gib_at(worker, &mount_dir_owned, &dev_owned, active_ref)
+                }) {
+                    Ok(job) => {
+                        self.in_flight = Some(ScratchInFlight {
+                            dev: dev.clone(),
+                            kind: *kind,
+                            is_active_usb,
+                            job,
                         });
-                        self.rejected_devs.push((dev.clone(), issue));
+                        break;
                     }
-                    ProbeScratchResult::InsufficientSpace => {
-                        let issue = (*kind == ScratchMedia::SdCard)
-                            .then_some(ScratchIssue::InsufficientSpaceSd);
-                        self.rejected_devs.push((dev.clone(), issue));
-                    }
-                    ProbeScratchResult::WriteProtected => {
-                        let issue =
-                            (*kind == ScratchMedia::SdCard).then_some(ScratchIssue::ReadOnlySd);
-                        self.rejected_devs.push((dev.clone(), issue));
-                    }
-                    ProbeScratchResult::NotSuitable => {
+                    Err(e) => {
+                        eprintln!("MZD_BOOT_SCRATCH_PROBE_WORKER_ERR: dev={dev} err={e}");
                         self.rejected_devs.push((dev.clone(), None));
-                    }
-                    ProbeScratchResult::Busy => {
-                        // Never permanently blacklist a busy device (e.g. transiently mounted)!
                     }
                 }
             }
 
             // Pick the highest-priority SD card issue (if any) so ConfirmUninstall can explain why.
-            let next_issue = self.rejected_devs.iter().filter_map(|(_, iss)| *iss).next();
-            if next_issue != self.last_issue {
-                self.last_issue = next_issue;
-                out.push(MenuInput::ScratchIssueChanged(next_issue));
+            self.emit_updated_issue(out);
+        }
+
+        fn cancel_and_join_with_keepalive<K: FnMut()>(&mut self, keepalive: K) {
+            if let Some(active) = self.in_flight.take() {
+                let res =
+                    active
+                        .job
+                        .join_with_keepalive(true, Duration::from_millis(40), keepalive);
+                if res.is_err() && !active.is_active_usb {
+                    umount2_detach_best_effort(&self.mount_dir);
+                }
+            }
+        }
+    }
+
+    impl Drop for LiveScratchScanner {
+        fn drop(&mut self) {
+            if let Some(active) = self.in_flight.take() {
+                let res = active
+                    .job
+                    .join_with_keepalive(true, Duration::from_millis(10), || {});
+                if res.is_err() && !active.is_active_usb {
+                    umount2_detach_best_effort(&self.mount_dir);
+                }
             }
         }
     }
@@ -4045,34 +4476,25 @@ mod linux_hw {
         }
     }
 
-    fn try_stage_usb_stock_toob_fallback_with_keepalive<K: FnMut()>(
-        bundle_dir: &Path,
-        fallback_dst: Option<&Path>,
+    fn apply_usb_scan_event(
+        ev: UsbScanEvent,
         recovered_stock_toob: &mut Option<PathBuf>,
         state: &mut MenuState,
-        keepalive: K,
-    ) {
-        if recovered_stock_toob.is_some() {
-            return;
-        }
-        let Some(dst) = fallback_dst else {
-            return;
-        };
-        let bdir = bundle_dir.to_path_buf();
-        let dst_owned = dst.to_path_buf();
-        match run_blocking_io_with_keepalive(
-            Duration::from_millis(40),
-            move |worker| stage_usb_stock_toob_fallback_blocking(worker, &bdir, &dst_owned),
-            keepalive,
-        ) {
-            Ok(Some(staged)) => {
-                *recovered_stock_toob = Some(staged);
-                state.allow_install = true;
+    ) -> MenuInput {
+        match ev {
+            UsbScanEvent::Inserted {
+                info,
+                recovered_stock_toob: staged,
+            } => {
+                if recovered_stock_toob.is_none() {
+                    if let Some(path) = staged {
+                        *recovered_stock_toob = Some(path);
+                        state.allow_install = true;
+                    }
+                }
+                MenuInput::UsbInserted(info)
             }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("MZD_BOOT_STOCK_FALLBACK_WORKER_ERR: {e}");
-            }
+            UsbScanEvent::Removed => MenuInput::UsbRemoved,
         }
     }
 
@@ -4177,7 +4599,12 @@ mod linux_hw {
                         authorize_usb_devices_best_effort();
                         last_usb_auth = now;
                     }
-                    let usb_ev = scanner.poll_with_keepalive(|| {
+                    let fallback_dst = if recovered_stock_toob.is_none() {
+                        cfg.stock_toob_fallback_dst.as_deref()
+                    } else {
+                        None
+                    };
+                    let usb_ev = scanner.poll_with_keepalive(fallback_dst, || {
                         pump_vip(
                             &spi,
                             &mut link,
@@ -4187,25 +4614,13 @@ mod linux_hw {
                         );
                         settle_discard_events.clear();
                     });
-                    if let Some(MenuInput::UsbInserted(info)) = usb_ev {
-                        try_stage_usb_stock_toob_fallback_with_keepalive(
-                            &info.bundle_dir,
-                            cfg.stock_toob_fallback_dst.as_deref(),
-                            &mut recovered_stock_toob,
-                            state,
-                            || {
-                                pump_vip(
-                                    &spi,
-                                    &mut link,
-                                    &mut last_wdi,
-                                    &mut last_hb,
-                                    &mut settle_discard_events,
-                                );
-                                settle_discard_events.clear();
-                            },
-                        );
-                        state.usb = Some(*info);
-                        break;
+                    if let Some(ev) = usb_ev {
+                        if let MenuInput::UsbInserted(info) =
+                            apply_usb_scan_event(ev, &mut recovered_stock_toob, state)
+                        {
+                            state.usb = Some(*info);
+                            break;
+                        }
                     }
                     if now.saturating_duration_since(settle_start) >= settle_budget {
                         break;
@@ -4222,58 +4637,9 @@ mod linux_hw {
                 }
                 state.apply_initial_screen(InitialScreen::ConfirmInstall);
             } else {
-                let usb_ev = scanner.poll_with_keepalive(|| {
-                    pump_vip(
-                        &spi,
-                        &mut link,
-                        &mut last_wdi,
-                        &mut last_hb,
-                        &mut settle_discard_events,
-                    );
-                    settle_discard_events.clear();
-                });
-                if let Some(ev) = usb_ev {
-                    if let MenuInput::UsbInserted(ref info) = ev {
-                        try_stage_usb_stock_toob_fallback_with_keepalive(
-                            &info.bundle_dir,
-                            cfg.stock_toob_fallback_dst.as_deref(),
-                            &mut recovered_stock_toob,
-                            state,
-                            || {
-                                pump_vip(
-                                    &spi,
-                                    &mut link,
-                                    &mut last_wdi,
-                                    &mut last_hb,
-                                    &mut settle_discard_events,
-                                );
-                                settle_discard_events.clear();
-                            },
-                        );
-                    }
-                    let _ = state.handle_input(ev);
-                }
-                if state.allow_uninstall {
-                    let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
-                    let mut init_scratch_events = Vec::new();
-                    scratch_scanner.poll_with_keepalive(
-                        active_usb,
-                        &mut init_scratch_events,
-                        || {
-                            pump_vip(
-                                &spi,
-                                &mut link,
-                                &mut last_wdi,
-                                &mut last_hb,
-                                &mut settle_discard_events,
-                            );
-                            settle_discard_events.clear();
-                        },
-                    );
-                    for ev in init_scratch_events {
-                        let _ = state.handle_input(ev);
-                    }
-                }
+                // Paint Main / ConfirmRestore IMMEDIATELY (0 ms pre-paint USB/scratch block!):
+                // LiveUsbScanner and (strictly on ConfirmUninstall) LiveScratchScanner launch
+                // asynchronously on tick 0 via non-blocking `try_recv()` background workers.
                 state.apply_initial_screen(cfg.initial_screen);
             }
         }
@@ -4291,11 +4657,13 @@ mod linux_hw {
         } else if matches!(
             state.screen,
             crate::state::Screen::ActionComplete {
+                kind,
                 media_removed: false,
                 ..
-            }
+            } if kind.requires_media_removal()
         ) {
-            // No-deadlock fallback: if no watchable disk handle was provided, unlock Restart now.
+            // No-deadlock fallback: if no watchable disk handle was provided on a media-removal-
+            // gated completion screen (`Restore`), unlock Restart now.
             watched_media_removed = true;
             let _ = state.handle_input(MenuInput::WatchedMediaRemoved);
         }
@@ -4350,6 +4718,8 @@ mod linux_hw {
         let mut last_sec = Instant::now();
         let mut last_atod = Instant::now();
         let mut last_usb = Instant::now();
+        // Kick off first async USB / (if ConfirmUninstall) scratch worker on tick 0 immediately!
+        let mut force_media_poll = true;
         let mut events = Vec::new();
 
         loop {
@@ -4373,7 +4743,28 @@ mod linux_hw {
             if lvds_wake_retry.take_due(now) {
                 wake_lvds_backlight_write_only(last_sent_brightness);
             }
-            if now.saturating_duration_since(last_usb) >= Duration::from_millis(250) {
+
+            // Always harvest completed background worker results non-blockingly (`try_recv()`,
+            // 0 ms stall, 0 sysfs I/O) on every tick so completion latency is < 16 ms!
+            let (usb_done, usb_probe_next) = scanner.try_collect_in_flight();
+            if let Some(ev) = usb_done {
+                events.push(apply_usb_scan_event(ev, &mut recovered_stock_toob, state));
+            }
+            if usb_probe_next {
+                force_media_poll = true;
+            }
+            let mut scratch_done_events = Vec::new();
+            let scratch_probe_next =
+                scratch_scanner.try_collect_in_flight(&mut scratch_done_events);
+            events.extend(scratch_done_events);
+            if scratch_probe_next {
+                force_media_poll = true;
+            }
+
+            if force_media_poll
+                || now.saturating_duration_since(last_usb) >= Duration::from_millis(250)
+            {
+                force_media_poll = false;
                 // Skip redundant `/sys/bus/usb/devices` walks on steady `ConfirmInstall` once the
                 // verified USB bundle is already mounted (eliminates 4 Hz synchronous sysfs scans).
                 let skip_usb_auth =
@@ -4395,48 +4786,35 @@ mod linux_hw {
                     crate::state::Screen::ActionComplete { .. }
                         | crate::state::Screen::Error { .. }
                 ) {
-                    let usb_ev = scanner.poll_with_keepalive(|| {
-                        pump_vip(&spi, &mut link, &mut last_wdi, &mut last_hb, &mut events);
-                    });
-                    if let Some(ev) = usb_ev {
-                        if let MenuInput::UsbInserted(ref info) = ev {
-                            try_stage_usb_stock_toob_fallback_with_keepalive(
-                                &info.bundle_dir,
-                                cfg.stock_toob_fallback_dst.as_deref(),
-                                &mut recovered_stock_toob,
-                                state,
-                                || {
-                                    pump_vip(
-                                        &spi,
-                                        &mut link,
-                                        &mut last_wdi,
-                                        &mut last_hb,
-                                        &mut events,
-                                    );
-                                },
-                            );
+                    let on_confirm_uninstall =
+                        should_poll_scratch_scanner(state.allow_uninstall, &state.screen);
+                    // Never race `LiveUsbScanner` unmount/mount against an active `LiveScratchScanner`
+                    // job (which may be briefly remounting `scanner.mount_dir()`).
+                    if !scratch_scanner.is_busy() {
+                        let fallback_dst = if recovered_stock_toob.is_none() {
+                            cfg.stock_toob_fallback_dst.as_deref()
+                        } else {
+                            None
+                        };
+                        // On `ConfirmUninstall`, still detect unplug of any already-mounted USB
+                        // stick, but do NOT spawn a new 2 s OS SHA-256 job so `LiveScratchScanner`
+                        // unlocks Restore Factory immediately!
+                        let (usb_ev, next_usb) =
+                            scanner.poll_nonblocking(fallback_dst, !on_confirm_uninstall);
+                        if let Some(ev) = usb_ev {
+                            events.push(apply_usb_scan_event(ev, &mut recovered_stock_toob, state));
                         }
-                        events.push(ev);
+                        if next_usb {
+                            force_media_poll = true;
+                        }
                     }
-                    // Skip LiveScratchScanner on ConfirmInstall so `ConfirmInstall -> Cancel`
-                    // performs strictly zero RW USB mounts or `.mzd-boot-probe` writes!
-                    if state.allow_uninstall
-                        && matches!(
-                            state.screen,
-                            crate::state::Screen::ConfirmUninstall { .. }
-                                | crate::state::Screen::Main { .. }
-                                | crate::state::Screen::MainWithUsb { .. }
-                        )
-                    {
+                    // Gate `LiveScratchScanner` STRICTLY to `Screen::ConfirmUninstall`: ZERO RW
+                    // mounts, ZERO FAT32 `statvfs` scans, and ZERO `.mzd-boot-probe` fsyncs on
+                    // `Main`, `MainWithUsb`, `Recovery`, or `ConfirmInstall`!
+                    if on_confirm_uninstall && !scanner.is_busy() {
                         let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
                         let mut scratch_events = Vec::new();
-                        scratch_scanner.poll_with_keepalive(
-                            active_usb,
-                            &mut scratch_events,
-                            || {
-                                pump_vip(&spi, &mut link, &mut last_wdi, &mut last_hb, &mut events);
-                            },
-                        );
+                        scratch_scanner.poll_nonblocking(active_usb, &mut scratch_events);
                         events.extend(scratch_events);
                     }
                 }
@@ -4452,6 +4830,7 @@ mod linux_hw {
             }
 
             for ev in events.drain(..) {
+                let prev_screen = state.screen;
                 let rev = if state.input_needs_reverse_check(&ev) {
                     is_reverse_gpio_engaged()
                 } else {
@@ -4469,6 +4848,13 @@ mod linux_hw {
                 }
                 if visual_changed {
                     dirty = true;
+                }
+                // Kick off scratch probing immediately upon entering `ConfirmUninstall` (instead
+                // of waiting up to 250 ms for the next timer tick).
+                if !matches!(prev_screen, crate::state::Screen::ConfirmUninstall { .. })
+                    && matches!(state.screen, crate::state::Screen::ConfirmUninstall { .. })
+                {
+                    force_media_poll = true;
                 }
                 if let MenuAction::PersistDefaultOs(choice) = act {
                     eprintln!("MZD_BOOT_MENU_ACTION: {}", act.log_label());
@@ -4507,6 +4893,29 @@ mod linux_hw {
                             crate::render::render_standalone_status(title, None, &state.version);
                         let _ = disp.present(&status_canvas, false);
                     }
+                    // Cleanly cancel & join any in-flight background scanner workers BEFORE
+                    // taking ownership of mounts or returning (scratch first so any brief remount
+                    // on `scanner.mount_dir()` finishes before `scanner` hands off or unmounts!).
+                    scratch_scanner.cancel_and_join_with_keepalive(|| {
+                        pump_vip(
+                            &spi,
+                            &mut link,
+                            &mut last_wdi,
+                            &mut last_hb,
+                            &mut settle_discard_events,
+                        );
+                        settle_discard_events.clear();
+                    });
+                    scanner.cancel_and_join_with_keepalive(|| {
+                        pump_vip(
+                            &spi,
+                            &mut link,
+                            &mut last_wdi,
+                            &mut last_hb,
+                            &mut settle_discard_events,
+                        );
+                        settle_discard_events.clear();
+                    });
                     let (usb_mount_dir, usb_dev) = if keep_usb {
                         match scanner.take_mount_dir_and_dev() {
                             Some((dir, dev)) => (Some(dir), Some(PathBuf::from(dev))),
@@ -6453,5 +6862,101 @@ Wireless CarPlay on stock hardware. No dongles or hub swap.
         assert!(!sym_pin.is_asserted());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_blocking_job_try_take_never_stalls_and_cooperatively_cancels() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // 1. Slow background job: `try_take()` returns None in << 5 ms without blocking,
+        //    then yields the exact result once the worker finishes.
+        let gate = Arc::new(AtomicBool::new(false));
+        let gate_worker = Arc::clone(&gate);
+        let mut job = NonBlockingJob::spawn("test-nb-ok", move |_cancel| {
+            while !gate_worker.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            42u32
+        })
+        .expect("spawn ok");
+        let t0 = Instant::now();
+        assert!(job.try_take().is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "try_take MUST be strictly non-blocking"
+        );
+        gate.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let got = loop {
+            if let Some(res) = job.try_take() {
+                break res;
+            }
+            assert!(Instant::now() < deadline, "worker did not finish in time");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(got.unwrap(), 42);
+
+        // 2. Cooperative cancel via `join_with_keepalive(true, ...)` aborts long work quickly
+        //    and invokes the keepalive callback while joining.
+        let cancel_job = NonBlockingJob::spawn("test-nb-cancel", move |cancel| {
+            let mut ticks = 0u32;
+            while !cancel.load(Ordering::Relaxed) {
+                ticks += 1;
+                std::thread::sleep(Duration::from_millis(2));
+                if ticks > 2000 {
+                    return false;
+                }
+            }
+            true
+        })
+        .expect("spawn cancel");
+        let mut keepalives = 0u32;
+        let saw_cancel = cancel_job
+            .join_with_keepalive(true, Duration::from_millis(5), || {
+                keepalives += 1;
+            })
+            .expect("join ok");
+        assert!(saw_cancel);
+        assert!(keepalives >= 1);
+
+        // 3. `should_poll_scratch_scanner` gates LiveScratchScanner strictly to ConfirmUninstall!
+        assert!(!should_poll_scratch_scanner(
+            true,
+            &crate::state::Screen::Main { focus: 0 }
+        ));
+        assert!(!should_poll_scratch_scanner(
+            true,
+            &crate::state::Screen::MainWithUsb { focus: 0 }
+        ));
+        assert!(!should_poll_scratch_scanner(
+            true,
+            &crate::state::Screen::ConfirmInstall {
+                focus: 0,
+                return_to: crate::state::ReturnScreen::MainWithUsb,
+            }
+        ));
+        assert!(!should_poll_scratch_scanner(
+            true,
+            &crate::state::Screen::Recovery {
+                focus: 0,
+                countdown_s: 12,
+                paused: false,
+            }
+        ));
+        assert!(!should_poll_scratch_scanner(
+            false,
+            &crate::state::Screen::ConfirmUninstall {
+                focus: 0,
+                return_to: crate::state::ReturnScreen::Main,
+            }
+        ));
+        assert!(should_poll_scratch_scanner(
+            true,
+            &crate::state::Screen::ConfirmUninstall {
+                focus: 0,
+                return_to: crate::state::ReturnScreen::Main,
+            }
+        ));
     }
 }

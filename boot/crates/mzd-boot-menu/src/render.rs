@@ -1169,12 +1169,13 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
         Screen::ActionComplete {
             kind,
             media_removed,
+            auto_restart_s,
         } => {
             draw_header(c, &state.version);
-            if media_removed {
-                draw_footer_custom(c, "OK  \u{00b7}  Select");
+            if !kind.requires_media_removal() || media_removed {
+                draw_footer_custom(c, "OK  \u{00b7}  Restart");
             }
-            render_action_complete(c, kind, media_removed);
+            render_action_complete(c, kind, media_removed, auto_restart_s);
         }
 
         Screen::Error {
@@ -1586,7 +1587,21 @@ fn render_progress_body(
     c.draw_text_center(s_font, 0, SCREEN_W as i32, y, step_h, s_col, &status_line);
 }
 
-fn render_action_complete(c: &mut Canvas, kind: CompleteKind, media_removed: bool) {
+fn render_action_complete(
+    c: &mut Canvas,
+    kind: CompleteKind,
+    media_removed: bool,
+    auto_restart_s: Option<u8>,
+) {
+    let restart_enabled = !kind.requires_media_removal() || media_removed;
+    let prompt_col = if kind.requires_media_removal() && !media_removed {
+        COL_AMBER
+    } else if auto_restart_s.is_some() {
+        COL_MUTED
+    } else {
+        COL_FG
+    };
+
     let h = RowDensity::Regular.height();
     let title_h = 36;
     let sub_h = 28;
@@ -1603,14 +1618,14 @@ fn render_action_complete(c: &mut Canvas, kind: CompleteKind, media_removed: boo
     );
     y += title_h + 12;
 
-    let prompt = kind.prompt_text(media_removed);
-    let fitted = Canvas::fit_text(&INTER_REG_22, prompt, ROW_W - 2 * ROW_TEXT_PAD);
+    let prompt = kind.prompt_text(media_removed, auto_restart_s);
+    let fitted = Canvas::fit_text(&INTER_REG_22, &prompt, ROW_W - 2 * ROW_TEXT_PAD);
     c.draw_text_vcenter(
         &INTER_REG_22,
         PAD_X + ROW_TEXT_PAD,
         y,
         sub_h,
-        if media_removed { COL_FG } else { COL_AMBER },
+        prompt_col,
         &fitted,
     );
     y += sub_h + 28;
@@ -1621,12 +1636,12 @@ fn render_action_complete(c: &mut Canvas, kind: CompleteKind, media_removed: boo
         y,
         ROW_W,
         RowDensity::Regular,
-        if media_removed {
+        if restart_enabled {
             RowKind::Normal
         } else {
             RowKind::Disabled
         },
-        media_removed,
+        restart_enabled,
         false,
         "Restart",
     );
@@ -1782,19 +1797,20 @@ pub fn render_standalone_status(title: &str, subtitle: Option<&str>, version: &s
     c
 }
 
-/// Render a standalone 800×480 `XRGB8888` Install/Restore Complete screen (blank footer while
-/// waiting for USB removal; `OK  ·  Select` once `media_removed == true`).
+/// Render a standalone 800×480 `XRGB8888` Install/Update/Restore Complete screen (blank footer
+/// while Restore waits for USB/SD removal; `OK  ·  Restart` once ready or on Install/Update).
 pub fn render_standalone_complete(
     kind: CompleteKind,
     media_removed: bool,
+    auto_restart_s: Option<u8>,
     version: &str,
 ) -> Canvas {
     let mut c = Canvas::new();
     draw_header(&mut c, version);
-    if media_removed {
-        draw_footer_custom(&mut c, "OK  \u{00b7}  Select");
+    if !kind.requires_media_removal() || media_removed {
+        draw_footer_custom(&mut c, "OK  \u{00b7}  Restart");
     }
-    render_action_complete(&mut c, kind, media_removed);
+    render_action_complete(&mut c, kind, media_removed, auto_restart_s);
     c
 }
 
@@ -2308,6 +2324,11 @@ mod tests {
         use crate::state::{CompleteKind, ErrorScreenKind, ScratchIssue};
 
         let notice_max_w = ROW_W - 2 * ROW_TEXT_PAD; // 692 px inside 800x480
+        let prompt_install_3s = CompleteKind::Install.prompt_text(false, Some(3));
+        let prompt_install_ok = CompleteKind::Install.prompt_text(false, None);
+        let prompt_update_1s = CompleteKind::Update.prompt_text(false, Some(1));
+        let prompt_restore_plugged = CompleteKind::Restore.prompt_text(false, None);
+        let prompt_restore_removed = CompleteKind::Restore.prompt_text(true, None);
         let single_line_notices = [
             UNINSTALL_NEED_USB_TEXT,
             ScratchMedia::UsbDrive.ready_text(),
@@ -2317,10 +2338,11 @@ mod tests {
             ScratchIssue::UnformattedSd.guidance_text(),
             ScratchIssue::InsufficientSpaceSd.guidance_text(),
             ScratchIssue::ReadOnlySd.guidance_text(),
-            CompleteKind::Install.prompt_text(false),
-            CompleteKind::Install.prompt_text(true),
-            CompleteKind::Restore.prompt_text(false),
-            CompleteKind::Restore.prompt_text(true),
+            prompt_install_3s.as_str(),
+            prompt_install_ok.as_str(),
+            prompt_update_1s.as_str(),
+            prompt_restore_plugged.as_str(),
+            prompt_restore_removed.as_str(),
             "Could not save default.",
         ];
         for msg in single_line_notices {
@@ -2361,28 +2383,48 @@ mod tests {
             }
         }
 
-        // Render ActionComplete (USB present = amber prompt + disabled Restart vs removed = white
-        // prompt + focused Restart + footer), Error, and Progress 0% vs 50%!
-        let mut c1 = Canvas::new();
-        let mut c2 = Canvas::new();
+        // Render ActionComplete: Restore (USB/SD present = amber prompt + disabled Restart vs
+        // removed = white prompt + focused Restart) AND Install/Update (calm auto-restart without
+        // amber even while USB remains plugged in)!
+        let mut c_restore_plugged = Canvas::new();
+        let mut c_restore_removed = Canvas::new();
+        let mut c_install_auto = Canvas::new();
+        let mut c_update_auto = Canvas::new();
+        render_menu(
+            &MenuState::new_complete("v0.4.0", CompleteKind::Restore, false),
+            &mut c_restore_plugged,
+        );
+        render_menu(
+            &MenuState::new_complete("v0.4.0", CompleteKind::Restore, true),
+            &mut c_restore_removed,
+        );
         render_menu(
             &MenuState::new_complete("v0.4.0", CompleteKind::Install, false),
-            &mut c1,
+            &mut c_install_auto,
         );
         render_menu(
-            &MenuState::new_complete("v0.4.0", CompleteKind::Install, true),
-            &mut c2,
+            &MenuState::new_complete("v0.4.0", CompleteKind::Update, false),
+            &mut c_update_auto,
         );
-        assert_ne!(c1.pixels, c2.pixels);
+        assert_ne!(c_restore_plugged.pixels, c_restore_removed.pixels);
+        assert_ne!(c_install_auto.pixels, c_update_auto.pixels);
         assert!(
-            c1.pixels.contains(&COL_AMBER),
-            "ActionComplete while USB still plugged MUST highlight prompt in COL_AMBER"
+            c_restore_plugged.pixels.contains(&COL_AMBER),
+            "ActionComplete(Restore) while USB/SD still plugged MUST highlight prompt in COL_AMBER"
         );
         assert!(
-            !c2.pixels.contains(&COL_AMBER),
-            "ActionComplete after USB removal MUST snap prompt to calm white (no amber)"
+            !c_restore_removed.pixels.contains(&COL_AMBER),
+            "ActionComplete(Restore) after removal MUST snap prompt to calm white (no amber)"
         );
-        assert!(c1.pixels.contains(&COL_FG));
+        assert!(
+            !c_install_auto.pixels.contains(&COL_AMBER),
+            "ActionComplete(Install) auto-restart MUST NOT show amber unplug warning"
+        );
+        assert!(
+            !c_update_auto.pixels.contains(&COL_AMBER),
+            "ActionComplete(Update) auto-restart MUST NOT show amber unplug warning"
+        );
+        assert!(c_restore_plugged.pixels.contains(&COL_FG));
 
         let mut ce1 = Canvas::new();
         let mut ce2 = Canvas::new();
@@ -2558,11 +2600,15 @@ mod tests {
         assert_eq!(status.pixels.len(), SCREEN_PIXELS);
         assert!(status.pixels.contains(&COL_FG));
 
-        let c_inst = render_standalone_complete(CompleteKind::Install, false, "v0.4.0");
-        let c_rest = render_standalone_complete(CompleteKind::Restore, false, "v0.4.0");
-        let c_rem = render_standalone_complete(CompleteKind::Restore, true, "v0.4.0");
-        assert!(c_inst.pixels.contains(&COL_AMBER));
+        let c_inst = render_standalone_complete(CompleteKind::Install, false, Some(3), "v0.4.0");
+        let c_upd = render_standalone_complete(CompleteKind::Update, false, Some(2), "v0.4.0");
+        let c_rest = render_standalone_complete(CompleteKind::Restore, false, None, "v0.4.0");
+        let c_rem = render_standalone_complete(CompleteKind::Restore, true, None, "v0.4.0");
+        assert!(!c_inst.pixels.contains(&COL_AMBER));
+        assert!(!c_upd.pixels.contains(&COL_AMBER));
+        assert!(c_rest.pixels.contains(&COL_AMBER));
         assert!(!c_rem.pixels.contains(&COL_AMBER));
+        assert_ne!(c_inst.pixels, c_upd.pixels);
         assert_ne!(c_inst.pixels, c_rest.pixels);
         assert_ne!(c_rest.pixels, c_rem.pixels);
 

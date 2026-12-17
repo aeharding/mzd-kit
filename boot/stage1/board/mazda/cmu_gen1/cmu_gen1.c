@@ -92,7 +92,9 @@ DECLARE_GLOBAL_DATA_PTR;
 #define MZD_IOMUXC_SD3_DATA4		(IOMUXC_BASE_ADDR + 0x2B4)
 
 #define MZD_WDOG1_WCR			(WDOG1_BASE_ADDR + 0x00)
+#define MZD_SRC_SRSR			(SRC_BASE_ADDR + 0x08)
 #define MZD_CCM_CCGR1			(CCM_BASE_ADDR + 0x6C)
+#define MZD_CCM_CCGR1_ECSPI2_MASK	(0x3U << 2)
 #define MZD_CCM_CCGR5			(CCM_BASE_ADDR + 0x7C)
 #define MZD_CCM_CCGR6			(CCM_BASE_ADDR + 0x80)
 
@@ -273,8 +275,8 @@ static inline bool reverse_gpio_engaged(void)
 #define VIP_MSG_SYS_HELLO		0x0002U
 #define VIP_MSG_HB_RESP			0x0030U
 #define VIP_MSG_HB_REQ			0x0031U
-#define VIP_MSG_BACK_DEV		0x009BU
-#define VIP_MSG_BACK_CMD		0x00B3U
+#define VIP_MSG_BACK_DEV		MZD_VIP_MSG_BACK_DEV
+#define VIP_MSG_BACK_CMD		MZD_VIP_MSG_BACK_CMD
 #define VIP_MSG_SPI_COMM_READY		0x0160U
 
 struct vip_probe_result {
@@ -293,6 +295,23 @@ struct vip_probe_result {
 	u32 seen_count;
 	u32 rx_samples[4];
 	u32 rx_sample_count;
+};
+
+struct vip_session {
+	struct vip_probe_result res;
+	u32 base_conreg;
+	u32 saved_ccgr1_ecspi2;
+	bool ecspi2_initialized;
+	bool flushed_first;
+	u8 tx_queue[8][VIP_FRAME_LEN];
+	u32 q_head;
+	u32 q_tail;
+	u8 in_flight[VIP_FRAME_LEN];
+	bool has_in_flight;
+	bool awaiting_ack;
+	bool back_acked;
+	u8 send_count;
+	u8 tx_ctrl_kind; /* 0=none, 1=ACK, 2=NACK */
 };
 
 static u8 vip_checksum(const u8 *buf)
@@ -314,10 +333,16 @@ static void vip_encode_frame(u8 out[VIP_FRAME_LEN], u16 msg_id)
 	out[19] = vip_checksum(out);
 }
 
-static u32 ecspi2_init_4mhz_mode3(struct vip_probe_result *res)
+static u32 ecspi2_init_4mhz_mode3(struct vip_session *vs)
 {
+	struct vip_probe_result *res = &vs->res;
 	u32 clk_hz, pre_div = 0, post_div = 0, conreg, cfgreg;
 	u32 target_hz = 4000000U;
+	int drain_i;
+
+	/* Snapshot pre-Stage-1 CCM_CCGR1[3:2] BEFORE ungating ECSPI2 so we can
+	 * restore exact Stock 3.0.35 handoff parity before jumping to Linux! */
+	vs->saved_ccgr1_ecspi2 = readl(MZD_CCM_CCGR1) & MZD_CCM_CCGR1_ECSPI2_MASK;
 
 	/* Ungate ECSPI2 clock (spi_num = 1 -> CCM_CCGR1[3:2]) */
 	enable_spi_clk(1, 1);
@@ -362,11 +387,43 @@ static u32 ecspi2_init_4mhz_mode3(struct vip_probe_result *res)
 	writel(cfgreg, MZD_ECSPI2_BASE + ECSPI_CONFIGREG);
 	writel(ECSPI_STATREG_TC | ECSPI_STATREG_RO, MZD_ECSPI2_BASE + ECSPI_STATREG);
 
-	while (readl(MZD_ECSPI2_BASE + ECSPI_STATREG) & ECSPI_STATREG_RR)
+	for (drain_i = 0; drain_i < 64 &&
+	     (readl(MZD_ECSPI2_BASE + ECSPI_STATREG) & ECSPI_STATREG_RR); drain_i++)
 		(void)readl(MZD_ECSPI2_BASE + ECSPI_RXDATA);
 	udelay(50);
 
+	vs->ecspi2_initialized = true;
 	return conreg;
+}
+
+/*
+ * Quiesce ECSPI2 (CONREG=0, INTREG=0, DMAREG=0, FIFO drained) and restore
+ * pre-Stage-1 CCM_CCGR1[3:2] clock-gate bits before jumping to Stock 3.0.35 or
+ * Linux 7 so kernel spi_imx sees clean bone-stock IBC hardware state.
+ */
+static void ecspi2_quiesce_for_linux(struct vip_session *vs)
+{
+	u32 ccgr1;
+	int drain_i;
+
+	if (!vs || !vs->ecspi2_initialized)
+		return;
+
+	writel(0, MZD_ECSPI2_BASE + ECSPI_INTREG);
+	writel(0, MZD_ECSPI2_BASE + ECSPI_DMAREG);
+	writel(0, MZD_ECSPI2_BASE + ECSPI_PERIODREG);
+	for (drain_i = 0; drain_i < 64 &&
+	     (readl(MZD_ECSPI2_BASE + ECSPI_STATREG) & ECSPI_STATREG_RR); drain_i++)
+		(void)readl(MZD_ECSPI2_BASE + ECSPI_RXDATA);
+	writel(ECSPI_STATREG_TC | ECSPI_STATREG_RO, MZD_ECSPI2_BASE + ECSPI_STATREG);
+	writel(0, MZD_ECSPI2_BASE + ECSPI_CONREG);
+
+	ccgr1 = readl(MZD_CCM_CCGR1);
+	ccgr1 = (ccgr1 & ~MZD_CCM_CCGR1_ECSPI2_MASK) |
+		(vs->saved_ccgr1_ecspi2 & MZD_CCM_CCGR1_ECSPI2_MASK);
+	writel(ccgr1, MZD_CCM_CCGR1);
+
+	vs->ecspi2_initialized = false;
 }
 
 static bool ecspi2_xfer_20(u32 base_conreg, const u8 tx[VIP_FRAME_LEN],
@@ -375,7 +432,8 @@ static bool ecspi2_xfer_20(u32 base_conreg, const u8 tx[VIP_FRAME_LEN],
 	int i;
 	u32 t0;
 
-	while (readl(MZD_ECSPI2_BASE + ECSPI_STATREG) & ECSPI_STATREG_RR)
+	for (i = 0; i < 64 &&
+	     (readl(MZD_ECSPI2_BASE + ECSPI_STATREG) & ECSPI_STATREG_RR); i++)
 		(void)readl(MZD_ECSPI2_BASE + ECSPI_RXDATA);
 
 	writel(ECSPI_STATREG_TC | ECSPI_STATREG_RO, MZD_ECSPI2_BASE + ECSPI_STATREG);
@@ -437,136 +495,188 @@ static void vip_pace_wait_irq(u32 max_wait_us)
 	}
 }
 
-static void vip_early_probe(struct vip_probe_result *res)
+static void vip_session_enqueue_frame(struct vip_session *vs, u16 msg_id)
+{
+	if ((vs->q_tail - vs->q_head) < 8U)
+		vip_encode_frame(vs->tx_queue[vs->q_tail++ & 7U], msg_id);
+}
+
+static void vip_session_enqueue_handshake(struct vip_session *vs)
+{
+	/* Enqueue minimal verified handshake: 0x0002 + 0x0160 + 0x0030 */
+	vip_session_enqueue_frame(vs, VIP_MSG_SYS_HELLO);
+	vip_session_enqueue_frame(vs, VIP_MSG_SPI_COMM_READY);
+	vip_session_enqueue_frame(vs, VIP_MSG_HB_RESP);
+}
+
+static void vip_session_init(struct vip_session *vs)
+{
+	memset(vs, 0, sizeof(*vs));
+	vs->res.irq_at_start = vip_irq_asserted();
+	vs->base_conreg = ecspi2_init_4mhz_mode3(vs);
+	vip_session_enqueue_handshake(vs);
+}
+
+static bool vip_session_step(struct vip_session *vs)
 {
 	static const u8 frame_idle[VIP_FRAME_LEN] = { 0 };
 	static const u8 frame_ack[VIP_FRAME_LEN] = { 0xC1, 0x03 };
 	static const u8 frame_nack[VIP_FRAME_LEN] = { 0xC2, 0x03 };
-	u8 tx_queue[8][VIP_FRAME_LEN];
-	u32 q_head = 0, q_tail = 0;
-	u8 in_flight[VIP_FRAME_LEN];
-	bool has_in_flight = false;
-	bool awaiting_ack = false;
-	bool back_acked = false;
-	u8 send_count = 0;
-	u8 tx_ctrl_kind = 0; /* 0=none, 1=ACK, 2=NACK */
-	u32 base_conreg, max_instant, xfer, probe_t0;
+	const u8 *tx_ptr;
+	bool sent_data = false;
+	u8 rx[VIP_FRAME_LEN];
+	bool is_idle, is_ack, is_nack, pop_in_flight;
 
-	memset(res, 0, sizeof(*res));
-	res->irq_at_start = vip_irq_asserted();
-	base_conreg = ecspi2_init_4mhz_mode3(res);
-	probe_t0 = read_gpt1();
-
-	/* Enqueue minimal verified handshake: 0x0002 + 0x0160 + 0x0030 */
-	vip_encode_frame(tx_queue[q_tail++ & 7], VIP_MSG_SYS_HELLO);
-	vip_encode_frame(tx_queue[q_tail++ & 7], VIP_MSG_SPI_COMM_READY);
-	vip_encode_frame(tx_queue[q_tail++ & 7], VIP_MSG_HB_RESP);
-
-	max_instant = res->irq_at_start ? 24U : 11U;
-
-	for (xfer = 0; xfer < 40U; xfer++) {
-		const u8 *tx_ptr;
-		bool sent_data = false;
-		u8 rx[VIP_FRAME_LEN];
-		bool is_idle, is_ack, is_nack, pop_in_flight;
-
-		/* Transfer 0: leading FRAME_IDLE flush clears any mid-frame state
-		 * across warm kexec before we transmit our first command frame. */
-		if (xfer == 0U) {
-			tx_ptr = frame_idle;
-		} else if (tx_ctrl_kind == 1) {
-			tx_ptr = frame_ack;
-		} else if (tx_ctrl_kind == 2) {
-			tx_ptr = frame_nack;
-		} else if (!awaiting_ack) {
-			if (!has_in_flight && q_head != q_tail) {
-				memcpy(in_flight, tx_queue[q_head++ & 7], VIP_FRAME_LEN);
-				has_in_flight = true;
-				send_count = 0;
-			}
-			if (has_in_flight) {
-				tx_ptr = in_flight;
-				sent_data = true;
-			} else {
-				tx_ptr = frame_idle;
-			}
+	/* Transfer 0: leading FRAME_IDLE flush clears any mid-frame state
+	 * across warm kexec before we transmit our first command frame. */
+	if (!vs->flushed_first) {
+		vs->flushed_first = true;
+		tx_ptr = frame_idle;
+	} else if (vs->tx_ctrl_kind == 1) {
+		tx_ptr = frame_ack;
+	} else if (vs->tx_ctrl_kind == 2) {
+		tx_ptr = frame_nack;
+	} else if (!vs->awaiting_ack) {
+		if (!vs->has_in_flight && vs->q_head != vs->q_tail) {
+			memcpy(vs->in_flight, vs->tx_queue[vs->q_head++ & 7U], VIP_FRAME_LEN);
+			vs->has_in_flight = true;
+			vs->send_count = 0;
+		}
+		if (vs->has_in_flight) {
+			tx_ptr = vs->in_flight;
+			sent_data = true;
 		} else {
 			tx_ptr = frame_idle;
 		}
+	} else {
+		tx_ptr = frame_idle;
+	}
 
-		if (!ecspi2_xfer_20(base_conreg, tx_ptr, rx)) {
-			res->rx_timeouts++;
+	if (!ecspi2_xfer_20(vs->base_conreg, tx_ptr, rx)) {
+		vs->res.rx_timeouts++;
+		return false;
+	}
+	vs->res.xfers++;
+
+	is_idle = (rx[0] == 0x00 && rx[1] == 0x00);
+	is_ack = (rx[0] == 0xC1 && rx[1] == 0x03);
+	is_nack = (rx[0] == 0xC2 && rx[1] == 0x03);
+	if (!is_idle && vs->res.rx_sample_count < ARRAY_SIZE(vs->res.rx_samples)) {
+		vs->res.rx_samples[vs->res.rx_sample_count++] =
+			((u32)rx[0] << 24) | ((u32)rx[1] << 16) |
+			((u32)rx[2] << 8) | (u32)rx[19];
+	}
+
+	/* Retry in-flight TX up to 3 attempts on NACK/missed ACK */
+	pop_in_flight = vs->awaiting_ack && vs->has_in_flight &&
+		(is_ack || (is_nack ? vs->send_count >= 3U : vs->send_count >= 2U));
+
+	if (is_idle) {
+		vs->tx_ctrl_kind = 0;
+	} else if (is_ack) {
+		vs->res.rx_acks++;
+		vs->tx_ctrl_kind = 0;
+	} else if (is_nack) {
+		vs->res.rx_nacks++;
+		vs->tx_ctrl_kind = 0;
+	} else if (rx[19] != vip_checksum(rx)) {
+		vs->tx_ctrl_kind = 2;
+	} else {
+		u16 msg_id = (u16)(((u16)rx[0] | ((u16)rx[1] << 8)) & 0x03FFU);
+
+		vs->res.rx_valid++;
+		vs->tx_ctrl_kind = 1;
+		vip_record_id(&vs->res, msg_id);
+
+		if (msg_id == VIP_MSG_HB_REQ)
+			vip_session_enqueue_frame(vs, VIP_MSG_HB_RESP);
+		else if (msg_id == VIP_MSG_SYS_HELLO)
+			vip_session_enqueue_frame(vs, VIP_MSG_SPI_COMM_READY);
+		else if (mzd_vip_is_back_edge(msg_id))
+			/* Accept BOTH press (rx[3] != 0) AND release (rx[3] == 0) edges! */
+			vs->res.back_seen = true;
+	}
+
+	if (vs->res.back_seen && tx_ptr == frame_ack)
+		vs->back_acked = true;
+
+	if (sent_data) {
+		vs->awaiting_ack = true;
+		vs->send_count++;
+	} else {
+		vs->awaiting_ack = false;
+	}
+	if (pop_in_flight) {
+		vs->has_in_flight = false;
+		vs->send_count = 0;
+	}
+
+	return true;
+}
+
+static void vip_session_drain(struct vip_session *vs, u32 max_us,
+			      u32 max_xfers, u32 min_xfers)
+{
+	u32 t0, iter;
+
+	if (!vs || !vs->ecspi2_initialized || vs->res.rx_timeouts > 0U)
+		return;
+
+	t0 = read_gpt1();
+	for (iter = 0; iter < max_xfers; iter++) {
+		if (vs->back_acked || (vs->res.back_seen && vs->tx_ctrl_kind == 0))
 			break;
+		if (!vip_session_step(vs))
+			break;
+		if (vs->back_acked || (vs->res.back_seen && vs->tx_ctrl_kind == 0))
+			break;
+		if ((u32)(read_gpt1() - t0) >= max_us * 3U)
+			break;
+		if ((iter + 1U) >= min_xfers && !vip_irq_asserted() &&
+		    !vs->has_in_flight && vs->q_head == vs->q_tail &&
+		    vs->tx_ctrl_kind == 0)
+			break;
+		vip_pace_wait_irq((vs->awaiting_ack || vs->tx_ctrl_kind != 0) ? 1500U : 500U);
+	}
+}
+
+/*
+ * Bounded live VIP Back-key drain window (Stock default or warm reset ONLY —
+ * never called on cold Greenlight boot!). Breaks immediately on any Back press
+ * or release edge, keeping external DO_WDI and VIP 0x0030 fed every 200 ms.
+ */
+static void vip_session_wait_window(struct vip_session *vs, u32 window_us)
+{
+	u32 win_t0, last_wdi, last_poll;
+
+	if (!vs || !vs->ecspi2_initialized || vs->res.back_seen)
+		return;
+
+	win_t0 = read_gpt1();
+	last_wdi = win_t0;
+	last_poll = win_t0;
+
+	while (!vs->res.back_seen &&
+	       (u32)(read_gpt1() - win_t0) < window_us * 3U) {
+		u32 now = read_gpt1();
+
+		if ((u32)(now - last_wdi) >= 600000U) { /* 200 ms */
+			wdi_ensure_disabled_and_kick();
+			if (!vs->has_in_flight && vs->q_head == vs->q_tail)
+				vip_session_enqueue_frame(vs, VIP_MSG_HB_RESP);
+			last_wdi = now;
 		}
-		res->xfers++;
 
-		is_idle = (rx[0] == 0x00 && rx[1] == 0x00);
-		is_ack = (rx[0] == 0xC1 && rx[1] == 0x03);
-		is_nack = (rx[0] == 0xC2 && rx[1] == 0x03);
-		if (!is_idle && res->rx_sample_count < ARRAY_SIZE(res->rx_samples)) {
-			res->rx_samples[res->rx_sample_count++] =
-				((u32)rx[0] << 24) | ((u32)rx[1] << 16) |
-				((u32)rx[2] << 8) | (u32)rx[19];
-		}
-
-		/* Retry in-flight TX up to 3 attempts on NACK/missed ACK */
-		pop_in_flight = awaiting_ack && has_in_flight &&
-			(is_ack || (is_nack ? send_count >= 3U : send_count >= 2U));
-
-		if (is_idle) {
-			tx_ctrl_kind = 0;
-		} else if (is_ack) {
-			res->rx_acks++;
-			tx_ctrl_kind = 0;
-		} else if (is_nack) {
-			res->rx_nacks++;
-			tx_ctrl_kind = 0;
-		} else if (rx[19] != vip_checksum(rx)) {
-			tx_ctrl_kind = 2;
+		if (vip_irq_asserted() || vs->has_in_flight ||
+		    vs->q_head != vs->q_tail || vs->tx_ctrl_kind != 0 ||
+		    (u32)(now - last_poll) >= 75000U) { /* 25 ms blind-poll backstop */
+			vip_session_drain(vs, 12000U, 16U, 1U);
+			last_poll = read_gpt1();
+			if (vs->res.back_seen)
+				break;
 		} else {
-			u16 msg_id = (u16)(((u16)rx[0] | ((u16)rx[1] << 8)) & 0x03FFU);
-			u8 plen = rx[2] <= 16 ? rx[2] : 16;
-
-			res->rx_valid++;
-			tx_ctrl_kind = 1;
-			vip_record_id(res, msg_id);
-
-			if (msg_id == VIP_MSG_HB_REQ && (q_tail - q_head) < 8)
-				vip_encode_frame(tx_queue[q_tail++ & 7], VIP_MSG_HB_RESP);
-			else if (msg_id == VIP_MSG_SYS_HELLO && (q_tail - q_head) < 8)
-				vip_encode_frame(tx_queue[q_tail++ & 7], VIP_MSG_SPI_COMM_READY);
-			else if ((msg_id == VIP_MSG_BACK_CMD || msg_id == VIP_MSG_BACK_DEV) &&
-				 (plen == 0 || rx[3] != 0))
-				res->back_seen = true;
+			udelay(2000);
 		}
-
-		if (res->back_seen && tx_ptr == frame_ack)
-			back_acked = true;
-
-		if (sent_data) {
-			awaiting_ack = true;
-			send_count++;
-		} else {
-			awaiting_ack = false;
-		}
-		if (pop_in_flight) {
-			has_in_flight = false;
-			send_count = 0;
-		}
-
-		/* Once Back is detected, send one final FRAME_ACK to VIP before breaking */
-		if (back_acked || (res->back_seen && tx_ctrl_kind == 0))
-			break;
-
-		/* Hard 15 ms ceiling so cold-boot latency stays deterministic */
-		if ((u32)(read_gpt1() - probe_t0) >= 45000U)
-			break;
-
-		if ((xfer + 1U) >= max_instant && !vip_irq_asserted() &&
-		    !has_in_flight && q_head == q_tail && tx_ctrl_kind == 0)
-			break;
-
-		vip_pace_wait_irq((awaiting_ack || tx_ctrl_kind != 0) ? 1500U : 500U);
 	}
 }
 
@@ -1185,7 +1295,8 @@ static int patch_linux_fdt(void *dtb, size_t max_size, u32 stage1_us,
 static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 			      const char *dir, const char *target_name,
 			      u8 attempt, u8 max_attempts, u32 stage1_rc,
-			      bool verbose, struct mzd_s1_prof *prof)
+			      bool verbose, struct mzd_s1_prof *prof,
+			      struct vip_session *vip, bool allow_back_abort)
 {
 	static const char * const initrd_names[] = {
 		"initramfs.cpio.lz4",
@@ -1221,6 +1332,13 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 		prof->k_us = gpt_delta_to_us(t0, read_gpt1());
 	if (rc != 0)
 		return rc;
+
+	/* Zero-cost mid-load VIP Back edge check between zImage and board.dtb */
+	if (allow_back_abort && vip) {
+		vip_session_drain(vip, 4000U, 12U, 1U);
+		if (vip->res.back_seen)
+			return -EINTR;
+	}
 
 	n = snprintf(path, sizeof(path), "%s/board.dtb", dir);
 	if (n < 0 || (size_t)n >= sizeof(path))
@@ -1265,6 +1383,12 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 	if (prof)
 		prof->i_us = gpt_delta_to_us(t0, read_gpt1());
 
+	if (allow_back_abort && vip) {
+		vip_session_drain(vip, 4000U, 12U, 1U);
+		if (vip->res.back_seen)
+			return -EINTR;
+	}
+
 	/* Optional cmdline file: loaded via aligned staging buffer; fail closed on non-ENOENT */
 	cmdline_buf[0] = '\0';
 	n = snprintf(path, sizeof(path), "%s/cmdline", dir);
@@ -1295,6 +1419,7 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 		return rc;
 
 	ext4fs_close();
+	ecspi2_quiesce_for_linux(vip);
 	quiesce_usdhc3_for_linux(mmc, desc);
 	wdi_ensure_disabled_and_kick();
 
@@ -1372,9 +1497,11 @@ static void write_ibc_atags(u32 revision, u32 initrd_start, u32 initrd_size,
 static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 				u32 ibc_rev, const char *ibc_cmdline,
 				bool is_stage2_overlay, u32 stage1_rc,
-				bool verbose, struct mzd_s1_prof *prof)
+				bool verbose, struct mzd_s1_prof *prof,
+				struct vip_session *vip, bool allow_back_abort)
 {
 	char cmdline_file[MZD_MAX_CMDLINE_BYTES + 1];
+	char merged_base[MZD_MAX_CMDLINE_BYTES + 1];
 	char full_cmdline[1024];
 	char prof_buf[224];
 	const char *base_cmd;
@@ -1408,6 +1535,13 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 	if (z_magic != ARM_ZIMAGE_MAGIC || z_end <= z_start ||
 	    (u64)(z_end - z_start) > (u64)k_len)
 		return -EINVAL;
+
+	/* Poll VIP Back edge between Stock zImage and initrd on plain Stock boots */
+	if (allow_back_abort && !is_stage2_overlay && vip) {
+		vip_session_drain(vip, 4000U, 12U, 1U);
+		if (vip->res.back_seen)
+			return -EINTR;
+	}
 
 	t0 = read_gpt1();
 	rc = try_load_ext4_file("/mzd-boot/factory/stock-initrd",
@@ -1453,6 +1587,12 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 	if (prof)
 		prof->i_us = gpt_delta_to_us(t0, read_gpt1());
 
+	if (allow_back_abort && !is_stage2_overlay && vip) {
+		vip_session_drain(vip, 4000U, 12U, 1U);
+		if (vip->res.back_seen)
+			return -EINTR;
+	}
+
 	rc = try_load_ext4_cmdline("/mzd-boot/factory/stock-cmdline",
 				   cmdline_file, sizeof(cmdline_file));
 	if (rc != 0 && rc != -ENOENT)
@@ -1465,6 +1605,12 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 	else
 		base_cmd = "console=ttymxc1,115200";
 
+	snprintf(merged_base, sizeof(merged_base), "%s", base_cmd);
+	/* Preserve IBC 1.68.21's dynamic ibc=/ibs=/BOOTSEL=/ibcinfo= tokens on plain Stock
+	 * Mazda Connect boots (without duplicating tokens already present in stock-cmdline). */
+	if (!is_stage2_overlay && ibc_cmdline && ibc_cmdline[0])
+		(void)mzd_append_ibc_stock_tokens(merged_base, sizeof(merged_base), ibc_cmdline);
+
 	rc = format_s1_prof(prof_buf, sizeof(prof_buf), prof);
 	if (rc < 0)
 		return rc;
@@ -1476,7 +1622,7 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 	n = snprintf(full_cmdline, sizeof(full_cmdline),
 		     "%s%s mzd_boot.stage1_ver=%s mzd_boot.stage1_abi=%u mzd_boot.stage1_caps=0x%x "
 		     "mzd_boot.stage1_us=%u mzd_boot.stage1_rc=%u%s%s",
-		     base_cmd,
+		     merged_base,
 		     is_stage2_overlay ? " usbcore.authorized_default=1 rdinit=/mzd-boot" : "",
 		     MZD_STAGE1_VER_STR, MZD_STAGE1_ABI, MZD_STAGE1_CAPS,
 		     jump_us, stage1_rc,
@@ -1488,6 +1634,7 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 	write_ibc_atags(ibc_rev,
 			total_initrd > 0 ? MZD_STOCK_INITRD_ADDR : 0U,
 			total_initrd, full_cmdline);
+	ecspi2_quiesce_for_linux(vip);
 	quiesce_usdhc3_for_linux(mmc, desc);
 	wdi_ensure_disabled_and_kick();
 
@@ -1509,7 +1656,8 @@ static int try_boot_stage2(struct mmc *mmc, struct blk_desc *desc,
 			   u8 stage2_part, const struct mzb1_block *mzb,
 			   u32 ibc_rev, const char *ibc_cmdline,
 			   u32 reason_rc, bool verbose,
-			   struct mzd_s1_prof *prof)
+			   struct mzd_s1_prof *prof,
+			   struct vip_session *vip)
 {
 	u32 t0 = read_gpt1();
 	int rc = mount_ext4_data_part(desc, stage2_part, mzb);
@@ -1521,19 +1669,19 @@ static int try_boot_stage2(struct mmc *mmc, struct blk_desc *desc,
 
 	/* 1. Dedicated Linux Stage 2 UI on stage2_part:/mzd-boot/stage2/ */
 	rc = try_boot_linux_dir(mmc, desc, "/mzd-boot/stage2", "stage2",
-				0, 0, reason_rc, verbose, prof);
+				0, 0, reason_rc, verbose, prof, vip, false);
 	if (rc == 0)
 		return 0;
 
 	/* 2. Stock-kernel Stage 2 overlay on stage2_part:/mzd-boot/factory/ */
 	rc = try_boot_stock_atags(mmc, desc, ibc_rev, ibc_cmdline,
-				  true, reason_rc, verbose, prof);
+				  true, reason_rc, verbose, prof, vip, false);
 	if (rc == 0)
 		return 0;
 
 	/* 3. Plain preserved Stock 3.0.35 emergency fallback */
 	rc = try_boot_stock_atags(mmc, desc, ibc_rev, ibc_cmdline,
-				  false, reason_rc, verbose, prof);
+				  false, reason_rc, verbose, prof, vip, false);
 	ext4fs_close();
 	return rc;
 }
@@ -1580,16 +1728,19 @@ int board_late_init(void)
 {
 	const struct mzd_entry_telem *telem =
 		(const struct mzd_entry_telem *)MZD_STAGE1_TELEM_ADDR;
-	struct vip_probe_result vip;
+	struct vip_session vip_sess;
 	struct mzb1_runtime mzb;
 	struct udevice *mmc_dev = NULL;
 	struct mmc *mmc = NULL;
 	struct blk_desc *desc = NULL;
 	u32 ibc_rev = MZD_STOCK_DEFAULT_REV;
 	char ibc_cmdline[MZD_MAX_CMDLINE_BYTES + 1];
+	u32 srsr;
+	bool is_warm_reset;
 
 	u32 pm_late_start, gpt_late_start;
 	u32 gpt_vip_s, gpt_vip_e;
+	u32 vip_extra_us = 0;
 	u32 gpt_mmc_s, gpt_mmc_mid, gpt_mmc_mid2, gpt_mmc_e;
 	u32 gpt_mzb_s, gpt_mzb_e;
 	u32 gpt_raw_s = 0, gpt_raw_e = 0;
@@ -1612,6 +1763,11 @@ int board_late_init(void)
 	gpt_late_start = read_gpt1();
 	wdi_ensure_disabled_and_kick();
 
+	/* Read-only SRC_SRSR check (never clear bits; preserves exact Stock/Linux telemetry) */
+	srsr = readl(MZD_SRC_SRSR);
+	is_warm_reset = mzd_src_srsr_is_warm_reset(
+		srsr, telem->magic == 0x4D5A4431U ? telem->entry_r1 : 0U);
+
 	/* Snapshot incoming IBC ATAGS (revision + cmdline) before anything uses low RAM */
 	ibc_cmdline[0] = '\0';
 	if (telem->magic == 0x4D5A4431U)
@@ -1632,7 +1788,9 @@ int board_late_init(void)
 	gpt_mmc_mid = read_gpt1();
 
 	gpt_vip_s = read_gpt1();
-	vip_early_probe(&vip);
+	vip_session_init(&vip_sess);
+	vip_session_drain(&vip_sess, 15000U, 40U,
+			  vip_sess.res.irq_at_start ? 24U : 11U);
 	gpt_vip_e = read_gpt1();
 
 	gpt_mmc_mid2 = read_gpt1();
@@ -1642,6 +1800,27 @@ int board_late_init(void)
 			desc = mmc_get_blk_desc(mmc);
 	}
 	gpt_mmc_e = read_gpt1();
+
+	/* Phase 2b: Non-blocking post-mmc_init VIP drain (< 0.1 ms when idle!).
+	 * Catches any Back press/release edge buffered during the ~500 ms MMC04G
+	 * wake AND re-sends the 3-frame VIP handshake if VIP was still asleep at t=20 ms. */
+	if (!vip_sess.res.back_seen && vip_sess.res.rx_timeouts == 0U) {
+		u32 gpt_drain_s = read_gpt1();
+
+		if (vip_sess.res.rx_acks == 0U) {
+			vip_sess.q_head = 0U;
+			vip_sess.q_tail = 0U;
+			vip_sess.has_in_flight = false;
+			vip_sess.awaiting_ack = false;
+			vip_sess.send_count = 0U;
+			vip_sess.tx_ctrl_kind = 0U;
+			vip_sess.flushed_first = false;
+			vip_session_enqueue_handshake(&vip_sess);
+		}
+		vip_session_drain(&vip_sess, 12000U, 24U,
+				  vip_irq_asserted() ? 8U : 1U);
+		vip_extra_us += gpt_delta_to_us(gpt_drain_s, read_gpt1());
+	}
 
 	/* Phase 3: Read atomic MZB1 control block from mmcblk0boot1 sectors 1 & 5 */
 	gpt_mzb_s = read_gpt1();
@@ -1664,9 +1843,20 @@ int board_late_init(void)
 		u32 t0;
 		int rc;
 
+		/* Open bounded 900 ms live VIP Back window ONLY on Stock default or
+		 * warm reset (0.000 ms tax on cold 12V Greenlight boot!). */
+		if (mzd_stage1_should_open_back_window(&mzb.active, MZD_STAGE1_ABI,
+						       is_warm_reset,
+						       vip_sess.res.back_seen)) {
+			u32 gpt_win_s = read_gpt1();
+
+			vip_session_wait_window(&vip_sess, 900000U);
+			vip_extra_us += gpt_delta_to_us(gpt_win_s, read_gpt1());
+		}
+
 		memset(&prof, 0, sizeof(prof));
 		prof.core_us = pm_delta_to_us(pm_late_start);
-		prof.vip_us = gpt_delta_to_us(gpt_vip_s, gpt_vip_e);
+		prof.vip_us = gpt_delta_to_us(gpt_vip_s, gpt_vip_e) + vip_extra_us;
 		prof.mmc_us = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_mid) +
 			      gpt_delta_to_us(gpt_mmc_mid2, gpt_mmc_e);
 		prof.mzb_r_us = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
@@ -1676,7 +1866,7 @@ int board_late_init(void)
 		prof.sclk_mhz = mxc_get_clock(MXC_ESDHC3_CLK) / 1000000U;
 		prof.sd3_mux = read_sd3_upper_mux_nibbles();
 
-		mzb1_plan_boot(&mzb.active, MZD_STAGE1_ABI, vip.back_seen, &dec);
+		mzb1_plan_boot(&mzb.active, MZD_STAGE1_ABI, vip_sess.res.back_seen, &dec);
 
 		if (dec.need_commit) {
 			int wrc;
@@ -1699,19 +1889,28 @@ int board_late_init(void)
 			if (rc == 0) {
 				rc = try_boot_linux_dir(mmc, desc, "/mzd-boot/os/boot",
 							"os", dec.attempt, max_att,
-							dec.reason_rc, verbose, &prof);
+							dec.reason_rc, verbose, &prof,
+							&vip_sess, true);
 				ext4fs_close();
 			}
 
-			/* Single-slot OS failed to load/verify -> record & fall back to Stage 2 */
-			unsilence_console();
-			printf("[MZD1_ERR] target=os part=p%u load failed rc=%d; entering Stage 2\n",
-			       os_part, rc);
-			record_failure_rc_best_effort(desc, &mzb, MZB1_RC_OS_LOAD_ERR);
-			(void)try_boot_stage2(mmc, desc, stage2_part, &mzb.active,
-					      ibc_rev, ibc_cmdline,
-					      MZB1_RC_OS_LOAD_ERR, true, &prof);
-			record_failure_rc_best_effort(desc, &mzb, MZB1_RC_STAGE2_LOAD_ERR);
+			if (rc == -EINTR && vip_sess.res.back_seen) {
+				/* Driver pressed/released Back mid-load -> enter Stage 2 cleanly */
+				(void)try_boot_stage2(mmc, desc, stage2_part, &mzb.active,
+						      ibc_rev, ibc_cmdline,
+						      MZB1_RC_OK, verbose, &prof, &vip_sess);
+				record_failure_rc_best_effort(desc, &mzb, MZB1_RC_STAGE2_LOAD_ERR);
+			} else {
+				/* Single-slot OS failed to load/verify -> record & fall back to Stage 2 */
+				unsilence_console();
+				printf("[MZD1_ERR] target=os part=p%u load failed rc=%d; entering Stage 2\n",
+				       os_part, rc);
+				record_failure_rc_best_effort(desc, &mzb, MZB1_RC_OS_LOAD_ERR);
+				(void)try_boot_stage2(mmc, desc, stage2_part, &mzb.active,
+						      ibc_rev, ibc_cmdline,
+						      MZB1_RC_OS_LOAD_ERR, true, &prof, &vip_sess);
+				record_failure_rc_best_effort(desc, &mzb, MZB1_RC_STAGE2_LOAD_ERR);
+			}
 		} else if (dec.kind == MZB1_TARGET_STOCK) {
 			t0 = read_gpt1();
 			rc = mount_ext4_data_part(desc, stage2_part, &mzb.active);
@@ -1719,20 +1918,28 @@ int board_late_init(void)
 			if (rc == 0) {
 				rc = try_boot_stock_atags(mmc, desc, ibc_rev, ibc_cmdline,
 							  false, dec.reason_rc, verbose,
-							  &prof);
+							  &prof, &vip_sess, true);
 				ext4fs_close();
 			}
-			unsilence_console();
-			printf("[MZD1_ERR] Stock boot failed rc=%d; entering Stage 2\n", rc);
-			record_failure_rc_best_effort(desc, &mzb, MZB1_RC_STOCK_LOAD_ERR);
-			(void)try_boot_stage2(mmc, desc, stage2_part, &mzb.active,
-					      ibc_rev, ibc_cmdline,
-					      MZB1_RC_STOCK_LOAD_ERR, true, &prof);
+			if (rc == -EINTR && vip_sess.res.back_seen) {
+				(void)try_boot_stage2(mmc, desc, stage2_part, &mzb.active,
+						      ibc_rev, ibc_cmdline,
+						      MZB1_RC_OK, verbose, &prof, &vip_sess);
+				record_failure_rc_best_effort(desc, &mzb, MZB1_RC_STAGE2_LOAD_ERR);
+			} else {
+				unsilence_console();
+				printf("[MZD1_ERR] Stock boot failed rc=%d; entering Stage 2\n", rc);
+				record_failure_rc_best_effort(desc, &mzb, MZB1_RC_STOCK_LOAD_ERR);
+				(void)try_boot_stage2(mmc, desc, stage2_part, &mzb.active,
+						      ibc_rev, ibc_cmdline,
+						      MZB1_RC_STOCK_LOAD_ERR, true, &prof,
+						      &vip_sess);
+			}
 		} else {
 			/* MZB1_TARGET_STAGE2 (Back held, BootMenu, ABI too old, or 3-strike exhausted) */
 			rc = try_boot_stage2(mmc, desc, stage2_part, &mzb.active,
 					     ibc_rev, ibc_cmdline, dec.reason_rc, verbose,
-					     &prof);
+					     &prof, &vip_sess);
 			unsilence_console();
 			printf("[MZD1_ERR] Stage 2 boot failed rc=%d\n", rc);
 			record_failure_rc_best_effort(desc, &mzb, MZB1_RC_STAGE2_LOAD_ERR);
@@ -1748,7 +1955,7 @@ int board_late_init(void)
 
 		memset(&prof, 0, sizeof(prof));
 		prof.core_us = pm_delta_to_us(pm_late_start);
-		prof.vip_us = gpt_delta_to_us(gpt_vip_s, gpt_vip_e);
+		prof.vip_us = gpt_delta_to_us(gpt_vip_s, gpt_vip_e) + vip_extra_us;
 		prof.mmc_us = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_mid) +
 			      gpt_delta_to_us(gpt_mmc_mid2, gpt_mmc_e);
 		prof.mzb_r_us = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
@@ -1763,7 +1970,7 @@ int board_late_init(void)
 		       (unsigned long long)mzb.legacy_v1_seq,
 		       mzb.legacy_v1_stage2_part);
 		rc = try_boot_stage2(mmc, desc, mzb.legacy_v1_stage2_part, NULL,
-				     ibc_rev, ibc_cmdline, MZB1_RC_OK, true, &prof);
+				     ibc_rev, ibc_cmdline, MZB1_RC_OK, true, &prof, &vip_sess);
 		printf("[MZD1_ERR] legacy MZB1 Stage 2 boot failed rc=%d\n", rc);
 	}
 
@@ -1803,11 +2010,12 @@ int board_late_init(void)
 						ext4fs_exists("/mzd-boot/stage1-bench/zImage") &&
 						ext4fs_exists("/mzd-boot/stage1-bench/board.dtb");
 
-					if (have_bench_kernel && !bench_only && !vip.back_seen) {
+					if (have_bench_kernel && !bench_only && !vip_sess.res.back_seen) {
 						(void)try_boot_linux_dir(mmc, desc,
 									 "/mzd-boot/stage1-bench",
 									 "bench", 0, 0,
-									 MZB1_RC_OK, true, NULL);
+									 MZB1_RC_OK, true, NULL,
+									 &vip_sess, false);
 					}
 					ext4fs_close();
 				}
@@ -1823,7 +2031,7 @@ int board_late_init(void)
 
 	us_uboot_core = pm_delta_to_us(g_pm_board_init);
 	us_late_init = pm_delta_to_us(pm_late_start);
-	us_vip = gpt_delta_to_us(gpt_vip_s, gpt_vip_e);
+	us_vip = gpt_delta_to_us(gpt_vip_s, gpt_vip_e) + vip_extra_us;
 	us_mmc_init = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_mid) +
 		      gpt_delta_to_us(gpt_mmc_mid2, gpt_mmc_e);
 	us_mzb1 = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
@@ -1851,24 +2059,26 @@ int board_late_init(void)
 		printf("[MZD1_ENTRY] WARN telem_magic=0x%08x\n", telem->magic);
 	}
 
-	printf("[MZD1_CLK] arm=%uMHz usdhc3=%uMHz cspi=%uMHz pm_hz=%u ccgr1=0x%08x ccgr5=0x%08x ccgr6=0x%08x rev=%d\n",
+	printf("[MZD1_CLK] arm=%uMHz usdhc3=%uMHz cspi=%uMHz pm_hz=%u ccgr1=0x%08x ccgr5=0x%08x ccgr6=0x%08x rev=%d srsr=0x%08x warm=%d\n",
 	       mxc_get_clock(MXC_ARM_CLK) / 1000000U,
 	       mxc_get_clock(MXC_ESDHC3_CLK) / 1000000U,
 	       mxc_get_clock(MXC_CSPI_CLK) / 1000000U,
 	       g_pm_hz,
 	       readl(MZD_CCM_CCGR1), readl(MZD_CCM_CCGR5), readl(MZD_CCM_CCGR6),
-	       reverse_gpio_engaged() ? 1 : 0);
+	       reverse_gpio_engaged() ? 1 : 0, srsr, is_warm_reset ? 1 : 0);
 
 	printf("[MZD1_VIP] pre_con=0x%08x pre_cfg=0x%08x sclk=%ukHz irq0=%d xfers=%u acks=%u valid=%u nacks=%u to=%u back=%d ids=[",
-	       vip.pre_conreg, vip.pre_configreg, vip.sclk_hz / 1000U,
-	       vip.irq_at_start ? 1 : 0, vip.xfers, vip.rx_acks,
-	       vip.rx_valid, vip.rx_nacks, vip.rx_timeouts,
-	       vip.back_seen ? 1 : 0);
-	for (i = 0; i < vip.seen_count; i++)
-		printf("%s0x%04x", i ? "," : "", vip.seen_ids[i]);
+	       vip_sess.res.pre_conreg, vip_sess.res.pre_configreg,
+	       vip_sess.res.sclk_hz / 1000U,
+	       vip_sess.res.irq_at_start ? 1 : 0, vip_sess.res.xfers,
+	       vip_sess.res.rx_acks, vip_sess.res.rx_valid,
+	       vip_sess.res.rx_nacks, vip_sess.res.rx_timeouts,
+	       vip_sess.res.back_seen ? 1 : 0);
+	for (i = 0; i < vip_sess.res.seen_count; i++)
+		printf("%s0x%04x", i ? "," : "", vip_sess.res.seen_ids[i]);
 	printf("] rx=[");
-	for (i = 0; i < vip.rx_sample_count; i++)
-		printf("%s0x%08x", i ? "," : "", vip.rx_samples[i]);
+	for (i = 0; i < vip_sess.res.rx_sample_count; i++)
+		printf("%s0x%08x", i ? "," : "", vip_sess.res.rx_samples[i]);
 	printf("]\n");
 
 	if (mmc && mmc_ret == 0) {
@@ -1915,7 +2125,8 @@ int board_late_init(void)
 	       us_raw_read / 1000U, us_raw_read % 1000U,
 	       us_ext4 / 1000U, us_ext4 % 1000U);
 
-	/* Clean halt / recovery prompt: quiesce uSDHC3 & service WDI ('r' = WDOG1 warm reset) */
+	/* Clean halt / recovery prompt: quiesce ECSPI2 + uSDHC3 & service WDI ('r' = WDOG1 warm reset) */
+	ecspi2_quiesce_for_linux(&vip_sess);
 	quiesce_usdhc3_for_linux(mmc_ret == 0 ? mmc : NULL, mmc_ret == 0 ? desc : NULL);
 	printf("[MZD1_BENCH_DONE] uSDHC3 quiesced (PART=0 + CMD0 + RSTA). Send 'r' on UART2 to warm-reboot.\n");
 	uart2_flush_and_quiesce(false);
