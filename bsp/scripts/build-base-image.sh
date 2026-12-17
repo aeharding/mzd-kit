@@ -3438,14 +3438,24 @@ if ! fdtget -p "$COMPILED_DTB" /sound/simple-audio-card,codec 2>/dev/null | grep
   echo "DTB_CONTRACT_VIOLATION: /sound/simple-audio-card,codec missing clocks (CKO2) or system-clock-fixed!" >&2
   exit 1
 fi
-# Verify Direct-IBC cold-peripheral bring-up nodes (#46): USB VBUS pinctrl, MAX9259 LVDS PWDNB/MS, AIC310x reset
-for reg_node in /regulator-usb-h1-vbus /regulator-usb-otg-vbus /regulator-lvds-ser; do
+# Verify Direct-IBC cold-peripheral bring-up nodes (#46): USB VBUS pinctrl+boot-on,
+# MAX9259 LVDS PWDNB owned strictly by /lvds-panel (NO boot-on/always-on so early boot & warm
+# restarts stay pitch black until drmModeSetCrtc() locks valid pixel clocks), and AIC310x reset.
+for reg_node in /regulator-usb-h1-vbus /regulator-usb-otg-vbus; do
   if ! fdtget -p "$COMPILED_DTB" "$reg_node" 2>/dev/null | grep -Fx "pinctrl-0" >/dev/null \
     || ! fdtget -p "$COMPILED_DTB" "$reg_node" 2>/dev/null | grep -Fx "regulator-boot-on" >/dev/null; then
     echo "DTB_CONTRACT_VIOLATION: $reg_node missing pinctrl-0 or regulator-boot-on!" >&2
     exit 1
   fi
 done
+if ! fdtget -p "$COMPILED_DTB" /regulator-lvds-ser 2>/dev/null | grep -Fx "pinctrl-0" >/dev/null; then
+  echo "DTB_CONTRACT_VIOLATION: /regulator-lvds-ser missing pinctrl-0!" >&2
+  exit 1
+fi
+if fdtget -p "$COMPILED_DTB" /regulator-lvds-ser 2>/dev/null | grep -Eq "^(regulator-boot-on|regulator-always-on)$"; then
+  echo "DTB_CONTRACT_VIOLATION: /regulator-lvds-ser MUST NOT set regulator-boot-on or regulator-always-on (panel_lvds owns PWDNB for zero restart static)!" >&2
+  exit 1
+fi
 if ! fdtget -p "$COMPILED_DTB" /lvds-panel 2>/dev/null | grep -Fx "power-supply" >/dev/null; then
   echo "DTB_CONTRACT_VIOLATION: /lvds-panel missing power-supply = <&reg_lvds_ser>!" >&2
   exit 1

@@ -816,6 +816,24 @@ pub mod linux {
             Ok(())
         }
 
+        /// Disarm any lingering MAX9259/MAX9268 HDCP state (e.g. after a warm Stock
+        /// `Nav+Back+Mute` reset) and hold the Display MCU dark (`PWM=0` + `SleepMode` mode 6)
+        /// strictly with `CREAD=0` before `drmModeSetCrtc()` reveal.
+        pub fn disarm_hdcp_dark(&mut self) {
+            for (idx, frame) in [&LVDS_SER_HDCP_OFF_CMD[..], &LVDS_DESER_HDCP_OFF_CMD[..]]
+                .iter()
+                .enumerate()
+            {
+                if let Err(e) = self.write_guarded_frame(frame) {
+                    eprintln!("mzd-lvds: early HDCP-off frame #{idx} write failed: {e}");
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+            if let Err(e) = self.send_sleep_mode() {
+                eprintln!("mzd-lvds: early disarm_hdcp_dark sleep failed: {e}");
+            }
+        }
+
         pub fn send_cold_wake(&mut self) {
             if self.is_hw_uart {
                 if let Ok(uptime) = std::fs::read_to_string("/proc/uptime") {
@@ -826,6 +844,14 @@ pub mod linux {
                 }
             }
             for (idx, frame) in LVDS_COLD_WAKE_FRAMES.iter().enumerate() {
+                // Before asserting `LVDS_NORMAL_MODE_CMD` (idx == 3), explicitly zero backlight
+                // PWM so warm restarts from Stock Mazda Connect never flash stale Stock brightness!
+                if idx + 1 == LVDS_COLD_WAKE_FRAMES.len() {
+                    if let Err(e) = self.set_brightness(0) {
+                        eprintln!("mzd-lvds: cold-wake pre-normal PWM=0 failed: {e}");
+                    }
+                    thread::sleep(Duration::from_millis(4));
+                }
                 if let Err(e) = self.write_guarded_frame(frame) {
                     eprintln!("mzd-lvds: cold-wake frame #{idx} write failed: {e}");
                 }
@@ -844,12 +870,14 @@ pub mod linux {
         }
 
         /// Put the Mazda 7" Display MCU into Stock-matched sleep mode (backlight `0` + `8 ms`
-        /// settle + [`LVDS_SLEEP_MODE_CMD`] mode 6) with `CREAD=0` (`UCR2_RXEN=0`) during
-        /// stealth-dark Door-Open Pre-Wake.
+        /// settle + [`LVDS_SLEEP_MODE_CMD`] mode 6 + `8 ms` settle) with `CREAD=0` (`UCR2_RXEN=0`)
+        /// during stealth-dark Door-Open Pre-Wake and before clean hardware reboots.
         pub fn send_sleep_mode(&mut self) -> Result<(), HalError> {
             self.set_brightness(0)?;
             thread::sleep(Duration::from_millis(8));
-            self.write_guarded_frame(&LVDS_SLEEP_MODE_CMD)
+            self.write_guarded_frame(&LVDS_SLEEP_MODE_CMD)?;
+            thread::sleep(Duration::from_millis(8));
+            Ok(())
         }
 
         /// Poll multi-touch coordinates with half-duplex `CREAD` RX gating:
@@ -1436,13 +1464,60 @@ mod tests {
             "send_sleep_mode must transmit brightness(0) followed by Stock LVDS_SLEEP_MODE_CMD"
         );
 
+        lvds.disarm_hdcp_dark();
+        assert!(
+            !lvds.debug_termios_and_state().2,
+            "CREAD must remain cleared after disarm_hdcp_dark"
+        );
+        let mut disarm_wire = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while disarm_wire.len() < 32 && Instant::now() < deadline {
+            let mut chunk = [0u8; 64];
+            let n =
+                unsafe { libc::read(master, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+            if n > 0 {
+                disarm_wire.extend_from_slice(&chunk[..n as usize]);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut expected_disarm_wire = Vec::with_capacity(32);
+        expected_disarm_wire.extend_from_slice(&LVDS_SER_HDCP_OFF_CMD);
+        expected_disarm_wire.extend_from_slice(&LVDS_DESER_HDCP_OFF_CMD);
+        expected_disarm_wire.extend_from_slice(&encode_brightness_cmd(0));
+        expected_disarm_wire.extend_from_slice(&LVDS_SLEEP_MODE_CMD);
+        assert_eq!(
+            disarm_wire, expected_disarm_wire,
+            "disarm_hdcp_dark must transmit SER/DESER HDCP-off + PWM=0 + LVDS_SLEEP_MODE_CMD"
+        );
+
         lvds.send_cold_wake();
         assert!(
             !lvds.debug_termios_and_state().2,
             "CREAD must remain cleared after send_cold_wake"
         );
-        // Drain cold-wake bytes from master so PTY buffer stays clean.
-        let _ = unsafe { libc::read(master, drain.as_mut_ptr() as *mut libc::c_void, drain.len()) };
+        let mut wake_wire = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while wake_wire.len() < 37 && Instant::now() < deadline {
+            let mut chunk = [0u8; 64];
+            let n =
+                unsafe { libc::read(master, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+            if n > 0 {
+                wake_wire.extend_from_slice(&chunk[..n as usize]);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut expected_wake_wire = Vec::with_capacity(37);
+        expected_wake_wire.extend_from_slice(&LVDS_SER_HDCP_OFF_CMD);
+        expected_wake_wire.extend_from_slice(&LVDS_DESER_HDCP_OFF_CMD);
+        expected_wake_wire.extend_from_slice(&LVDS_DESER_AUTO_RESET_CMD);
+        expected_wake_wire.extend_from_slice(&encode_brightness_cmd(0));
+        expected_wake_wire.extend_from_slice(&LVDS_NORMAL_MODE_CMD);
+        assert_eq!(
+            wake_wire, expected_wake_wire,
+            "send_cold_wake must transmit HDCP-off + AUTO_RESET + PWM=0 BEFORE LVDS_NORMAL_MODE_CMD"
+        );
 
         // 4. Empty PTY with VMIN=1 waits the full deadline cleanly (<= 2 poll calls,
         //    never breaks prematurely in 5 us on read()==0!).

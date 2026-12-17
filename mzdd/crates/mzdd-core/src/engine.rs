@@ -1730,14 +1730,23 @@ impl MzdCoreEngine {
                 }
                 HwBusEvent::IgnitionChanged(ign) => {
                     let prev_acc = self.power.acc_on;
+                    let prev_ign = self.power.ignition;
+                    let prev_phase = self.power.power_phase();
                     let acts = self.power.on_ignition(*ign, now_ms);
+                    let had_actions = !acts.is_empty();
                     self.apply_power_actions(acts, &mut out);
                     if !prev_acc && self.power.acc_on && self.backlight.on_acc_on(now_ms) {
                         out.desired_pwm = Some(self.effective_lvds_pwm());
                         out.hal_events
                             .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                     }
-                    out.hal_events.push(self.power.to_hal_event(now_ms));
+                    if self.power.ignition != prev_ign
+                        || self.power.acc_on != prev_acc
+                        || self.power.power_phase() != prev_phase
+                        || had_actions
+                    {
+                        out.hal_events.push(self.power.to_hal_event(now_ms));
+                    }
                     if self.power.acc_on != prev_acc {
                         let rev = self.dual_rev.is_effective_reverse();
                         if let Some(en) = self.cam_pwr.evaluate(

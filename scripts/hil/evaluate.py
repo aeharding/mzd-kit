@@ -170,7 +170,7 @@ def evaluate_image_run(
             and healthy == "1"
             and cam_sock == "1"
             and vid_sock == "1"
-            and "mzd-vpu-h264.ring" in shm_list
+            and all(not s.startswith("greenlight-") for s in shm_list)
         )
         if image_profile == "base-only":
             role_ok = cprxd_pid == "" and cprxd_mode == "MISSING" and svc_d_cnt == "0"

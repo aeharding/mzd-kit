@@ -96,7 +96,10 @@ write_sysctl() {
     [ -w "$1" ] && printf '%s\n' "$2" > "$1" 2>/dev/null || true
 }
 
-# Dual-core IRQ affinity: CPU0 (mask 1) = Wi-Fi/UART1, CPU1 (mask 2) = CODA960 VPU/GPU.
+# Dual-core IRQ affinity:
+# - CPU1 (mask 2): entire CarPlay fast path (`mmc1` + `wl12xx` + `imx_drm` VSync + CODA960 VPU + VDOA + GPU)
+#   to keep Wi-Fi RX -> VPU decode -> GPU/IPU scanout cache-local and cut cross-CPU IPIs.
+# - CPU0 (mask 1): control/HAL/I/O (`2020000.serial` LVDS UART1 + `200c000.spi` VIP SPI + USB/eMMC/BT).
 # Pure /proc/interrupts pass (zero per-IRQ `ls` subprocess forks at T=0!).
 apply_irq_affinity() {
     if [ -r /proc/interrupts ]; then
@@ -104,8 +107,8 @@ apply_irq_affinity() {
             irq_num="${irq_col%:}"
             case "$irq_num" in [0-9]*)
                 case "$rest" in
-                    *coda*|*vdoa*|*2040000*|*etnaviv*|*gpu*) echo 2 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
-                    *wl12*|*mmc1*|*2020000*) echo 1 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
+                    *coda*|*vdoa*|*2040000*|*etnaviv*|*gpu*|*wl12*|*mmc1*|*imx_drm*) echo 2 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
+                    *2020000*|*200c000*) echo 1 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
                 esac
             ;; esac
         done < /proc/interrupts

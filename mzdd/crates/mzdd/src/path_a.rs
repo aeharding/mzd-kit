@@ -865,7 +865,10 @@ fn write_next_action_on_data_partition(data_dev: &str, valid: &str) -> Result<()
 }
 
 #[cfg(target_os = "linux")]
-fn request_path_a_next_action(action: &str) -> Result<(), String> {
+fn request_path_a_next_action<F: FnMut()>(
+    action: &str,
+    mut before_reboot: F,
+) -> Result<(), String> {
     let valid = validate_path_a_next_action(action)?;
     let data_dev = resolve_active_path_a_dev()
         .ok_or_else(|| format!("Two-Stage data partition {PATH_A_P4_DEV} is not present"))?;
@@ -891,21 +894,22 @@ fn request_path_a_next_action(action: &str) -> Result<(), String> {
     ];
     spawn_and_wait_logged(MZD_BOOT_BIN, &args)?;
     eprintln!(
-        "mzdd: armed MZB1 next-action={} (file_action={:?}); rebooting into Stage 1",
+        "mzdd: armed MZB1 next-action={} (file_action={:?}); sleeping LVDS and rebooting into Stage 1",
         plan.mzb1_action, plan.write_data_file_action
     );
+    before_reboot();
     hardware_reboot_restart()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn request_path_a_next_action(action: &str) -> Result<(), String> {
+fn request_path_a_next_action<F: FnMut()>(action: &str, _before_reboot: F) -> Result<(), String> {
     let _ = validate_path_a_next_action(action)?;
     Err("Path A next-action reboot requires Linux".to_owned())
 }
 
-pub(crate) fn invoke_boot_menu(stock_backup: &Path) {
+pub(crate) fn invoke_boot_menu<F: FnMut()>(stock_backup: &Path, before_reboot: F) {
     if path_a_p4_has_os_meta() {
-        if let Err(e) = request_path_a_next_action("menu") {
+        if let Err(e) = request_path_a_next_action("menu", before_reboot) {
             eprintln!("mzdd: Path A boot menu handoff failed (refusing inline fallback): {e}");
         }
         return;
@@ -964,10 +968,11 @@ fn hardware_reboot_restart() -> Result<(), String> {
     }
 }
 
-pub(crate) fn invoke_reboot_stock(
+pub(crate) fn invoke_reboot_stock<F: FnMut()>(
     live_usb: bool,
     flight: &mut mzdd_core::flight::FlightRecorder,
     now_ms: u64,
+    mut before_reboot: F,
 ) {
     let p4_available = path_a_p4_has_os_meta();
     match choose_reboot_stock_plan(p4_available, live_usb) {
@@ -978,7 +983,7 @@ pub(crate) fn invoke_reboot_stock(
                 "lifecycle",
                 "reboot-stock: path_a next-action=boot-stock",
             );
-            if let Err(e) = request_path_a_next_action("boot-stock") {
+            if let Err(e) = request_path_a_next_action("boot-stock", &mut before_reboot) {
                 eprintln!("mzdd: Two-Stage next-action=boot-stock failed: {e}");
                 flight.record(
                     now_ms,
@@ -987,13 +992,14 @@ pub(crate) fn invoke_reboot_stock(
                 );
                 if live_usb {
                     eprintln!(
-                        "mzdd: Two-Stage next-action failed in Live-USB Try mode; issuing hardware restart"
+                        "mzdd: Two-Stage next-action failed in Live-USB Try mode; sleeping LVDS and issuing hardware restart"
                     );
                     flight.record(
                         now_ms,
                         "lifecycle",
                         "reboot-stock: fallback live_usb hardware restart",
                     );
+                    before_reboot();
                     if let Err(re) = hardware_reboot_restart() {
                         eprintln!("mzdd: hardware restart failed: {re}");
                         flight.record(
@@ -1014,6 +1020,7 @@ pub(crate) fn invoke_reboot_stock(
                 "lifecycle",
                 "reboot-stock: live_usb hardware restart",
             );
+            before_reboot();
             if let Err(e) = hardware_reboot_restart() {
                 eprintln!("mzdd: Live-USB reboot-stock hardware restart failed: {e}");
                 flight.record(
@@ -1032,9 +1039,9 @@ pub(crate) fn invoke_reboot_stock(
     }
 }
 
-pub(crate) fn invoke_uninstall() {
+pub(crate) fn invoke_uninstall<F: FnMut()>(before_reboot: F) {
     if path_a_p4_has_os_meta() {
-        if let Err(e) = request_path_a_next_action("confirm-restore") {
+        if let Err(e) = request_path_a_next_action("confirm-restore", before_reboot) {
             eprintln!(
                 "mzdd: Two-Stage restore-factory handoff failed (refusing inline fallback): {e}"
             );
@@ -1046,7 +1053,11 @@ pub(crate) fn invoke_uninstall() {
     );
 }
 
-pub(crate) fn invoke_usb_update(req: &UsbUpdateRequest, stock_backup: &Path) {
+pub(crate) fn invoke_usb_update<F: FnMut()>(
+    req: &UsbUpdateRequest,
+    stock_backup: &Path,
+    before_reboot: F,
+) {
     if req.bundle.bundle_dir.is_empty() {
         return;
     }
@@ -1058,7 +1069,7 @@ pub(crate) fn invoke_usb_update(req: &UsbUpdateRequest, stock_backup: &Path) {
         }
         UsbUpdateMode::Install => {
             if path_a_p4_has_os_meta() {
-                if let Err(e) = request_path_a_next_action("confirm-install") {
+                if let Err(e) = request_path_a_next_action("confirm-install", before_reboot) {
                     eprintln!(
                         "mzdd: Two-Stage confirm-install handoff failed (refusing inline fallback): {e}"
                     );
@@ -1457,5 +1468,14 @@ tmpfs /var tmpfs rw,relatime,size=65536k 0 0
             "/dev/mmcblk0p4",
             "/mnt/p3-persist"
         ));
+
+        // Pre-reboot LVDS sleep hook must NEVER run when next-action validation fails or
+        // Two-Stage p4/MZB1 handoff is unavailable (screen stays alive on rejected handoff).
+        let mut hook_calls = 0usize;
+        assert!(request_path_a_next_action("invalid-action", || hook_calls += 1).is_err());
+        assert_eq!(hook_calls, 0);
+        let mut flight = mzdd_core::flight::FlightRecorder::default();
+        invoke_reboot_stock(false, &mut flight, 1_000, || hook_calls += 1);
+        assert_eq!(hook_calls, 0);
     }
 }

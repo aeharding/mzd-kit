@@ -83,7 +83,11 @@
 		regulator-always-on;
 	};
 
-	/* Maxim MAX9259 LVDS serializer PWDNB (active-HIGH): IBC 1.68.21 leaves GPIO5_IO20 OUT-LOW. */
+	/* Maxim MAX9259 LVDS serializer PWDNB (active-HIGH): IBC 1.68.21 leaves GPIO5_IO20 OUT-LOW.
+	 * Owned strictly by &panel_lvds (power-supply = <&reg_lvds_ser>): deliberately omits
+	 * regulator-boot-on / regulator-always-on so PWDNB stays LOW (pitch black) throughout early
+	 * Linux 7 boot and warm restarts (e.g. Stock Nav+Back+Mute) until drmModeSetCrtc() locks
+	 * valid IPU1/LDB pixel clocks (zero restart static). */
 	reg_lvds_ser: regulator-lvds-ser {
 		compatible = "regulator-fixed";
 		regulator-name = "lvds-ser-pwdnb";
@@ -94,8 +98,6 @@
 		gpio = <&gpio5 20 GPIO_ACTIVE_HIGH>; /* GPIO5_IO20 = GPIO 148 (DO_LVDS_PWRDWN) */
 		startup-delay-us = <10000>;
 		enable-active-high;
-		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	reg_audio_3v3: regulator-audio-3v3 {

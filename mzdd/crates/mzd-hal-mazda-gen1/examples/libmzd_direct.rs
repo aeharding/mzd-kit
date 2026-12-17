@@ -32,8 +32,7 @@ use mzd_hal_mazda_gen1::sdlp::{
 use mzd_hal_mazda_gen1::vip::{
     encode_hw_command, VipFrame, VipLinkState, VipMessage, VipSpiFramer,
     MSG_ENGINE_VEHICLE_THROTTLE, MSG_EPAS_CONTROL, MSG_GCC_TELEMETRY, MSG_GPIO_STATUS,
-    MSG_HEC_MULTI_SWITCH_FUEL, MSG_POWERTRAIN_DATA, MSG_SYS_HELLO, MSG_SYS_POWER_STATE,
-    MSG_WHEEL_SPEED,
+    MSG_HEC_MULTI_SWITCH_FUEL, MSG_POWERTRAIN_DATA, MSG_SYS_HELLO, MSG_WHEEL_SPEED,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -201,9 +200,8 @@ fn run_portable_self_test() {
     assert_eq!(rds_groups.len(), 1);
     let _ = engine.on_rds_groups(&rds_groups);
 
-    // 6. Verify ACC-OFF crank-sag debounce emits HalEvent::ShutdownRequested inside engine.tick().
-    let acc_off_evs = vip_link.handle_rx(VipMessage::new(MSG_SYS_POWER_STATE, &[0x02]), now_ms);
-    let _ = engine.on_bus_events(&acc_off_evs, now_ms);
+    // 6. Verify ACC-OFF (`GPIO106` `DI_ACC_SENSE`) crank-sag debounce emits HalEvent::ShutdownRequested inside engine.tick().
+    let _ = engine.on_gpio106_acc(false, now_ms);
     let shutdown_tick = engine.tick(now_ms + ACC_OFF_DEBOUNCE_MS);
     assert!(shutdown_tick
         .hal_events

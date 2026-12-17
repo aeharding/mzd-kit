@@ -734,21 +734,24 @@ if grep -Fq 'MX6QDL_PAD_EIM_D31__GPIO3_IO31' "$DTS_FILE" \
     && grep -Fq 'power-supply = <&reg_lvds_ser>;' "$DTS_FILE" \
     && grep -Fq 'reset-gpios = <&gpio5 6 GPIO_ACTIVE_LOW>;' "$DTS_FILE" \
     && grep -Fq 'line-name = "DO_LVDS_MS";' "$DTS_FILE" \
-    && ! grep -Eq '^[[:space:]]*&gpio4[[:space:]]*\{' "$DTS_FILE"; then
-    pass "#46: DTS has cold-IBC USB VBUS ALT5, MAX9259 LVDS PWDNB/MS, AIC310x reset-gpios & zero &gpio4 hog"
+    && ! grep -Eq '^[[:space:]]*&gpio4[[:space:]]*\{' "$DTS_FILE" \
+    && ! awk '/reg_lvds_ser:/,/\};/' "$DTS_FILE" | grep -Eq 'regulator-(boot|always)-on'; then
+    pass "#46: DTS has cold-IBC USB VBUS ALT5, MAX9259 LVDS PWDNB (panel-owned, zero boot-on/always-on), AIC310x reset-gpios & zero &gpio4 hog"
 else
-    fail "#46: DTS missing cold-IBC pinmux/regulator/reset-gpios or unexpectedly hogged &gpio4"
+    fail "#46: DTS missing cold-IBC pinmux/regulator/reset-gpios, unexpectedly hogged &gpio4, or reg_lvds_ser still sets boot-on/always-on"
 fi
 
 if grep -Fq 'CONFIG_HOTPLUG_CPU=y' "$KFRAG_FILE" \
     && grep -Fq 'CONFIG_PM_SLEEP=y' "$KFRAG_FILE" \
     && grep -Fq 'CONFIG_SUSPEND=y' "$KFRAG_FILE" \
     && grep -Fq 'CONFIG_KEXEC=y' "$KFRAG_FILE" \
+    && grep -Fq 'CONFIG_PREEMPT=y' "$KFRAG_FILE" \
+    && grep -Fq '# CONFIG_PREEMPT_VOLUNTARY is not set' "$KFRAG_FILE" \
     && grep -Fq '# CONFIG_CRASH_DUMP is not set' "$KFRAG_FILE" \
     && grep -Fq '# CONFIG_PROC_VMCORE is not set' "$KFRAG_FILE"; then
-    pass "#46: kernel.fragment enables CONFIG_KEXEC=y (+PM_SLEEP/SUSPEND/HOTPLUG_CPU) with CRASH_DUMP disabled"
+    pass "#46: kernel.fragment enables CONFIG_KEXEC=y + CONFIG_PREEMPT=y (+PM_SLEEP/SUSPEND/HOTPLUG_CPU) with CRASH_DUMP disabled"
 else
-    fail "#46: kernel.fragment missing CONFIG_KEXEC=y or CRASH_DUMP lock-off"
+    fail "#46: kernel.fragment missing CONFIG_KEXEC=y, CONFIG_PREEMPT=y, or CRASH_DUMP lock-off"
 fi
 
 if grep -Fq 'export MESA_SHADER_CACHE_DIR=/tmp/mesa-shader-cache' "${INIT_DIR}/init" \
@@ -2752,13 +2755,17 @@ else
     fail "Flight Recorder security check failed (sym_usb_exists=$([ -d "$FR_SYM_USB/mzd-drive-logs" ] && echo 1 || echo 0), sym_gdir_absent=${SYM_GDIR_ABSENT}, cap_count=${CAP_COUNT})"
 fi
 
-# 20i: Zero legacy /dev/shm/greenlight-h264-ring in mzd-vpu & MZD_GUEST_LOG_DIR exported in /init
+# 20i: Zero legacy /dev/shm/greenlight-h264-ring in mzd-vpu, opt-in MZD_ENABLE_H264_RING,
+#      CPU1 CarPlay fast-path IRQ affinity isolation, & MZD_GUEST_LOG_DIR exported in /init
 if ! grep -Fq '/dev/shm/greenlight-h264-ring' "${REPO_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp" \
     && grep -Fq '/dev/shm/mzd-vpu-h264.ring' "${REPO_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp" \
+    && grep -Fq 'MZD_ENABLE_H264_RING' "${REPO_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp" \
+    && grep -Fq '*coda*|*vdoa*|*2040000*|*etnaviv*|*gpu*|*wl12*|*mmc1*|*imx_drm*) echo 2' "${INIT_DIR}/init" \
+    && grep -Fq '*2020000*|*200c000*) echo 1' "${INIT_DIR}/init" \
     && grep -Fq 'export MZD_GUEST_LOG_DIR=/tmp/mzd-guest-logs' "${INIT_DIR}/init"; then
-    pass "Flight Recorder & P2-3 hygiene: mzd-vpu uses /dev/shm/mzd-vpu-h264.ring (zero greenlight-* SHM) and /init exports MZD_GUEST_LOG_DIR"
+    pass "Flight Recorder, opt-in H.264 ring & CPU1 CarPlay IRQ affinity verified in mzd-vpu and /init"
 else
-    fail "Flight Recorder & P2-3 hygiene check failed"
+    fail "Flight Recorder, opt-in H.264 ring, or CPU1 CarPlay IRQ affinity check failed"
 fi
 
 # 20j: Reproducible Linux 7.3.7 kernel patch series completeness (0001..0006, 0008..0022, zero silent orphans)

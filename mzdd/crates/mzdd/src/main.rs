@@ -606,6 +606,7 @@ fn main() {
     let desired_pwm = Arc::new(AtomicU16::new(engine.effective_lvds_pwm()));
     let stealth_dark = Arc::new(AtomicBool::new(engine.power.stealth_dark));
     let lvds_wake_gen = Arc::new(AtomicU32::new(0));
+    let lvds_sleep_on_stop = Arc::new(AtomicBool::new(false));
     let mut server = match MzdRuntimeServer::bind(&cli.run_dir, cli.guest_dir.clone(), engine) {
         Ok(s) => s,
         Err(e) => {
@@ -673,6 +674,7 @@ fn main() {
         desired_pwm: Arc::clone(&desired_pwm),
         stealth_dark: Arc::clone(&stealth_dark),
         lvds_wake_gen: Arc::clone(&lvds_wake_gen),
+        lvds_sleep_on_stop: Arc::clone(&lvds_sleep_on_stop),
         inbox: Arc::clone(&hw_inbox),
         vip_tx_queue: Arc::clone(&vip_tx_queue),
         vip_capture: cli.vip_capture.clone(),
@@ -685,7 +687,7 @@ fn main() {
     });
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (&wake, &vip_tx_queue, &cli.vip_capture);
+        let _ = (&wake, &vip_tx_queue, &cli.vip_capture, &lvds_sleep_on_stop);
         server.engine.set_hal_ready(true);
         server.publish_shm();
     }
@@ -696,6 +698,12 @@ fn main() {
     let _ = cam_demand.sync(server.engine.dual_rev.is_effective_reverse());
     let mut drm_failover = DrmFailoverController::new(Arc::clone(&lvds_wake_gen), cam_shm_path);
     let mut boot_prompt = BootPromptHost::default();
+
+    // Elevate the main epoll/poll reactor thread after spawning background workers so 100 Hz
+    // LVDS touch & Commander frames never stall behind CPU0 background tasks while low-priority
+    // threads (`mzd-rds`, `mzd-gnss`, `mzd-usb-probe`, `mzd-bt`) remain at nice 0.
+    #[cfg(target_os = "linux")]
+    workers::set_current_thread_nice("mzdd-reactor", -10);
 
     // Step 4: zero-polling-sleep persistent epoll/poll main reactor loop
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
@@ -1115,22 +1123,64 @@ fn main() {
             server.set_defer_hw_prefs(false);
         }
 
-        if agg.request_boot_menu {
+        if agg.request_boot_menu
+            || agg.request_reboot_stock
+            || agg.request_uninstall
+            || agg.request_usb_update.is_some()
+        {
             server.flush_hw_prefs_blocking();
             boot_prompt.preempt_now();
             drm_failover.stop();
+
+            // Inline non-Path-A boot menu hands DRM/LVDS directly to `mzd-boot menu` without a
+            // hardware reboot, so stop workers cleanly WITHOUT sleeping the Display MCU first.
             #[cfg(target_os = "linux")]
-            if !path_a_p4_has_os_meta() {
+            if agg.request_boot_menu && !path_a_p4_has_os_meta() {
+                lvds_sleep_on_stop.store(false, Ordering::Release);
                 stop_workers.store(true, Ordering::Release);
                 for h in worker_handles.drain(..) {
                     let _ = h.join();
                 }
             }
-            invoke_boot_menu(&cli.stock_backup);
-            let mut done_out = server
-                .engine
-                .finish_boot_menu_handover(server.monotonic_ms());
-            server.dispatch_outputs(&mut done_out);
+
+            // Helper invoked strictly after reboot prep succeeds and immediately before
+            // `libc::reboot(LINUX_REBOOT_CMD_RESTART)`: puts the Display MCU into Stock SleepMode
+            // (`PWM=0` + 8 ms + mode 6) and cleanly joins `mzd-lvds` + all workers so warm reboots
+            // enter Stock / Stage 2 cleanly dark with zero restart static!
+            let mut sleep_lvds_before_reboot = || {
+                stealth_dark.store(true, Ordering::Release);
+                desired_pwm.store(0, Ordering::Release);
+                lvds_sleep_on_stop.store(true, Ordering::Release);
+                stop_workers.store(true, Ordering::Release);
+                #[cfg(target_os = "linux")]
+                for h in worker_handles.drain(..) {
+                    let _ = h.join();
+                }
+            };
+
+            if agg.request_boot_menu {
+                invoke_boot_menu(&cli.stock_backup, &mut sleep_lvds_before_reboot);
+                let mut done_out = server
+                    .engine
+                    .finish_boot_menu_handover(server.monotonic_ms());
+                server.dispatch_outputs(&mut done_out);
+            } else if agg.request_reboot_stock {
+                let ts_ms = server.monotonic_ms();
+                invoke_reboot_stock(
+                    live_usb,
+                    &mut server.engine.flight,
+                    ts_ms,
+                    &mut sleep_lvds_before_reboot,
+                );
+            } else if agg.request_uninstall {
+                invoke_uninstall(&mut sleep_lvds_before_reboot);
+            } else if let Some(ref req) = agg.request_usb_update {
+                invoke_usb_update(req, &cli.stock_backup, &mut sleep_lvds_before_reboot);
+            }
+
+            // If a reboot returned (e.g. error or inline non-Path-A boot menu), restore worker
+            // threads & LVDS brightness state cleanly so the UI never stays stranded dark.
+            lvds_sleep_on_stop.store(false, Ordering::Release);
             stealth_dark.store(server.engine.power.stealth_dark, Ordering::Release);
             desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
             #[cfg(target_os = "linux")]
@@ -1142,6 +1192,7 @@ fn main() {
                     desired_pwm: Arc::clone(&desired_pwm),
                     stealth_dark: Arc::clone(&stealth_dark),
                     lvds_wake_gen: Arc::clone(&lvds_wake_gen),
+                    lvds_sleep_on_stop: Arc::clone(&lvds_sleep_on_stop),
                     inbox: Arc::clone(&hw_inbox),
                     vip_tx_queue: Arc::clone(&vip_tx_queue),
                     vip_capture: cli.vip_capture.clone(),
@@ -1153,22 +1204,6 @@ fn main() {
                     wake: wake.clone(),
                 });
             }
-        } else if agg.request_reboot_stock {
-            server.flush_hw_prefs_blocking();
-            boot_prompt.preempt_now();
-            drm_failover.stop();
-            let ts_ms = server.monotonic_ms();
-            invoke_reboot_stock(live_usb, &mut server.engine.flight, ts_ms);
-        } else if agg.request_uninstall {
-            server.flush_hw_prefs_blocking();
-            boot_prompt.preempt_now();
-            drm_failover.stop();
-            invoke_uninstall();
-        } else if let Some(ref req) = agg.request_usb_update {
-            server.flush_hw_prefs_blocking();
-            boot_prompt.preempt_now();
-            drm_failover.stop();
-            invoke_usb_update(req, &cli.stock_backup);
         }
     }
 

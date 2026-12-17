@@ -248,7 +248,11 @@ public:
     uint64_t total_frames = 0;
 
     void open_ring() {
+        // Strictly opt-in (`MZD_ENABLE_H264_RING=1`, and honor `MZD_DISABLE_H264_RING`):
+        // avoids 94 KB/frame memcpy + full memory barrier + L2 cache thrash on the hot CarPlay path.
         if (getenv("MZD_DISABLE_H264_RING") != nullptr) return;
+        const char* enable_env = getenv("MZD_ENABLE_H264_RING");
+        if (enable_env == nullptr || strcmp(enable_env, "1") != 0) return;
         const char* ring_env = getenv("MZD_VPU_H264_RING");
         const char* ring_path = (ring_env != nullptr && ring_env[0] != '\0')
             ? ring_env

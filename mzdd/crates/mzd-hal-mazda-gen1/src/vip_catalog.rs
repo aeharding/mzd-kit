@@ -144,10 +144,10 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         dir: VipDirection::Rx,
         domain: VipDomain::System,
         framing: VipFraming::Raw,
-        provenance: VipProvenance::VerifiedOnCar,
+        provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
-        name: "SysPowerState",
-        summary: "Authoritative ACC power state (0x01=ON, 0x02=OFF; triggers 6 s crank-sag debounce)",
+        name: "PublicCanStatus",
+        summary: "Public CAN bus health/status notification (libjcimod_can/bcm; NOT ACC power)",
     },
     VipMsgEntry {
         msg_id: 0x0043,
@@ -164,10 +164,10 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         dir: VipDirection::Rx,
         domain: VipDomain::System,
         framing: VipFraming::Raw,
-        provenance: VipProvenance::VerifiedOnCar,
+        provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
-        name: "PowerMode",
-        summary: "Secondary VIP power-mode transition notification (0x01=ON, 0x02=OFF)",
+        name: "PrivateCanStatus",
+        summary: "Private CAN bus health/status notification (libjcimod_can/bcm; NOT ACC power)",
     },
     VipMsgEntry {
         msg_id: 0x0046,
@@ -457,7 +457,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "CanIgnition",
-        summary: "1 B CAN ignition key position (0=Off, 1=Acc, 2=Run, 3=Start; separate from ACC)",
+        summary: "1 B CAN ignition boolean (bit0: 0=Off, 1=Run; separate from GPIO106 ACC)",
     },
     // ── Public CAN Telemetry, Warnings, Customization, HUD & Maintenance (0x0100..=0x017F) ──
     VipMsgEntry {
@@ -708,7 +708,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecIlluminationStatus",
-        summary: "11 B HEC cluster: b1=raw CAN rev_lamp (un-debounced), b2=parking_brake, b4=dimmer_pct (28..100), b5=dimmer_cancel, b9=ign_ctrl",
+        summary: "11 B HEC cluster: b1=raw CAN rev_lamp (un-debounced), b2=parking_brake, b4=dimmer_pct (28..100), b5=dimmer_cancel, b9=ign_ctrl (0=Off,2=Acc,4/5=Run,6=Start)",
     },
     VipMsgEntry {
         msg_id: 0x0119,
@@ -1919,7 +1919,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "AmpStatus2",
-        summary: "4-14 B continuation-mask Bose/TAU active stream flags, SW mute, and 0..63 volume",
+        summary: "4-14 B continuation-mask Bose/TAU SW mute (0/1) & independent BTHF/Ringtone/Navi/AMP 0..63 volumes",
     },
     VipMsgEntry {
         msg_id: 0x019c,

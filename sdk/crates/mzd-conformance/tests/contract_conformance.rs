@@ -16,7 +16,7 @@ use mzd_hal_mazda_gen1::vip::{
     encode_can_day_mode, VipFrame, VipLinkState, VipMessage, MSG_ALL_BUTTONS_RELEASED,
     MSG_AMP_STATUS_1, MSG_CAN_DAY_MODE, MSG_COMMANDER_ROTARY_CCW, MSG_COMMANDER_ROTARY_CW,
     MSG_ENGINE_VEHICLE_THROTTLE, MSG_EPAS_CONTROL, MSG_GCC_TELEMETRY, MSG_HEC_MULTI_SWITCH_FUEL,
-    MSG_POWERTRAIN_DATA, MSG_SYS_HELLO, MSG_SYS_POWER_STATE, MSG_VOLUME_ROTARY_CCW,
+    MSG_POWERTRAIN_DATA, MSG_POWER_MODE, MSG_SYS_HELLO, MSG_SYS_POWER_STATE, MSG_VOLUME_ROTARY_CCW,
     MSG_VOLUME_ROTARY_CW, STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
 };
 use mzd_protocol::{
@@ -115,6 +115,7 @@ trait ConformanceBackend {
 enum TraceHwStim {
     VipWire([u8; VIP_FRAME_LEN]),
     GpioReverse(bool),
+    GpioAcc(bool),
     WheelSpeed(u16),
     TimeObs(TimeObservation),
     GnssEpoch(GnssFixObservation, Option<TimeObservation>),
@@ -209,6 +210,10 @@ impl RealMzddBackend {
                             TraceHwStim::GpioReverse(engaged) => {
                                 let now_ms = server.monotonic_ms();
                                 merge_step(&mut agg, server.engine.on_gpio43_edge(engaged, now_ms));
+                            }
+                            TraceHwStim::GpioAcc(acc_on) => {
+                                let now_ms = server.monotonic_ms();
+                                merge_step(&mut agg, server.engine.on_gpio106_acc(acc_on, now_ms));
                             }
                             TraceHwStim::WheelSpeed(speed_kph_x10) => {
                                 let now_ms = server.monotonic_ms();
@@ -397,16 +402,13 @@ impl ConformanceBackend for RealMzddBackend {
                 self.push_stim(TraceHwStim::GpioReverse(engaged));
             }
             CarStimulus::AccOffGenuine => {
-                // Real Mazda3 VIP ACC-OFF (`0x0041 [0x02]`) + advance past 6 s crank-sag debounce.
-                self.push_stim(TraceHwStim::VipWire(
-                    VipMessage::new(MSG_SYS_POWER_STATE, &[0x02]).encode(),
-                ));
+                // Real Mazda3 hardware `GPIO106` (`DI_ACC_SENSE`) ACC-OFF + advance past 6 s
+                // crank-sag debounce (VIP `0x0041`/`0x0044` are Public/Private CAN status, NOT ACC).
+                self.push_stim(TraceHwStim::GpioAcc(false));
                 self.push_stim(TraceHwStim::AdvanceAndTick(ACC_OFF_DEBOUNCE_MS));
             }
             CarStimulus::AccOn => {
-                self.push_stim(TraceHwStim::VipWire(
-                    VipMessage::new(MSG_SYS_POWER_STATE, &[0x01]).encode(),
-                ));
+                self.push_stim(TraceHwStim::GpioAcc(true));
             }
             CarStimulus::AmpProfile { bose_amp } => {
                 // Real Mazda3 VIP `0x019c` (`AmpStatus1`: mask bit 2 = AmpTypes, val 1=Bose / 0=Std).
@@ -2574,11 +2576,23 @@ fn mzdd_absorbs_mazda_hardware_quirks_below_api() {
     b.advance_ms(100);
     assert!(!shm.read().is_reverse());
 
-    // 4. Starter crank-sag ACC dropout (2,500 ms < 6,000 ms debounce) NEVER emits EvtShutdownRequested!
-    b.inject_vip_hex("4100020200000000000000000000000000000045"); // ACC OFF
+    // 4. Public/Private CAN status (`0x0041 [0x02]` / `0x0044 [0x02]`) MUST NEVER drop `acc_on`
+    //    or trigger shutdown; genuine hardware `GPIO106` starter crank-sag dropout (2,500 ms < 6 s)
+    //    NEVER emits EvtShutdownRequested!
+    b.push_stim(TraceHwStim::VipWire(
+        VipMessage::new(MSG_SYS_POWER_STATE, &[0x02]).encode(),
+    ));
+    b.push_stim(TraceHwStim::VipWire(
+        VipMessage::new(MSG_POWER_MODE, &[0x02]).encode(),
+    ));
+    assert!(
+        shm.read().is_acc_on(),
+        "0x0041/0x0044 CAN bus status frames must NEVER drop acc_on"
+    );
+    b.push_stim(TraceHwStim::GpioAcc(false));
     b.advance_ms(2_500);
     assert!(!shm.read().has_flag(MzdFlags::QUIESCING));
-    b.inject_vip_hex("4100020100000000000000000000000000000044"); // ACC ON recovery
+    b.push_stim(TraceHwStim::GpioAcc(true));
     assert!(shm.read().is_acc_on());
     while let Ok(Some(frame)) = hal.try_recv() {
         assert!(

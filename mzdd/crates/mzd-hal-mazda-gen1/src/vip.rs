@@ -35,8 +35,12 @@ pub const FRAME_NACK: [u8; VIP_FRAME_LEN] = [
 pub const MSG_SYS_HELLO: u16 = 0x0002;
 pub const MSG_HB_RESP: u16 = 0x0030;
 pub const MSG_HB_REQ: u16 = 0x0031;
+/// Stock `74.00.324A` (`libjcimod_can`/`libjcimod_bcm`) Public CAN bus status notification
+/// (NOT ACC power state; retained name for API compatibility — never decode as `AccChanged`).
 pub const MSG_SYS_POWER_STATE: u16 = 0x0041;
 pub const MSG_POWER_HOLD: u16 = 0x0043;
+/// Stock `74.00.324A` (`libjcimod_can`/`libjcimod_bcm`) Private CAN bus status notification
+/// (NOT ACC power state; retained name for API compatibility — never decode as `AccChanged`).
 pub const MSG_POWER_MODE: u16 = 0x0044;
 pub const MSG_MIC_PWR_EN: u16 = 0x004a;
 pub const MSG_CAM_PWR_EN: u16 = 0x004b;
@@ -193,7 +197,10 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
         ),
         HwBusCommand::TauNaviInterrupt(active) => VipMessage::new(
             MSG_AM_VOLUME_MUTE,
-            &[VBS_CMD_PREFIX, 0x4d, if active { 0x03 } else { 0x01 }, 0x01],
+            // Stock `libjcimod_am` `VBS_AM_SourceSelect_svc` (`0x6070..0x618c`):
+            // `0x01 = InterruptOff`, `0x02 = InterruptOn` (with music ducking),
+            // `0x03 = InterruptDuckingOff` (no ducking).
+            &[VBS_CMD_PREFIX, 0x4d, if active { 0x02 } else { 0x01 }, 0x01],
         ),
         HwBusCommand::TauSetLastMode {
             active,
@@ -201,25 +208,32 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
             broadcast,
         } => VipMessage::new(MSG_AM_SET_LAST_MODE, &[active, prev, broadcast]),
         HwBusCommand::TauEq { param, value } => {
+            // Stock `libjcimod_am` `VBS_AM_SetAudioProfile_svc` (`0x4704..0x4e54`) + 517/517 live
+            // Bose `0x019C` captures: Bass/Treble (`-6..=+6`) and Fade/Balance (`-8..=+8`) are
+            // signed two's-complement `i8` centered at `0`; ASL (`0x34`) is unsigned `0..=7`;
+            // Centerpoint (`0x83`) and AudioPilot (`0x84`) use `1 = Off`, `2 = On`.
             let (pid, wire_val) = match param {
-                AudioEqParam::Bass => (0x2c, (value + 6).clamp(0, 12) as u8),
-                AudioEqParam::Treble => (0x2e, (value + 6).clamp(0, 12) as u8),
-                AudioEqParam::Fade => (0x30, (value + 8).clamp(0, 16) as u8),
-                AudioEqParam::Balance => (0x32, (value + 8).clamp(0, 16) as u8),
+                AudioEqParam::Bass => (0x2c, value.clamp(-6, 6) as u8),
+                AudioEqParam::Treble => (0x2e, value.clamp(-6, 6) as u8),
+                AudioEqParam::Fade => (0x30, value.clamp(-8, 8) as u8),
+                AudioEqParam::Balance => (0x32, value.clamp(-8, 8) as u8),
                 AudioEqParam::SpeedVolume => (0x34, value.clamp(0, 7) as u8),
-                AudioEqParam::Centerpoint => (0x83, u8::from(value != 0)),
-                AudioEqParam::Audiopilot => (0x84, u8::from(value != 0)),
+                AudioEqParam::Centerpoint => (0x83, if value != 0 { 2 } else { 1 }),
+                AudioEqParam::Audiopilot => (0x84, if value != 0 { 2 } else { 1 }),
             };
             VipMessage::new(MSG_AM_AUDIO_SETTINGS, &[VBS_CMD_PREFIX, pid, wire_val])
         }
         HwBusCommand::RadioDirectTune { band, freq_khz } => {
+            // Stock `libjcimod_radio` `FMfreqStepConversion`/`AMfreqStepConversion` +
+            // `DirectControl_svc` (`0x16ac4`, `0x17028`): 1-based step (`+ 1`) and
+            // `sub_band = 0x00` for BOTH US FM and US AM (`0x01` is EU/China AM LW).
             let (step, sub_band) = match band {
                 RadioBand::Fm => (
-                    ((freq_khz.saturating_sub(FM_MIN_KHZ)) / FM_STEP_KHZ) as u16,
-                    0x01u8,
+                    (((freq_khz.saturating_sub(FM_MIN_KHZ)) / FM_STEP_KHZ) + 1) as u16,
+                    0x00u8,
                 ),
                 RadioBand::Am => (
-                    ((freq_khz.saturating_sub(AM_MIN_KHZ)) / AM_STEP_KHZ) as u16,
+                    (((freq_khz.saturating_sub(AM_MIN_KHZ)) / AM_STEP_KHZ) + 1) as u16,
                     0x00u8,
                 ),
             };
@@ -288,9 +302,9 @@ pub fn parse_continuation_pid_mask(data: &[u8]) -> Option<(u16, usize)> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AmpStatus2 {
     pub sw_mute: Option<bool>,
-    pub bthf_vol_active: Option<bool>,
-    pub ringtone_vol_active: Option<bool>,
-    pub navi_vol_active: Option<bool>,
+    pub bthf_vol: Option<u8>,
+    pub ringtone_vol: Option<u8>,
+    pub navi_vol: Option<u8>,
     pub volume: Option<u8>,
 }
 
@@ -303,11 +317,20 @@ impl AmpStatus2 {
                 let val = *payload.get(idx)?;
                 idx += 1;
                 match bit {
-                    1 => out.sw_mute = Some(val != 0),
-                    5 => out.bthf_vol_active = Some(val != 0),
-                    6 => out.ringtone_vol_active = Some(val != 0),
-                    7 => out.navi_vol_active = Some(val != 0),
-                    11 => out.volume = Some(val.min(AMP_MAX_VOLUME)),
+                    1 => {
+                        // Stock `VBS_BUS_CAN_AMP_Status`: `0 = Off`, `1 = On`; ignore SNA (e.g. `0xFF`).
+                        out.sw_mute = match val {
+                            0 => Some(false),
+                            1 => Some(true),
+                            _ => None,
+                        };
+                    }
+                    // Stock `MODCAN_DataReadyToParse_Private:19a1c` + `VBS_BUS_CAN_AMP_Status`:
+                    // bits 5/6/7/11 carry independent `0..=63` volume levels (`0xFF` = SNA).
+                    5 if val <= AMP_MAX_VOLUME => out.bthf_vol = Some(val),
+                    6 if val <= AMP_MAX_VOLUME => out.ringtone_vol = Some(val),
+                    7 if val <= AMP_MAX_VOLUME => out.navi_vol = Some(val),
+                    11 if val <= AMP_MAX_VOLUME => out.volume = Some(val),
                     _ => {}
                 }
             }
@@ -315,15 +338,32 @@ impl AmpStatus2 {
         Some(out)
     }
 
+    /// Resolve the primary `(stream, volume, sw_mute)` update carried by this `0x019B` frame.
+    ///
+    /// Whenever `bit 11` (`AMP Vol`, Media) or `bit 1` (`sw_mute`) is present, attribute strictly
+    /// to `AudioStream::Media` so non-zero saved BTHF/Ringtone/Navi volume levels in a full 12-bit
+    /// Bose snapshot never hijack Media volume changes away from `Media`. Sparse delta frames
+    /// containing only `bit 7`/`5`/`6` (without `bit 11`/`bit 1`) route to `Nav`/`Call`/`Voice`.
+    pub const fn resolve_volume_event(&self) -> Option<(AudioStream, Option<u8>, Option<bool>)> {
+        if self.volume.is_some() || self.sw_mute.is_some() {
+            return Some((AudioStream::Media, self.volume, self.sw_mute));
+        }
+        if let Some(v) = self.navi_vol {
+            return Some((AudioStream::Nav, Some(v), None));
+        }
+        if let Some(v) = self.bthf_vol {
+            return Some((AudioStream::Call, Some(v), None));
+        }
+        if let Some(v) = self.ringtone_vol {
+            return Some((AudioStream::Voice, Some(v), None));
+        }
+        None
+    }
+
     pub const fn resolve_stream(&self) -> AudioStream {
-        if matches!(self.navi_vol_active, Some(true)) {
-            AudioStream::Nav
-        } else if matches!(self.bthf_vol_active, Some(true)) {
-            AudioStream::Call
-        } else if matches!(self.ringtone_vol_active, Some(true)) {
-            AudioStream::Voice
-        } else {
-            AudioStream::Media
+        match self.resolve_volume_event() {
+            Some((stream, _, _)) => stream,
+            None => AudioStream::Media,
         }
     }
 }
@@ -435,6 +475,41 @@ pub const fn encode_can_day_mode(night_mode: bool) -> u8 {
     }
 }
 
+/// Decode Mazda Gen-1 VIP `0x00E2` (`MSG_CAN_IGNITION`) 1-bit boolean payload byte 0.
+///
+/// Stock `74.00.324A` (`vim_app` `GPIOMON_ProcessEvent:1fb94`, `cmp r3, #1`) and 27/27 real-car
+/// frames confirm `0x00E2` is a 1-bit boolean (`bit 0 == 1` Ignition ON -> `IgnitionState::Run`,
+/// `bit 0 == 0` Ignition OFF -> `IgnitionState::Off`), NOT a 4-state key-position enum.
+#[inline]
+pub const fn decode_can_ignition(b0: u8) -> IgnitionState {
+    if (b0 & 0x01) != 0 {
+        IgnitionState::Run
+    } else {
+        IgnitionState::Off
+    }
+}
+
+/// Decode Mazda Gen-1 HEC `0x0118[9]` (`ignition_ctrl_raw`) into normalized [`IgnitionState`].
+///
+/// Verified across 31 real-car drives (`454` `0x0118` frames) + Stock `74.00.324A`
+/// (`VBS_BCM_IgnitionControl_Status`):
+/// - `0` -> `Off`
+/// - `2` -> `Acc`
+/// - `4` -> `Run` (ignition ON, engine stopped: `371/371` frames at `0 RPM`)
+/// - `5` -> `Run` (ignition ON, engine running: `83/83` frames at `592..1920 RPM`)
+/// - `6` -> `Start` (cranking / starter engaged)
+/// - Other / SNA -> `None`
+#[inline]
+pub const fn decode_hec_ignition_ctrl(raw: u8) -> Option<IgnitionState> {
+    match raw {
+        0 => Some(IgnitionState::Off),
+        2 => Some(IgnitionState::Acc),
+        4 | 5 => Some(IgnitionState::Run),
+        6 => Some(IgnitionState::Start),
+        _ => None,
+    }
+}
+
 /// Decoded Mazda Gen-1 Public CAN `0x0118` (`MSG_HEC_ILLUMINATION_STATUS`, 11 bytes).
 ///
 /// Carries HEC instrument-cluster illumination, parking brake, SCBS, ignition control, and
@@ -448,7 +523,7 @@ pub const fn encode_can_day_mode(night_mode: bool) -> u8 {
 /// - `payload[5]`: dimmer cancel / daylight override switch (`0/1`)
 /// - `payload[6]`: SCBS / low-speed braking enabled (`0/1`)
 /// - `payload[7]`: oil deterioration reset / DTR flag (`0/1`)
-/// - `payload[9]`: HEC ignition control status (`4=RUN`, `5=START`)
+/// - `payload[9]`: HEC ignition control status (`0=Off`, `2=Acc`, `4=Run/IG-ON`, `5=Run/Engine`, `6=Start`)
 /// - `payload[10]`: city safety denied-by-monitor flag (`0/1`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HecIlluminationStatus {
@@ -1126,9 +1201,9 @@ impl VipLinkState {
         match msg.msg_id {
             MSG_SYS_HELLO => {
                 // Mirror vim_app / GpioChip.ko + VBS/TAU startup handshake (verified against
-                // live Bose vehicle captures): reply with SPI Comm Ready (0x0160), Mic enable
-                // (0x004a), VBS Ready (0x0144 [0x01]), generic VIP snapshot poll for TAU status
-                // (0x01d5 [0x95, 0x01]), and LastMode query (0x0241 [0xff]).
+                // Stock `74.00.324A` and live Bose vehicle captures): reply with SPI Comm Ready
+                // (0x0160), Mic enable (0x004a), VBS Ready (0x0144 [0x01]), generic VIP snapshot
+                // poll for TAU status (0x01d5 [0x95, 0x01]), and LastMode query (0x0241 [0x00]).
                 // Note: 0x0144/0x01d5/0x0241 are observe-only/handshake probes — actual TAU
                 // source select (`0x01b4`) and unmute (`0x0187`) remain strictly gated by
                 // `TauRouteGate::poll_route(now_ms, !stealth_dark && acc_on)`.
@@ -1137,7 +1212,7 @@ impl VipLinkState {
                 self.enqueue(VipMessage::ascii_bool(MSG_MIC_PWR_EN, true));
                 self.enqueue(VipMessage::new(MSG_VBS_READY, &[0x01]));
                 self.enqueue(VipMessage::new(MSG_GENERIC_VIP_POLL_REQ, &[0x95, 0x01]));
-                self.enqueue(VipMessage::new(MSG_AM_GET_LAST_MODE, &[0xff]));
+                self.enqueue(VipMessage::new(MSG_AM_GET_LAST_MODE, &[0x00]));
                 out.push(HwBusEvent::BusHello);
             }
             MSG_HB_REQ => {
@@ -1145,25 +1220,16 @@ impl VipLinkState {
                 out.push(HwBusEvent::HeartbeatRequest);
             }
             MSG_VBS_READY => out.push(HwBusEvent::VbsReady),
-            MSG_SYS_POWER_STATE | MSG_POWER_MODE => {
-                if p.first().copied() == Some(0x02) {
-                    out.push(HwBusEvent::AccChanged(false));
-                } else if p.first().copied() == Some(0x01) {
-                    out.push(HwBusEvent::AccChanged(true));
-                }
-            }
+            // Note: `0x0041` (`Public CAN Status`) and `0x0044` (`Private CAN Status`) in Stock
+            // `74.00.324A` (`libjcimod_can`/`libjcimod_bcm`) are CAN bus health notifications —
+            // NEVER decode them as `AccChanged(true/false)`! ACC power state is owned strictly by
+            // hardware `GPIO106` (`DI_ACC_SENSE`) + `0x00E1` (`MSG_SAFE_SHUTDOWN`).
             MSG_SAFE_SHUTDOWN => out.push(HwBusEvent::SafeShutdown),
             MSG_CAN_IGNITION => {
                 if let Some(&b0) = p.first() {
-                    let ign = match b0 & 0x03 {
-                        0 => IgnitionState::Off,
-                        1 => IgnitionState::Acc,
-                        2 => IgnitionState::Run,
-                        _ => IgnitionState::Start,
-                    };
                     // Emit IgnitionChanged ONLY — never synthesize AccChanged(false) from
                     // 0x00e2 = [0x00] (ACC-only mode / bench CMU without CAN keeps ACC ON).
-                    out.push(HwBusEvent::IgnitionChanged(ign));
+                    out.push(HwBusEvent::IgnitionChanged(decode_can_ignition(b0)));
                 }
             }
             MSG_CAN_DAY_MODE => {
@@ -1177,11 +1243,11 @@ impl VipLinkState {
             }
             MSG_HEC_ILLUMINATION_STATUS => {
                 // `0x0118` carries HEC cluster dimmer, parking brake, headlights/dimmer-cancel,
-                // and un-debounced CAN reverse lamp (`payload[1]`). NEVER emit
-                // `HwBusEvent::ReverseRaw` here: `0x0118[1]` leads VIP `0x00C0[3]` by ~430 ms
-                // and pulses 37–59 ms during AT P<->D sweeps, so mixing both into `ReverseRaw`
-                // causes phase-skew cancellation. Reverse is strictly owned by hardware `GPIO43`
-                // (`DI_VIP_SHIFTR`) + debounced VIP `0x00C0[3]`.
+                // ignition control status (`payload[9]`), and un-debounced CAN reverse lamp
+                // (`payload[1]`). NEVER emit `HwBusEvent::ReverseRaw` here: `0x0118[1]` leads VIP
+                // `0x00C0[3]` by ~430 ms and pulses 37–59 ms during AT P<->D sweeps, so mixing
+                // both into `ReverseRaw` causes phase-skew cancellation. Reverse is strictly owned
+                // by hardware `GPIO43` (`DI_VIP_SHIFTR`) + debounced VIP `0x00C0[3]`.
                 // Emit `DimmerLevel` before `Illumination` so cluster dimmer-only tweaks do not
                 // re-trigger `on_can_illumination` while warm boots without a fresh `0x00E0`
                 // still settle immediately to the exact day/night state.
@@ -1193,6 +1259,9 @@ impl VipLinkState {
                         night_mode: hec.headlights_active && !hec.dimmer_cancel,
                         dimmer_level: hec.dimmer_pct,
                     });
+                    if let Some(ign) = decode_hec_ignition_ctrl(hec.ignition_ctrl_raw) {
+                        out.push(HwBusEvent::IgnitionChanged(ign));
+                    }
                 }
             }
             MSG_GPIO_STATUS => {
@@ -1258,11 +1327,13 @@ impl VipLinkState {
             }
             MSG_AMP_STATUS_2 => {
                 if let Some(st) = AmpStatus2::decode(p) {
-                    out.push(HwBusEvent::AmpVolumeStatus {
-                        stream: st.resolve_stream(),
-                        volume: st.volume,
-                        sw_mute: st.sw_mute,
-                    });
+                    if let Some((stream, volume, sw_mute)) = st.resolve_volume_event() {
+                        out.push(HwBusEvent::AmpVolumeStatus {
+                            stream,
+                            volume,
+                            sw_mute,
+                        });
+                    }
                 }
             }
             MSG_AMP_STATUS_1 => {
@@ -1696,7 +1767,7 @@ mod tests {
             value: 2,
         });
         assert_eq!(eq.msg_id, MSG_AM_AUDIO_SETTINGS);
-        assert_eq!(eq.payload_slice(), &[0xa0, 0x2c, 8]);
+        assert_eq!(eq.payload_slice(), &[0xa0, 0x2c, 2]);
 
         assert_eq!(map_vip_switch_msgid(0x00b3), Some(CarKey::Back));
         assert_eq!(map_vip_switch_msgid(0x00a8), Some(CarKey::Nav));
@@ -1867,8 +1938,9 @@ mod tests {
         }
         assert_eq!(eng.audio.media_volume(), 26);
 
-        // Stream switch echo to Nav (t=2000ms) stays silent (`user_initiated == false`)
-        let nav_echo = VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x11, 1, 28]);
+        // Stream switch echo to Nav (t=2000ms): sparse `bit 7` (`navi_vol = 28`) without `bit 11`
+        // (`[0x80, 0x01, 28]`) updates Nav volume silently (`user_initiated == false`).
+        let nav_echo = VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x01, 28]);
         let out_nav = eng.on_bus_events(&link.handle_rx(nav_echo, 2_000), 2_000);
         let nav_ui = out_nav
             .hal_events
@@ -1940,9 +2012,16 @@ mod tests {
         assert!(!eng.snapshot(3_500).is_reverse());
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
 
-        // 4. Genuine ACC OFF via 0x0041 = [0x02] debounces 6 s crank-sag tolerance, then quiesces!
-        let acc_off = VipMessage::new(MSG_SYS_POWER_STATE, &[0x02]);
-        let _ = eng.on_bus_events(&link.handle_rx(acc_off, 4_000), 4_000);
+        // 4. Public/Private CAN status (`0x0041` / `0x0044`) MUST NEVER drop ACC; genuine ACC OFF
+        //    via hardware `GPIO106` (`DI_ACC_SENSE`) debounces 6 s crank-sag tolerance, then quiesces!
+        assert!(link
+            .handle_rx(VipMessage::new(MSG_SYS_POWER_STATE, &[0x02]), 3_900)
+            .is_empty());
+        assert!(link
+            .handle_rx(VipMessage::new(MSG_POWER_MODE, &[0x02]), 3_950)
+            .is_empty());
+        assert!(eng.snapshot(3_950).is_acc_on());
+        let _ = eng.on_gpio106_acc(false, 4_000);
         assert!(!eng.snapshot(4_000).is_acc_on());
         assert!(
             !eng.power.quiescing,
@@ -2156,10 +2235,10 @@ mod tests {
         assert!(!eng.power.quiescing);
         assert!(t10.bus_tx.contains(&HwBusCommand::CameraPower(true)));
 
-        // 6. Drive #9a Nav-latch + Nav knob turn + prompt-end silent Media + 0x01aa music mute
+        // 6. Drive #9a Nav-latch (sparse bit-7 `navi_vol` = 22 -> 25) + prompt-end silent Media + 0x01aa music mute
         let n1 = eng.on_bus_events(
             &link.handle_rx(
-                parse_vip_hex("9b0105821100011600000000000000000000004b"),
+                parse_vip_hex("9b01038001160000000000000000000000000036"),
                 11_000,
             ),
             11_000,
@@ -2177,7 +2256,7 @@ mod tests {
 
         let n2 = eng.on_bus_events(
             &link.handle_rx(
-                parse_vip_hex("9b0105821100011900000000000000000000004e"),
+                parse_vip_hex("9b01038001190000000000000000000000000039"),
                 11_060,
             ),
             11_060,
@@ -2273,21 +2352,23 @@ mod tests {
         assert!(!eng.snapshot(19_000).is_reverse());
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
 
-        // 8. Genuine ACC-OFF (0x0044 [02,00] + 0x0041 [02,00]) -> 6s crank-sag debounce -> quiesce -> ACC-ON return (0x0041 [01,00])
-        let _ = eng.on_bus_events(
-            &link.handle_rx(
+        // 8. Public/Private CAN status (`0x0044`/`0x0041`) NEVER drop ACC; genuine hardware
+        //    `GPIO106` (`DI_ACC_SENSE`) ACC-OFF -> 6 s crank-sag debounce -> quiesce -> ACC-ON return!
+        assert!(link
+            .handle_rx(
                 parse_vip_hex("4400020200000000000000000000000000000048"),
-                20_000,
-            ),
-            20_000,
-        );
-        let _ = eng.on_bus_events(
-            &link.handle_rx(
+                19_980,
+            )
+            .is_empty());
+        assert!(link
+            .handle_rx(
                 parse_vip_hex("4100020200000000000000000000000000000045"),
-                20_020,
-            ),
-            20_020,
-        );
+                19_990,
+            )
+            .is_empty());
+        assert!(eng.snapshot(19_990).is_acc_on());
+
+        let _ = eng.on_gpio106_acc(false, 20_000);
         assert!(!eng.snapshot(20_020).is_acc_on());
         let q_out = eng.tick(26_000);
         assert!(eng.power.quiescing);
@@ -2296,13 +2377,7 @@ mod tests {
             .iter()
             .any(|e| matches!(e, HalEvent::ShutdownRequested { .. })));
 
-        let _ = eng.on_bus_events(
-            &link.handle_rx(
-                parse_vip_hex("4100020100000000000000000000000000000044"),
-                26_100,
-            ),
-            26_100,
-        );
+        let _ = eng.on_gpio106_acc(true, 26_100);
         assert!(eng.snapshot(26_100).is_acc_on());
         assert!(!eng.power.quiescing);
     }
@@ -2464,14 +2539,8 @@ mod tests {
         assert_eq!(eng.power.power_phase(), PowerPhase::Running);
         assert_eq!(eng.snapshot(80_000).power_phase, PowerPhase::Running as u8);
 
-        // ACC OFF via real VIP 0x0041 [0x02, 0x00] at t=85_000 -> PowerHold phase
-        let _ = eng.on_bus_events(
-            &link.handle_rx(
-                decode_wire(VipMessage::new(MSG_SYS_POWER_STATE, &[0x02, 0x00])),
-                85_000,
-            ),
-            85_000,
-        );
+        // ACC OFF via real hardware `GPIO106` (`DI_ACC_SENSE`) at t=85_000 -> PowerHold phase
+        let _ = eng.on_gpio106_acc(false, 85_000);
         assert_eq!(eng.power.power_phase(), PowerPhase::PowerHold);
         assert_eq!(
             eng.snapshot(85_000).power_phase,
@@ -3403,7 +3472,7 @@ mod tests {
         );
 
         // 1. Exact real-car Drive #8/#9a boot: RX `MSG_SYS_HELLO` (`0x0002`) MUST enqueue all 5
-        //    reply/probe frames (`0x0160`, `0x004a "1"`, `0x0144 [01]`, `0x01d5 [95, 01]`, `0x0241 [ff]`).
+        //    reply/probe frames (`0x0160`, `0x004a "1"`, `0x0144 [01]`, `0x01d5 [95, 01]`, `0x0241 [00]`).
         let hello_evs = link.handle_rx(roundtrip_wire(MSG_SYS_HELLO, &[]), 706);
         assert_eq!(hello_evs, vec![HwBusEvent::BusHello]);
         let mut hello_tx = Vec::new();
@@ -3417,9 +3486,9 @@ mod tests {
                 (MSG_MIC_PWR_EN, b"1".to_vec()),
                 (MSG_VBS_READY, vec![0x01]),
                 (MSG_GENERIC_VIP_POLL_REQ, vec![0x95, 0x01]),
-                (MSG_AM_GET_LAST_MODE, vec![0xff]),
+                (MSG_AM_GET_LAST_MODE, vec![0x00]),
             ],
-            "RX MSG_SYS_HELLO must enqueue exact Drive #8/#9a VBS/TAU startup probe"
+            "RX MSG_SYS_HELLO must enqueue exact Stock 74.00.324A VBS/TAU startup probe"
         );
         let _ = eng.on_bus_events(&hello_evs, 706);
 
@@ -3664,5 +3733,220 @@ mod tests {
             new_src: 0x10,
             old_src: 0x03,
         }));
+    }
+
+    #[test]
+    fn stock_74_00_324a_vip_parity_navi_duck_eq_radio_can_status_ignition_and_amp2() {
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        // 1. `0x0187` `[0xA0, 0x4D, state, 0x01]` TauNaviInterrupt:
+        //    `0x02 = InterruptOn` (WITH music ducking), `0x01 = InterruptOff` (NEVER `0x03`!).
+        let nav_on = encode_hw_command(HwBusCommand::TauNaviInterrupt(true));
+        assert_eq!(nav_on.msg_id, MSG_AM_VOLUME_MUTE);
+        assert_eq!(nav_on.payload_slice(), &[0xa0, 0x4d, 0x02, 0x01]);
+        let nav_off = encode_hw_command(HwBusCommand::TauNaviInterrupt(false));
+        assert_eq!(nav_off.msg_id, MSG_AM_VOLUME_MUTE);
+        assert_eq!(nav_off.payload_slice(), &[0xa0, 0x4d, 0x01, 0x01]);
+
+        // 2. `0x0189` TauEq: signed two's-complement `i8` centered at 0 for Bass/Treble/Fade/Balance,
+        //    unsigned `0..=7` for ASL (`0x34`), and `1 = Off` / `2 = On` for Centerpoint & AudioPilot!
+        let eq_cases: &[(AudioEqParam, i8, u8, u8)] = &[
+            (AudioEqParam::Bass, -6, 0x2c, (-6i8) as u8), // 0xFA
+            (AudioEqParam::Bass, -1, 0x2c, (-1i8) as u8), // 0xFF
+            (AudioEqParam::Bass, 0, 0x2c, 0x00),          // center = 0
+            (AudioEqParam::Bass, 6, 0x2c, 0x06),          // +6
+            (AudioEqParam::Bass, 20, 0x2c, 0x06),         // clamped +6
+            (AudioEqParam::Treble, -6, 0x2e, 0xfa),       // -6
+            (AudioEqParam::Treble, 0, 0x2e, 0x00),        // center = 0
+            (AudioEqParam::Treble, 5, 0x2e, 0x05),        // +5
+            (AudioEqParam::Fade, -8, 0x30, (-8i8) as u8), // 0xF8
+            (AudioEqParam::Fade, -1, 0x30, 0xff),         // live car 0x019C fade=-1
+            (AudioEqParam::Fade, 0, 0x30, 0x00),          // center = 0
+            (AudioEqParam::Fade, 8, 0x30, 0x08),          // +8
+            (AudioEqParam::Balance, -8, 0x32, 0xf8),      // -8
+            (AudioEqParam::Balance, 0, 0x32, 0x00),       // center = 0
+            (AudioEqParam::Balance, 8, 0x32, 0x08),       // +8
+            (AudioEqParam::SpeedVolume, 0, 0x34, 0x00),   // unsigned 0..=7
+            (AudioEqParam::SpeedVolume, 7, 0x34, 0x07),   // unsigned 7
+            (AudioEqParam::SpeedVolume, 99, 0x34, 0x07),  // clamped 7
+            (AudioEqParam::Centerpoint, 0, 0x83, 0x01),   // 1 = Off
+            (AudioEqParam::Centerpoint, 1, 0x83, 0x02),   // 2 = On
+            (AudioEqParam::Audiopilot, 0, 0x84, 0x01),    // 1 = Off
+            (AudioEqParam::Audiopilot, 1, 0x84, 0x02),    // 2 = On
+        ];
+        for &(param, val, exp_pid, exp_wire) in eq_cases {
+            let msg = encode_hw_command(HwBusCommand::TauEq { param, value: val });
+            assert_eq!(msg.msg_id, MSG_AM_AUDIO_SETTINGS);
+            assert_eq!(
+                msg.payload_slice(),
+                &[0xa0, exp_pid, exp_wire],
+                "TauEq({param:?}, {val}) wire mismatch"
+            );
+        }
+
+        // 3. `0x01A1` RadioDirectTune: 1-based step AND `sub_band = 0x00` for BOTH US FM & AM.
+        let fm_lo = encode_hw_command(HwBusCommand::RadioDirectTune {
+            band: RadioBand::Fm,
+            freq_khz: 87_700,
+        });
+        assert_eq!(fm_lo.msg_id, MSG_RADIO_DIRECT_CONTROL);
+        assert_eq!(fm_lo.payload_slice(), &[0xa0, 0x09, 1, 0, 0, 0, 0, 0x00]);
+        let fm_hi = encode_hw_command(HwBusCommand::RadioDirectTune {
+            band: RadioBand::Fm,
+            freq_khz: 107_900,
+        });
+        // (107_900 - 87_700) / 200 + 1 = 102
+        assert_eq!(fm_hi.payload_slice(), &[0xa0, 0x09, 102, 0, 0, 0, 0, 0x00]);
+        let am_lo = encode_hw_command(HwBusCommand::RadioDirectTune {
+            band: RadioBand::Am,
+            freq_khz: 530,
+        });
+        assert_eq!(am_lo.payload_slice(), &[0xa0, 0x09, 1, 0, 0, 0, 0, 0x00]);
+        let am_hi = encode_hw_command(HwBusCommand::RadioDirectTune {
+            band: RadioBand::Am,
+            freq_khz: 1_710,
+        });
+        // (1_710 - 530) / 10 + 1 = 119
+        assert_eq!(am_hi.payload_slice(), &[0xa0, 0x09, 119, 0, 0, 0, 0, 0x00]);
+
+        // 4. `0x0041` (Public CAN Status) & `0x0044` (Private CAN Status) NEVER emit AccChanged!
+        let mut link = VipLinkState::new();
+        for &id in &[MSG_SYS_POWER_STATE, MSG_POWER_MODE] {
+            for &b0 in &[0x00u8, 0x01, 0x02, 0xff] {
+                let evs = link.handle_rx(VipMessage::new(id, &[b0]), 1_000);
+                assert!(
+                    evs.is_empty(),
+                    "0x{id:04x} [{b0:02x}] must NEVER emit AccChanged or any event, got {evs:?}"
+                );
+            }
+        }
+
+        // 5. `0x00E2` is a 1-bit boolean (`1` -> `Run`, NEVER `Acc`; `0` -> `Off`), and `0x0118[9]`
+        //    (`ignition_ctrl_raw`) maps cleanly (`0=Off, 2=Acc, 4/5=Run, 6=Start`, SNA ignored).
+        assert_eq!(decode_can_ignition(0x00), IgnitionState::Off);
+        assert_eq!(decode_can_ignition(0x01), IgnitionState::Run);
+        assert_eq!(
+            link.handle_rx(VipMessage::new(MSG_CAN_IGNITION, &[0x01]), 1_100),
+            vec![HwBusEvent::IgnitionChanged(IgnitionState::Run)]
+        );
+        assert_eq!(
+            link.handle_rx(VipMessage::new(MSG_CAN_IGNITION, &[0x00]), 1_200),
+            vec![HwBusEvent::IgnitionChanged(IgnitionState::Off)]
+        );
+        assert_eq!(decode_hec_ignition_ctrl(0), Some(IgnitionState::Off));
+        assert_eq!(decode_hec_ignition_ctrl(2), Some(IgnitionState::Acc));
+        assert_eq!(decode_hec_ignition_ctrl(4), Some(IgnitionState::Run));
+        assert_eq!(decode_hec_ignition_ctrl(5), Some(IgnitionState::Run));
+        assert_eq!(decode_hec_ignition_ctrl(6), Some(IgnitionState::Start));
+        assert_eq!(decode_hec_ignition_ctrl(7), None);
+        assert_eq!(decode_hec_ignition_ctrl(0xff), None);
+
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                bose_amp: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let hec_start = [
+            0x1f, 0x00, 0x01, 0x00, 0x64, 0x00, 0x01, 0x00, 0x00, 0x06, 0x00,
+        ];
+        let evs_start = link.handle_rx(
+            VipMessage::new(MSG_HEC_ILLUMINATION_STATUS, &hec_start),
+            2_000,
+        );
+        assert!(evs_start.contains(&HwBusEvent::IgnitionChanged(IgnitionState::Start)));
+        let _ = eng.on_bus_events(&evs_start, 2_000);
+        assert_eq!(eng.power.ignition, IgnitionState::Start);
+
+        let hec_run = [
+            0x1f, 0x00, 0x00, 0x00, 0x64, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00,
+        ];
+        let evs_run = link.handle_rx(
+            VipMessage::new(MSG_HEC_ILLUMINATION_STATUS, &hec_run),
+            2_100,
+        );
+        assert!(evs_run.contains(&HwBusEvent::IgnitionChanged(IgnitionState::Run)));
+        let _ = eng.on_bus_events(&evs_run, 2_100);
+        assert_eq!(eng.power.ignition, IgnitionState::Run);
+
+        // 6. `0x019B` AmpStatus2:
+        //    (a) Full 12-bit snapshot carrying non-zero BTHF(18)/Ringtone(20)/Navi(25) AND AMP Vol(14)
+        //        MUST attribute to `AudioStream::Media` (volume=14, sw_mute=false) — NEVER hijacked!
+        let full_snap_nonzero_streams = [
+            0xff, 0x1f, // bits 0..11 all set
+            0x00, // bit 0: event_mute
+            0x00, // bit 1: sw_mute = 0 (Off)
+            0x00, // bit 2: sys_mute
+            0x00, // bit 3: ta_vol
+            0x00, // bit 4: aux_vol
+            18,   // bit 5: bthf_vol
+            20,   // bit 6: ringtone_vol
+            25,   // bit 7: navi_vol
+            0x00, // bit 8: tv_vol
+            0x00, // bit 9: dvd_vol
+            0x00, // bit 10
+            14,   // bit 11: amp_vol (Media!)
+        ];
+        let st_full = AmpStatus2::decode(&full_snap_nonzero_streams).expect("valid 12-bit 0x019b");
+        assert_eq!(st_full.sw_mute, Some(false));
+        assert_eq!(st_full.bthf_vol, Some(18));
+        assert_eq!(st_full.ringtone_vol, Some(20));
+        assert_eq!(st_full.navi_vol, Some(25));
+        assert_eq!(st_full.volume, Some(14));
+        assert_eq!(
+            st_full.resolve_volume_event(),
+            Some((AudioStream::Media, Some(14), Some(false)))
+        );
+        assert_eq!(
+            link.handle_rx(
+                VipMessage::new(MSG_AMP_STATUS_2, &full_snap_nonzero_streams),
+                3_000
+            ),
+            vec![HwBusEvent::AmpVolumeStatus {
+                stream: AudioStream::Media,
+                volume: Some(14),
+                sw_mute: Some(false),
+            }]
+        );
+
+        //    (b) `sw_mute` accepts strictly `0 = false`, `1 = true`; SNA (`0xFF` / `0x02`) -> `None`!
+        let sw_mute_sna = [0x82, 0x10, 0xff, 19]; // bit 1 = 0xFF (SNA), bit 11 = 19
+        let st_sna = AmpStatus2::decode(&sw_mute_sna).expect("valid sna 0x019b");
+        assert_eq!(st_sna.sw_mute, None);
+        assert_eq!(st_sna.volume, Some(19));
+        let sw_mute_only_sna = [0x02, 0xff]; // bit 1 = 0xFF only -> emits zero events!
+        assert!(link
+            .handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &sw_mute_only_sna), 3_100)
+            .is_empty());
+
+        //    (c) Sparse non-Media delta frames (bit 5/6/7 alone, no bit 11) route cleanly.
+        assert_eq!(
+            link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &[0x20, 22]), 3_200),
+            vec![HwBusEvent::AmpVolumeStatus {
+                stream: AudioStream::Call,
+                volume: Some(22),
+                sw_mute: None,
+            }]
+        );
+        assert_eq!(
+            link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &[0x40, 24]), 3_300),
+            vec![HwBusEvent::AmpVolumeStatus {
+                stream: AudioStream::Voice,
+                volume: Some(24),
+                sw_mute: None,
+            }]
+        );
+        assert_eq!(
+            link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x01, 28]), 3_400),
+            vec![HwBusEvent::AmpVolumeStatus {
+                stream: AudioStream::Nav,
+                volume: Some(28),
+                sw_mute: None,
+            }]
+        );
     }
 }

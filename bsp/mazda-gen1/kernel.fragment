@@ -36,9 +36,12 @@ CONFIG_ARM_APPENDED_DTB=y
 CONFIG_EXPERT=y
 CONFIG_CC_OPTIMIZE_FOR_SIZE=y
 # CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE is not set
-# 1 ms tick granularity eliminates 10 ms jiffy quantization on driver msleep() during cold boot
+# 1 ms tick granularity + full kernel preemption eliminates jiffy quantization & voluntary-preempt stalls
 CONFIG_HZ_1000=y
 # CONFIG_HZ_100 is not set
+CONFIG_PREEMPT=y
+# CONFIG_PREEMPT_VOLUNTARY is not set
+# CONFIG_PREEMPT_NONE is not set
 # CONFIG_SWAP is not set
 # CONFIG_IOSCHED_BFQ is not set
 # CONFIG_MQ_IOSCHED_KYBER is not set

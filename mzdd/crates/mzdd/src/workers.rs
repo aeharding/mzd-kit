@@ -96,6 +96,21 @@ impl LvdsSyncState {
     }
 }
 
+/// Elevate the calling Linux thread's scheduling niceness (e.g. `-10` for `mzdd-reactor` and
+/// `mzd-vip` so 100 Hz LVDS touch & Commander frames never stall behind CPU0 background tasks).
+/// Linux NPTL `setpriority(PRIO_PROCESS, 0, nice)` applies strictly to the calling thread.
+/// Non-fatal on unprivileged test/container environments (`EACCES`/`EPERM`).
+#[cfg(target_os = "linux")]
+pub(crate) fn set_current_thread_nice(label: &str, nice_val: libc::c_int) {
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice_val) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)) {
+            eprintln!("mzdd: setpriority({label}, {nice_val}) failed: {err}");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct LinuxWorkerArgs {
     pub(crate) dual_rev: Arc<DualSourceReverse>,
@@ -103,6 +118,7 @@ pub(crate) struct LinuxWorkerArgs {
     pub(crate) desired_pwm: Arc<AtomicU16>,
     pub(crate) stealth_dark: Arc<AtomicBool>,
     pub(crate) lvds_wake_gen: Arc<AtomicU32>,
+    pub(crate) lvds_sleep_on_stop: Arc<AtomicBool>,
     pub(crate) inbox: Arc<PriorityHwInbox>,
     pub(crate) vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
     pub(crate) vip_capture: Option<VipCaptureConfig>,
@@ -122,6 +138,7 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
         desired_pwm,
         stealth_dark,
         lvds_wake_gen,
+        lvds_sleep_on_stop,
         inbox,
         vip_tx_queue,
         vip_capture,
@@ -209,6 +226,7 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
         match thread::Builder::new()
             .name("mzd-vip".into())
             .spawn(move || {
+                set_current_thread_nice("mzd-vip", -10);
                 let mut wdi = WdiKicker::open();
                 let mut bus = match VipSpiBus::open(VIP_SPI_DEV, VIP_IRQ_GPIO) {
                     Ok(spi) => {
@@ -373,6 +391,10 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
                     }
                 };
                 lvds.enable_realtime_priority();
+                // Early HDCP disarm + dark sleep on cold/warm boot: if a warm reset (e.g. Stock
+                // `Nav+Back+Mute`) left MAX9268 HDCP=1 or the Display MCU awake, clear HDCP and
+                // hold PWM=0 + SleepMode (strictly with CREAD=0) before `drmModeSetCrtc()` reveal.
+                lvds.disarm_hdcp_dark();
                 // Do NOT call `send_cold_wake()` before DRM modeset (`drmModeSetCrtc`): the
                 // Mazda3 Display MCU ignores wake/PWM frames received prior to LVDS pixel-clock
                 // lock. `LvdsSyncState` waits for `lvds_wake_gen` (bumped on `CmdGuestReady` or
@@ -446,6 +468,14 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
                         push_hw_event(&inbox_bg, &wake_bg, HwEvent::LvdsTouch(ev));
                     }
                 }
+                if lvds_sleep_on_stop.load(Ordering::Acquire) {
+                    match lvds.send_sleep_mode() {
+                        Ok(()) => eprintln!(
+                            "mzdd: LVDS Display MCU entered SleepMode (PWM=0 + mode 6) before hardware reboot"
+                        ),
+                        Err(e) => eprintln!("mzdd: LVDS pre-reboot send_sleep_mode() failed: {e}"),
+                    }
+                }
             }) {
             Ok(h) => handles.push(h),
             Err(e) => {
@@ -463,6 +493,7 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
         match thread::Builder::new()
             .name("mzd-rds".into())
             .spawn(move || {
+                set_current_thread_nice("mzd-rds", 0);
                 let mut port = match Rs485RdsPort::open_default_result() {
                     Ok(p) => p,
                     Err(e) => {
@@ -507,6 +538,7 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
         match thread::Builder::new()
             .name("mzd-gnss".into())
             .spawn(move || {
+                set_current_thread_nice("mzd-gnss", 0);
                 let mut port = match GnssUartPort::open(&gnss_path) {
                     Ok(p) => p,
                     Err(e) => {
@@ -556,6 +588,7 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
         match thread::Builder::new()
             .name("mzd-usb-probe".into())
             .spawn(move || {
+                set_current_thread_nice("mzd-usb-probe", 0);
                 let mut probe = usb_probe::UsbBundleProbe::new(stock_backup, path_a_installed);
                 while !stop_bg.load(Ordering::Relaxed) {
                     if let Some(change) = probe.poll_once() {
