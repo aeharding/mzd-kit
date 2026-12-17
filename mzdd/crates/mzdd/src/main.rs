@@ -43,11 +43,14 @@ use mzdd_core::reverse::DualSourceReverse;
 use mzdd_core::server::{merge_step, MzdRuntimeServer};
 use mzdd_core::tuner::OemBusTxPolicy;
 use path_a::{
-    cmdline_has_live_usb, cmdline_requests_skip_menu, invoke_boot_menu, invoke_reboot_stock,
-    invoke_uninstall, invoke_usb_update, is_p3_persist_active, is_p3_persist_rw_ready,
-    path_a_p4_has_os_meta, query_p3_persist_avail_bytes, quiesce_p3_persist_ro_for_powerdown,
-    resume_p3_persist_rw_after_cancelled_powerdown, wait_pid_gone, BOOT_MENU_RAN_MARKER,
-    PATH_A_P4_RW_READY_MARKER, PATH_A_PERSIST_MNT,
+    bring_wlan0_down_ioctl, cmdline_has_live_usb, cmdline_requests_skip_menu,
+    dump_flight_recorder_to_tmp, invoke_boot_menu, invoke_reboot_stock, invoke_uninstall,
+    invoke_usb_update, is_p3_persist_active, is_p3_persist_rw_ready, path_a_p4_has_os_meta,
+    query_p3_persist_avail_bytes, quiesce_p3_persist_ro_for_powerdown, read_pid_file_safe,
+    resume_p3_persist_rw_after_cancelled_powerdown, signal_drive_diag_for_flush,
+    stop_hostapd_for_acc_off, wait_drive_diag_flushed, wait_pid_gone, BOOT_MENU_RAN_MARKER,
+    DRIVE_DIAG_FLUSHED_PATH, DRIVE_DIAG_FLUSH_WAIT_MS, DRIVE_DIAG_PID_PATH,
+    FLIGHT_RECORDER_TMP_PATH, PATH_A_P4_RW_READY_MARKER, PATH_A_PERSIST_MNT,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -620,6 +623,8 @@ fn main() {
         Arc::new(Mutex::new(VecDeque::with_capacity(VIP_TX_QUEUE_CAP)));
     let mut vip_tx_drops: u64 = 0;
     let mut p3_quiesced_ro = false;
+    let mut acc_off_teardown_done = false;
+    let mut pending_acc_off_diag_pid: Option<libc::pid_t> = None;
     let mut p3_rw_ready = !p3_persist_active || is_p3_persist_rw_ready();
     server.set_defer_hw_prefs(!p3_rw_ready);
     let mut last_rw_ready_check_ms: u64 = 0;
@@ -834,18 +839,30 @@ fn main() {
             }
         }
 
-        // Store `stealth_dark` and post-DRM-gated PWM BEFORE bumping `lvds_wake_gen` so `mzd-lvds`
-        // observes both via Release-Acquire ordering on the very same wake/sleep transition.
-        stealth_dark.store(server.engine.power.stealth_dark, Ordering::Release);
+        // Store `stealth_dark` (including ACC-OFF / LowVoltage quiesce blanking!) and post-DRM-gated
+        // PWM BEFORE bumping `lvds_wake_gen` so `mzd-lvds` observes both via Release-Acquire ordering
+        // and immediately sends `PWM=0 + SleepMode 6` on ACC-OFF!
+        let lvds_sleep_dark =
+            (server.engine.power.stealth_dark || server.engine.power.quiescing) && !eff_reverse;
+        stealth_dark.store(lvds_sleep_dark, Ordering::Release);
         desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
         if agg.lvds_wake_requested {
             lvds_wake_gen.fetch_add(1, Ordering::Release);
         }
+        if !server.engine.power.quiescing && server.engine.power.acc_on {
+            acc_off_teardown_done = false;
+            pending_acc_off_diag_pid = None;
+        }
         // Offload normal `hw-prefs.cfg` detents asynchronously (0 us reactor stall!).
-        // Strictly when ACC-OFF / powerdown / explicit sync is pending, run the synchronous
-        // durability barrier + clean RO ext4 quiesce BEFORE enqueuing VIP TX frames so
-        // `PowerdownReady` / `PowerHold(false)` NEVER reach the VIP MCU before ext4 commits
-        // and clears `needs_recovery` (saving ~1.1 s on the next cold boot!).
+        // Strictly when ACC-OFF / powerdown / explicit sync is pending, run immediate AP/CarPlay
+        // teardown (`hostapd` SIGTERM + `wlan0` down ioctl + `drive-diag.sh` fast USB flush),
+        // synchronous durability barrier + clean RO ext4 quiesce BEFORE enqueuing VIP TX frames so
+        // `PowerdownReady` / `PowerHold(false)` NEVER reach the VIP MCU before USB diag flush and
+        // ext4 commits clear `needs_recovery`!
+        let shutdown_requested = agg
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, mzd_protocol::HalEvent::ShutdownRequested { .. }));
         let powerdown_pending = agg.bus_tx.iter().any(|c| {
             matches!(
                 c,
@@ -853,6 +870,34 @@ fn main() {
                     | mzdd_core::bus::HwBusCommand::PowerHold(false)
             )
         });
+        if (shutdown_requested || powerdown_pending) && !acc_off_teardown_done {
+            acc_off_teardown_done = true;
+            let hostapd_pid = stop_hostapd_for_acc_off();
+            server.engine.flight.record(
+                now_ms,
+                "power",
+                &format!("acc_off_hostapd_stop pid={hostapd_pid:?}"),
+            );
+            let wlan_res = bring_wlan0_down_ioctl();
+            server.engine.flight.record(
+                now_ms,
+                "power",
+                &format!("acc_off_wlan0_down res={wlan_res:?}"),
+            );
+            let has_diag_pid = read_pid_file_safe(Path::new(DRIVE_DIAG_PID_PATH)).is_some();
+            server.engine.flight.record(
+                now_ms,
+                "power",
+                &format!("acc_off_diag_flush signal has_pid={has_diag_pid}"),
+            );
+            if has_diag_pid {
+                let _ = dump_flight_recorder_to_tmp(
+                    &server.engine.flight,
+                    Path::new(FLIGHT_RECORDER_TMP_PATH),
+                );
+            }
+            pending_acc_off_diag_pid = signal_drive_diag_for_flush(Path::new(DRIVE_DIAG_PID_PATH));
+        }
         let power_hold_resumed = agg
             .bus_tx
             .iter()
@@ -887,6 +932,20 @@ fn main() {
                     );
                     server.set_defer_hw_prefs(false);
                 }
+            }
+        }
+        if powerdown_pending {
+            if let Some(dpid) = pending_acc_off_diag_pid.take() {
+                let flushed = wait_drive_diag_flushed(
+                    Some(dpid),
+                    Path::new(DRIVE_DIAG_FLUSHED_PATH),
+                    DRIVE_DIAG_FLUSH_WAIT_MS,
+                );
+                server.engine.flight.record(
+                    now_ms,
+                    "power",
+                    &format!("acc_off_diag_flush done={flushed} pid={dpid}"),
+                );
             }
         }
         if agg.sync_guest_storage || powerdown_pending {
@@ -1158,14 +1217,19 @@ fn main() {
                 }
             };
 
+            let ts_ms = server.monotonic_ms();
             if agg.request_boot_menu {
-                invoke_boot_menu(&cli.stock_backup, &mut sleep_lvds_before_reboot);
+                invoke_boot_menu(
+                    &cli.stock_backup,
+                    &mut server.engine.flight,
+                    ts_ms,
+                    &mut sleep_lvds_before_reboot,
+                );
                 let mut done_out = server
                     .engine
                     .finish_boot_menu_handover(server.monotonic_ms());
                 server.dispatch_outputs(&mut done_out);
             } else if agg.request_reboot_stock {
-                let ts_ms = server.monotonic_ms();
                 invoke_reboot_stock(
                     live_usb,
                     &mut server.engine.flight,
@@ -1173,9 +1237,19 @@ fn main() {
                     &mut sleep_lvds_before_reboot,
                 );
             } else if agg.request_uninstall {
-                invoke_uninstall(&mut sleep_lvds_before_reboot);
+                invoke_uninstall(
+                    &mut server.engine.flight,
+                    ts_ms,
+                    &mut sleep_lvds_before_reboot,
+                );
             } else if let Some(ref req) = agg.request_usb_update {
-                invoke_usb_update(req, &cli.stock_backup, &mut sleep_lvds_before_reboot);
+                invoke_usb_update(
+                    req,
+                    &cli.stock_backup,
+                    &mut server.engine.flight,
+                    ts_ms,
+                    &mut sleep_lvds_before_reboot,
+                );
             }
 
             // If a reboot returned (e.g. error or inline non-Path-A boot menu), restore worker

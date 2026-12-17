@@ -320,6 +320,36 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         summary: "1 B press/release (1/0) for steering-wheel Mute button (SW1Button6, L1-consumed)",
     },
     VipMsgEntry {
+        msg_id: 0x0091,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "SwcVolDownAlt",
+        summary: "1 B press/release (1/0) for steering-wheel Vol- (SW1Button7, Stock vim_app default, L1-consumed)",
+    },
+    VipMsgEntry {
+        msg_id: 0x0092,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "SwcTrackNextAlt",
+        summary: "1 B press/release (1/0) for steering-wheel Seek+ (SW1Button8, Stock vim_app default)",
+    },
+    VipMsgEntry {
+        msg_id: 0x0093,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "SwcTrackPrevAlt",
+        summary: "1 B press/release (1/0) for steering-wheel Seek- (SW1Button9, Stock vim_app default)",
+    },
+    VipMsgEntry {
         msg_id: 0x0094,
         dir: VipDirection::Rx,
         domain: VipDomain::Input,
@@ -2821,7 +2851,10 @@ mod tests {
         assert_eq!(lookup_vip_msg(0x0145).unwrap().dir, VipDirection::Tx);
 
         // Proven Stock 74.00.324A Commander / console switches:
-        assert_eq!(VIP_MSG_CATALOG.len(), 263);
+        assert_eq!(VIP_MSG_CATALOG.len(), 266);
+        assert_eq!(lookup_vip_msg(0x0091).unwrap().name, "SwcVolDownAlt");
+        assert_eq!(lookup_vip_msg(0x0092).unwrap().name, "SwcTrackNextAlt");
+        assert_eq!(lookup_vip_msg(0x0093).unwrap().name, "SwcTrackPrevAlt");
         assert_eq!(lookup_vip_msg(0x0094).unwrap().name, "VolumeKnobMute");
         assert_eq!(lookup_vip_msg(0x00a7).unwrap().name, "KeyMusic");
         assert_eq!(lookup_vip_msg(0x00a9).unwrap().name, "KeyFavorites");

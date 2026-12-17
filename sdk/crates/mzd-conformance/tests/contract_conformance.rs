@@ -2577,7 +2577,7 @@ fn mzdd_absorbs_mazda_hardware_quirks_below_api() {
     assert!(!shm.read().is_reverse());
 
     // 4. Public/Private CAN status (`0x0041 [0x02]` / `0x0044 [0x02]`) MUST NEVER drop `acc_on`
-    //    or trigger shutdown; genuine hardware `GPIO106` starter crank-sag dropout (2,500 ms < 6 s)
+    //    or trigger shutdown; brief hardware `GPIO106` ACC dropout (< ACC_OFF_DEBOUNCE_MS = 500 ms)
     //    NEVER emits EvtShutdownRequested!
     b.push_stim(TraceHwStim::VipWire(
         VipMessage::new(MSG_SYS_POWER_STATE, &[0x02]).encode(),
@@ -2590,14 +2590,14 @@ fn mzdd_absorbs_mazda_hardware_quirks_below_api() {
         "0x0041/0x0044 CAN bus status frames must NEVER drop acc_on"
     );
     b.push_stim(TraceHwStim::GpioAcc(false));
-    b.advance_ms(2_500);
+    b.advance_ms(ACC_OFF_DEBOUNCE_MS.saturating_sub(100));
     assert!(!shm.read().has_flag(MzdFlags::QUIESCING));
     b.push_stim(TraceHwStim::GpioAcc(true));
     assert!(shm.read().is_acc_on());
     while let Ok(Some(frame)) = hal.try_recv() {
         assert!(
             !matches!(frame, HalFrame::Event(HalEvent::ShutdownRequested { .. })),
-            "crank-sag ACC dropout (< 6 s) must NEVER emit EvtShutdownRequested"
+            "brief ACC dropout (< ACC_OFF_DEBOUNCE_MS) must NEVER emit EvtShutdownRequested"
         );
     }
 

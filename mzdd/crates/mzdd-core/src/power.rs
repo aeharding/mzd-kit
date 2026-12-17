@@ -15,7 +15,7 @@ pub use mzd_protocol::{
 use std::fs;
 use std::path::Path;
 
-pub const ACC_OFF_DEBOUNCE_MS: u64 = 6_000;
+pub const ACC_OFF_DEBOUNCE_MS: u64 = 500;
 /// Default Door-Open Stealth Pre-Wake hold (`45 s`): comfortably covers slow entry/loading while
 /// staying strictly inside `MAX_POWER_HOLD_MS` (`50 s`) and Mazda Gen-1's `53 s` VIP hardware
 /// power-cut ceiling so the `<= 250 ms` clean RO `p4` quiesce + `PowerdownReady` always completes.
@@ -1147,12 +1147,12 @@ mod tests {
         assert!(!p.quiescing);
         assert!(p.tick(15_000, false).is_empty());
 
-        // Genuine ACC-OFF MUST still trigger AccOff after 6 s debounce.
+        // Genuine ACC-OFF MUST still trigger AccOff after 500 ms debounce.
         assert!(p.on_acc_changed(false, 20_000).is_empty());
         assert!(!p.acc_on);
-        assert!(p.tick(25_999, false).is_empty());
+        assert!(p.tick(20_000 + ACC_OFF_DEBOUNCE_MS - 1, false).is_empty());
         assert_eq!(
-            p.tick(26_000, false),
+            p.tick(20_000 + ACC_OFF_DEBOUNCE_MS, false),
             vec![PowerAction::EmitShutdown {
                 reason: ShutdownReason::AccOff,
                 deadline_ms: GUEST_QUIESCE_BUDGET_MS,
@@ -1161,7 +1161,7 @@ mod tests {
         assert!(p.quiescing);
 
         // Non-Off ignition cancels AccOff and wakes ACC back ON.
-        let wake = p.on_ignition(IgnitionState::Run, 26_100);
+        let wake = p.on_ignition(IgnitionState::Run, 20_000 + ACC_OFF_DEBOUNCE_MS + 100);
         assert!(p.acc_on);
         assert_eq!(p.ignition, IgnitionState::Run);
         assert!(!p.quiescing);
@@ -1213,10 +1213,10 @@ mod tests {
         assert_eq!(p.power_phase(), PowerPhase::AccOffDebounce);
 
         for (ts, ign) in [
-            (10_200u64, IgnitionState::Run),
-            (10_800, IgnitionState::Acc),
-            (11_500, IgnitionState::Start),
-            (12_000, IgnitionState::Run),
+            (10_100u64, IgnitionState::Run),
+            (10_200, IgnitionState::Acc),
+            (10_350, IgnitionState::Start),
+            (10_450, IgnitionState::Run),
         ] {
             let acts = p.on_ignition(ign, ts);
             assert!(
@@ -1228,10 +1228,10 @@ mod tests {
             assert_eq!(p.power_phase(), PowerPhase::AccOffDebounce);
         }
 
-        // 6 s AccOffDebounce still completes cleanly on schedule!
-        assert!(p.tick(15_999, false).is_empty());
+        // 500 ms AccOffDebounce still completes cleanly on schedule!
+        assert!(p.tick(10_000 + ACC_OFF_DEBOUNCE_MS - 1, false).is_empty());
         assert_eq!(
-            p.tick(16_000, false),
+            p.tick(10_000 + ACC_OFF_DEBOUNCE_MS, false),
             vec![PowerAction::EmitShutdown {
                 reason: ShutdownReason::AccOff,
                 deadline_ms: GUEST_QUIESCE_BUDGET_MS,
@@ -1240,16 +1240,18 @@ mod tests {
         assert!(p.quiescing);
 
         // Even while quiescing, lagging CAN ignition MUST NOT cancel shutdown!
-        assert!(p.on_ignition(IgnitionState::Run, 16_050).is_empty());
+        assert!(p
+            .on_ignition(IgnitionState::Run, 10_000 + ACC_OFF_DEBOUNCE_MS + 50)
+            .is_empty());
         assert!(!p.acc_on);
         assert!(p.quiescing);
 
         // Only a genuine hardware GPIO106 ACC-ON rising edge may wake back up.
-        let wake = p.on_gpio106_acc(true, 16_100, false);
+        let wake = p.on_gpio106_acc(true, 10_000 + ACC_OFF_DEBOUNCE_MS + 100, false);
         assert!(p.acc_on);
         assert!(!p.quiescing);
         assert!(wake.contains(&PowerAction::SetPowerHold(true)));
-        let _ = p.on_ignition(IgnitionState::Run, 16_200);
+        let _ = p.on_ignition(IgnitionState::Run, 10_000 + ACC_OFF_DEBOUNCE_MS + 200);
         assert_eq!(p.ignition, IgnitionState::Run);
 
         // 2. Door-Open Stealth Pre-Wake (`init_acc_on == false`): lagging/stale CAN ignition

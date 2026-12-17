@@ -594,13 +594,16 @@ impl MzdCoreEngine {
     }
 
     /// Effective hardware LVDS PWM gated strictly on post-DRM modeset (`0` until `CmdGuestReady`
-    /// or `DRM_FAILOVER`).
+    /// or `DRM_FAILOVER`, and `0` immediately once ACC-OFF / LowVoltage quiesce begins unless
+    /// FMVSS 111 Reverse is engaged).
     pub fn effective_lvds_pwm(&self) -> u16 {
-        if self.is_display_modeset_ready() {
-            self.backlight.hardware_pwm()
-        } else {
-            0
+        if !self.is_display_modeset_ready() {
+            return 0;
         }
+        if self.power.quiescing && !self.dual_rev.is_effective_reverse() {
+            return 0;
+        }
+        self.backlight.hardware_pwm()
     }
 
     /// Recommended reactor `epoll`/`poll` sleep timeout (ms): `<= 16 ms` while ramping,
@@ -987,6 +990,17 @@ impl MzdCoreEngine {
                     deadline_ms,
                 } => {
                     out.sync_guest_storage = true;
+                    out.desired_pwm = Some(self.effective_lvds_pwm());
+                    if !self.dual_rev.is_effective_reverse() {
+                        self.audio.set_stealth_muted(true);
+                        out.audio_hw = Some(self.audio.hw_target());
+                        if self.audio.is_bose() {
+                            out.bus_tx.push(HwBusCommand::TauMute {
+                                muted: true,
+                                mute_type: crate::audio::MUTE_TYPE_EVENT,
+                            });
+                        }
+                    }
                     out.hal_events.push(HalEvent::ShutdownRequested {
                         reason,
                         deadline_ms,
@@ -1177,15 +1191,25 @@ impl MzdCoreEngine {
                     self.dual_rev.primary_source()
                 ),
             );
+            let was_quiescing = self.power.quiescing;
             if self.backlight.set_reverse(rev_now, now_ms) {
                 out.desired_pwm = Some(self.effective_lvds_pwm());
-                if rev_now && self.power.stealth_dark && self.is_display_modeset_ready() {
+                if rev_now
+                    && (self.power.stealth_dark || was_quiescing)
+                    && self.is_display_modeset_ready()
+                {
                     out.lvds_wake_requested = true;
                 }
                 out.hal_events
                     .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
             }
             let p_acts = self.power.on_reverse_changed(rev_now, now_ms);
+            if rev_now && was_quiescing {
+                out.desired_pwm = Some(self.effective_lvds_pwm());
+                if self.is_display_modeset_ready() {
+                    out.lvds_wake_requested = true;
+                }
+            }
             if !p_acts.is_empty() {
                 self.apply_power_actions(p_acts, out);
                 out.hal_events.push(self.power.to_hal_event(now_ms));
@@ -1718,6 +1742,17 @@ impl MzdCoreEngine {
                 HwBusEvent::Input(inp) => {
                     self.process_input(*inp, now_ms, &mut out);
                 }
+                HwBusEvent::VipSwitchRaw {
+                    msg_id,
+                    key,
+                    pressed,
+                } => {
+                    self.flight.record(
+                        now_ms,
+                        "input",
+                        &format!("vip_sw 0x{msg_id:04x} key={key:?} pressed={pressed}"),
+                    );
+                }
                 HwBusEvent::ReverseRaw(raw) => {
                     if let Some(latched) = self.vip_debouncer.update(*raw, now_ms) {
                         self.dual_rev.set_vip(latched);
@@ -1732,9 +1767,24 @@ impl MzdCoreEngine {
                     let prev_acc = self.power.acc_on;
                     let prev_ign = self.power.ignition;
                     let prev_phase = self.power.power_phase();
+                    let was_quiescing = self.power.quiescing;
                     let acts = self.power.on_ignition(*ign, now_ms);
                     let had_actions = !acts.is_empty();
                     self.apply_power_actions(acts, &mut out);
+                    if was_quiescing && self.power.acc_on {
+                        self.audio.set_stealth_muted(false);
+                        out.audio_hw = Some(self.audio.hw_target());
+                        if self.audio.is_bose() && self.audio.tau_gate.routed {
+                            out.bus_tx.push(HwBusCommand::TauMute {
+                                muted: false,
+                                mute_type: crate::audio::MUTE_TYPE_EVENT,
+                            });
+                        }
+                        out.desired_pwm = Some(self.effective_lvds_pwm());
+                        if self.is_display_modeset_ready() {
+                            out.lvds_wake_requested = true;
+                        }
+                    }
                     if !prev_acc && self.power.acc_on && self.backlight.on_acc_on(now_ms) {
                         out.desired_pwm = Some(self.effective_lvds_pwm());
                         out.hal_events
@@ -1896,25 +1946,18 @@ impl MzdCoreEngine {
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
                 }
                 HwBusEvent::EntertainmentMute(muted) => {
-                    let prev_muted = self.audio.is_music_muted();
                     let prev_hw = self.audio.hw_target();
-                    let _ = self.audio.set_mute(*muted);
+                    let (changed, ui) = self.audio.on_entertainment_mute(*muted, now_ms);
                     let new_hw = self.audio.hw_target();
-                    if new_hw != prev_hw || prev_muted != *muted {
+                    if new_hw != prev_hw || changed {
                         out.audio_hw = Some(new_hw);
                     }
-                    if prev_muted != *muted {
+                    if changed {
                         self.flight
                             .record(now_ms, "audio", &format!("ent_mute muted={muted}"));
                     }
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
-                    out.hal_events
-                        .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
-                            AudioStream::Media,
-                            now_ms,
-                            false,
-                            VolumeEventOrigin::HardwareSync,
-                        )));
+                    out.hal_events.push(HalEvent::VolumeUi(ui));
                 }
                 HwBusEvent::LastMode {
                     ent_muted,
@@ -1993,6 +2036,7 @@ impl MzdCoreEngine {
         self.flight
             .record(now_ms, "power", &format!("acc_changed={on} src={source}"));
         let was_acc = self.power.acc_on;
+        let was_quiescing = self.power.quiescing;
         let rev = self.dual_rev.is_effective_reverse();
         let acts = if from_gpio106 {
             self.power.on_gpio106_acc(on, now_ms, rev)
@@ -2000,6 +2044,20 @@ impl MzdCoreEngine {
             self.power.on_acc_changed_with_reverse(on, now_ms, rev)
         };
         self.apply_power_actions(acts, out);
+        if was_quiescing && self.power.acc_on {
+            self.audio.set_stealth_muted(false);
+            out.audio_hw = Some(self.audio.hw_target());
+            if self.audio.is_bose() && self.audio.tau_gate.routed {
+                out.bus_tx.push(HwBusCommand::TauMute {
+                    muted: false,
+                    mute_type: crate::audio::MUTE_TYPE_EVENT,
+                });
+            }
+            out.desired_pwm = Some(self.effective_lvds_pwm());
+            if self.is_display_modeset_ready() {
+                out.lvds_wake_requested = true;
+            }
+        }
         if !was_acc && on && self.backlight.on_acc_on(now_ms) {
             out.desired_pwm = Some(self.effective_lvds_pwm());
             out.hal_events
@@ -2118,11 +2176,20 @@ impl MzdCoreEngine {
                     _ => None,
                 })
                 .unwrap_or(0);
+            let soft_unmute = route_cmds.iter().any(|c| {
+                matches!(
+                    *c,
+                    HwBusCommand::TauMute {
+                        muted: false,
+                        mute_type: crate::audio::MUTE_TYPE_SOFT
+                    }
+                )
+            });
             self.flight.record(
                 now_ms,
                 "audio",
                 &format!(
-                    "tau_routed cmumedia off_src=0x{off_src:02x} timeout={}",
+                    "tau_routed cmumedia off_src=0x{off_src:02x} timeout={} soft_unmute={soft_unmute}",
                     !had_last_mode
                 ),
             );

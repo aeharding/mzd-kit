@@ -464,13 +464,13 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  		return 0;
  
  	/*
-+	 * On Mazda Connect Gen-1 warm kexec-stock, internal eMMC VCC stays
-+	 * powered with no RST_n GPIO. Avoid CMD5 SLEEP / POWER_OFF_LONG (which
-+	 * can make eMMC ignore CMD0 on warm re-init in Stock 3.0.35); instead
-+	 * flush cache, deselect, and issue CMD0 GO_IDLE_STATE into clean idle
-+	 * (1-bit SDR, PARTITION_ACCESS=0).
++	 * On Mazda Connect Gen-1 warm reboot or kexec-stock, internal eMMC VCC
++	 * stays powered with no RST_n GPIO. Avoid CMD5 SLEEP / POWER_OFF_LONG
++	 * (which leaves eMMC ignoring CMD0 on warm re-init in Stage 1 / Stock);
++	 * instead flush cache, deselect, and issue CMD0 GO_IDLE_STATE into
++	 * clean idle (1-bit SDR, PARTITION_ACCESS=0).
 +	 */
-+	if (kexec_in_progress &&
++	if ((kexec_in_progress || system_state == SYSTEM_RESTART) &&
 +	    of_machine_is_compatible("mazda,cmu-gen1") &&
 +	    mmc_dev(host) && mmc_dev(host)->of_node &&
 +	    of_property_read_bool(mmc_dev(host)->of_node, "mazda,boot1-only-rw")) {

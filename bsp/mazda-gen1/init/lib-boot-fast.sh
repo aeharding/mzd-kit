@@ -50,7 +50,11 @@ boot_stage() {
     else
         us=0
     fi
-    echo "BOOT_STAGE ${stage_name} ${us}"
+    _bs_line="BOOT_STAGE ${stage_name} ${us}"
+    echo "$_bs_line"
+    if [ -n "${MZD_INIT_LOG:-}" ] && [ ! -L "$MZD_INIT_LOG" ]; then
+        printf '%s\n' "$_bs_line" >> "$MZD_INIT_LOG" 2>/dev/null || true
+    fi
 }
 
 validate_posix_tz() {
@@ -1885,5 +1889,71 @@ trigger_udhcpd_lease_sync() {
         "$_tu_sync" "$_tu_lease" "$_tu_dst" >/dev/null 2>&1 || true
     fi
     return 0
+}
+
+# Sanitize a single-line IEEE 802.11 AP SSID: printable ASCII (0x20..=0x7E) only,
+# collapsed single spaces, trimmed, bounded to <= 32 bytes.
+sanitize_wifi_ssid() {
+    _ws=$(printf '%s\n' "$1" | LC_ALL=C tr -cd '\040-\176\011\012' | LC_ALL=C awk '
+        { gsub(/[ \t]+/, " "); sub(/^ /, ""); sub(/ $/, "");
+          if ($0 != "") { s = substr($0, 1, 32); sub(/ +$/, "", s); if (s != "") { print s; exit } } }')
+    [ -n "$_ws" ] || return 1
+    printf '%s\n' "$_ws"
+}
+
+# Derive an OS-agnostic 802.11 AP SSID (`<= 32` printable ASCII bytes) from an OS display name,
+# mirroring `mzdd` `bt_worker.rs::derive_bt_name_from_os_name`.
+derive_wifi_ssid_from_os_name() {
+    _ds=$(printf '%s\n' "$1" | LC_ALL=C tr -cd '\040-\176\011\012' | LC_ALL=C awk '
+        function is_sv(t) { return (t ~ /^[vV]?[0-9]+\.[0-9]/) }
+        {
+            gsub(/[ \t]+/, " "); sub(/^ /, ""); sub(/ $/, "")
+            if ($0 == "") next
+            n = split($0, a, " ")
+            while (n > 1 && is_sv(a[n])) n--
+            if (n > 1 && tolower(a[n]) == "os") n--
+            b = a[1]; for (i = 2; i <= n; i++) b = b " " a[i]
+            if (b == "" || tolower(b) == "mazda") exit
+            if (tolower(substr(b, 1, 6)) == "mazda ") {
+                r = substr(b, 7); sub(/^ +/, "", r)
+                if (r == "") exit
+                f = "Mazda " r
+            } else { f = "Mazda " b }
+            s = substr(f, 1, 32); sub(/ +$/, "", s)
+            if (s != "") print s
+            exit
+        }')
+    [ -n "$_ds" ] || return 1
+    printf '%s\n' "$_ds"
+}
+
+# Resolve Layer-1 Wi-Fi AP SSID (`/etc/mzd/wifi-ssid` -> `/etc/mzd/guest.toml` -> `"Mazda Connect"`).
+resolve_wifi_ssid() {
+    _rw_etc="${1:-/etc/mzd}"
+    if [ -f "${_rw_etc}/wifi-ssid" ] && [ ! -L "${_rw_etc}/wifi-ssid" ] && [ -r "${_rw_etc}/wifi-ssid" ]; then
+        _rw_s=$(LC_ALL=C tr -cd '\040-\176\011\012' < "${_rw_etc}/wifi-ssid" 2>/dev/null | LC_ALL=C awk '
+            { gsub(/[ \t]+/, " "); sub(/^ /, ""); sub(/ $/, "");
+              if ($0 != "") { s = substr($0, 1, 32); sub(/ +$/, "", s); if (s != "") { print s; exit } } }')
+        if [ -n "$_rw_s" ]; then printf '%s\n' "$_rw_s"; return 0; fi
+    fi
+    if [ -f "${_rw_etc}/guest.toml" ] && [ ! -L "${_rw_etc}/guest.toml" ] && [ -r "${_rw_etc}/guest.toml" ]; then
+        _rw_os=$(LC_ALL=C awk '
+            { sub(/\015$/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+            /^$/ || /^#/ { next }
+            /^\[/ { h = $0; sub(/#.*$/, "", h); sub(/[ \t]+$/, "", h); ing = (h == "[guest]"); next }
+            ing && /^name[ \t]*=/ {
+                v = $0; sub(/^name[ \t]*=[ \t]*/, "", v)
+                if (substr(v, 1, 1) == "\"") { v = substr(v, 2); sub(/".*$/, "", v) }
+                else if (substr(v, 1, 1) == "\047") { v = substr(v, 2); sub(/\047.*$/, "", v) }
+                else { sub(/#.*$/, "", v); sub(/[ \t]+$/, "", v) }
+                if (v != "") { print v; exit }
+            }' "${_rw_etc}/guest.toml" 2>/dev/null)
+        if [ -n "$_rw_os" ]; then
+            if _rw_s=$(derive_wifi_ssid_from_os_name "$_rw_os"); then
+                printf '%s\n' "$_rw_s"; return 0
+            fi
+        fi
+    fi
+    printf '%s\n' "Mazda Connect"
 }
 

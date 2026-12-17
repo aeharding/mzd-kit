@@ -3,8 +3,8 @@
 //! and board-specific HAL adapters (such as `mzd-hal-mazda-gen1`).
 
 use mzd_protocol::{
-    AudioEqParam, AudioStream, IgnitionState, MzdInputEvent, PowertrainTelemetry, RadioBand,
-    TimeObservation, VehicleGear,
+    AudioEqParam, AudioStream, CarKey, IgnitionState, MzdInputEvent, PowertrainTelemetry,
+    RadioBand, TimeObservation, VehicleGear,
 };
 
 /// Normalized hardware event emitted upward by a board HAL into [`crate::engine::MzdCoreEngine`].
@@ -14,6 +14,13 @@ pub enum HwBusEvent {
     VbsReady,
     HeartbeatRequest,
     Input(MzdInputEvent),
+    /// Raw VIP switch press/release (`0x008b..=0x00bb`, both mapped and unmapped) for the
+    /// flight recorder (`vip_sw 0x{:04x} key={:?} pressed={}`).
+    VipSwitchRaw {
+        msg_id: u16,
+        key: Option<CarKey>,
+        pressed: bool,
+    },
     ReverseRaw(bool),
     AccChanged(bool),
     IgnitionChanged(IgnitionState),

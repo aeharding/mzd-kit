@@ -19,15 +19,19 @@
 #     window is <100 ms (mount RW -> copy -> sync -> remount RO -> sync -> umount -> unlock),
 #     safe against sudden in-car ACC-OFF power drops!
 #   - Allocates ONE monotonic per-boot folder `mzd-drive-logs/boot-<NNN>/` per CMU boot
-#     (persisted outside STAGE_DIR in `${RUN_DIR}/diag-boot-id`, retaining last 10
-#     boots with octal-safe decimal parsing) plus updates `latest/`.
+#     (persisted outside STAGE_DIR in `${RUN_DIR}/diag-boot-id`, retaining last 50
+#     boots with octal-safe decimal parsing + 64 MiB USB free-space pruning) plus updates `latest/`.
+#   - Uses fast incremental byte-offset append (`$RUN_DIR/diag-offsets/`) for append-only logs
+#     (32 MiB cap; 16 MiB telemetry.jsonl trimmed to 12 MiB) and SHA-256 unchanged-file skip for
+#     snapshots so 5 s flushes across 2.5+ hour road trips write only ~1-5 KiB deltas (< 30 ms)!
 #   - Runs heavy hardware probes (bluetoothctl, TLV320 i2cdump, media-ctl, amixer, aplay,
 #     clk_summary) ONLY at startup, once on first CarPlay audio active, on Reverse exit,
 #     and on shutdown — NEVER hammering I2C-0 or BT every 10 seconds!
-#   - Appends one lightweight zero-secret JSONL flight-recorder row every 10 s to
-#     `/tmp/telemetry.jsonl` (pure /proc, /sys, iw station dump, clock-guarded SSI1 regs)
-#     and flushes to USB every 120 s idle / 180 s during active CarPlay audio (deferred while
-#     Reverse is active) + immediately on Reverse edge, first audio, crash archive, or shutdown.
+#   - Appends one lightweight zero-secret JSONL flight-recorder row every 10 s (and before
+#     every periodic flush) to `/tmp/telemetry.jsonl` (pure /proc, /sys, iw station dump,
+#     clock-guarded SSI1 regs) and flushes to USB every 5 s (deferred while Reverse is active)
+#     + immediately on Reverse edge, first audio / cprxd audio open/error, crash archive, or
+#     fast `SIGTERM` shutdown flush (skipping slow `i2cdump`/`bluetoothctl`).
 #   - Strictly excludes all secrets (NEVER copies hostapd.conf, wifi-psk, homekit.bin,
 #     or BlueZ LinkKey files).
 #
@@ -115,6 +119,15 @@ SSI1_REGMAP_FILE="${MZD_DIAG_SSI1_REGMAP:-/sys/kernel/debug/regmap/2028000.ssi/r
 THERMAL_FILE="${MZD_DIAG_THERMAL_FILE:-/sys/class/thermal/thermal_zone0/temp}"
 PCM_STATUS_FILE="${MZD_DIAG_PCM_STATUS_FILE:-/proc/asound/card0/pcm0p/sub0/status}"
 PROC_UPTIME_FILE="${MZD_DIAG_PROC_UPTIME:-/proc/uptime}"
+PROC_CMDLINE_FILE="${MZD_DIAG_PROC_CMDLINE:-/proc/cmdline}"
+PROC_INTERRUPTS_FILE="${MZD_DIAG_PROC_INTERRUPTS:-/proc/interrupts}"
+PID_FILE="${MZD_DIAG_PID_FILE:-${RUN_DIR}/drive-diag.pid}"
+FLUSHED_MARKER="${MZD_DIAG_FLUSHED_MARKER:-${RUN_DIR}/drive-diag-flushed}"
+CPRXD_CHECK_TICKS="${MZD_DIAG_CPRXD_CHECK_TICKS:-4}"
+case "$CPRXD_CHECK_TICKS" in
+    ''|*[!0-9]*) CPRXD_CHECK_TICKS=4 ;;
+esac
+[ "$CPRXD_CHECK_TICKS" -lt 1 ] && CPRXD_CHECK_TICKS=1
 STARTUP_HEAVY_MIN_UPTIME_S="${MZD_DIAG_STARTUP_HEAVY_MIN_UPTIME_S:-15}"
 case "$STARTUP_HEAVY_MIN_UPTIME_S" in
     ''|*[!0-9]*) STARTUP_HEAVY_MIN_UPTIME_S=15 ;;
@@ -126,10 +139,12 @@ case "$LOCK_TIMEOUT_S" in
     ''|*[!0-9]*) LOCK_TIMEOUT_S=8 ;;
 esac
 
-# Persist chosen boot-NNN strictly OUTSIDE STAGE_DIR (stage_ram_snapshot wipes STAGE_DIR!).
-# Real CMU mode persists in tmpfs /run/mzd-init/diag-boot-id for the entire CMU boot;
-# offline --dir mode uses MZD_DIAG_SESSION_FILE when given or an ephemeral per-process file.
+# Persist chosen boot-NNN & incremental flush offsets strictly OUTSIDE STAGE_DIR
+# (stage_ram_snapshot wipes STAGE_DIR!).
+# Real CMU mode persists in tmpfs /run/mzd-init/{diag-boot-id,diag-offsets} for the entire boot;
+# offline --dir mode uses MZD_DIAG_{SESSION_FILE,OFFSETS_DIR} when given or ephemeral per-process paths.
 EPHEMERAL_SESSION_FILE=0
+EPHEMERAL_OFFSETS_DIR=0
 if [ "$DIR_MODE" -eq 1 ]; then
     if [ -n "${MZD_DIAG_SESSION_FILE:-}" ]; then
         SESSION_FILE="$MZD_DIAG_SESSION_FILE"
@@ -137,8 +152,15 @@ if [ "$DIR_MODE" -eq 1 ]; then
         SESSION_FILE="${STAGE_DIR}.session.$$"
         EPHEMERAL_SESSION_FILE=1
     fi
+    if [ -n "${MZD_DIAG_OFFSETS_DIR:-}" ]; then
+        OFFSETS_DIR="$MZD_DIAG_OFFSETS_DIR"
+    else
+        OFFSETS_DIR="${STAGE_DIR}.offsets.$$"
+        EPHEMERAL_OFFSETS_DIR=1
+    fi
 else
     SESSION_FILE="${MZD_DIAG_SESSION_FILE:-${RUN_DIR}/diag-boot-id}"
+    OFFSETS_DIR="${MZD_DIAG_OFFSETS_DIR:-${RUN_DIR}/diag-offsets}"
 fi
 
 POLL_INTERVAL_US="${MZD_DIAG_POLL_US:-250000}"
@@ -149,13 +171,13 @@ if [ -n "${MZD_DIAG_FLUSH_TICKS:-}" ]; then
     FLUSH_TICKS="$MZD_DIAG_FLUSH_TICKS"
     ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-$FLUSH_TICKS}"
 else
-    FLUSH_TICKS=480                                           # 480 * 250ms = 120s (idle)
-    ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-720}"  # 720 * 250ms = 180s (active audio)
+    FLUSH_TICKS=20                                            # 20 * 250ms = 5s (idle)
+    ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-20}"   # 20 * 250ms = 5s (active audio)
 fi
 case "$DORMANT_SLEEP_S" in ''|*[!0-9]*) DORMANT_SLEEP_S=5 ;; esac
 case "$DORMANT_POLL_US" in ''|*[!0-9]*) DORMANT_POLL_US="" ;; esac
 case "$TELEM_TICKS" in ''|*[!0-9]*) TELEM_TICKS=40 ;; esac
-case "$FLUSH_TICKS" in ''|*[!0-9]*) FLUSH_TICKS=480 ;; esac
+case "$FLUSH_TICKS" in ''|*[!0-9]*) FLUSH_TICKS=20 ;; esac
 case "$ACTIVE_FLUSH_TICKS" in ''|*[!0-9]*) ACTIVE_FLUSH_TICKS="$FLUSH_TICKS" ;; esac
 [ "$DORMANT_SLEEP_S" -lt 1 ] && DORMANT_SLEEP_S=1
 [ "$TELEM_TICKS" -lt 1 ] && TELEM_TICKS=1
@@ -163,10 +185,13 @@ case "$ACTIVE_FLUSH_TICKS" in ''|*[!0-9]*) ACTIVE_FLUSH_TICKS="$FLUSH_TICKS" ;; 
 [ "$ACTIVE_FLUSH_TICKS" -lt 1 ] && ACTIVE_FLUSH_TICKS=1
 CR=$(printf '\r')
 
-MAX_BOOT_DIRS="${MZD_DIAG_MAX_BOOTS:-10}"
+MAX_BOOT_DIRS="${MZD_DIAG_MAX_BOOTS:-50}"
+MIN_FREE_KB="${MZD_DIAG_MIN_FREE_KB:-65536}"  # 64 MiB free-space floor on USB
+case "$MIN_FREE_KB" in ''|*[!0-9]*) MIN_FREE_KB=65536 ;; esac
 ADV_LOG_MAX_BYTES=131072
-LOG_COPY_MAX_BYTES=4194304      # 4 MiB (fits full 3-hour drive without losing minute 30)
-TELEM_LOG_MAX_BYTES=2097152     # 2 MiB (~8000 samples = >22 hours @ 10s cadence)
+LOG_COPY_MAX_BYTES=33554432     # 32 MiB (fits 3-4+ hour continuous road trip without losing start)
+TELEM_LOG_MAX_BYTES=16777216    # 16 MiB (>30 hours @ 5s cadence)
+TELEM_LOG_TRIM_KEEP_BYTES=12582912  # Keep 12 MiB when trimming at 16 MiB
 FLIGHT_REC_MAX_BYTES=262144     # 256 KiB rendered text cap for `mzdctl diag` 64 KiB ring
 GUEST_LOG_MAX_FILES=16
 
@@ -197,6 +222,8 @@ MOUNTED_RW=0
 DIAG_ATTACHED=0
 BOOT_SESSION_DIR=""
 CUR_CRASH_CNT=0
+CUR_CPRXD_AUDIO_CNT=0
+PID_FILE_OWNED=0
 
 cleanup_stage_dir() {
     case "$STAGE_DIR" in
@@ -239,12 +266,57 @@ cleanup_mount() {
     if [ -z "$LOCKED_ACTION" ] && [ "$EPHEMERAL_SESSION_FILE" -eq 1 ] && [ -n "$SESSION_FILE" ]; then
         rm -f "$SESSION_FILE" 2>/dev/null || true
     fi
+    if [ -z "$LOCKED_ACTION" ] && [ "$EPHEMERAL_OFFSETS_DIR" -eq 1 ] && [ -n "$OFFSETS_DIR" ]; then
+        case "$OFFSETS_DIR" in ''|'/') ;; *) rm -rf "$OFFSETS_DIR" 2>/dev/null || true ;; esac
+    fi
     if [ -z "$LOCKED_ACTION" ] && [ -n "$PROBE_SEEN_FILE" ]; then
         rm -f "$PROBE_SEEN_FILE" 2>/dev/null || true
+    fi
+    if [ -z "$LOCKED_ACTION" ] && [ "$PID_FILE_OWNED" -eq 1 ] && [ -n "$PID_FILE" ] && [ ! -L "$PID_FILE" ]; then
+        _pf_cur=""
+        if [ -r "$PID_FILE" ]; then
+            IFS= read -r _pf_cur < "$PID_FILE" 2>/dev/null || _pf_cur=""
+            _pf_cur="${_pf_cur%"$CR"}"
+        fi
+        if [ "$_pf_cur" = "$$" ] || [ -z "$_pf_cur" ]; then
+            rm -f "$PID_FILE" 2>/dev/null || true
+        fi
+        PID_FILE_OWNED=0
     fi
     if [ -z "$LOCKED_ACTION" ]; then
         cleanup_stage_dir
     fi
+}
+
+write_pid_file_atomic() {
+    [ -z "$LOCKED_ACTION" ] && [ "$RUN_ONCE" != "1" ] || return 0
+    [ -n "$PID_FILE" ] && [ ! -L "$PID_FILE" ] || return 0
+    if [ -n "$FLUSHED_MARKER" ] && [ ! -L "$FLUSHED_MARKER" ]; then
+        rm -f "$FLUSHED_MARKER" 2>/dev/null || true
+    fi
+    _wp_dir=$(dirname "$PID_FILE")
+    mkdir -p "$_wp_dir" 2>/dev/null || return 0
+    _wp_tmp="${PID_FILE}.tmp.$$"
+    rm -f "$_wp_tmp" 2>/dev/null || true
+    if printf '%s\n' "$$" > "$_wp_tmp" 2>/dev/null; then
+        if mv -f "$_wp_tmp" "$PID_FILE" 2>/dev/null; then
+            PID_FILE_OWNED=1
+        else
+            rm -f "$_wp_tmp" 2>/dev/null || true
+        fi
+    else
+        rm -f "$_wp_tmp" 2>/dev/null || true
+    fi
+}
+
+_count_cprxd_audio_events() {
+    CUR_CPRXD_AUDIO_CNT=0
+    _ca_log="${LOG_SRC_DIR}/cprxd.log"
+    [ -f "$_ca_log" ] && [ ! -L "$_ca_log" ] && [ -r "$_ca_log" ] || return 0
+    CUR_CPRXD_AUDIO_CNT=$(awk '/CARPLAY_OPEN_AUDIO|SETUP_AUDIO_FAILED|AUDIO_RX_ERR/ { c++ } END { print c + 0 }' "$_ca_log" 2>/dev/null || echo 0)
+    case "$CUR_CPRXD_AUDIO_CNT" in
+        ''|*[!0-9]*) CUR_CPRXD_AUDIO_CNT=0 ;;
+    esac
 }
 
 on_term() {
@@ -844,12 +916,12 @@ append_telemetry_sample() {
     done
     t_pids="${t_pids}}"
 
-    # Bound telemetry.jsonl cleanly in RAM
+    # Bound telemetry.jsonl cleanly in RAM (trim only at 16 MiB -> keep 12 MiB)
     if [ -f "$TELEM_LOG" ]; then
         t_sz=$(wc -c < "$TELEM_LOG" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
         case "$t_sz" in ''|*[!0-9]*) t_sz=0 ;; esac
         if [ "$t_sz" -ge "$TELEM_LOG_MAX_BYTES" ]; then
-            tail -c 1048576 "$TELEM_LOG" > "${TELEM_LOG}.trim" 2>/dev/null && mv -f "${TELEM_LOG}.trim" "$TELEM_LOG" 2>/dev/null || true
+            tail -c "$TELEM_LOG_TRIM_KEEP_BYTES" "$TELEM_LOG" > "${TELEM_LOG}.trim" 2>/dev/null && mv -f "${TELEM_LOG}.trim" "$TELEM_LOG" 2>/dev/null || true
         fi
     fi
 
@@ -904,18 +976,177 @@ sweep_guest_logs() {
     return 0
 }
 
+# Fast portable byte-size, SHA-256 content signature & incremental offset cache helpers
+# (zero USB write-amplification across 1,800+ 5 s road-trip flushes!).
+_file_size() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || { echo 0; return 1; }
+    _fs_b=$(wc -c < "$1" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    case "$_fs_b" in ''|*[!0-9]*) _fs_b=0 ;; esac
+    printf '%s\n' "$_fs_b"
+}
+
+_file_sig() {
+    _sg_p="$1"
+    [ -f "$_sg_p" ] && [ ! -L "$_sg_p" ] && [ -r "$_sg_p" ] || return 1
+    _sg_sz=$(_file_size "$_sg_p")
+    if command -v sha256sum >/dev/null 2>&1; then
+        _sg_h=$(sha256sum "$_sg_p" 2>/dev/null | awk '{ print $1 }')
+    elif command -v shasum >/dev/null 2>&1; then
+        _sg_h=$(shasum -a 256 "$_sg_p" 2>/dev/null | awk '{ print $1 }')
+    else
+        return 1
+    fi
+    [ -n "$_sg_h" ] || return 1
+    printf '%s|%s\n' "$_sg_sz" "$_sg_h"
+}
+
+_offset_key() {
+    _ok_in="$1"
+    _ok_out=""
+    while :; do
+        case "$_ok_in" in
+            */*)
+                _ok_out="${_ok_out}${_ok_in%%/*}__"
+                _ok_in="${_ok_in#*/}"
+                ;;
+            *)
+                _ok_out="${_ok_out}${_ok_in}"
+                break
+                ;;
+        esac
+    done
+    printf '%s\n' "$_ok_out"
+}
+
+reset_flush_offsets() {
+    case "$OFFSETS_DIR" in
+        ''|'/') return 0 ;;
+    esac
+    [ ! -L "$OFFSETS_DIR" ] || return 0
+    rm -rf "$OFFSETS_DIR" 2>/dev/null || true
+}
+
+_read_cached_offset() {
+    _ro_f="${OFFSETS_DIR}/off.$1"
+    if [ -f "$_ro_f" ] && [ ! -L "$_ro_f" ] && [ -r "$_ro_f" ]; then
+        IFS= read -r _ro_v < "$_ro_f" 2>/dev/null || _ro_v=""
+        _ro_v="${_ro_v%"$CR"}"
+        case "$_ro_v" in
+            ''|*[!0-9]*) ;;
+            *) printf '%s\n' "$_ro_v"; return 0 ;;
+        esac
+    fi
+    printf '%s\n' "-1"
+}
+
+_write_cached_offset() {
+    _wo_k="$1"
+    _wo_v="$2"
+    [ -n "$OFFSETS_DIR" ] && [ ! -L "$OFFSETS_DIR" ] || return 0
+    mkdir -p "$OFFSETS_DIR" 2>/dev/null || return 0
+    _wo_f="${OFFSETS_DIR}/off.${_wo_k}"
+    [ ! -L "$_wo_f" ] || return 0
+    if [ "$_wo_v" -lt 0 ] 2>/dev/null; then
+        rm -f "$_wo_f" 2>/dev/null || true
+        return 0
+    fi
+    _wo_tmp="${_wo_f}.tmp.$$"
+    if printf '%s\n' "$_wo_v" > "$_wo_tmp" 2>/dev/null; then
+        mv -f "$_wo_tmp" "$_wo_f" 2>/dev/null || rm -f "$_wo_tmp" 2>/dev/null || true
+    else
+        rm -f "$_wo_tmp" 2>/dev/null || true
+    fi
+}
+
+_read_cached_sig() {
+    _rs_f="${OFFSETS_DIR}/sig.$1"
+    if [ -f "$_rs_f" ] && [ ! -L "$_rs_f" ] && [ -r "$_rs_f" ]; then
+        IFS= read -r _rs_v < "$_rs_f" 2>/dev/null || _rs_v=""
+        _rs_v="${_rs_v%"$CR"}"
+        [ -n "$_rs_v" ] && { printf '%s\n' "$_rs_v"; return 0; }
+    fi
+    return 1
+}
+
+_write_cached_sig() {
+    _ws_k="$1"
+    _ws_v="$2"
+    [ -n "$OFFSETS_DIR" ] && [ ! -L "$OFFSETS_DIR" ] || return 0
+    mkdir -p "$OFFSETS_DIR" 2>/dev/null || return 0
+    _ws_f="${OFFSETS_DIR}/sig.${_ws_k}"
+    [ ! -L "$_ws_f" ] || return 0
+    _ws_tmp="${_ws_f}.tmp.$$"
+    if printf '%s\n' "$_ws_v" > "$_ws_tmp" 2>/dev/null; then
+        mv -f "$_ws_tmp" "$_ws_f" 2>/dev/null || rm -f "$_ws_tmp" 2>/dev/null || true
+    else
+        rm -f "$_ws_tmp" 2>/dev/null || true
+    fi
+}
+
+# Stage one append-only log file incrementally (skip / delta / full bounded fallback) into STAGE_DIR.
+# Usage: stage_append_only_log <rel_path> <src_path> <max_bytes>
+stage_append_only_log() {
+    _sa_rel="$1"
+    _sa_src="$2"
+    _sa_max="$3"
+    [ -f "$_sa_src" ] && [ ! -L "$_sa_src" ] && [ -r "$_sa_src" ] || return 0
+    _sa_cur=$(_file_size "$_sa_src")
+    _sa_key=$(_offset_key "$_sa_rel")
+    _sa_prev=$(_read_cached_offset "$_sa_key")
+
+    if [ "$_sa_prev" -ge 0 ] && [ "$_sa_cur" -eq "$_sa_prev" ] && [ "$_sa_cur" -le "$_sa_max" ]; then
+        printf 'skip|%s|%s|%s|%s|%s|%s\n' "$_sa_rel" "$_sa_key" "$_sa_prev" "$_sa_cur" "$_sa_max" "$_sa_src" >> "$STAGE_DIR/.append-plan"
+        return 0
+    fi
+
+    if [ "$_sa_prev" -gt 0 ] && [ "$_sa_cur" -gt "$_sa_prev" ] && [ "$_sa_cur" -le "$_sa_max" ]; then
+        _sa_delta=$((_sa_cur - _sa_prev))
+        _sa_start=$((_sa_prev + 1))
+        _sa_dst="$STAGE_DIR/delta/$_sa_rel"
+        mkdir -p "$(dirname "$_sa_dst")" 2>/dev/null || true
+        tail -c "+${_sa_start}" "$_sa_src" 2>/dev/null | head -c "$_sa_delta" > "$_sa_dst" 2>/dev/null || true
+        _sa_got=$(_file_size "$_sa_dst")
+        if [ "$_sa_got" -eq "$_sa_delta" ]; then
+            printf 'append|%s|%s|%s|%s|%s|%s\n' "$_sa_rel" "$_sa_key" "$_sa_prev" "$_sa_cur" "$_sa_max" "$_sa_src" >> "$STAGE_DIR/.append-plan"
+            return 0
+        fi
+        rm -f "$_sa_dst" 2>/dev/null || true
+    fi
+
+    _sa_dst="$STAGE_DIR/full/$_sa_rel"
+    mkdir -p "$(dirname "$_sa_dst")" 2>/dev/null || true
+    copy_bounded_log "$_sa_src" "$_sa_dst" "$_sa_max"
+    _sa_new_off="$_sa_cur"
+    if [ "$_sa_cur" -gt "$_sa_max" ]; then
+        _sa_new_off="-1"
+    fi
+    printf 'full|%s|%s|%s|%s|%s|%s\n' "$_sa_rel" "$_sa_key" "$_sa_cur" "$_sa_new_off" "$_sa_max" "$_sa_src" >> "$STAGE_DIR/.append-plan"
+    return 0
+}
+
 stage_ram_snapshot() {
     case "$STAGE_DIR" in
         ''|'/') return 1 ;;
     esac
     rm -rf "$STAGE_DIR" 2>/dev/null || true
-    mkdir -p "$STAGE_DIR/logs" 2>/dev/null || return 1
+    mkdir -p "$STAGE_DIR/logs" "$STAGE_DIR/full/logs" "$STAGE_DIR/delta/logs" 2>/dev/null || return 1
+    : > "$STAGE_DIR/.append-plan" 2>/dev/null || return 1
 
-    # 1. Full kernel dmesg (bounded to 4 MiB)
+    # 1. Full kernel dmesg (bounded to 32 MiB) + `/proc/cmdline` + `/proc/interrupts`
     if command -v dmesg >/dev/null 2>&1; then
         dmesg 2>&1 | tail -c "$LOG_COPY_MAX_BYTES" > "$STAGE_DIR/dmesg.txt" 2>/dev/null || true
     else
         echo "(dmesg unavailable)" > "$STAGE_DIR/dmesg.txt"
+    fi
+    if [ -r "$PROC_CMDLINE_FILE" ] && [ ! -L "$PROC_CMDLINE_FILE" ]; then
+        cat "$PROC_CMDLINE_FILE" > "$STAGE_DIR/cmdline.txt" 2>/dev/null || echo "(cmdline unreadable)" > "$STAGE_DIR/cmdline.txt"
+    else
+        echo "(cmdline unavailable)" > "$STAGE_DIR/cmdline.txt"
+    fi
+    if [ -r "$PROC_INTERRUPTS_FILE" ] && [ ! -L "$PROC_INTERRUPTS_FILE" ]; then
+        cat "$PROC_INTERRUPTS_FILE" > "$STAGE_DIR/interrupts.txt" 2>/dev/null || echo "(interrupts unreadable)" > "$STAGE_DIR/interrupts.txt"
+    else
+        echo "(interrupts unavailable)" > "$STAGE_DIR/interrupts.txt"
     fi
 
     # 2. All timestamped ADV7180 I2C register dumps (startup + pre/during/post-Reverse)
@@ -925,7 +1156,7 @@ stage_ram_snapshot() {
         echo "(no ADV7180 dumps recorded yet)" > "$STAGE_DIR/adv7180-regs.txt"
     fi
 
-    # 3. Cached heavy hardware probes (captured at boot, first audio active, Reverse exit & shutdown)
+    # 3. Cached heavy hardware probes (captured at boot, first audio active, Reverse exit)
     if [ -f "$HEAVY_CAM_CACHE" ] && [ ! -L "$HEAVY_CAM_CACHE" ]; then
         cp -f "$HEAVY_CAM_CACHE" "$STAGE_DIR/camera-pipe.txt" 2>/dev/null || true
     else
@@ -937,36 +1168,50 @@ stage_ram_snapshot() {
         echo "(bt-wifi-alsa probe not captured yet)" > "$STAGE_DIR/bt-wifi-alsa.txt"
     fi
 
-    # 4. Continuous 10s flight-recorder telemetry time-series (zero secrets)
-    if [ -f "$TELEM_LOG" ] && [ ! -L "$TELEM_LOG" ]; then
-        copy_bounded_log "$TELEM_LOG" "$STAGE_DIR/telemetry.jsonl" "$TELEM_LOG_MAX_BYTES"
-    fi
+    # 4. Continuous flight-recorder telemetry time-series (incremental byte-offset append, 16 MiB cap)
+    stage_append_only_log "telemetry.jsonl" "$TELEM_LOG" "$TELEM_LOG_MAX_BYTES"
 
-    # 5. Strictly allowlisted non-secret service logs & crash archives
-    #    (NEVER hostapd.conf, wifi-psk, homekit.bin, or BlueZ LinkKeys!)
+    # 5a. Strictly allowlisted append-only non-secret service logs (incremental byte-offset append,
+    #     32 MiB cap; NEVER hostapd.conf, wifi-psk, homekit.bin, or BlueZ LinkKeys!)
     for lf in \
+        init.log \
         boot-stages.log \
         mzdd.log \
-        mzdd.log.prev \
         mzd-guest.log \
-        mzd-guest.log.prev \
         cprxd.log \
-        cprxd.log.prev \
         bluetoothd.log \
         hostapd.log \
         udhcpd.log \
         v4l2_cam.log \
-        v4l2_cam.log.prev \
         bt-addr.log \
         boot-settle.log \
         dbus.log \
         vpu-daemon.log \
-        vpu-daemon.log.prev \
         persist-init.log; do
+        stage_append_only_log "logs/$lf" "$LOG_SRC_DIR/$lf" "$LOG_COPY_MAX_BYTES"
+    done
+
+    # 5b. Rotated `.prev` service archives (copied/skipped via SHA-256 signature)
+    for lf in \
+        mzdd.log.prev \
+        mzd-guest.log.prev \
+        cprxd.log.prev \
+        v4l2_cam.log.prev \
+        vpu-daemon.log.prev; do
         copy_bounded_log "$LOG_SRC_DIR/$lf" "$STAGE_DIR/logs/$lf" "$LOG_COPY_MAX_BYTES"
     done
-    # 6. Layer-1 `mzdd` 64 KiB Flight Recorder trace via `mzdctl diag` (bounded <= 2s, fail-safe)
-    capture_mzdd_flight_recorder "$STAGE_DIR/logs/mzdd-flight-recorder.txt"
+    # 6. Layer-1 `mzdd` 64 KiB Flight Recorder trace:
+    #    - On fast `SIGTERM` shutdown (`FAST_SHUTDOWN=1`), skip live `mzdctl diag` socket IPC
+    #      so `mzdd` can never deadlock while waiting <= 800 ms for `drive-diag.sh` to flush!
+    #      Instead copy `/tmp/mzdd-flight-recorder.txt` pre-dumped atomically by `mzdd` before SIGTERM.
+    #    - On normal periodic/edge flushes, query `mzdctl diag` live (bounded <= 2 s).
+    if [ "${FAST_SHUTDOWN:-0}" = "1" ]; then
+        if [ -f "${LOG_SRC_DIR}/mzdd-flight-recorder.txt" ] && [ ! -L "${LOG_SRC_DIR}/mzdd-flight-recorder.txt" ]; then
+            copy_bounded_log "${LOG_SRC_DIR}/mzdd-flight-recorder.txt" "$STAGE_DIR/logs/mzdd-flight-recorder.txt" "$FLIGHT_REC_MAX_BYTES"
+        fi
+    else
+        capture_mzdd_flight_recorder "$STAGE_DIR/logs/mzdd-flight-recorder.txt"
+    fi
     # 7. Compatible User UI / Guest structured logs from `$MZD_GUEST_LOG_DIR` (non-symlink regular files only)
     sweep_guest_logs "$STAGE_DIR/logs/guest"
     for cr_f in "$LOG_SRC_DIR"/crash-*.txt; do
@@ -1040,8 +1285,49 @@ list_boot_dirs_sorted() {
     done | sort -n | awk '{ print $2 }'
 }
 
+get_free_kb() {
+    _gf_dir="$1"
+    _gf_kb=""
+    if [ -n "${MZD_DIAG_TEST_DF_CMD:-}" ]; then
+        _gf_kb=$("$MZD_DIAG_TEST_DF_CMD" "$_gf_dir" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
+    elif command -v df >/dev/null 2>&1; then
+        _gf_kb=$(df -Pk "$_gf_dir" 2>/dev/null | awk 'NR==2 { print $4 }' || true)
+    else
+        return 1
+    fi
+    case "$_gf_kb" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$_gf_kb"
+    return 0
+}
+
+# Enforce USB free-space floor (default 64 MiB): prune oldest `boot-*` directories (strictly
+# excluding current BOOT_SESSION_DIR) until free space >= MIN_FREE_KB; fail-safe if `df` unavailable.
+prune_for_disk_space() {
+    _pf_root="$1"
+    [ "$MIN_FREE_KB" -gt 0 ] || return 0
+    _pf_guard=0
+    while [ "$_pf_guard" -lt 256 ]; do
+        _pf_guard=$((_pf_guard + 1))
+        _pf_free=$(get_free_kb "$_pf_root") || return 0
+        [ "$_pf_free" -ge "$MIN_FREE_KB" ] && return 0
+        _pf_victim=""
+        for _pf_cand in $(list_boot_dirs_sorted "$_pf_root"); do
+            if [ -n "$_pf_cand" ] && [ "$_pf_cand" != "$BOOT_SESSION_DIR" ]; then
+                _pf_victim="$_pf_cand"
+                break
+            fi
+        done
+        [ -n "$_pf_victim" ] || return 0
+        rm -rf "${_pf_root:?}/${_pf_victim}" 2>/dev/null || return 0
+    done
+    return 0
+}
+
 # Allocate monotonic per-boot directory mzd-drive-logs/boot-<NNN>/ ONCE per CMU boot
-# (persisted in SESSION_FILE outside STAGE_DIR) and prune oldest dirs beyond MAX_BOOT_DIRS.
+# (persisted in SESSION_FILE outside STAGE_DIR) and prune oldest dirs beyond MAX_BOOT_DIRS
+# (plus 64 MiB USB free-space floor).
 ensure_boot_session_dir() {
     logs_root="$1"
     mkdir -p "$logs_root" 2>/dev/null || return 1
@@ -1063,12 +1349,15 @@ ensure_boot_session_dir() {
         next_n=$((max_n + 1))
         BOOT_SESSION_DIR=$(printf 'boot-%03d' "$next_n")
         mkdir -p "$logs_root/$BOOT_SESSION_DIR/logs" 2>/dev/null || return 1
-        # Reset latest/ once per new boot so stale crash/log files from prior boots never linger in latest/
+        # Reset latest/ & cached flush offsets once per new boot so stale files never linger!
         rm -rf "${logs_root:?}/latest" 2>/dev/null || true
+        reset_flush_offsets
 
-        # Keep at most MAX_BOOT_DIRS boot-* directories (prune oldest numerically)
+        # Free-space safety first, then count-based retention (default MAX_BOOT_DIRS=50)
+        prune_for_disk_space "$logs_root"
+
         case "$MAX_BOOT_DIRS" in
-            ''|*[!0-9]*) MAX_BOOT_DIRS=10 ;;
+            ''|*[!0-9]*) MAX_BOOT_DIRS=50 ;;
         esac
         if [ "$MAX_BOOT_DIRS" -gt 0 ]; then
             boot_list=$(list_boot_dirs_sorted "$logs_root")
@@ -1086,22 +1375,83 @@ ensure_boot_session_dir() {
     return 0
 }
 
-copy_stage_into_target() {
-    dst="$1"
-    mkdir -p "$dst/logs" 2>/dev/null || return 1
-    for f in dmesg.txt adv7180-regs.txt camera-pipe.txt bt-wifi-alsa.txt telemetry.jsonl; do
-        [ -f "$STAGE_DIR/$f" ] && cp -f "$STAGE_DIR/$f" "$dst/$f" 2>/dev/null || true
-    done
-    for lf in "$STAGE_DIR"/logs/*; do
-        [ -f "$lf" ] && [ ! -L "$lf" ] && cp -f "$lf" "$dst/logs/$(basename "$lf")" 2>/dev/null || true
-    done
-    if [ -d "$STAGE_DIR/logs/guest" ] && [ ! -L "$STAGE_DIR/logs/guest" ]; then
-        if [ ! -L "$dst/logs/guest" ]; then
-            mkdir -p "$dst/logs/guest" 2>/dev/null || true
-            for glf in "$STAGE_DIR"/logs/guest/*; do
-                [ -f "$glf" ] && [ ! -L "$glf" ] && cp -f "$glf" "$dst/logs/guest/$(basename "$glf")" 2>/dev/null || true
-            done
+# Apply one append-only log plan entry to a single destination root (boot-NNN or latest).
+# Writes ONLY delta bytes on steady growth and 0 B when unchanged; self-heals on missing/mismatch.
+# Returns 0 only when the destination matches the target state so caches never advance on I/O error.
+_apply_append_entry_to_dst() {
+    _aa_dst_root="$1"
+    _aa_mode="$2"
+    _aa_rel="$3"
+    _aa_p3="$4"
+    _aa_p4="$5"
+    _aa_max="$6"
+    _aa_src="$7"
+    _aa_dst="${_aa_dst_root}/${_aa_rel}"
+    [ ! -L "$_aa_dst" ] || return 1
+    mkdir -p "$(dirname "$_aa_dst")" 2>/dev/null || return 1
+
+    if [ "$_aa_mode" = "skip" ]; then
+        if [ -f "$_aa_dst" ] && [ "$(_file_size "$_aa_dst")" -eq "$_aa_p4" ]; then
+            return 0
         fi
+        copy_bounded_log "$_aa_src" "$_aa_dst" "$_aa_max"
+        [ -f "$_aa_dst" ] && [ "$(_file_size "$_aa_dst")" -eq "$_aa_p4" ]
+        return $?
+    fi
+
+    if [ "$_aa_mode" = "append" ]; then
+        if [ -f "$_aa_dst" ] && [ "$(_file_size "$_aa_dst")" -eq "$_aa_p3" ] && [ -f "$STAGE_DIR/delta/$_aa_rel" ]; then
+            cat "$STAGE_DIR/delta/$_aa_rel" >> "$_aa_dst" 2>/dev/null && return 0
+        fi
+        copy_bounded_log "$_aa_src" "$_aa_dst" "$_aa_max"
+        [ -f "$_aa_dst" ] && [ "$(_file_size "$_aa_dst")" -eq "$_aa_p4" ]
+        return $?
+    fi
+
+    if [ -f "$STAGE_DIR/full/$_aa_rel" ]; then
+        cp -f "$STAGE_DIR/full/$_aa_rel" "$_aa_dst" 2>/dev/null
+        return $?
+    fi
+    copy_bounded_log "$_aa_src" "$_aa_dst" "$_aa_max"
+    [ -f "$_aa_dst" ]
+    return $?
+}
+
+# Sync one staged snapshot file to BOTH boot-NNN and latest, skipping USB writes completely
+# (0 B written!) whenever SHA-256 + byte size match the last flushed snapshot and both targets exist.
+_sync_snapshot_file_pair() {
+    _ss_src="$1"
+    _ss_rel="$2"
+    _ss_boot="$3"
+    _ss_latest="$4"
+    [ -f "$_ss_src" ] && [ ! -L "$_ss_src" ] || return 0
+    _ss_key=$(_offset_key "$_ss_rel")
+    _ss_sig=$(_file_sig "$_ss_src" 2>/dev/null || true)
+    _ss_prev=$(_read_cached_sig "$_ss_key" 2>/dev/null || true)
+
+    if [ -n "$_ss_sig" ] && [ "$_ss_sig" = "$_ss_prev" ]; then
+        _ss_sz="${_ss_sig%%|*}"
+        if [ -f "${_ss_boot}/${_ss_rel}" ] && [ ! -L "${_ss_boot}/${_ss_rel}" ] \
+            && [ -f "${_ss_latest}/${_ss_rel}" ] && [ ! -L "${_ss_latest}/${_ss_rel}" ] \
+            && [ "$(_file_size "${_ss_boot}/${_ss_rel}")" -eq "$_ss_sz" ] \
+            && [ "$(_file_size "${_ss_latest}/${_ss_rel}")" -eq "$_ss_sz" ]; then
+            return 0
+        fi
+    fi
+
+    _ss_ok=1
+    if [ ! -L "${_ss_boot}/${_ss_rel}" ]; then
+        cp -f "$_ss_src" "${_ss_boot}/${_ss_rel}" 2>/dev/null || _ss_ok=0
+    else
+        _ss_ok=0
+    fi
+    if [ ! -L "${_ss_latest}/${_ss_rel}" ]; then
+        cp -f "$_ss_src" "${_ss_latest}/${_ss_rel}" 2>/dev/null || _ss_ok=0
+    else
+        _ss_ok=0
+    fi
+    if [ "$_ss_ok" -eq 1 ] && [ -n "$_ss_sig" ]; then
+        _write_cached_sig "$_ss_key" "$_ss_sig"
     fi
     return 0
 }
@@ -1110,8 +1460,47 @@ flush_snapshot_to_dir() {
     dest_root="$1"
     logs_root="$dest_root/$DIAG_ROOT_NAME"
     ensure_boot_session_dir "$logs_root" || return 1
-    copy_stage_into_target "$logs_root/$BOOT_SESSION_DIR"
-    copy_stage_into_target "$logs_root/latest"
+    prune_for_disk_space "$logs_root"
+
+    boot_dst="$logs_root/$BOOT_SESSION_DIR"
+    latest_dst="$logs_root/latest"
+    mkdir -p "$boot_dst/logs" "$latest_dst/logs" 2>/dev/null || return 1
+
+    # 1. Snapshot files (`dmesg`, `cmdline`, `interrupts`, `adv7180`, `camera-pipe`, `bt-wifi-alsa`):
+    #    skipped completely (0 B written) when unchanged since last flush!
+    for f in dmesg.txt cmdline.txt interrupts.txt adv7180-regs.txt camera-pipe.txt bt-wifi-alsa.txt; do
+        _sync_snapshot_file_pair "$STAGE_DIR/$f" "$f" "$boot_dst" "$latest_dst"
+    done
+
+    # 2. Append-only logs + `telemetry.jsonl`: fast byte-offset delta append (0 B when unchanged!)
+    if [ -f "$STAGE_DIR/.append-plan" ]; then
+        while IFS='|' read -r _ap_mode _ap_rel _ap_key _ap_p3 _ap_p4 _ap_max _ap_src; do
+            [ -n "$_ap_mode" ] && [ -n "$_ap_rel" ] || continue
+            _ap_ok=1
+            _apply_append_entry_to_dst "$boot_dst" "$_ap_mode" "$_ap_rel" "$_ap_p3" "$_ap_p4" "$_ap_max" "$_ap_src" || _ap_ok=0
+            _apply_append_entry_to_dst "$latest_dst" "$_ap_mode" "$_ap_rel" "$_ap_p3" "$_ap_p4" "$_ap_max" "$_ap_src" || _ap_ok=0
+            if [ "$_ap_ok" -eq 1 ]; then
+                _write_cached_offset "$_ap_key" "$_ap_p4"
+            fi
+        done < "$STAGE_DIR/.append-plan"
+    fi
+
+    # 3. Non-append service snapshots (`.prev`, `mzdd-flight-recorder.txt`, `crash-*.txt`)
+    for lf in "$STAGE_DIR"/logs/*; do
+        [ -f "$lf" ] && [ ! -L "$lf" ] || continue
+        _sync_snapshot_file_pair "$lf" "logs/$(basename "$lf")" "$boot_dst" "$latest_dst"
+    done
+
+    # 4. Guest structured logs (`$MZD_GUEST_LOG_DIR`)
+    if [ -d "$STAGE_DIR/logs/guest" ] && [ ! -L "$STAGE_DIR/logs/guest" ]; then
+        if [ ! -L "$boot_dst/logs/guest" ] && [ ! -L "$latest_dst/logs/guest" ]; then
+            mkdir -p "$boot_dst/logs/guest" "$latest_dst/logs/guest" 2>/dev/null || true
+            for glf in "$STAGE_DIR"/logs/guest/*; do
+                [ -f "$glf" ] && [ ! -L "$glf" ] || continue
+                _sync_snapshot_file_pair "$glf" "logs/guest/$(basename "$glf")" "$boot_dst" "$latest_dst"
+            done
+        fi
+    fi
     return 0
 }
 
@@ -1121,7 +1510,7 @@ flush_snapshot() {
     fl_rc=0
     if [ "$DIR_MODE" -eq 1 ]; then
         if [ -n "${MZD_USB_FAT32_LOCK:-}" ]; then
-            if ! MZD_DIAG_SESSION_FILE="$SESSION_FILE" \
+            if ! MZD_DIAG_SESSION_FILE="$SESSION_FILE" MZD_DIAG_OFFSETS_DIR="$OFFSETS_DIR" \
                 run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-dir-flush "$USB_DIR"; then
                 echo "DRIVE_DIAG_WARN: locked dir flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
                 fl_rc=1
@@ -1133,7 +1522,7 @@ flush_snapshot() {
             else
                 LOCK_HELD=1
                 dir_rc=0
-                MZD_DIAG_SESSION_FILE="$SESSION_FILE" sh "$0" --locked-dir-flush "$USB_DIR" || dir_rc=$?
+                MZD_DIAG_SESSION_FILE="$SESSION_FILE" MZD_DIAG_OFFSETS_DIR="$OFFSETS_DIR" sh "$0" --locked-dir-flush "$USB_DIR" || dir_rc=$?
                 release_cmuboot_rw_lock "$LOCK_DIR"
                 LOCK_HELD=0
                 [ "$dir_rc" -eq 0 ] || fl_rc="$dir_rc"
@@ -1150,7 +1539,7 @@ flush_snapshot() {
         cleanup_stage_dir
         return 1
     fi
-    if ! MZD_DIAG_SESSION_FILE="$SESSION_FILE" \
+    if ! MZD_DIAG_SESSION_FILE="$SESSION_FILE" MZD_DIAG_OFFSETS_DIR="$OFFSETS_DIR" \
         run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-flush "$BOOT_DEV"; then
         echo "DRIVE_DIAG_WARN: locked flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
         fl_rc=1
@@ -1203,6 +1592,7 @@ detach_diag_target() {
     if [ -n "$SESSION_FILE" ] && [ ! -L "$SESSION_FILE" ]; then
         rm -f "$SESSION_FILE" 2>/dev/null || true
     fi
+    reset_flush_offsets
     if [ -n "$PROBE_SEEN_FILE" ]; then
         rm -f "$PROBE_SEEN_FILE" 2>/dev/null || true
     fi
@@ -1375,6 +1765,7 @@ fi
 prev_rev="0"
 audio_heavy_done=0
 last_crash_cnt=0
+last_cprxd_audio_cnt=0
 
 if [ "$AUTO_SCAN" -eq 0 ]; then
     if [ "$DIR_MODE" -eq 1 ]; then
@@ -1402,6 +1793,8 @@ else
     fi
 fi
 
+write_pid_file_atomic
+
 # 2. Startup ADV7180 + heavy hardware snapshot + initial RAM telemetry row + flush
 #    (STRICTLY ONLY when DIAG_ATTACHED=1 — zero probes & zero forks when dormant!
 #    Heavy hardware probe is deferred until uptime >= STARTUP_HEAVY_MIN_UPTIME_S so
@@ -1413,6 +1806,8 @@ if [ "$DIAG_ATTACHED" -eq 1 ]; then
     audio_heavy_done=0
     _count_crash_files
     last_crash_cnt="$CUR_CRASH_CNT"
+    _count_cprxd_audio_events
+    last_cprxd_audio_cnt="$CUR_CPRXD_AUDIO_CNT"
     capture_adv7180 "startup"
     if startup_heavy_ready; then
         capture_heavy_snapshot "startup"
@@ -1438,6 +1833,7 @@ fi
 #      active), and clean detach back to dormant mode on unplug!
 telem_ticks=0
 flush_ticks=0
+cprxd_ticks=0
 while [ "$STOP_REQ" -eq 0 ]; do
     if [ "$AUTO_SCAN" -eq 1 ] && [ "$DIAG_ATTACHED" -eq 0 ]; then
         dormant_sleep
@@ -1449,6 +1845,8 @@ while [ "$STOP_REQ" -eq 0 ]; do
             audio_heavy_done=0
             _count_crash_files
             last_crash_cnt="$CUR_CRASH_CNT"
+            _count_cprxd_audio_events
+            last_cprxd_audio_cnt="$CUR_CPRXD_AUDIO_CNT"
             capture_adv7180 "attach"
             if startup_heavy_ready; then
                 capture_heavy_snapshot "attach"
@@ -1461,11 +1859,12 @@ while [ "$STOP_REQ" -eq 0 ]; do
             flush_if_attached || true
             telem_ticks=0
             flush_ticks=0
+            cprxd_ticks=0
         fi
         continue
     fi
 
-    usleep "$POLL_INTERVAL_US" 2>/dev/null || sleep 1
+    usleep "$POLL_INTERVAL_US" 2>/dev/null || sleep 0.25 2>/dev/null || sleep 1
     [ "$STOP_REQ" -eq 0 ] || break
 
     # Mid-drive unplug handling (AUTO_SCAN=1): detach & drop straight back to dormant mode!
@@ -1474,6 +1873,7 @@ while [ "$STOP_REQ" -eq 0 ]; do
         startup_heavy_pending=0
         telem_ticks=0
         flush_ticks=0
+        cprxd_ticks=0
         continue
     fi
 
@@ -1509,6 +1909,25 @@ while [ "$STOP_REQ" -eq 0 ]; do
         fi
     fi
 
+    # Immediate early flush whenever `/tmp/cprxd.log` grows with audio open/setup-error markers
+    # (captures `SETUP_AUDIO_FAILED` / `AUDIO_RX_ERR` even if ALSA never enters `RUNNING`;
+    # deferred while Reverse is active).
+    cprxd_ticks=$((cprxd_ticks + 1))
+    if [ "$cur_rev" -eq 0 ] && [ "$cprxd_ticks" -ge "$CPRXD_CHECK_TICKS" ]; then
+        cprxd_ticks=0
+        _count_cprxd_audio_events
+        if [ "$CUR_CPRXD_AUDIO_CNT" -gt "$last_cprxd_audio_cnt" ]; then
+            last_cprxd_audio_cnt="$CUR_CPRXD_AUDIO_CNT"
+            if [ "$audio_heavy_done" -eq 0 ]; then
+                audio_heavy_done=1
+                capture_heavy_snapshot "cprxd_audio_event"
+            fi
+            force_flush=1
+        elif [ "$CUR_CPRXD_AUDIO_CNT" -lt "$last_cprxd_audio_cnt" ]; then
+            last_cprxd_audio_cnt="$CUR_CPRXD_AUDIO_CNT"
+        fi
+    fi
+
     # Immediate USB flush if any new supervise.sh crash archive appeared in LOG_SRC_DIR
     _count_crash_files
     if [ "$CUR_CRASH_CNT" -gt "$last_crash_cnt" ]; then
@@ -1536,15 +1955,31 @@ while [ "$STOP_REQ" -eq 0 ]; do
         eff_flush_ticks="$ACTIVE_FLUSH_TICKS"
     fi
     if [ "$DIAG_ATTACHED" -eq 1 ] && [ "$cur_rev" -eq 0 ] && [ "$flush_ticks" -ge "$eff_flush_ticks" ]; then
+        append_telemetry_sample
         flush_if_attached || true
+        telem_ticks=0
         flush_ticks=0
     fi
 done
 
+# Fast SIGTERM shutdown flush (ACC OFF or pre-reboot): skip slow i2cdump/bluetoothctl heavy
+# probes and live mzdctl IPC (use pre-dumped `/tmp/mzdd-flight-recorder.txt` instead) so
+# attached flush finishes in ~150-250 ms (< 10 ms when dormant) with zero mzdd wait deadlock,
+# and stamp `${RUN_DIR}/drive-diag-flushed` before exiting cleanly!
 if [ "$DIAG_ATTACHED" -eq 1 ]; then
-    capture_adv7180 "shutdown"
-    capture_heavy_snapshot "shutdown"
+    FAST_SHUTDOWN=1
     append_telemetry_sample
     flush_if_attached || true
+fi
+if [ -n "$FLUSHED_MARKER" ] && [ ! -L "$FLUSHED_MARKER" ]; then
+    _fm_dir=$(dirname "$FLUSHED_MARKER")
+    mkdir -p "$_fm_dir" 2>/dev/null || true
+    _fm_tmp="${FLUSHED_MARKER}.tmp.$$"
+    rm -f "$_fm_tmp" 2>/dev/null || true
+    if printf '1\n' > "$_fm_tmp" 2>/dev/null; then
+        mv -f "$_fm_tmp" "$FLUSHED_MARKER" 2>/dev/null || rm -f "$_fm_tmp" 2>/dev/null || true
+    else
+        rm -f "$_fm_tmp" 2>/dev/null || true
+    fi
 fi
 exit 0

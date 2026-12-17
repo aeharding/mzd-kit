@@ -1173,9 +1173,8 @@ if grep -Fq '[startup]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
     && grep -Fq '[reverse_enter]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
     && grep -Fq '[reverse_settled]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
     && grep -Fq '[reverse_exit]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
-    && grep -Fq '[shutdown]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
     && grep -Fq '00: 00 c8 04 0c 57' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null; then
-    pass "Drive #2: drive-diag.sh captures startup, reverse_enter, reverse_settled, reverse_exit & shutdown ADV7180 dumps via SHM demand edge"
+    pass "Drive #2: drive-diag.sh captures startup, reverse_enter, reverse_settled & reverse_exit ADV7180 dumps via SHM demand edge (fast SIGTERM skips shutdown i2cdump)"
 else
     fail "Drive #2: drive-diag.sh missed ADV7180 Reverse transition snapshots: $(cat "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null || true)"
 fi
@@ -2768,7 +2767,7 @@ else
     fail "Flight Recorder, opt-in H.264 ring, or CPU1 CarPlay IRQ affinity check failed"
 fi
 
-# 20j: Reproducible Linux 7.3.7 kernel patch series completeness (0001..0006, 0008..0022, zero silent orphans)
+# 20j: Reproducible Linux 7.3.7 kernel patch series completeness (0001..0006, 0008..0023, zero silent orphans)
 KPATCH_MISSING=""
 KPATCH_COUNT=0
 for kp in "${REPO_DIR}"/bsp/mazda-gen1/patches/*.patch; do
@@ -2782,8 +2781,8 @@ for kp in "${REPO_DIR}"/bsp/mazda-gen1/patches/*.patch; do
         KPATCH_MISSING="${KPATCH_MISSING} ${kp_base}"
     fi
 done
-if [ "$KPATCH_COUNT" -eq 21 ] && [ -z "$KPATCH_MISSING" ]; then
-    pass "Reproducible kernel patch series: all 21 patches (0001..0006, 0008..0022) wired into build-base-image.sh preflight, apply loop & PATCH_GATE_VIOLATION"
+if [ "$KPATCH_COUNT" -eq 22 ] && [ -z "$KPATCH_MISSING" ]; then
+    pass "Reproducible kernel patch series: all 22 patches (0001..0006, 0008..0023) wired into build-base-image.sh preflight, apply loop & PATCH_GATE_VIOLATION"
 else
     fail "Reproducible kernel patch series mismatch (count=${KPATCH_COUNT}, unwired=${KPATCH_MISSING:-none})"
 fi
@@ -5552,7 +5551,7 @@ W13_CP_VAULT_BT=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_find_last_pa
 if [ "$W13_CP_RC" -eq 0 ] \
     && grep -Fxq "CPRX_HOMEKIT=${W13_CP}/var/lib/greenlight/carplay/homekit.bin" "${W13_CP}/captured.env" \
     && grep -Fxq "CPRX_NAME=Mazda Greenlight" "${W13_CP}/captured.env" \
-    && grep -Fq 'CPRXD_LAUNCH: ssid=MZD-AP channel=11 source=wifi-channel bssid=0c:d9:c1:8d:89:38 bt_mac=0E:D9:C1:8D:89:37 alias=Mazda Greenlight' "${W13_CP}/tmp/cprxd.log" \
+    && grep -Fq 'CPRXD_LAUNCH: ssid=Mazda Connect channel=11 source=wifi-channel bssid=0c:d9:c1:8d:89:38 bt_mac=0E:D9:C1:8D:89:37 alias=Mazda Greenlight' "${W13_CP}/tmp/cprxd.log" \
     && [ "$W13_NOPSK_RC" -eq 0 ] && [ "${#W13_NOPSK_VAL}" -ge 16 ] \
     && [ "$W13_CP_B00" = "0E:D9:C1:8D:88:FF" ] && [ "$W13_CP_B00" = "$W13_LB_B00" ] \
     && [ "$W13_CP_B0000" = "0E:D9:C1:8C:FF:FF" ] && [ "$W13_CP_B0000" = "$W13_LB_B0000" ] \
@@ -5836,6 +5835,285 @@ if printf '%s\n' "$W14_DISCONN_BODY" | grep -Fq 'bool session_presented_any = se
     pass "Wave 14A mzd_vpu.cpp disconnect guard (21m-4): preserves CMD_STOP blur/release contract on presented sessions and keeps prewarmed pool on 0-frame disconnect"
 else
     fail "Wave 14A mzd_vpu.cpp disconnect guard (21m-4): on_stream_disconnect guard check failed"
+fi
+
+# ---------------------------------------------------------------------------
+# 21n (Wave 17C): 5 s USB Logging + PID/Fast-SIGTERM Flush + cmdline/interrupts/init.log +
+#                 cprxd audio marker flush + OS-Derived AP SSID (`lib-boot-fast.sh` <-> `cprxd.sh`)
+# ---------------------------------------------------------------------------
+W17_DIR="${TMP_ROOT}/w17c"
+mkdir -p "${W17_DIR}"
+
+# 21n-1: OS-derived Wi-Fi AP SSID resolution (`lib-boot-fast.sh` <-> `cprxd.sh` 1:1 parity,
+#        ZERO hardcoded guest OS names, 32-byte printable ASCII cap, symlink rejection)
+W17_SSID_ETC_OVR="${W17_DIR}/etc-ovr"
+W17_SSID_ETC_TOML="${W17_DIR}/etc-toml"
+W17_SSID_ETC_OS="${W17_DIR}/etc-os"
+W17_SSID_ETC_LONG="${W17_DIR}/etc-long"
+W17_SSID_ETC_EMPTY="${W17_DIR}/etc-empty"
+W17_SSID_ETC_SYM="${W17_DIR}/etc-sym"
+mkdir -p "$W17_SSID_ETC_OVR" "$W17_SSID_ETC_TOML" "$W17_SSID_ETC_OS" "$W17_SSID_ETC_LONG" "$W17_SSID_ETC_EMPTY" "$W17_SSID_ETC_SYM"
+printf '  Custom Car WiFi\r\nSecond Line\n' > "${W17_SSID_ETC_OVR}/wifi-ssid"
+printf '[guest]\nname = "Greenlight 2.0.0"\n' > "${W17_SSID_ETC_OVR}/guest.toml"
+printf '[guest]\nname = "Greenlight 2.0.0"\n' > "${W17_SSID_ETC_TOML}/guest.toml"
+printf '[guest]\nname = "Hello CMU OS v1.4.2"\n' > "${W17_SSID_ETC_OS}/guest.toml"
+printf '[guest]\nname = "Supercalifragilisticexpialidocious Dashboard"\n' > "${W17_SSID_ETC_LONG}/guest.toml"
+printf '[guest]\nname = "Mazda"\n' > "${W17_SSID_ETC_EMPTY}/guest.toml"
+printf 'Evil-Symlink-SSID\n' > "${W17_DIR}/sym-target"
+ln -s "${W17_DIR}/sym-target" "${W17_SSID_ETC_SYM}/wifi-ssid"
+ln -s "${W17_SSID_ETC_TOML}/guest.toml" "${W17_SSID_ETC_SYM}/guest.toml"
+
+W17_LB_OVR=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; resolve_wifi_ssid '$W17_SSID_ETC_OVR'")
+W17_CP_OVR=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_resolve_wifi_ssid '${W17_DIR}/no-tmp-ssid' '$W17_SSID_ETC_OVR'")
+W17_LB_TOML=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; resolve_wifi_ssid '$W17_SSID_ETC_TOML'")
+W17_CP_TOML=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_resolve_wifi_ssid '${W17_DIR}/no-tmp-ssid' '$W17_SSID_ETC_TOML'")
+W17_LB_OS=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; resolve_wifi_ssid '$W17_SSID_ETC_OS'")
+W17_CP_OS=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_resolve_wifi_ssid '${W17_DIR}/no-tmp-ssid' '$W17_SSID_ETC_OS'")
+W17_LB_LONG=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; resolve_wifi_ssid '$W17_SSID_ETC_LONG'")
+W17_CP_LONG=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_resolve_wifi_ssid '${W17_DIR}/no-tmp-ssid' '$W17_SSID_ETC_LONG'")
+W17_LB_FALL=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; resolve_wifi_ssid '$W17_SSID_ETC_EMPTY'")
+W17_CP_FALL=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_resolve_wifi_ssid '${W17_DIR}/no-tmp-ssid' '$W17_SSID_ETC_EMPTY'")
+W17_LB_SYM=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; resolve_wifi_ssid '$W17_SSID_ETC_SYM'")
+W17_CP_SYM=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_resolve_wifi_ssid '${W17_DIR}/no-tmp-ssid' '$W17_SSID_ETC_SYM'")
+W17_LB_CTRL=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; derive_wifi_ssid_from_os_name 'Mazda  My*Car	OS 3.1'")
+W17_CP_CTRL=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_derive_wifi_ssid_from_os_name 'Mazda  My*Car	OS 3.1'")
+
+if [ "$W17_LB_OVR" = "Custom Car WiFi" ] && [ "$W17_CP_OVR" = "$W17_LB_OVR" ] \
+    && [ "$W17_LB_TOML" = "Mazda Greenlight" ] && [ "$W17_CP_TOML" = "$W17_LB_TOML" ] \
+    && [ "$W17_LB_OS" = "Mazda Hello CMU" ] && [ "$W17_CP_OS" = "$W17_LB_OS" ] \
+    && [ "${#W17_LB_LONG}" -le 32 ] && [ "$W17_LB_LONG" = "Mazda Supercalifragilisticexpial" ] && [ "$W17_CP_LONG" = "$W17_LB_LONG" ] \
+    && [ "$W17_LB_FALL" = "Mazda Connect" ] && [ "$W17_CP_FALL" = "$W17_LB_FALL" ] \
+    && [ "$W17_LB_SYM" = "Mazda Connect" ] && [ "$W17_CP_SYM" = "$W17_LB_SYM" ] \
+    && [ "$W17_LB_CTRL" = "Mazda My*Car" ] && [ "$W17_CP_CTRL" = "$W17_LB_CTRL" ] \
+    && ! grep -Fq 'WIFI_SSID="MZD-AP"' "${INIT_DIR}/init" \
+    && ! grep -Fq 'cp_ssid="MZD-AP"' "$CPRXD_HOOK"; then
+    pass "Wave 17C OS-derived AP SSID (21n-1): /etc/mzd/wifi-ssid -> guest.toml -> Mazda Connect parity verified (<=32B, noglob, symlink-safe)"
+else
+    fail "Wave 17C OS-derived AP SSID (21n-1): failed (ovr='${W17_LB_OVR}/${W17_CP_OVR}' toml='${W17_LB_TOML}/${W17_CP_TOML}' os='${W17_LB_OS}/${W17_CP_OS}' long='${W17_LB_LONG}/${W17_CP_LONG}' fall='${W17_LB_FALL}/${W17_CP_FALL}' sym='${W17_LB_SYM}/${W17_CP_SYM}' ctrl='${W17_LB_CTRL}/${W17_CP_CTRL}')"
+fi
+
+# 21n-2: `drive-diag.sh` 5 s defaults (`FLUSH_TICKS=20`, `ACTIVE_FLUSH_TICKS=20`), `cmdline.txt`,
+#        `interrupts.txt`, `logs/init.log`, `drive-diag.pid`, cprxd audio-marker early flush,
+#        and fast `SIGTERM` shutdown flush + `drive-diag-flushed` marker (skipping slow heavy probe!)
+W17_DIAG="${W17_DIR}/diag"
+mkdir -p "${W17_DIAG}/usb" "${W17_DIAG}/logs" "${W17_DIAG}/run" "${W17_DIAG}/stage"
+: > "${W17_DIAG}/usb/MZD_DRIVE_DIAG"
+printf 'console=ttymxc1,115200 mzd_boot.target=os\n' > "${W17_DIAG}/proc-cmdline"
+printf ' 281: 1234 GIC-0 coda-video\n' > "${W17_DIAG}/proc-interrupts"
+printf 'BOOT_STAGE init_start 450000\nWIFI_SSID_RESOLVED: ssid=Mazda Greenlight\n' > "${W17_DIAG}/logs/init.log"
+printf 'DAEMON_START\n' > "${W17_DIAG}/logs/cprxd.log"
+printf '25.00 50.00\n' > "${W17_DIAG}/proc-uptime"
+printf '0\n' > "${W17_DIAG}/gpio43"
+printf '0\n' > "${W17_DIAG}/rev"
+
+W17_DIAG_OUT="${W17_DIAG}/diag-stdout.log"
+MZD_CMUBOOT_LOCK_DIR="${W17_DIAG}/lock" \
+MZD_USB_FAT32_LOCK="${W17_DIAG}/usb.lock" \
+MZD_DIAG_STAGE_DIR="${W17_DIAG}/stage" \
+MZD_DIAG_RUN_DIR="${W17_DIAG}/run" \
+MZD_DIAG_LOG_SRC_DIR="${W17_DIAG}/logs" \
+MZD_DIAG_ADV_LOG="${W17_DIAG}/adv.log" \
+MZD_DIAG_HEAVY_CAM="${W17_DIAG}/hcam.txt" \
+MZD_DIAG_HEAVY_HW="${W17_DIAG}/hhw.txt" \
+MZD_DIAG_TELEM_LOG="${W17_DIAG}/telem.jsonl" \
+MZD_DIAG_REVERSE_FILE="${W17_DIAG}/rev" \
+MZD_DIAG_GPIO43_FILE="${W17_DIAG}/gpio43" \
+MZD_DIAG_SHM_CAM="${W17_DIAG}/no-shm" \
+MZD_DIAG_PROC_UPTIME="${W17_DIAG}/proc-uptime" \
+MZD_DIAG_PROC_CMDLINE="${W17_DIAG}/proc-cmdline" \
+MZD_DIAG_PROC_INTERRUPTS="${W17_DIAG}/proc-interrupts" \
+MZD_DIAG_POLL_US=30000 \
+MZD_DIAG_CPRXD_CHECK_TICKS=1 \
+sh "${INIT_DIR}/drive-diag.sh" --dir "${W17_DIAG}/usb" >"$W17_DIAG_OUT" 2>&1 &
+W17_DIAG_PID=$!
+
+# Wait for PID file and initial flush
+w17_w=0
+while [ "$w17_w" -lt 60 ] && [ ! -f "${W17_DIAG}/usb/mzd-drive-logs/latest/cmdline.txt" ]; do
+    usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+    w17_w=$((w17_w + 1))
+done
+W17_PID_VAL=""
+[ -f "${W17_DIAG}/run/drive-diag.pid" ] && [ ! -L "${W17_DIAG}/run/drive-diag.pid" ] && IFS= read -r W17_PID_VAL < "${W17_DIAG}/run/drive-diag.pid" || true
+
+# Append SETUP_AUDIO_FAILED to cprxd.log -> must trigger immediate early flush!
+printf 'SETUP_AUDIO_FAILED: status=400\n' >> "${W17_DIAG}/logs/cprxd.log"
+w17_w=0
+while [ "$w17_w" -lt 60 ] && ! grep -Fq 'SETUP_AUDIO_FAILED' "${W17_DIAG}/usb/mzd-drive-logs/latest/logs/cprxd.log" 2>/dev/null; do
+    usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+    w17_w=$((w17_w + 1))
+done
+W17_CPRX_FLUSHED=0
+grep -Fq 'SETUP_AUDIO_FAILED' "${W17_DIAG}/usb/mzd-drive-logs/latest/logs/cprxd.log" 2>/dev/null && W17_CPRX_FLUSHED=1
+
+# Append final marker line and send SIGTERM -> must fast-flush WITHOUT heavy_probe reason=shutdown,
+# stamp drive-diag-flushed, and clean up drive-diag.pid!
+printf 'FINAL_PRE_REBOOT_LINE\n' >> "${W17_DIAG}/logs/init.log"
+kill -TERM "$W17_DIAG_PID" 2>/dev/null || true
+wait "$W17_DIAG_PID" 2>/dev/null || true
+
+W17_HAS_SHUTDOWN_HEAVY=0
+grep -Fq 'heavy_probe reason=shutdown' "${W17_DIAG}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null && W17_HAS_SHUTDOWN_HEAVY=1
+
+if grep -Fq 'flush_ticks=20 active_flush_ticks=20' "$W17_DIAG_OUT" \
+    && [ "$W17_PID_VAL" = "$W17_DIAG_PID" ] \
+    && [ ! -e "${W17_DIAG}/run/drive-diag.pid" ] \
+    && [ -f "${W17_DIAG}/run/drive-diag-flushed" ] && [ ! -L "${W17_DIAG}/run/drive-diag-flushed" ] \
+    && grep -Fq 'mzd_boot.target=os' "${W17_DIAG}/usb/mzd-drive-logs/latest/cmdline.txt" \
+    && grep -Fq 'coda-video' "${W17_DIAG}/usb/mzd-drive-logs/latest/interrupts.txt" \
+    && grep -Fq 'BOOT_STAGE init_start 450000' "${W17_DIAG}/usb/mzd-drive-logs/latest/logs/init.log" \
+    && grep -Fq 'FINAL_PRE_REBOOT_LINE' "${W17_DIAG}/usb/mzd-drive-logs/latest/logs/init.log" \
+    && [ "$W17_CPRX_FLUSHED" -eq 1 ] \
+    && [ "$W17_HAS_SHUTDOWN_HEAVY" -eq 0 ]; then
+    pass "Wave 17C drive-diag.sh (21n-2): 5s flush defaults, drive-diag.pid + cleanup, cmdline/interrupts/init.log, cprxd audio trigger, & fast SIGTERM flush verified"
+else
+    fail "Wave 17C drive-diag.sh (21n-2): failed (pid='${W17_PID_VAL}/${W17_DIAG_PID}' cprx=${W17_CPRX_FLUSHED} shut_heavy=${W17_HAS_SHUTDOWN_HEAVY} flushed=$([ -f "${W17_DIAG}/run/drive-diag-flushed" ] && echo 1 || echo 0))"
+fi
+
+# 21n-3: Dormant `--auto-scan` `drive-diag.sh` writes `drive-diag.pid` and on `SIGTERM` stamps
+#        `drive-diag-flushed` + removes `drive-diag.pid` immediately with ZERO USB writes!
+W17_DORM="${W17_DIR}/diag-dormant"
+mkdir -p "${W17_DORM}/usb" "${W17_DORM}/logs" "${W17_DORM}/run" "${W17_DORM}/stage"
+MZD_CMUBOOT_LOCK_DIR="${W17_DORM}/lock" \
+MZD_USB_FAT32_LOCK="${W17_DORM}/usb.lock" \
+MZD_DIAG_STAGE_DIR="${W17_DORM}/stage" \
+MZD_DIAG_RUN_DIR="${W17_DORM}/run" \
+MZD_DIAG_LOG_SRC_DIR="${W17_DORM}/logs" \
+MZD_DIAG_DORMANT_SLEEP_S=30 \
+sh "${INIT_DIR}/drive-diag.sh" --dir "${W17_DORM}/usb" --auto-scan >/dev/null 2>&1 &
+W17_DORM_PID=$!
+w17_w=0
+while [ "$w17_w" -lt 40 ] && [ ! -f "${W17_DORM}/run/drive-diag.pid" ]; do
+    usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+    w17_w=$((w17_w + 1))
+done
+W17_DORM_PID_VAL=""
+[ -f "${W17_DORM}/run/drive-diag.pid" ] && IFS= read -r W17_DORM_PID_VAL < "${W17_DORM}/run/drive-diag.pid" || true
+kill -TERM "$W17_DORM_PID" 2>/dev/null || true
+wait "$W17_DORM_PID" 2>/dev/null || true
+if [ "$W17_DORM_PID_VAL" = "$W17_DORM_PID" ] \
+    && [ ! -e "${W17_DORM}/run/drive-diag.pid" ] \
+    && [ -f "${W17_DORM}/run/drive-diag-flushed" ] \
+    && [ ! -d "${W17_DORM}/usb/mzd-drive-logs" ]; then
+    pass "Wave 17C dormant drive-diag.sh SIGTERM (21n-3): exits immediately on SIGTERM, stamps drive-diag-flushed, cleans PID, and performs 0 USB writes"
+else
+    fail "Wave 17C dormant drive-diag.sh SIGTERM (21n-3): failed (pid='${W17_DORM_PID_VAL}/${W17_DORM_PID}' flushed=$([ -f "${W17_DORM}/run/drive-diag-flushed" ] && echo 1 || echo 0))"
+fi
+
+# 21n-4: `boot_stage()` logs directly to `MZD_INIT_LOG` when set (0 extra forks) and skips symlinks!
+W17_ILOG="${W17_DIR}/init.log"
+W17_ISYM="${W17_DIR}/init-sym.log"
+ln -s "${W17_DIR}/init-sym-target" "$W17_ISYM"
+MZD_INIT_LOG="$W17_ILOG" sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; boot_stage w17c_smoke" >/dev/null
+MZD_INIT_LOG="$W17_ISYM" sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; boot_stage w17c_sym" >/dev/null
+if grep -Fq 'BOOT_STAGE w17c_smoke ' "$W17_ILOG" && [ ! -e "${W17_DIR}/init-sym-target" ]; then
+    pass "Wave 17C boot_stage init.log capture (21n-4): appends BOOT_STAGE milestones to MZD_INIT_LOG and refuses symlinks"
+else
+    fail "Wave 17C boot_stage init.log capture (21n-4): failed"
+fi
+
+# 21n-5 (Wave 17C Road-Trip Rolling Logs):
+#        - MAX_BOOT_DIRS=50 default, 32 MiB log cap, 16 MiB telemetry cap (12 MiB trim keep)
+#        - Incremental byte-offset append across 3 flushes:
+#          * Flush 1 -> full write; record inode & mtime of unchanged file (cmdline.txt & dbus.log)
+#          * Flush 2 (cprxd.log grew, dbus.log & cmdline.txt unchanged) -> cprxd.log delta appended
+#            (exact concatenated content, preserved inode!), unchanged files NOT rewritten (mtime untouched!)
+#          * Flush 3 (cprxd.log shrunk/rotated) -> clean bounded full-copy resync & offset reset!
+#        - Disk-space safety (< 64 MiB free -> prunes oldest boot-* dir while preserving current BOOT_SESSION_DIR!)
+W17_RT="${W17_DIR}/roadtrip"
+mkdir -p "${W17_RT}/usb/mzd-drive-logs/boot-001" "${W17_RT}/usb/mzd-drive-logs/boot-002" \
+    "${W17_RT}/logs" "${W17_RT}/run" "${W17_RT}/stage" "${W17_RT}/offsets"
+: > "${W17_RT}/usb/MZD_DRIVE_DIAG"
+printf 'old1\n' > "${W17_RT}/usb/mzd-drive-logs/boot-001/dmesg.txt"
+printf 'old2\n' > "${W17_RT}/usb/mzd-drive-logs/boot-002/dmesg.txt"
+printf 'console=ttymxc1,115200\n' > "${W17_RT}/proc-cmdline"
+printf ' 1: 10 irq\n' > "${W17_RT}/proc-interrupts"
+printf 'LINE1_INITIAL\n' > "${W17_RT}/logs/cprxd.log"
+printf 'STATIC_DBUS_LINE\n' > "${W17_RT}/logs/dbus.log"
+printf '25.00 50.00\n' > "${W17_RT}/proc-uptime"
+printf '0\n' > "${W17_RT}/gpio43"
+printf '0\n' > "${W17_RT}/rev"
+
+# Mock df: returns 30000 KiB (< 64 MiB) while boot-001 still exists, then 200000 KiB once pruned!
+cat > "${W17_RT}/mock-df.sh" << 'RTDF_EOF'
+#!/bin/sh
+if [ -d "$1/boot-001" ]; then
+    echo 30000
+else
+    echo 200000
+fi
+RTDF_EOF
+chmod +x "${W17_RT}/mock-df.sh"
+
+_w17_rt_flush() {
+    MZD_CMUBOOT_LOCK_DIR="${W17_RT}/lock" \
+    MZD_USB_FAT32_LOCK="${W17_RT}/usb.lock" \
+    MZD_DIAG_STAGE_DIR="${W17_RT}/stage" \
+    MZD_DIAG_RUN_DIR="${W17_RT}/run" \
+    MZD_DIAG_SESSION_FILE="${W17_RT}/run/diag-boot-id" \
+    MZD_DIAG_OFFSETS_DIR="${W17_RT}/offsets" \
+    MZD_DIAG_LOG_SRC_DIR="${W17_RT}/logs" \
+    MZD_DIAG_ADV_LOG="${W17_RT}/adv.log" \
+    MZD_DIAG_HEAVY_CAM="${W17_RT}/hcam.txt" \
+    MZD_DIAG_HEAVY_HW="${W17_RT}/hhw.txt" \
+    MZD_DIAG_TELEM_LOG="${W17_RT}/telem.jsonl" \
+    MZD_DIAG_REVERSE_FILE="${W17_RT}/rev" \
+    MZD_DIAG_GPIO43_FILE="${W17_RT}/gpio43" \
+    MZD_DIAG_SHM_CAM="${W17_RT}/no-shm" \
+    MZD_DIAG_PROC_UPTIME="${W17_RT}/proc-uptime" \
+    MZD_DIAG_PROC_CMDLINE="${W17_RT}/proc-cmdline" \
+    MZD_DIAG_PROC_INTERRUPTS="${W17_RT}/proc-interrupts" \
+    MZD_DIAG_TEST_DF_CMD="${W17_RT}/mock-df.sh" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "${W17_RT}/usb" --once
+}
+
+W17_RT_OUT1=$(_w17_rt_flush 2>&1)
+W17_RT_BOOT="${W17_RT}/usb/mzd-drive-logs/boot-003"
+W17_RT_LATEST="${W17_RT}/usb/mzd-drive-logs/latest"
+
+# Stamp old sentinel mtime (2020-01-01) on unchanged files so Flush 2 proves 0 USB rewrites!
+touch -t 202001010000 "${W17_RT_BOOT}/cmdline.txt" "${W17_RT_LATEST}/cmdline.txt" \
+    "${W17_RT_BOOT}/logs/dbus.log" "${W17_RT_LATEST}/logs/dbus.log"
+W17_MT_CMD_BEFORE=$(stat -c '%Y' "${W17_RT_BOOT}/cmdline.txt" 2>/dev/null || stat -f '%m' "${W17_RT_BOOT}/cmdline.txt")
+W17_MT_DBUS_BEFORE=$(stat -c '%Y' "${W17_RT_BOOT}/logs/dbus.log" 2>/dev/null || stat -f '%m' "${W17_RT_BOOT}/logs/dbus.log")
+W17_INO_CPRX_BEFORE=$(stat -c '%i' "${W17_RT_BOOT}/logs/cprxd.log" 2>/dev/null || stat -f '%i' "${W17_RT_BOOT}/logs/cprxd.log")
+
+# Flush 2: append new bytes to cprxd.log ONLY -> delta appended in-place (same inode!),
+# unchanged cmdline.txt & dbus.log skipped (sentinel mtime untouched!)
+printf 'LINE2_DELTA_APPEND\n' >> "${W17_RT}/logs/cprxd.log"
+_w17_rt_flush >/dev/null 2>&1
+W17_MT_CMD_AFTER=$(stat -c '%Y' "${W17_RT_BOOT}/cmdline.txt" 2>/dev/null || stat -f '%m' "${W17_RT_BOOT}/cmdline.txt")
+W17_MT_DBUS_AFTER=$(stat -c '%Y' "${W17_RT_BOOT}/logs/dbus.log" 2>/dev/null || stat -f '%m' "${W17_RT_BOOT}/logs/dbus.log")
+W17_INO_CPRX_AFTER=$(stat -c '%i' "${W17_RT_BOOT}/logs/cprxd.log" 2>/dev/null || stat -f '%i' "${W17_RT_BOOT}/logs/cprxd.log")
+W17_CPRX_AFTER_F2=$(cat "${W17_RT_BOOT}/logs/cprxd.log" 2>/dev/null || true)
+W17_CPRX_LATEST_F2=$(cat "${W17_RT_LATEST}/logs/cprxd.log" 2>/dev/null || true)
+
+# Flush 3: simulate log shrink/rotation (`cur_sz < prev_off`) -> clean full-copy resync!
+printf 'ROTATED_FRESH\n' > "${W17_RT}/logs/cprxd.log"
+_w17_rt_flush >/dev/null 2>&1
+W17_CPRX_AFTER_F3=$(cat "${W17_RT_BOOT}/logs/cprxd.log" 2>/dev/null || true)
+W17_CPRX_LATEST_F3=$(cat "${W17_RT_LATEST}/logs/cprxd.log" 2>/dev/null || true)
+W17_OFF_F3=$(cat "${W17_RT}/offsets/off.logs__cprxd.log" 2>/dev/null || true)
+
+W17_EXP_F2=$(printf 'LINE1_INITIAL\nLINE2_DELTA_APPEND')
+if printf '%s\n' "$W17_RT_OUT1" | grep -Fq 'max_boots=50' \
+    && grep -Fq 'LOG_COPY_MAX_BYTES=33554432' "${INIT_DIR}/drive-diag.sh" \
+    && grep -Fq 'TELEM_LOG_MAX_BYTES=16777216' "${INIT_DIR}/drive-diag.sh" \
+    && grep -Fq 'TELEM_LOG_TRIM_KEEP_BYTES=12582912' "${INIT_DIR}/drive-diag.sh" \
+    && [ ! -d "${W17_RT}/usb/mzd-drive-logs/boot-001" ] \
+    && [ -d "${W17_RT}/usb/mzd-drive-logs/boot-002" ] \
+    && [ -d "$W17_RT_BOOT" ] \
+    && [ "$W17_MT_CMD_BEFORE" = "$W17_MT_CMD_AFTER" ] \
+    && [ "$W17_MT_DBUS_BEFORE" = "$W17_MT_DBUS_AFTER" ] \
+    && [ "$W17_INO_CPRX_BEFORE" = "$W17_INO_CPRX_AFTER" ] \
+    && [ "$W17_CPRX_AFTER_F2" = "$W17_EXP_F2" ] \
+    && [ "$W17_CPRX_LATEST_F2" = "$W17_EXP_F2" ] \
+    && [ "$W17_CPRX_AFTER_F3" = "ROTATED_FRESH" ] \
+    && [ "$W17_CPRX_LATEST_F3" = "ROTATED_FRESH" ] \
+    && [ "$W17_OFF_F3" = "14" ]; then
+    pass "Wave 17C road-trip rolling logs (21n-5): MAX_BOOT_DIRS=50, 32 MiB/16 MiB caps, <64 MiB disk-space pruning, incremental delta append (0 B on unchanged!), & shrink/rotation fallback verified"
+else
+    fail "Wave 17C road-trip rolling logs (21n-5): failed (cmd_mt=${W17_MT_CMD_BEFORE}/${W17_MT_CMD_AFTER} dbus_mt=${W17_MT_DBUS_BEFORE}/${W17_MT_DBUS_AFTER} ino=${W17_INO_CPRX_BEFORE}/${W17_INO_CPRX_AFTER} f2='${W17_CPRX_AFTER_F2}' f3='${W17_CPRX_AFTER_F3}' off3='${W17_OFF_F3}' b1=$([ -d "${W17_RT}/usb/mzd-drive-logs/boot-001" ] && echo 1 || echo 0))"
 fi
 
 echo ""

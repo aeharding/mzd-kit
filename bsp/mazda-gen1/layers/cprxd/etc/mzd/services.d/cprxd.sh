@@ -158,6 +158,66 @@ resolve_cprx_bt_alias() {
     return 0
 }
 
+# Compact OS-agnostic Wi-Fi AP SSID helpers (1:1 parity with `lib-boot-fast.sh` & `bt_worker.rs`).
+_cprx_derive_wifi_ssid_from_os_name() {
+    _ds=$(printf '%s\n' "$1" | LC_ALL=C tr -cd '\040-\176\011\012' | LC_ALL=C awk '
+        function is_sv(t) { return (t ~ /^[vV]?[0-9]+\.[0-9]/) }
+        {
+            gsub(/[ \t]+/, " "); sub(/^ /, ""); sub(/ $/, "")
+            if ($0 == "") next
+            n = split($0, a, " ")
+            while (n > 1 && is_sv(a[n])) n--
+            if (n > 1 && tolower(a[n]) == "os") n--
+            b = a[1]; for (i = 2; i <= n; i++) b = b " " a[i]
+            if (b == "" || tolower(b) == "mazda") exit
+            if (tolower(substr(b, 1, 6)) == "mazda ") {
+                r = substr(b, 7); sub(/^ +/, "", r)
+                if (r == "") exit
+                f = "Mazda " r
+            } else { f = "Mazda " b }
+            s = substr(f, 1, 32); sub(/ +$/, "", s)
+            if (s != "") print s
+            exit
+        }')
+    [ -n "$_ds" ] || return 1
+    printf '%s\n' "$_ds"
+}
+
+_cprx_resolve_wifi_ssid() {
+    _rs_tmp="${1:-${CPRX_ROOT}/tmp/mzd-wifi-ssid}"
+    _rs_etc="${2:-${CPRX_ROOT}/etc/mzd}"
+
+    for _rs_f in "$_rs_tmp" "${_rs_etc}/wifi-ssid"; do
+        if [ -f "$_rs_f" ] && [ ! -L "$_rs_f" ] && [ -r "$_rs_f" ]; then
+            _rs_s=$(LC_ALL=C tr -cd '\040-\176\011\012' < "$_rs_f" 2>/dev/null | LC_ALL=C awk '
+                { gsub(/[ \t]+/, " "); sub(/^ /, ""); sub(/ $/, "");
+                  if ($0 != "") { s = substr($0, 1, 32); sub(/ +$/, "", s); if (s != "") { print s; exit } } }')
+            if [ -n "$_rs_s" ]; then printf '%s\n' "$_rs_s"; return 0; fi
+        fi
+    done
+
+    if [ -f "${_rs_etc}/guest.toml" ] && [ ! -L "${_rs_etc}/guest.toml" ] && [ -r "${_rs_etc}/guest.toml" ]; then
+        _rs_os=$(LC_ALL=C awk '
+            { sub(/\015$/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+            /^$/ || /^#/ { next }
+            /^\[/ { h = $0; sub(/#.*$/, "", h); sub(/[ \t]+$/, "", h); ing = (h == "[guest]"); next }
+            ing && /^name[ \t]*=/ {
+                v = $0; sub(/^name[ \t]*=[ \t]*/, "", v)
+                if (substr(v, 1, 1) == "\"") { v = substr(v, 2); sub(/".*$/, "", v) }
+                else if (substr(v, 1, 1) == "\047") { v = substr(v, 2); sub(/\047.*$/, "", v) }
+                else { sub(/#.*$/, "", v); sub(/[ \t]+$/, "", v) }
+                if (v != "") { print v; exit }
+            }' "${_rs_etc}/guest.toml" 2>/dev/null)
+        if [ -n "$_rs_os" ]; then
+            if _rs_s=$(_cprx_derive_wifi_ssid_from_os_name "$_rs_os"); then
+                printf '%s\n' "$_rs_s"; return 0
+            fi
+        fi
+    fi
+
+    printf '%s\n' "Mazda Connect"
+}
+
 # Check whether a non-symlink directory already has exact mode 0700 (avoids EROFS chmod on RO p4!).
 _cprx_dir_is_0700() {
     [ -d "$1" ] && [ ! -L "$1" ] || return 1
@@ -510,18 +570,8 @@ if [ -z "$cp_psk" ]; then
     done
 fi
 
-cp_ssid=""
-for ssid_file in "${CPRX_ROOT}/tmp/mzd-wifi-ssid" "${CPRX_ROOT}/etc/mzd/wifi-ssid"; do
-    if [ -f "$ssid_file" ] && [ ! -L "$ssid_file" ] && [ -r "$ssid_file" ]; then
-        IFS= read -r cand_ssid < "$ssid_file" 2>/dev/null || cand_ssid=""
-        case "$cand_ssid" in *[!0-9A-Za-z' '._-]*) cand_ssid=$(_cprx_clean_line "$cand_ssid") ;; esac
-        if [ -n "$cand_ssid" ]; then
-            cp_ssid="$cand_ssid"
-            break
-        fi
-    fi
-done
-[ -n "$cp_ssid" ] || cp_ssid="MZD-AP"
+cp_ssid=$(_cprx_resolve_wifi_ssid "${CPRX_ROOT}/tmp/mzd-wifi-ssid" "${CPRX_ROOT}/etc/mzd")
+[ -n "$cp_ssid" ] || cp_ssid="Mazda Connect"
 
 # Wave 14A: When `early_radio_spawned` launches alongside `mzdd` (~0.60 s), `mzdd` writes
 # `/run/mzd-init/bt-name` within ~50-120 ms. Wait up to <= 200 ms (20 x 10 ms; 0 ms fast path

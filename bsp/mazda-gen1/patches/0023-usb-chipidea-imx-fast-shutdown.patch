@@ -1,0 +1,97 @@
+From: mzd-kit <dev@mzd-kit.org>
+Subject: [PATCH] usb: chipidea: imx: quiesce EHCI DMA/IRQs on Mazda Gen-1 reboot/poweroff
+
+Upstream `ci_hdrc_imx_shutdown()` unconditionally calls `ci_hdrc_imx_remove()`,
+which invokes `ci_hdrc_remove_device()` -> `usb_remove_hcd()` ->
+`scsi_remove_host()` -> `del_gendisk()`. When a removable USB flash drive is
+plugged in during `LINUX_REBOOT_CMD_RESTART` or `LINUX_REBOOT_CMD_POWER_OFF`
+(e.g. a Stage 2 OS-update stick or diagnostic stick), tearing down the mounted
+SCSI/USB stack inside `device_shutdown()` can stall indefinitely before
+`machine_restart()` ever fires `imx2-wdt`.
+
+On Mazda Connect Gen-1 (`mazda,cmu-gen1`) during `SYSTEM_RESTART` or
+`SYSTEM_POWER_OFF`, cleanly disable controller/wakeup IRQs, mask `OP_USBINTR`,
+clear `USBCMD_RS | CMD_PSE | CMD_ASE` (with bounded <=16 ms wait for
+`STS_HALT` in host mode), and clear `OP_USBSTS` without calling
+`ci_hdrc_imx_remove()`. Runtime-PM barriers ensure MMIO is never touched while
+clocks are gated (`in_lpm == true`).
+---
+ drivers/usb/chipidea/ci_hdrc_imx.c | 57 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/drivers/usb/chipidea/ci_hdrc_imx.c b/drivers/usb/chipidea/ci_hdrc_imx.c
+--- a/drivers/usb/chipidea/ci_hdrc_imx.c
++++ b/drivers/usb/chipidea/ci_hdrc_imx.c
+@@ -17,8 +17,10 @@
+ #include <linux/clk.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/pm_qos.h>
++#include <linux/delay.h>
+ 
+ #include "ci.h"
++#include "bits.h"
+ #include "ci_hdrc_imx.h"
+ 
+ struct ci_hdrc_imx_platform_flag {
+@@ -628,6 +630,61 @@ static void ci_hdrc_imx_remove(struct platform_device *pdev)
+ 
+ static void ci_hdrc_imx_shutdown(struct platform_device *pdev)
+ {
++	struct ci_hdrc_imx_data *data = platform_get_drvdata(pdev);
++
++	/*
++	 * On Mazda Connect Gen-1 warm restart / power-off, calling full
++	 * ci_hdrc_imx_remove() tears down the HCD and USB/SCSI block stacks
++	 * (usb_remove_hcd -> scsi_remove_host -> del_gendisk), which can hang
++	 * indefinitely if a removable USB flash drive is still mounted or has
++	 * in-flight I/O. Quiesce EHCI DMA and controller IRQs cleanly instead.
++	 */
++	if (data && of_machine_is_compatible("mazda,cmu-gen1") &&
++	    (system_state == SYSTEM_RESTART ||
++	     system_state == SYSTEM_POWER_OFF)) {
++		if (data->wakeup_irq > 0)
++			disable_irq_nosync(data->wakeup_irq);
++
++		if (data->supports_runtime_pm) {
++			pm_runtime_get_noresume(&pdev->dev);
++			pm_runtime_barrier(&pdev->dev);
++		}
++
++		if (!data->in_lpm && data->ci_pdev) {
++			struct ci_hdrc *ci;
++
++			pm_runtime_get_noresume(&data->ci_pdev->dev);
++			pm_runtime_barrier(&data->ci_pdev->dev);
++			ci = platform_get_drvdata(data->ci_pdev);
++			if (ci && !ci->in_lpm &&
++			    ci->hw_bank.regmap[OP_USBCMD] &&
++			    ci->hw_bank.regmap[OP_USBINTR] &&
++			    ci->hw_bank.regmap[OP_USBSTS]) {
++				int i;
++
++				if (ci->irq > 0)
++					disable_irq_nosync(ci->irq);
++				hw_write(ci, OP_USBINTR, ~0, 0);
++				hw_write(ci, OP_USBCMD,
++					 USBCMD_RS | CMD_PSE | CMD_ASE, 0);
++				if (ci->role == CI_ROLE_HOST) {
++					for (i = 0; i < 16; i++) {
++						if (hw_read(ci, OP_USBSTS,
++							    STS_HALT))
++							break;
++						mdelay(1);
++					}
++				}
++				hw_test_and_clear(ci, OP_USBSTS, ~0);
++			}
++			pm_runtime_put_noidle(&data->ci_pdev->dev);
++		}
++
++		if (data->supports_runtime_pm)
++			pm_runtime_put_noidle(&pdev->dev);
++		return;
++	}
++
+ 	ci_hdrc_imx_remove(pdev);
+ }
+ 

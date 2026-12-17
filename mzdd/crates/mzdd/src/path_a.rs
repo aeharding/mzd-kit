@@ -12,8 +12,22 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub(crate) const BOOT_MENU_RAN_MARKER: &str = "/run/mzd-boot/menu-ran";
+pub(crate) const HOSTAPD_PID_PATH: &str = "/run/mzd-init/hostapd.pid";
+pub(crate) const DRIVE_DIAG_PID_PATH: &str = "/run/mzd-init/drive-diag.pid";
+pub(crate) const DRIVE_DIAG_FLUSHED_PATH: &str = "/run/mzd-init/drive-diag-flushed";
+pub(crate) const FLIGHT_RECORDER_TMP_PATH: &str = "/tmp/mzdd-flight-recorder.txt";
+pub(crate) const DRIVE_DIAG_FLUSH_WAIT_MS: u64 = 800;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const USB_BUNDLE_MOUNT_PREFIX: &str = "/run/mzd/usb-bundle";
 const MZD_BOOT_BIN: &str = "/bin/mzd-boot";
 const MAX_HELPER_STDERR_BYTES: usize = 4096;
+#[cfg(target_os = "linux")]
+const REBOOT_WATCHDOG_DEV: &str = "/dev/watchdog";
+#[cfg(target_os = "linux")]
+const REBOOT_WATCHDOG_TIMEOUT_SECS: u32 = 5;
+/// Linux `WDIOC_SETTIMEOUT` (`_IOWR('W', 6, int)` = `0xC004_5706` on ARMv7, x86_64, & AArch64).
+#[cfg(target_os = "linux")]
+const WDIOC_SETTIMEOUT: libc::c_ulong = 0xC004_5706;
 
 /// Run a lifecycle helper binary (`mzd-boot` / `mzd-carrier`), drain stderr with a bounded 4 KiB
 /// capture (never blocking the child on pipe backpressure and never discarding errors silently),
@@ -147,6 +161,355 @@ pub(crate) fn wait_pid_gone(pid: libc::pid_t, timeout_ms: u64) {
             return;
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Strictly symlink-safe PID-file reader: accepts ONLY regular non-symlink files (bounded to 32 B)
+/// containing a positive PID (`> 1` and `!= own_pid`) so `mzdd` can never signal PID 1, a process
+/// group (`<= 0`), itself, or follow an attacker/stale symlink.
+pub(crate) fn read_pid_file_safe(path: &Path) -> Option<libc::pid_t> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 32];
+    let n = f.read(&mut buf).ok()?;
+    let s = std::str::from_utf8(&buf[..n]).ok()?.trim();
+    let pid: libc::pid_t = s.parse().ok()?;
+    let own = unsafe { libc::getpid() };
+    if pid <= 1 || pid == own {
+        return None;
+    }
+    Some(pid)
+}
+
+/// Send `SIGTERM` to a daemon identified by a regular non-symlink PID file (`read_pid_file_safe`).
+/// Returns `Some(pid)` when `kill(pid, SIGTERM)` succeeded, `None` if absent/invalid/already gone.
+pub(crate) fn stop_process_from_pidfile(path: &Path) -> Option<libc::pid_t> {
+    let pid = read_pid_file_safe(path)?;
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc == 0 {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+/// Immediately signal `hostapd` (`SIGTERM` -> 802.11 Deauth to connected phones) on ACC-OFF.
+pub(crate) fn stop_hostapd_for_acc_off() -> Option<libc::pid_t> {
+    stop_process_from_pidfile(Path::new(HOSTAPD_PID_PATH))
+}
+
+/// Bring `wlan0` down directly via `SIOCSIFFLAGS` clearing `IFF_UP` (zero shell fork!).
+/// Returns `Ok(true)` if `IFF_UP` was cleared, `Ok(false)` if already down or interface absent.
+pub(crate) fn bring_wlan0_down_ioctl() -> Result<bool, String> {
+    bring_iface_down_ioctl("wlan0")
+}
+
+#[cfg(target_os = "linux")]
+fn bring_iface_down_ioctl(ifname: &str) -> Result<bool, String> {
+    if ifname.is_empty() || ifname.len() >= libc::IFNAMSIZ || ifname.contains('\0') {
+        return Err(format!("invalid interface name: {ifname:?}"));
+    }
+    struct FdGuard(libc::c_int);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(format!(
+            "socket(AF_INET, SOCK_DGRAM): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let guard = FdGuard(fd);
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, &src) in ifr.ifr_name.iter_mut().zip(ifname.as_bytes().iter()) {
+        *dst = src as libc::c_char;
+    }
+    let grc = unsafe { libc::ioctl(guard.0, libc::SIOCGIFFLAGS as _, &mut ifr) };
+    if grc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENODEV) {
+            return Ok(false);
+        }
+        return Err(format!("SIOCGIFFLAGS({ifname}): {err}"));
+    }
+    let cur_flags = unsafe { ifr.ifr_ifru.ifru_flags };
+    if (cur_flags & (libc::IFF_UP as libc::c_short)) == 0 {
+        return Ok(false);
+    }
+    ifr.ifr_ifru.ifru_flags = cur_flags & !(libc::IFF_UP as libc::c_short);
+    let src = unsafe { libc::ioctl(guard.0, libc::SIOCSIFFLAGS as _, &mut ifr) };
+    if src != 0 {
+        return Err(format!(
+            "SIOCSIFFLAGS({ifname}, ~IFF_UP): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bring_iface_down_ioctl(_ifname: &str) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// Atomically dump `mzdd`'s 64 KiB Flight Recorder to tmpfs (`path`) before signaling `drive-diag.sh`
+/// `SIGTERM` so `drive-diag.sh`'s fast shutdown path captures the complete final flight trace with
+/// ZERO Unix-socket IPC deadlock while `mzdd` waits `<= 800 ms`!
+pub(crate) fn dump_flight_recorder_to_tmp(
+    flight: &mzdd_core::flight::FlightRecorder,
+    path: &Path,
+) -> bool {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return false;
+        }
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if let Ok(pm) = std::fs::symlink_metadata(parent) {
+        if pm.file_type().is_symlink() || !pm.file_type().is_dir() {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("fr"),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::write(&tmp, flight.dump_text()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// Returns `true` if `pid` no longer exists (`ESRCH`) OR is already an exited zombie (`Z`/`X`)
+/// awaiting PID 1 `/init` periodic reaping (so `wait_drive_diag_flushed` never spins 800 ms on a
+/// finished zombie!).
+pub(crate) fn is_pid_gone_or_zombie(pid: libc::pid_t) -> bool {
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // Format: `<pid> (<comm>) <state> ...` — find last `)` in case `<comm>` contains `)`.
+            if let Some(after) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) {
+                if matches!(after.as_bytes().first(), Some(b'Z' | b'X' | b'x')) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Signal `drive-diag.sh` (`SIGTERM`) for an immediate fast USB shutdown flush.
+/// Returns `Some(pid)` if signaled, `None` if absent (`0 ms` overhead when not running).
+pub(crate) fn signal_drive_diag_for_flush(pid_path: &Path) -> Option<libc::pid_t> {
+    stop_process_from_pidfile(pid_path)
+}
+
+/// Wait up to `timeout_ms` for a previously signaled `drive-diag.sh` to complete its fast flush
+/// (marked by regular non-symlink `flushed_path` or process exit/zombie). Returns immediately
+/// (`0 ms`) when `pid` is `None`.
+pub(crate) fn wait_drive_diag_flushed(
+    pid: Option<libc::pid_t>,
+    flushed_path: &Path,
+    timeout_ms: u64,
+) -> bool {
+    let Some(dpid) = pid else {
+        return true;
+    };
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let marker_ready = std::fs::symlink_metadata(flushed_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+        if marker_ready || is_pid_gone_or_zombie(dpid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_proc_mount_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push('\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push('\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push('\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Parse `/proc/mounts` and return every mountpoint at or beneath `/run/mzd/usb-bundle`,
+/// sorted deepest-first so nested mounts detach cleanly before parent mounts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_usb_bundle_mountpoints(proc_mounts: &str) -> Vec<String> {
+    let mut mounts = Vec::new();
+    for line in proc_mounts.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(_dev) = fields.next() else {
+            continue;
+        };
+        let Some(raw_mnt) = fields.next() else {
+            continue;
+        };
+        let mnt = unescape_proc_mount_path(raw_mnt);
+        let trimmed = mnt.trim_end_matches('/');
+        if trimmed == USB_BUNDLE_MOUNT_PREFIX
+            || trimmed
+                .strip_prefix(USB_BUNDLE_MOUNT_PREFIX)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            mounts.push(mnt);
+        }
+    }
+    mounts.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    mounts.dedup();
+    mounts
+}
+
+/// Best-effort lazy detach (`MNT_DETACH`) of all `/run/mzd/usb-bundle/*` mounts right before
+/// `libc::reboot()` so mounted FAT32 update/diagnostic USB drives never stall kernel shutdown.
+pub(crate) fn detach_unmount_usb_bundles() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        let Ok(raw) = std::fs::read_to_string("/proc/mounts") else {
+            return 0;
+        };
+        let targets = parse_usb_bundle_mountpoints(&raw);
+        let mut detached = 0usize;
+        for mp in targets {
+            let Ok(c_mp) = CString::new(mp.as_str()) else {
+                continue;
+            };
+            let rc = unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH) };
+            if rc == 0 {
+                detached += 1;
+            } else {
+                eprintln!(
+                    "mzdd: umount2({mp}, MNT_DETACH) before reboot failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        detached
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Best-effort hardware watchdog backstop (`/dev/watchdog`, `imx2-wdt`, `timeout = 5 s`) armed
+/// strictly right before `libc::reboot(LINUX_REBOOT_CMD_RESTART)` so i.MX6Q WDOG1 guarantees a
+/// clean hardware reset within 5 s even if any kernel shutdown path ever stalls.
+#[cfg(target_os = "linux")]
+fn arm_hardware_watchdog_backstop(timeout_secs: u32) -> Option<libc::c_int> {
+    use std::ffi::CString;
+    use std::os::unix::fs::MetadataExt;
+
+    let path = Path::new(REBOOT_WATCHDOG_DEV);
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return None;
+    };
+    if meta.file_type().is_symlink() || (meta.mode() & libc::S_IFMT) != libc::S_IFCHR {
+        eprintln!(
+            "mzdd: refusing non-char/symlink watchdog node {}",
+            path.display()
+        );
+        return None;
+    }
+    let cpath = CString::new(REBOOT_WATCHDOG_DEV).ok()?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        eprintln!(
+            "mzdd: watchdog backstop open({REBOOT_WATCHDOG_DEV}) skipped: {}",
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+    let mut secs = timeout_secs as libc::c_int;
+    let rc = unsafe { libc::ioctl(fd, WDIOC_SETTIMEOUT as _, &mut secs) };
+    if rc != 0 {
+        eprintln!(
+            "mzdd: watchdog WDIOC_SETTIMEOUT({timeout_secs}s) failed (keeping default timeout): {}",
+            std::io::Error::last_os_error()
+        );
+    } else {
+        eprintln!("mzdd: armed {REBOOT_WATCHDOG_DEV} hardware backstop (timeout={secs}s)");
+    }
+    Some(fd)
+}
+
+#[cfg(target_os = "linux")]
+fn disarm_hardware_watchdog_backstop(fd: Option<libc::c_int>) {
+    if let Some(fd) = fd {
+        let magic = b'V';
+        unsafe {
+            let _ = libc::write(fd, (&magic as *const u8).cast::<libc::c_void>(), 1);
+            libc::close(fd);
+        }
     }
 }
 
@@ -867,7 +1230,9 @@ fn write_next_action_on_data_partition(data_dev: &str, valid: &str) -> Result<()
 #[cfg(target_os = "linux")]
 fn request_path_a_next_action<F: FnMut()>(
     action: &str,
-    mut before_reboot: F,
+    flight: &mut mzdd_core::flight::FlightRecorder,
+    now_ms: u64,
+    before_reboot: F,
 ) -> Result<(), String> {
     let valid = validate_path_a_next_action(action)?;
     let data_dev = resolve_active_path_a_dev()
@@ -894,23 +1259,45 @@ fn request_path_a_next_action<F: FnMut()>(
     ];
     spawn_and_wait_logged(MZD_BOOT_BIN, &args)?;
     eprintln!(
-        "mzdd: armed MZB1 next-action={} (file_action={:?}); sleeping LVDS and rebooting into Stage 1",
+        "mzdd: armed MZB1 next-action={} (file_action={:?}); flushing diag, sleeping LVDS and rebooting into Stage 1",
         plan.mzb1_action, plan.write_data_file_action
     );
-    before_reboot();
-    hardware_reboot_restart()
+    flight.record(
+        now_ms,
+        "lifecycle",
+        &format!(
+            "reboot_handoff armed mzb1={} file_action={:?}",
+            plan.mzb1_action, plan.write_data_file_action
+        ),
+    );
+    prepare_and_hardware_reboot(valid, flight, now_ms, before_reboot)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn request_path_a_next_action<F: FnMut()>(action: &str, _before_reboot: F) -> Result<(), String> {
+fn request_path_a_next_action<F: FnMut()>(
+    action: &str,
+    _flight: &mut mzdd_core::flight::FlightRecorder,
+    _now_ms: u64,
+    _before_reboot: F,
+) -> Result<(), String> {
     let _ = validate_path_a_next_action(action)?;
     Err("Path A next-action reboot requires Linux".to_owned())
 }
 
-pub(crate) fn invoke_boot_menu<F: FnMut()>(stock_backup: &Path, before_reboot: F) {
+pub(crate) fn invoke_boot_menu<F: FnMut()>(
+    stock_backup: &Path,
+    flight: &mut mzdd_core::flight::FlightRecorder,
+    now_ms: u64,
+    before_reboot: F,
+) {
     if path_a_p4_has_os_meta() {
-        if let Err(e) = request_path_a_next_action("menu", before_reboot) {
+        if let Err(e) = request_path_a_next_action("menu", flight, now_ms, before_reboot) {
             eprintln!("mzdd: Path A boot menu handoff failed (refusing inline fallback): {e}");
+            flight.record(
+                now_ms,
+                "lifecycle",
+                &format!("reboot_handoff menu failed ({e})"),
+            );
         }
         return;
     }
@@ -947,18 +1334,64 @@ pub(crate) fn choose_reboot_stock_plan(path_a_available: bool, live_usb: bool) -
     }
 }
 
+fn prepare_and_hardware_reboot<F: FnMut()>(
+    reason: &str,
+    flight: &mut mzdd_core::flight::FlightRecorder,
+    now_ms: u64,
+    mut before_reboot: F,
+) -> Result<(), String> {
+    flight.record(
+        now_ms,
+        "lifecycle",
+        &format!("reboot_handoff begin reason={reason}"),
+    );
+    // 1. Pre-dump final flight recorder into RAM tmpfs & fast-flush `drive-diag.sh` (<= 800 ms,
+    //    0 ms when absent/dormant) so zero real-car pre-reboot logs are lost!
+    if read_pid_file_safe(Path::new(DRIVE_DIAG_PID_PATH)).is_some() {
+        let _ = dump_flight_recorder_to_tmp(flight, Path::new(FLIGHT_RECORDER_TMP_PATH));
+    }
+    let diag_pid = signal_drive_diag_for_flush(Path::new(DRIVE_DIAG_PID_PATH));
+    let diag_flushed = wait_drive_diag_flushed(
+        diag_pid,
+        Path::new(DRIVE_DIAG_FLUSHED_PATH),
+        DRIVE_DIAG_FLUSH_WAIT_MS,
+    );
+    flight.record(
+        now_ms,
+        "lifecycle",
+        &format!("reboot_handoff diag_flushed={diag_flushed} pid={diag_pid:?}"),
+    );
+    // 2. Detach-unmount any `/run/mzd/usb-bundle/*` mounts so mounted USB sticks cannot hang shutdown.
+    let detached = detach_unmount_usb_bundles();
+    if detached > 0 {
+        flight.record(
+            now_ms,
+            "lifecycle",
+            &format!("reboot_handoff detached_usb_bundles={detached}"),
+        );
+    }
+    // 3. Sleep LVDS (`PWM=0` + 8 ms + `SleepMode 6`) and cleanly join hardware worker threads.
+    before_reboot();
+    // 4. Clean RO `p4` quiesce + `sync()` + 5 s `/dev/watchdog` backstop + `LINUX_REBOOT_CMD_RESTART`.
+    hardware_reboot_restart()
+}
+
 fn hardware_reboot_restart() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         unsafe {
             libc::sync();
-            let rc = libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
-            if rc != 0 {
-                return Err(format!(
-                    "reboot(LINUX_REBOOT_CMD_RESTART) failed: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
+        }
+        let _ = quiesce_p3_persist_ro_for_powerdown();
+        unsafe {
+            libc::sync();
+        }
+        let wdt_fd = arm_hardware_watchdog_backstop(REBOOT_WATCHDOG_TIMEOUT_SECS);
+        let rc = unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_RESTART) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            disarm_hardware_watchdog_backstop(wdt_fd);
+            return Err(format!("reboot(LINUX_REBOOT_CMD_RESTART) failed: {err}"));
         }
         Ok(())
     }
@@ -983,7 +1416,9 @@ pub(crate) fn invoke_reboot_stock<F: FnMut()>(
                 "lifecycle",
                 "reboot-stock: path_a next-action=boot-stock",
             );
-            if let Err(e) = request_path_a_next_action("boot-stock", &mut before_reboot) {
+            if let Err(e) =
+                request_path_a_next_action("boot-stock", flight, now_ms, &mut before_reboot)
+            {
                 eprintln!("mzdd: Two-Stage next-action=boot-stock failed: {e}");
                 flight.record(
                     now_ms,
@@ -999,8 +1434,12 @@ pub(crate) fn invoke_reboot_stock<F: FnMut()>(
                         "lifecycle",
                         "reboot-stock: fallback live_usb hardware restart",
                     );
-                    before_reboot();
-                    if let Err(re) = hardware_reboot_restart() {
+                    if let Err(re) = prepare_and_hardware_reboot(
+                        "live-usb-reboot-stock-fallback",
+                        flight,
+                        now_ms,
+                        &mut before_reboot,
+                    ) {
                         eprintln!("mzdd: hardware restart failed: {re}");
                         flight.record(
                             now_ms,
@@ -1020,8 +1459,12 @@ pub(crate) fn invoke_reboot_stock<F: FnMut()>(
                 "lifecycle",
                 "reboot-stock: live_usb hardware restart",
             );
-            before_reboot();
-            if let Err(e) = hardware_reboot_restart() {
+            if let Err(e) = prepare_and_hardware_reboot(
+                "live-usb-reboot-stock",
+                flight,
+                now_ms,
+                &mut before_reboot,
+            ) {
                 eprintln!("mzdd: Live-USB reboot-stock hardware restart failed: {e}");
                 flight.record(
                     now_ms,
@@ -1039,11 +1482,21 @@ pub(crate) fn invoke_reboot_stock<F: FnMut()>(
     }
 }
 
-pub(crate) fn invoke_uninstall<F: FnMut()>(before_reboot: F) {
+pub(crate) fn invoke_uninstall<F: FnMut()>(
+    flight: &mut mzdd_core::flight::FlightRecorder,
+    now_ms: u64,
+    before_reboot: F,
+) {
     if path_a_p4_has_os_meta() {
-        if let Err(e) = request_path_a_next_action("confirm-restore", before_reboot) {
+        if let Err(e) = request_path_a_next_action("confirm-restore", flight, now_ms, before_reboot)
+        {
             eprintln!(
                 "mzdd: Two-Stage restore-factory handoff failed (refusing inline fallback): {e}"
+            );
+            flight.record(
+                now_ms,
+                "lifecycle",
+                &format!("reboot_handoff confirm-restore failed ({e})"),
             );
         }
         return;
@@ -1056,6 +1509,8 @@ pub(crate) fn invoke_uninstall<F: FnMut()>(before_reboot: F) {
 pub(crate) fn invoke_usb_update<F: FnMut()>(
     req: &UsbUpdateRequest,
     stock_backup: &Path,
+    flight: &mut mzdd_core::flight::FlightRecorder,
+    now_ms: u64,
     before_reboot: F,
 ) {
     if req.bundle.bundle_dir.is_empty() {
@@ -1069,9 +1524,16 @@ pub(crate) fn invoke_usb_update<F: FnMut()>(
         }
         UsbUpdateMode::Install => {
             if path_a_p4_has_os_meta() {
-                if let Err(e) = request_path_a_next_action("confirm-install", before_reboot) {
+                if let Err(e) =
+                    request_path_a_next_action("confirm-install", flight, now_ms, before_reboot)
+                {
                     eprintln!(
                         "mzdd: Two-Stage confirm-install handoff failed (refusing inline fallback): {e}"
+                    );
+                    flight.record(
+                        now_ms,
+                        "lifecycle",
+                        &format!("reboot_handoff confirm-install failed ({e})"),
                     );
                 }
                 return;
@@ -1472,10 +1934,112 @@ tmpfs /var tmpfs rw,relatime,size=65536k 0 0
         // Pre-reboot LVDS sleep hook must NEVER run when next-action validation fails or
         // Two-Stage p4/MZB1 handoff is unavailable (screen stays alive on rejected handoff).
         let mut hook_calls = 0usize;
-        assert!(request_path_a_next_action("invalid-action", || hook_calls += 1).is_err());
-        assert_eq!(hook_calls, 0);
         let mut flight = mzdd_core::flight::FlightRecorder::default();
+        assert!(
+            request_path_a_next_action("invalid-action", &mut flight, 500, || hook_calls += 1)
+                .is_err()
+        );
+        assert_eq!(hook_calls, 0);
         invoke_reboot_stock(false, &mut flight, 1_000, || hook_calls += 1);
         assert_eq!(hook_calls, 0);
+    }
+
+    #[test]
+    fn wave17c_pid_file_usb_mount_parser_flight_dump_and_diag_flush_wait() {
+        let base = std::env::temp_dir().join(format!(
+            "mzdd-w17c-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Symlink-safe PID reader rejects missing, symlink, <= 1, own PID, and garbage.
+        assert_eq!(read_pid_file_safe(&base.join("missing.pid")), None);
+        let pid_valid = base.join("valid.pid");
+        std::fs::write(&pid_valid, b"999999\n").unwrap();
+        assert_eq!(read_pid_file_safe(&pid_valid), Some(999_999));
+
+        let pid_one = base.join("one.pid");
+        std::fs::write(&pid_one, b"1\n").unwrap();
+        assert_eq!(read_pid_file_safe(&pid_one), None);
+
+        let pid_self = base.join("self.pid");
+        std::fs::write(&pid_self, format!("{}\n", std::process::id())).unwrap();
+        assert_eq!(read_pid_file_safe(&pid_self), None);
+
+        let pid_sym = base.join("sym.pid");
+        std::os::unix::fs::symlink(&pid_valid, &pid_sym).unwrap();
+        assert_eq!(read_pid_file_safe(&pid_sym), None);
+
+        // 2. `/proc/mounts` USB bundle mountpoint parser filters strictly `/run/mzd/usb-bundle*`,
+        //    unescapes `\040`, and sorts deepest-first.
+        let sample_mounts = "\
+/dev/mmcblk0p4 /mnt/p3-persist ext4 rw,noatime 0 0\n\
+/dev/sda1 /run/mzd/usb-bundle/sda1 vfat ro,noatime 0 0\n\
+/dev/sdb1 /run/mzd/usb-bundle/sdb1/sub\\040dir vfat ro 0 0\n\
+/dev/sdc1 /run/mzd/usb-bundle-other vfat ro 0 0\n\
+/dev/sdd1 /run/mzd/usb-bundle vfat ro 0 0\n";
+        assert_eq!(
+            parse_usb_bundle_mountpoints(sample_mounts),
+            vec![
+                "/run/mzd/usb-bundle/sdb1/sub dir".to_owned(),
+                "/run/mzd/usb-bundle/sda1".to_owned(),
+                "/run/mzd/usb-bundle".to_owned(),
+            ]
+        );
+
+        // 3. Atomic flight-recorder tmpfs dump writes regular file & rejects symlinks.
+        let mut flight = mzdd_core::flight::FlightRecorder::default();
+        flight.record(1_234, "lifecycle", "reboot_handoff begin reason=menu");
+        let fr_path = base.join("mzdd-flight-recorder.txt");
+        assert!(dump_flight_recorder_to_tmp(&flight, &fr_path));
+        let fr_txt = std::fs::read_to_string(&fr_path).unwrap();
+        assert!(
+            fr_txt.contains("reboot_handoff begin reason=menu"),
+            "{fr_txt}"
+        );
+        let fr_sym = base.join("fr-sym.txt");
+        std::os::unix::fs::symlink(base.join("fr-target.txt"), &fr_sym).unwrap();
+        assert!(!dump_flight_recorder_to_tmp(&flight, &fr_sym));
+        assert!(!base.join("fr-target.txt").exists());
+
+        // 4. `wait_drive_diag_flushed`: None returns immediately; real child trapping SIGTERM
+        //    and stamping `flushed_path` wakes cleanly well inside 800 ms!
+        let flushed = base.join("drive-diag-flushed");
+        assert!(wait_drive_diag_flushed(None, &flushed, 800));
+
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'kill $sp 2>/dev/null; printf 1 > \"$1\"; exit 0' TERM; sleep 10 & sp=$!; wait $sp",
+                "sh",
+                flushed.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mock diag child");
+        let cpid = child.id() as libc::pid_t;
+        let child_pid_file = base.join("child.pid");
+        std::fs::write(&child_pid_file, format!("{cpid}\n")).unwrap();
+        // Give sh ~30 ms to install trap before SIGTERM
+        std::thread::sleep(Duration::from_millis(40));
+        let sig_pid = signal_drive_diag_for_flush(&child_pid_file);
+        assert_eq!(sig_pid, Some(cpid));
+        let t0 = Instant::now();
+        let ok = wait_drive_diag_flushed(sig_pid, &flushed, 800);
+        let _ = child.wait();
+        assert!(ok, "wait_drive_diag_flushed must observe child exit/marker");
+        assert!(
+            t0.elapsed() < Duration::from_millis(700),
+            "fast flush wait took {:?}",
+            t0.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

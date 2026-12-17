@@ -1522,6 +1522,7 @@ A2_ELF_PYEOF
     "bsp/mazda-gen1/patches/0020-wifi-wlcore-sdio-skip-redundant-hw-reset.patch" \
     "bsp/mazda-gen1/patches/0021-arm-compressed-decompress-O3.patch" \
     "bsp/mazda-gen1/patches/0022-spi-imx-silence-expected-pio-enodev-dma.patch" \
+    "bsp/mazda-gen1/patches/0023-usb-chipidea-imx-fast-shutdown.patch" \
     "bsp/mazda-gen1/init/init" \
     "bsp/mazda-gen1/init/lib-boot-fast.sh" \
     "bsp/mazda-gen1/init/slot-init-c/slot-init.c" \
@@ -1564,7 +1565,8 @@ A2_ELF_PYEOF
       0019-usb-ehci-async-probe-and-skip-companion-rwsem.patch|\
       0020-wifi-wlcore-sdio-skip-redundant-hw-reset.patch|\
       0021-arm-compressed-decompress-O3.patch|\
-      0022-spi-imx-silence-expected-pio-enodev-dma.patch) ;;
+      0022-spi-imx-silence-expected-pio-enodev-dma.patch|\
+      0023-usb-chipidea-imx-fast-shutdown.patch) ;;
       *) report_miss "unregistered kernel patch in bsp/mazda-gen1/patches/: $pbase" ;;
     esac
   done
@@ -3045,6 +3047,7 @@ KERNEL_PATCHES=(
   /gl/bsp/mazda-gen1/patches/0020-wifi-wlcore-sdio-skip-redundant-hw-reset.patch
   /gl/bsp/mazda-gen1/patches/0021-arm-compressed-decompress-O3.patch
   /gl/bsp/mazda-gen1/patches/0022-spi-imx-silence-expected-pio-enodev-dma.patch
+  /gl/bsp/mazda-gen1/patches/0023-usb-chipidea-imx-fast-shutdown.patch
 )
 for pf in /gl/bsp/mazda-gen1/patches/*.patch; do
   [ -e "$pf" ] || continue
@@ -3078,7 +3081,7 @@ grep -Eq "cmp[[:space:]]+r0,[[:space:]]*#0x38000000" arch/arm/boot/compressed/he
 grep -Fq "ll_write_bdaddr_raw" drivers/bluetooth/hci_ll.c && grep -Fq "local-bd-address" drivers/bluetooth/hci_ll.c && grep -Fq "msleep(retry == 3 ? 15 : 50);" drivers/bluetooth/hci_ll.c && grep -Fq "msleep(retry == 3 ? 15 : 100);" drivers/bluetooth/hci_ll.c && ! grep -Fq "mdelay(150);" drivers/bluetooth/hci_ll.c || { echo "PATCH_GATE_VIOLATION: 0008 hci_ll.c fast-baud/local-bd-address/non-spinlock reset marker missing!" >&2; exit 1; }
 grep -Fq "#0x1C000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0009 head.S 0x1C000000 initrd reloc marker missing!" >&2; exit 1; }
 grep -Fq "mmc_blk_mazda_boot1_only_rw" drivers/mmc/core/block.c && grep -Fq "mmc_blk_mazda_init_p3_guard" drivers/mmc/core/block.c && grep -Fq "mmc_blk_mazda_req_write_allowed" drivers/mmc/core/block.c || { echo "PATCH_GATE_VIOLATION: 0010 block.c mazda,boot1-only-rw / p3 LBA fence guard missing!" >&2; exit 1; }
-grep -Fq "kexec_in_progress" drivers/mmc/core/mmc.c && grep -Fq "mmc_go_idle(host);" drivers/mmc/core/mmc.c || { echo "PATCH_GATE_VIOLATION: 0010 mmc.c kexec_in_progress CMD0 idle guard missing!" >&2; exit 1; }
+grep -Fq "kexec_in_progress || system_state == SYSTEM_RESTART" drivers/mmc/core/mmc.c && grep -Fq "mmc_go_idle(host);" drivers/mmc/core/mmc.c || { echo "PATCH_GATE_VIOLATION: 0010 mmc.c kexec_in_progress/SYSTEM_RESTART CMD0 idle guard missing!" >&2; exit 1; }
 grep -Fq "CFLAGS_decompress/huf_decompress.o += -O3" lib/zstd/Makefile || { echo "PATCH_GATE_VIOLATION: 0011 lib/zstd/Makefile -O3 decompress override missing!" >&2; exit 1; }
 grep -Fq "ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4" drivers/media/i2c/adv7180.c && grep -Fq "ADV7182_VSYNC_FIELD_CTL_1_BT656_4" drivers/media/i2c/adv7180.c && grep -Fq "ADV7182_NTSC_V_BIT_BEGIN_DEFAULT" drivers/media/i2c/adv7180.c && grep -Fq "adi,default-input" drivers/media/i2c/adv7180.c && ! grep -Fq "ADV7182_NTSC_V_BIT_END_IMX_VSC2" drivers/media/i2c/adv7180.c || { echo "PATCH_GATE_VIOLATION: 0012 adv7180.c Stock BT.656-4/diff-CVBS marker missing or stale NEWAVMODE hunk present!" >&2; exit 1; }
 grep -Fq "fsl_ssi_imx_reset_stale_regs" sound/soc/fsl/fsl_ssi.c && grep -Fq "cleared stale dual-FIFO SSI state" sound/soc/fsl/fsl_ssi.c || { echo "PATCH_GATE_VIOLATION: 0013 fsl_ssi.c stale dual-FIFO reset marker missing!" >&2; exit 1; }
@@ -3091,6 +3094,7 @@ grep -Fq "if (!hcd->has_tt)" drivers/usb/host/ehci-hcd.c && grep -Fq "PROBE_PREF
 grep -Fq "if (!was_off && glue->powered_once)" drivers/net/wireless/ti/wlcore/sdio.c || { echo "PATCH_GATE_VIOLATION: 0020 wlcore sdio skip-redundant-hw-reset marker missing!" >&2; exit 1; }
 grep -Fq "CFLAGS_decompress.o += -O3" arch/arm/boot/compressed/Makefile || { echo "PATCH_GATE_VIOLATION: 0021 compressed decompress -O3 marker missing!" >&2; exit 1; }
 grep -Fq "no TX DMA channel, using PIO" drivers/spi/spi-imx.c || { echo "PATCH_GATE_VIOLATION: 0022 spi-imx ENODEV PIO debug marker missing!" >&2; exit 1; }
+grep -Fq "USBCMD_RS | CMD_PSE | CMD_ASE" drivers/usb/chipidea/ci_hdrc_imx.c && grep -Fq "system_state == SYSTEM_RESTART" drivers/usb/chipidea/ci_hdrc_imx.c || { echo "PATCH_GATE_VIOLATION: 0023 ci_hdrc_imx fast-shutdown EHCI quiesce marker missing!" >&2; exit 1; }
 
 if [ -f /gl/bsp/mazda-gen1/init/slot-init-c/slot-init.c ]; then
   arm-linux-gnueabihf-gcc -DMZD_SLOT_INIT_FREESTANDING -static -no-pie -nostdlib -ffreestanding -fno-builtin -Os \

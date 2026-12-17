@@ -55,6 +55,11 @@ if [ ! -L /tmp/mzd-guest-logs ]; then
     mkdir -p /tmp/mzd-guest-logs 2>/dev/null || true
     chmod 755 /tmp/mzd-guest-logs 2>/dev/null || true
 fi
+MZD_INIT_LOG="${MZD_INIT_LOG:-/tmp/init.log}"
+export MZD_INIT_LOG
+if [ ! -L "$MZD_INIT_LOG" ]; then
+    : > "$MZD_INIT_LOG" 2>/dev/null || true
+fi
 touch /var/lib/misc/udhcpd.leases
 ln -sf /run/dbus /var/run/dbus 2>/dev/null || true
 _is_mounted /dev/pts || mount -t devpts devpts /dev/pts 2>/dev/null || true
@@ -94,6 +99,15 @@ ensure_full_runtime_lib() {
 # never prints `can't create ...: nonexistent directory` on absent kernel knobs.
 write_sysctl() {
     [ -w "$1" ] && printf '%s\n' "$2" > "$1" 2>/dev/null || true
+}
+
+# Zero-fork console + `/tmp/init.log` diagnostic logger (preserves UART2 HIL output while
+# capturing the full early-boot timeline for `drive-diag.sh` USB snapshots).
+init_log() {
+    printf '%s\n' "$*"
+    if [ -n "${MZD_INIT_LOG:-}" ] && [ ! -L "$MZD_INIT_LOG" ]; then
+        printf '%s\n' "$*" >> "$MZD_INIT_LOG" 2>/dev/null || true
+    fi
 }
 
 # Dual-core IRQ affinity:
@@ -307,7 +321,7 @@ start_wifi_ap_stack() {
             && mv -f /run/mzd-init/wifi-channel.tmp /run/mzd-init/wifi-channel 2>/dev/null || true
         printf '%s\n' "$WIFI_AUTO_LINE" > /run/mzd-init/wifi-auto-channel.tmp 2>/dev/null \
             && mv -f /run/mzd-init/wifi-auto-channel.tmp /run/mzd-init/wifi-auto-channel 2>/dev/null || true
-        echo "$WIFI_AUTO_LINE"
+        init_log "$WIFI_AUTO_LINE"
 
         # Switch to AP interface type, re-assert IPv6 nodad & assign IPv4 while DOWN before hostapd
         [ -x /usr/bin/iw ] && /usr/bin/iw dev wlan0 set type __ap 2>/dev/null || true
@@ -326,11 +340,9 @@ start_wifi_ap_stack() {
         fi
 
         if [ -x /usr/sbin/hostapd ]; then
-            WIFI_SSID="MZD-AP"
-            if [ -f /etc/mzd/wifi-ssid ] && [ ! -L /etc/mzd/wifi-ssid ] && [ -r /etc/mzd/wifi-ssid ]; then
-                cand_ssid=$(head -n 1 /etc/mzd/wifi-ssid 2>/dev/null | tr -d '\r\n')
-                [ -n "$cand_ssid" ] && WIFI_SSID="$cand_ssid"
-            fi
+            WIFI_SSID=$(resolve_wifi_ssid /etc/mzd)
+            [ -n "$WIFI_SSID" ] || WIFI_SSID="Mazda Connect"
+            init_log "WIFI_SSID_RESOLVED: ssid=${WIFI_SSID}"
             WIFI_PSK=$(ensure_shared_wifi_psk || true)
 
             # Prepare runtime udhcpd.conf with persisted static_lease entries + notify_file lease
@@ -532,7 +544,7 @@ mzdd_banner=0
 if should_launch_mzdd /etc/mzd/mzdd-disabled; then
     mzdd_banner=1
 fi
-echo "=== MZD-KIT OFFLINE INIT (Linux $(uname -r), bench=${MZD_BENCH}, telnet=${MZD_TELNET}, verbose=${MZD_VERBOSE}, mzdd=${mzdd_banner}, tz=${TZ}) ==="
+init_log "=== MZD-KIT OFFLINE INIT (Linux $(uname -r), bench=${MZD_BENCH}, telnet=${MZD_TELNET}, verbose=${MZD_VERBOSE}, mzdd=${mzdd_banner}, tz=${TZ}) ==="
 
 # 0b. Zero-fork `imx-drm` KMS discovery (`MZD_DRM_DEVICE`) & Layer-0 bootloader hooks BEFORE
 #     persistence/daemons. Post-`slot-init` boots (`/run/mzd-boot/p3-booted` already present) skip
@@ -584,7 +596,7 @@ MZD_EARLY_RADIO=0
 if [ "$MZD_LIVE_USB_BOOT" = "1" ]; then
     export MZD_LIVE_USB_BOOT
     : > /run/mzd-init/live-usb-zero-write 2>/dev/null || true
-    echo "MZD_LIVE_USB_ZERO_WRITE: RAM-only Try mode (skipping p4, boot1, and USB persistence)"
+    init_log "MZD_LIVE_USB_ZERO_WRITE: RAM-only Try mode (skipping p4, boot1, and USB persistence)"
     ensure_shared_wifi_psk >/dev/null 2>&1 || true
     MZD_VAULT_PRESTAGED=1
     : > /run/mzd-init/persist-ready 2>/dev/null || true
@@ -599,7 +611,7 @@ elif is_path_a_p3_booted /run/mzd-boot && [ -n "$MZD_PATH_A_DEV" ] && [ -b "$MZD
                 TZ="$p3_tz"
                 export TZ
                 printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
-                echo "TZ_UPDATED_FROM_P3_PERSIST: tz=$TZ"
+                init_log "TZ_UPDATED_FROM_P3_PERSIST: tz=$TZ"
             fi
         fi
         if [ "$MZD_WIFI_AUTO_CHANNEL" != "1" ] && [ "${MZD_WIFI_CHANNEL_EXPLICIT:-0}" != "1" ] \
@@ -622,7 +634,7 @@ elif is_path_a_p3_booted /run/mzd-boot && [ -n "$MZD_PATH_A_DEV" ] && [ -b "$MZD
         fi
         : > /run/mzd-init/persist-ready 2>/dev/null || true
     else
-        echo "MZD_P3_PERSIST_FALLBACK: Path A ext4 persistence failed; falling back to volatile RAM" >&2
+        init_log "MZD_P3_PERSIST_FALLBACK: Path A ext4 persistence failed; falling back to volatile RAM" >&2
     fi
 fi
 
@@ -642,7 +654,7 @@ if should_launch_mzdd /etc/mzd/mzdd-disabled; then
     MZD_MZDD_STARTED=1
     MZD_GUEST_RESCUE_ARGS=""
 else
-    echo "MZD_MZDD_DISABLED: skipping /bin/mzdd (user OS owns DO_WDI 400ms + VIP 0x0030, Reverse camera, LVDS backlight & ACC-OFF; boot/USB recovery remains intact)"
+    init_log "MZD_MZDD_DISABLED: skipping /bin/mzdd (user OS owns DO_WDI 400ms + VIP 0x0030, Reverse camera, LVDS backlight & ACC-OFF; boot/USB recovery remains intact)"
     boot_stage "mzdd_skipped"
     if [ -n "$MZD_STOCK_TOOB" ]; then
         MZD_GUEST_RESCUE_ARGS="--crash-rescue-stock ${MZD_STOCK_TOOB}"
@@ -745,7 +757,7 @@ if [ "$MZD_VAULT_PRESTAGED" -eq 0 ] && [ -x /bin/mzd-carrier ] && [ -c /dev/mem 
     fi
     if [ "$MZD_VAULT_PRESTAGED" -eq 1 ]; then
         boot_stage "vault_unpacked"
-        echo "MZD_VAULT_PRESTAGED_OK: phys=0x37ff2000"
+        init_log "MZD_VAULT_PRESTAGED_OK: phys=0x37ff2000"
         if [ -z "$MZD_TZ_CMDLINE" ] && [ -f /run/mzd-init/timezone ] && [ ! -L /run/mzd-init/timezone ] && [ -r /run/mzd-init/timezone ]; then
             vault_tz=$(head -n 1 /run/mzd-init/timezone 2>/dev/null | tr -d '\r\n ')
             if validate_posix_tz "$vault_tz" && [ "$vault_tz" != "$TZ" ]; then
@@ -874,7 +886,7 @@ fi
         case "$now_epoch" in
             [0-9]*)
                 if [ "$now_epoch" -ge 1577836800 ]; then
-                    echo "RTC_SYNC_OK: epoch=$now_epoch"
+                    init_log "RTC_SYNC_OK: epoch=$now_epoch"
                 fi
                 ;;
         esac
@@ -956,7 +968,7 @@ launch_alsa_and_camera &
         done
 
         if [ "$boot_usb_ready" -eq 1 ]; then
-            echo "USB_BOOT_DISCOVERED: boot=${MZD_BOOT_DEV:-none} usb_media=${MZD_USB_MEDIA_DEV:-none}"
+            init_log "USB_BOOT_DISCOVERED: boot=${MZD_BOOT_DEV:-none} usb_media=${MZD_USB_MEDIA_DEV:-none}"
             # If Live USB enumerated early while Stock backup image exists, continue
             # non-blocking background USB escape-hatch scanning (~4s) for slower USB Port 2 drives!
             if [ -f "$MZD_STOCK_TOOB" ] && [ ! -L "$MZD_STOCK_TOOB" ]; then
@@ -971,7 +983,7 @@ launch_alsa_and_camera &
                 ) &
             fi
         else
-            echo "USB_BOOT_DISCOVERED: none (elapsed 5s, usb_media=${MZD_USB_MEDIA_DEV:-none})"
+            init_log "USB_BOOT_DISCOVERED: none (elapsed 5s, usb_media=${MZD_USB_MEDIA_DEV:-none})"
         fi
 
         # 5a-2. Fast vault restore + MZD_DRIVE_DIAG marker probe: when Stage-1 RAM vault
@@ -986,7 +998,7 @@ launch_alsa_and_camera &
                     || unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin /run/mzd-init /var/lib/bluetooth /var/lib/greenlight/carplay; then
                     MZD_VAULT_PRESTAGED=1
                     boot_stage "vault_unpacked_cmuboot"
-                    echo "MZD_VAULT_CMUBOOT_OK: dev=$MZD_BOOT_DEV"
+                    init_log "MZD_VAULT_CMUBOOT_OK: dev=$MZD_BOOT_DEV"
                     if [ -z "$MZD_TZ_CMDLINE" ] && [ -f /run/mzd-init/timezone ] && [ ! -L /run/mzd-init/timezone ] && [ -r /run/mzd-init/timezone ]; then
                         vault_tz=$(head -n 1 /run/mzd-init/timezone 2>/dev/null | tr -d '\r\n ')
                         if validate_posix_tz "$vault_tz" && [ "$vault_tz" != "$TZ" ]; then
@@ -1042,7 +1054,7 @@ launch_alsa_and_camera &
                 mount -o ro,noatime,nosuid,nodev,noexec "$MZD_USB_MEDIA_DEV" /mnt/usb 2>/dev/null && mount_ok=1
             fi
             if [ "$mount_ok" -eq 1 ]; then
-                echo "USB_MEDIA_MOUNTED_RO: dev=$MZD_USB_MEDIA_DEV fstype=${MZD_USB_MEDIA_FSTYPE:-auto}"
+                init_log "USB_MEDIA_MOUNTED_RO: dev=$MZD_USB_MEDIA_DEV fstype=${MZD_USB_MEDIA_FSTYPE:-auto}"
             fi
         fi
 

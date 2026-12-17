@@ -1395,11 +1395,17 @@ impl VipLinkState {
                 }
             }
             0x008b..=0x00bb => {
-                if let Some(key) = map_vip_switch_msgid(msg.msg_id) {
-                    let pressed = p.first().copied().unwrap_or(1) != 0;
+                let key = map_vip_switch_msgid(msg.msg_id);
+                let pressed = p.first().copied().unwrap_or(1) != 0;
+                if let Some(key) = key {
                     if pressed {
                         if !self.pressed_buttons.contains(&key) && self.pressed_buttons.len() < 24 {
                             self.pressed_buttons.push(key);
+                            out.push(HwBusEvent::VipSwitchRaw {
+                                msg_id: msg.msg_id,
+                                key: Some(key),
+                                pressed: true,
+                            });
                             let seq = self.next_seq();
                             out.push(HwBusEvent::Input(MzdInputEvent::button(
                                 now_ms as u32,
@@ -1410,6 +1416,11 @@ impl VipLinkState {
                         }
                     } else if let Some(pos) = self.pressed_buttons.iter().position(|&k| k == key) {
                         self.pressed_buttons.remove(pos);
+                        out.push(HwBusEvent::VipSwitchRaw {
+                            msg_id: msg.msg_id,
+                            key: Some(key),
+                            pressed: false,
+                        });
                         let seq = self.next_seq();
                         out.push(HwBusEvent::Input(MzdInputEvent::button(
                             now_ms as u32,
@@ -1419,6 +1430,11 @@ impl VipLinkState {
                         )));
                     }
                 } else {
+                    out.push(HwBusEvent::VipSwitchRaw {
+                        msg_id: msg.msg_id,
+                        key: None,
+                        pressed,
+                    });
                     let bit = 1u64 << (msg.msg_id - 0x008b);
                     if (self.unmapped_switch_logged_mask & bit) == 0 {
                         self.unmapped_switch_logged_mask |= bit;
@@ -1457,6 +1473,9 @@ pub const fn is_vip_switch_fault_msgid(msg_id: u16) -> bool {
 /// Key provenance verified against Stock `74.00.324A` (`TUIMAPPER_CheckCMU3Buttons` 3-button
 /// diagnostic chord `Music + Favorites + Mute` + `libjciuiasystem.so::buttonList` + live car logs):
 /// - `0x0090` (`SW1Button6`): steering-wheel Mute (`CarKey::SwcMute`)
+/// - `0x0091` (`SW1Button7`, Stock `vim_app` default): steering-wheel Vol- (`CarKey::SwcVolDown`)
+/// - `0x0092` (`SW1Button8`, Stock `vim_app` default): steering-wheel Seek+ (`CarKey::SwcTrackNext`)
+/// - `0x0093` (`SW1Button9`, Stock `vim_app` default): steering-wheel Seek- (`CarKey::SwcTrackPrev`)
 /// - `0x0094` (`SW1Button10`, `KEY_SLASH`): center-console Volume-Knob Mute push (`CarKey::SwcMute`)
 /// - `0x00a7` (`SW3Button3`, `KEY_E`): center-console Music `♪` (`CarKey::Music`)
 /// - `0x00a8` (`SW3Button4`, `KEY_R`): center-console Nav `▲` (`CarKey::Nav`)
@@ -1472,6 +1491,9 @@ pub const fn map_vip_switch_msgid(msg_id: u16) -> Option<CarKey> {
         0x008e => Some(CarKey::SwcTrackPrev),
         0x008f => Some(CarKey::Music),
         0x0090 | 0x0094 => Some(CarKey::SwcMute),
+        0x0091 => Some(CarKey::SwcVolDown),
+        0x0092 => Some(CarKey::SwcTrackNext),
+        0x0093 => Some(CarKey::SwcTrackPrev),
         0x0098 => Some(CarKey::SwcVoice),
         0x0099 => Some(CarKey::SwcCallAnswer),
         0x009a => Some(CarKey::SwcCallHangup),
@@ -2017,7 +2039,8 @@ mod tests {
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
 
         // 4. Public/Private CAN status (`0x0041` / `0x0044`) MUST NEVER drop ACC; genuine ACC OFF
-        //    via hardware `GPIO106` (`DI_ACC_SENSE`) debounces 6 s crank-sag tolerance, then quiesces!
+        //    via hardware `GPIO106` (`DI_ACC_SENSE`) debounces ACC_OFF_DEBOUNCE_MS (500 ms), then quiesces!
+        use mzdd_core::power::ACC_OFF_DEBOUNCE_MS;
         assert!(link
             .handle_rx(VipMessage::new(MSG_SYS_POWER_STATE, &[0x02]), 3_900)
             .is_empty());
@@ -2029,11 +2052,11 @@ mod tests {
         assert!(!eng.snapshot(4_000).is_acc_on());
         assert!(
             !eng.power.quiescing,
-            "crank-sag debounce must hold before 6s"
+            "ACC-OFF debounce must hold before ACC_OFF_DEBOUNCE_MS"
         );
-        let _ = eng.tick(9_999);
+        let _ = eng.tick(4_000 + ACC_OFF_DEBOUNCE_MS - 1);
         assert!(!eng.power.quiescing);
-        let out_acc = eng.tick(10_000);
+        let out_acc = eng.tick(4_000 + ACC_OFF_DEBOUNCE_MS);
         assert!(eng.power.quiescing);
         assert!(out_acc
             .hal_events
@@ -3307,22 +3330,35 @@ mod tests {
         )));
         let _ = link.handle_rx(roundtrip_wire(MSG_ALL_BUTTONS_RELEASED, &[]), 1_250);
 
-        // 4. Unrecognized switch MsgIDs in 0x008b..=0x00bb emit 0 events & set once-per-ID log mask.
+        // 4. Unrecognized switch MsgIDs in 0x008b..=0x00bb emit 0 Input events (only VipSwitchRaw
+        //    for the flight recorder) & set once-per-ID log mask.
         assert_eq!(link.unmapped_switch_seen_mask(), 0);
         let unmapped_evs = link.handle_rx(roundtrip_wire(0x00a5, &[1]), 1_300);
-        assert!(unmapped_evs.is_empty());
+        assert_eq!(
+            unmapped_evs,
+            vec![HwBusEvent::VipSwitchRaw {
+                msg_id: 0x00a5,
+                key: None,
+                pressed: true,
+            }]
+        );
         let bit_a5 = 1u64 << (0x00a5 - 0x008b);
         assert_eq!(link.unmapped_switch_seen_mask(), bit_a5);
-        // Repeated frame stays idempotent (no duplicate bit mutation).
-        assert!(link
-            .handle_rx(roundtrip_wire(0x00a5, &[1]), 1_320)
-            .is_empty());
+        // Repeated frame stays idempotent on log mask and emits zero Input events.
+        let rep_evs = link.handle_rx(roundtrip_wire(0x00a5, &[1]), 1_320);
+        assert!(!rep_evs.iter().any(|e| matches!(e, HwBusEvent::Input(_))));
         assert_eq!(link.unmapped_switch_seen_mask(), bit_a5);
 
         // Ladder fault MsgID (0x0095) also tracked distinctly without emitting spurious input.
-        assert!(link
-            .handle_rx(roundtrip_wire(0x0095, &[1]), 1_340)
-            .is_empty());
+        let fault_evs = link.handle_rx(roundtrip_wire(0x0095, &[1]), 1_340);
+        assert_eq!(
+            fault_evs,
+            vec![HwBusEvent::VipSwitchRaw {
+                msg_id: 0x0095,
+                key: None,
+                pressed: true,
+            }]
+        );
         let bit_95 = 1u64 << (0x0095 - 0x008b);
         assert_eq!(link.unmapped_switch_seen_mask(), bit_a5 | bit_95);
     }
@@ -3512,7 +3548,8 @@ mod tests {
             832,
         );
 
-        // 3. `tick()` fires exact 4-frame Bose CMUMEDIA routing sequence matching Drive #8 (`t=833..837ms`).
+        // 3. `tick()` fires exact 5-frame Bose CMUMEDIA routing sequence (`ent_muted=true` ->
+        //    includes `TauMute(false, MUTE_TYPE_SOFT)` `[0xa0, 0x24, 0x01, 0x01]` right after event-unmute!).
         let route_out = eng.tick(833);
         let encoded_route: Vec<(u16, Vec<u8>)> = route_out
             .bus_tx
@@ -3529,9 +3566,10 @@ mod tests {
                 (MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x02, 0x02]),
                 (MSG_AM_SOURCE_SELECT, vec![0xa0, 0x68, 0x10, 0x03]),
                 (MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x02]),
+                (MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x01]),
                 (MSG_AM_SET_LAST_MODE, vec![0x23, 0x03, 0x03]),
             ],
-            "TauRouteGate must emit exact Drive #8/#9a CMUMEDIA route sequence"
+            "TauRouteGate must emit exact Drive #8/#9a CMUMEDIA route + soft-unmute sequence when ent_muted=true"
         );
         assert!(eng.audio.tau_gate.routed);
 
@@ -3589,6 +3627,22 @@ mod tests {
         assert!(!eng.audio.is_music_muted());
         assert!(!eng.snapshot(74_419).has_flag(MzdFlags::MUTED));
         assert_eq!(out_ent_unmute.audio_hw.map(|h| h.muted), Some(false));
+        let ent_unmute_ui = out_ent_unmute
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .expect("0x01aa unmute must emit VolumeUi");
+        assert!(
+            ent_unmute_ui.user_initiated,
+            "post-settle 0x01aa mute flip must pop up Guest mute HUD"
+        );
+        assert_eq!(
+            ent_unmute_ui.event_origin,
+            mzd_protocol::VolumeEventOrigin::UserMute
+        );
 
         // 5. Nav audio focus switches TAU stream via `0x0187` Navi interrupt & logs `tau_stream`.
         let (_, nav_on) = eng.handle_command(
@@ -3986,7 +4040,7 @@ mod tests {
         assert!(!eng.snapshot(10_000).is_acc_on());
         assert_eq!(eng.power.power_phase(), PowerPhase::AccOffDebounce);
 
-        for (ts, b9) in [(10_200u64, 5u8), (10_800, 4), (11_400, 2)] {
+        for (ts, b9) in [(10_100u64, 5u8), (10_250, 4), (10_400, 2)] {
             let lagging_hec = [
                 0x1f, 0x00, 0x00, 0x00, 0x64, 0x00, 0x01, 0x00, 0x00, b9, 0x00,
             ];
@@ -4001,11 +4055,16 @@ mod tests {
             );
             assert_eq!(eng.power.power_phase(), PowerPhase::AccOffDebounce);
         }
-        let lagging_e2 = link.handle_rx(VipMessage::new(MSG_CAN_IGNITION, &[0x01]), 12_000);
-        let _ = eng.on_bus_events(&lagging_e2, 12_000);
-        assert!(!eng.snapshot(12_000).is_acc_on());
+        let lagging_e2 = link.handle_rx(VipMessage::new(MSG_CAN_IGNITION, &[0x01]), 10_450);
+        let _ = eng.on_bus_events(&lagging_e2, 10_450);
+        assert!(!eng.snapshot(10_450).is_acc_on());
         let shut = eng.tick(10_000 + ACC_OFF_DEBOUNCE_MS);
         assert!(eng.power.quiescing);
+        assert_eq!(eng.effective_lvds_pwm(), 0);
+        assert!(shut.bus_tx.contains(&HwBusCommand::TauMute {
+            muted: true,
+            mute_type: mzdd_core::audio::MUTE_TYPE_EVENT,
+        }));
         assert!(shut
             .hal_events
             .iter()
@@ -4036,5 +4095,62 @@ mod tests {
             assert!(!pw_eng.power.acc_on);
             assert_eq!(pw_eng.effective_lvds_pwm(), 0);
         }
+    }
+
+    #[test]
+    fn wave17c_stock_swc_0091_0093_and_vip_switch_flight_recorder_logging() {
+        use mzd_protocol::{HalCommand, HalEvent};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        // Stock vim_app .data default SWC IDs mapped alongside existing 0x008b..0x0090:
+        assert_eq!(map_vip_switch_msgid(0x008b), Some(CarKey::SwcVolDown));
+        assert_eq!(map_vip_switch_msgid(0x008c), Some(CarKey::SwcVolUp));
+        assert_eq!(map_vip_switch_msgid(0x008d), Some(CarKey::SwcTrackNext));
+        assert_eq!(map_vip_switch_msgid(0x008e), Some(CarKey::SwcTrackPrev));
+        assert_eq!(map_vip_switch_msgid(0x008f), Some(CarKey::Music));
+        assert_eq!(map_vip_switch_msgid(0x0090), Some(CarKey::SwcMute));
+        assert_eq!(map_vip_switch_msgid(0x0091), Some(CarKey::SwcVolDown));
+        assert_eq!(map_vip_switch_msgid(0x0092), Some(CarKey::SwcTrackNext));
+        assert_eq!(map_vip_switch_msgid(0x0093), Some(CarKey::SwcTrackPrev));
+
+        let mut link = VipLinkState::new();
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+
+        // Mapped switch press + release (`0x0092` SwcTrackNext) AND unmapped switch (`0x009c`)
+        // MUST BOTH appear in the flight recorder (`vip_sw 0x.... key=... pressed=...`)!
+        for (ts, id, val) in [
+            (1_000u64, 0x0092u16, 1u8),
+            (1_050, 0x0092, 0),
+            (1_100, 0x009c, 1),
+            (1_150, 0x009c, 0),
+        ] {
+            let evs = link.handle_rx(VipMessage::new(id, &[val]), ts);
+            let _ = eng.on_bus_events(&evs, ts);
+        }
+        let (_, dump) = eng.handle_command(HalCommand::DumpFlightRecorder, 1_200);
+        let log: String = dump
+            .unicast_events
+            .iter()
+            .filter_map(|e| match e {
+                HalEvent::FlightRecorder { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            log.contains("vip_sw 0x0092 key=Some(SwcTrackNext) pressed=true"),
+            "{log}"
+        );
+        assert!(
+            log.contains("vip_sw 0x0092 key=Some(SwcTrackNext) pressed=false"),
+            "{log}"
+        );
+        assert!(log.contains("vip_sw 0x009c key=None pressed=true"), "{log}");
+        assert!(
+            log.contains("vip_sw 0x009c key=None pressed=false"),
+            "{log}"
+        );
     }
 }
