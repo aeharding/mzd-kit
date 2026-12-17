@@ -28,6 +28,32 @@ pub const fn xrgb8888_to_xbgr8888(px: u32) -> u32 {
     (b << 16) | (g << 8) | r
 }
 
+/// Return `true` iff `/dev/fb0` must issue `FBIOPAN_DISPLAY` to lock scanout to page 0.
+///
+/// Once page 0 (`xoffset == 0 && yoffset == 0`) has been panned cleanly on the first frame,
+/// subsequent incremental menu redraws skip `FBIOPAN_DISPLAY` to avoid Stock `3.0.35`
+/// `mxc_ipuv3_fb` blocking vsync waits (~16.7 ms) on every Commander rotary click.
+#[inline]
+pub const fn should_pan_fb0(panned_to_origin: bool, xoffset: u32, yoffset: u32) -> bool {
+    !panned_to_origin || xoffset != 0 || yoffset != 0
+}
+
+/// Convert one `XRGB8888` scanline into `XBGR8888` in an L1-cached row buffer before bulk blit.
+#[inline]
+pub fn convert_row_xrgb8888_to_xbgr8888(src: &[u32], dst: &mut [u32]) {
+    for (out, &px) in dst.iter_mut().zip(src.iter()) {
+        *out = xrgb8888_to_xbgr8888(px);
+    }
+}
+
+/// Convert one `XRGB8888` scanline into `RGB565` in an L1-cached row buffer before bulk blit.
+#[inline]
+pub fn convert_row_xrgb8888_to_rgb565(src: &[u32], dst: &mut [u16]) {
+    for (out, &px) in dst.iter_mut().zip(src.iter()) {
+        *out = xrgb8888_to_rgb565(px);
+    }
+}
+
 /// Best-effort Linux `/dev/fb0` scanout presenter accepting any canonical 800×480 `XRGB8888` slice.
 ///
 /// Degrades cleanly to a no-op if `/dev/fb0` is absent or has an unsupported geometry so
@@ -97,7 +123,7 @@ impl Fb0Display {
 
 #[cfg(target_os = "linux")]
 mod linux_fb0 {
-    use super::{xrgb8888_to_rgb565, xrgb8888_to_xbgr8888};
+    use super::{convert_row_xrgb8888_to_rgb565, convert_row_xrgb8888_to_xbgr8888, should_pan_fb0};
     use crate::render::{SCREEN_H, SCREEN_W};
     use std::ffi::{c_int, c_ulong, c_void};
     use std::fs::{File, OpenOptions};
@@ -243,6 +269,7 @@ mod linux_fb0 {
         line_length: usize,
         red_offset: u32,
         var: FbVarScreeninfo,
+        panned_to_origin: bool,
     }
 
     impl Fb0Handle {
@@ -326,6 +353,7 @@ mod linux_fb0 {
                 line_length,
                 red_offset: var.red.offset,
                 var,
+                panned_to_origin: false,
             })
         }
 
@@ -338,45 +366,63 @@ mod linux_fb0 {
             let dst_x0 = (self.xres.saturating_sub(copy_w)) / 2;
             let dst_y0 = (self.yres.saturating_sub(copy_h)) / 2;
 
+            let mut row32 = [0u32; SCREEN_W];
+            let mut row16 = [0u16; SCREEN_W];
+
             for y in 0..copy_h {
                 let src_row = &frame[y * SCREEN_W..y * SCREEN_W + copy_w];
                 let row_off = (dst_y0 + y) * self.line_length;
                 if self.bpp == 32 {
-                    for (x, &px) in src_row.iter().enumerate() {
-                        let out = if self.red_offset == 0 {
-                            xrgb8888_to_xbgr8888(px)
+                    let dst_off = row_off + dst_x0 * 4;
+                    let byte_len = copy_w * 4;
+                    if dst_off + byte_len <= self.smem_len {
+                        let src_ptr = if self.red_offset == 0 {
+                            convert_row_xrgb8888_to_xbgr8888(src_row, &mut row32[..copy_w]);
+                            row32.as_ptr() as *const u8
                         } else {
-                            px
+                            src_row.as_ptr() as *const u8
                         };
-                        let off = row_off + (dst_x0 + x) * 4;
-                        if off + 4 <= self.smem_len {
-                            // SAFETY: Bounds verified against `self.smem_len`.
-                            unsafe {
-                                ptr::write_unaligned(self.ptr.add(off) as *mut u32, out);
-                            }
+                        // SAFETY: `dst_off + byte_len <= self.smem_len` and `src_ptr` points to
+                        // `copy_w` initialized `u32` pixels (`byte_len` bytes) disjoint from
+                        // `self.ptr`.
+                        unsafe {
+                            ptr::copy_nonoverlapping(src_ptr, self.ptr.add(dst_off), byte_len);
                         }
                     }
                 } else {
-                    for (x, &px) in src_row.iter().enumerate() {
-                        let p16 = xrgb8888_to_rgb565(px);
-                        let off = row_off + (dst_x0 + x) * 2;
-                        if off + 2 <= self.smem_len {
-                            // SAFETY: Bounds verified against `self.smem_len`.
-                            unsafe {
-                                ptr::write_unaligned(self.ptr.add(off) as *mut u16, p16);
-                            }
+                    let dst_off = row_off + dst_x0 * 2;
+                    let byte_len = copy_w * 2;
+                    if dst_off + byte_len <= self.smem_len {
+                        convert_row_xrgb8888_to_rgb565(src_row, &mut row16[..copy_w]);
+                        // SAFETY: `dst_off + byte_len <= self.smem_len` and `row16` holds
+                        // `copy_w` initialized `u16` pixels (`byte_len` bytes) disjoint from
+                        // `self.ptr`.
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                row16.as_ptr() as *const u8,
+                                self.ptr.add(dst_off),
+                                byte_len,
+                            );
                         }
                     }
                 }
             }
-            // Ensure active scanout points to page 0 after blitting (`mxc_ipuv3_fb`).
-            // SAFETY: Valid `/dev/fb0` fd and UAPI-matching `self.var`.
-            unsafe {
-                let _ = ioctl(self.file.as_raw_fd(), FBIOPAN_DISPLAY, &mut self.var);
+            if should_pan_fb0(self.panned_to_origin, self.var.xoffset, self.var.yoffset) {
+                self.var.xoffset = 0;
+                self.var.yoffset = 0;
+                // Ensure active scanout points to page 0 once (or if offset drifted) without
+                // stalling subsequent incremental menu redraws on `mxc_ipuv3_fb` vsync.
+                // SAFETY: Valid `/dev/fb0` fd and UAPI-matching `self.var`.
+                unsafe {
+                    let _ = ioctl(self.file.as_raw_fd(), FBIOPAN_DISPLAY, &mut self.var);
+                }
+                self.panned_to_origin = true;
             }
         }
 
         pub(super) fn blank_black(&mut self) {
+            self.var.xoffset = 0;
+            self.var.yoffset = 0;
             // SAFETY: `self.ptr` is valid for `self.smem_len` writable bytes from `mmap_offset`,
             // and `self.file` is a valid open `/dev/fb0` fd.
             unsafe {
@@ -384,6 +430,7 @@ mod linux_fb0 {
                 let _ = ioctl(self.file.as_raw_fd(), FBIOPAN_DISPLAY, &mut self.var);
                 let _ = ioctl(self.file.as_raw_fd(), FBIOBLANK, FB_BLANK_POWERDOWN);
             }
+            self.panned_to_origin = false;
         }
     }
 
@@ -410,6 +457,31 @@ mod tests {
         assert_eq!(xrgb8888_to_rgb565(0x0000_00ff), 0x001f);
         assert_eq!(xrgb8888_to_xbgr8888(0x0012_3456), 0x0056_3412);
         assert_eq!(Fb0Display::expected_len(), 800 * 480);
+
+        // Bulk scanline converters match per-pixel reference conversions bit-for-bit.
+        let src = [
+            0x0000_0000,
+            0x00ff_0000,
+            0x0000_ff00,
+            0x0000_00ff,
+            0x0012_3456,
+        ];
+        let mut xbgr = [0u32; 5];
+        convert_row_xrgb8888_to_xbgr8888(&src, &mut xbgr);
+        for (got, &px) in xbgr.iter().zip(src.iter()) {
+            assert_eq!(*got, xrgb8888_to_xbgr8888(px));
+        }
+        let mut rgb565 = [0u16; 5];
+        convert_row_xrgb8888_to_rgb565(&src, &mut rgb565);
+        for (got, &px) in rgb565.iter().zip(src.iter()) {
+            assert_eq!(*got, xrgb8888_to_rgb565(px));
+        }
+
+        // `FBIOPAN_DISPLAY` runs on first frame or non-zero offset, skipped on steady page-0 redraws.
+        assert!(should_pan_fb0(false, 0, 0));
+        assert!(!should_pan_fb0(true, 0, 0));
+        assert!(should_pan_fb0(true, 0, 480));
+        assert!(should_pan_fb0(true, 16, 0));
     }
 
     #[cfg(target_os = "linux")]

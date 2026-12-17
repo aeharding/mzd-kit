@@ -686,6 +686,56 @@ pub fn cpufreq_governor_supported(available_raw: &str, wanted: &str) -> bool {
     available_raw.split_whitespace().any(|tok| tok == wanted)
 }
 
+/// Best-effort configure i.MX6Q CPU frequency scaling under `cpufreq_dir` for full-clock Stage 2
+/// rendering, SHA-256 verification, and RelFS backup/restore:
+/// - Prefers the `performance` governor when supported (Linux 7 / generic kernels).
+/// - On Stock `3.0.35` (`scaling_available_governors == "userspace"`), selects `userspace` and
+///   writes `scaling_max_freq` (falling back to `cpuinfo_max_freq`) into `scaling_setspeed`.
+/// - Returns a concise diagnostic status suffix logged after `GL_FLASH_HELPER_CPUFREQ: `.
+pub fn configure_cpufreq_at(cpufreq_dir: &Path) -> String {
+    let avail_path = cpufreq_dir.join("scaling_available_governors");
+    let gov_path = cpufreq_dir.join("scaling_governor");
+    let avail = std::fs::read_to_string(&avail_path).ok();
+
+    if let Some(ref avail_str) = avail
+        && !cpufreq_governor_supported(avail_str, "performance")
+    {
+        if !cpufreq_governor_supported(avail_str, "userspace") {
+            return format!("none (unsupported; available={})", avail_str.trim());
+        }
+        // Stock 3.0.35 exposes only `userspace`; ensure it is active, then pin `scaling_setspeed`
+        // to the highest advertised kHz (`scaling_max_freq`, fallback `cpuinfo_max_freq`).
+        let cur_gov = std::fs::read_to_string(&gov_path).ok();
+        if cur_gov.as_deref().map(str::trim) != Some("userspace")
+            && let Err(e) = std::fs::write(&gov_path, b"userspace\n")
+        {
+            return format!("userspace warn=governor: {e}");
+        }
+        let max_khz = ["scaling_max_freq", "cpuinfo_max_freq"]
+            .iter()
+            .find_map(|name| {
+                std::fs::read_to_string(cpufreq_dir.join(name))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&khz| khz > 0)
+            });
+        let Some(khz) = max_khz else {
+            return "userspace warn=max_freq unavailable".to_string();
+        };
+        let setspeed_path = cpufreq_dir.join("scaling_setspeed");
+        return match std::fs::write(&setspeed_path, format!("{khz}\n")) {
+            Ok(()) => format!("userspace (setspeed={khz} kHz)"),
+            Err(e) => format!("userspace warn=setspeed({khz}): {e}"),
+        };
+    }
+
+    match std::fs::write(&gov_path, b"performance\n") {
+        Ok(()) => "performance".to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none".to_string(),
+        Err(e) => format!("warn={e}"),
+    }
+}
+
 /// Encode the 11-byte Mazda Gen-1 write-only LVDS brightness frame (`0..=10_000`).
 pub fn encode_lvds_brightness_cmd(level: u16) -> [u8; 11] {
     let clamped = level.min(10_000);
@@ -1536,7 +1586,7 @@ pub(crate) mod linux_sys {
         USB_OTG_PWR_GPIO, USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS,
         VIP_FRAME_LEN, VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
         VipKeepaliveStats, VipLinkMini, WriteSafetyAuth, blkpg, build_fsck_relfs_args,
-        build_mkfs_ext4_args, build_mkfs_relfs_args, cpufreq_governor_supported,
+        build_mkfs_ext4_args, build_mkfs_relfs_args, configure_cpufreq_at,
         encode_lvds_brightness_cmd, execute_path_a_uninstall_or_resume,
         find_exported_sysfs_gpio_dir, load_recovery_journal, parse_elf_pt_interp,
         probe_scratch_directory, resolve_ext4_module_paths, resolve_mmc_module_paths,
@@ -2180,29 +2230,12 @@ pub(crate) mod linux_sys {
     /// LOW so `wake_lvds_display_best_effort()` only inserts an extra 30 ms reset pulse when needed.
     static LVDS_PWRDWN_HELD_LOW: AtomicBool = AtomicBool::new(false);
 
-    /// Best-effort switch i.MX6Q cpufreq to `performance` (996 MHz vs 396 MHz) early in
-    /// Stock `3.0.35` PID 1 so SHA-256 verification and RelFS backup/restore run at full clock.
+    /// Best-effort switch i.MX6Q cpufreq to full clock (`performance` governor or `userspace`
+    /// `scaling_setspeed = scaling_max_freq` on Stock `3.0.35`) early in PID 1 so Stage 2 UI
+    /// rendering, SHA-256 verification, and RelFS backup/restore run at full clock.
     pub(super) fn set_cpu_performance_governor_best_effort() {
-        const AVAIL_PATH: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors";
-        const GOV_PATH: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
-        if let Ok(avail) = std::fs::read_to_string(AVAIL_PATH)
-            && !cpufreq_governor_supported(&avail, "performance")
-        {
-            println!(
-                "GL_FLASH_HELPER_CPUFREQ: none (unsupported; available={})",
-                avail.trim()
-            );
-            return;
-        }
-        match std::fs::write(GOV_PATH, b"performance\n") {
-            Ok(()) => println!("GL_FLASH_HELPER_CPUFREQ: performance"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                println!("GL_FLASH_HELPER_CPUFREQ: none");
-            }
-            Err(e) => {
-                println!("GL_FLASH_HELPER_CPUFREQ: warn={e}");
-            }
-        }
+        let status = configure_cpufreq_at(Path::new("/sys/devices/system/cpu/cpu0/cpufreq"));
+        println!("GL_FLASH_HELPER_CPUFREQ: {status}");
     }
 
     pub(super) fn enable_usb_hub_power_best_effort() {

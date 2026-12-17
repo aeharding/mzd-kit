@@ -384,6 +384,8 @@ pub const VIP_SPI_SPEED_HZ: u32 = 4_000_000;
 pub const VIP_SPI_MODE: u8 = 3;
 pub const VIP_FRAME_LEN: usize = 20;
 pub const VIP_IRQ_GPIO: u32 = 42;
+/// Ordered `/sys/class/gpio/<name>` aliases for `VIP_IRQ_GPIO` (`gpio42`).
+pub const VIP_IRQ_ALIASES: [&str; 3] = ["VIP Interrupt", "SPI Interrupt", "gpio42"];
 pub const REVERSE_GPIO: u32 = 43;
 /// External hardware watchdog kick GPIO (`GPIO3_IO20`, `DO_WDI`: `1 -> 300 us -> 0`).
 pub const HW_WDI_GPIO: u32 = 84;
@@ -433,6 +435,15 @@ pub const VIP_MSG_FAVORITES_BTN_LEGACY: u16 = 0x00b6;
 /// (`gpio42`) is unexported (e.g., Stock `3.0.35` Stage 2), preventing 50 us back-to-back SPI
 /// bursts from outrunning Renesas VIP MCU DMA re-arm after `VIP_FRAME_ACK`.
 pub const VIP_BLIND_POLL_INTER_FRAME_DELAY_MS: u64 = 2;
+
+/// Maximum consecutive VIP SPI frames drained per `pump_vip_burst()` call under live-car CAN load
+/// (23+ full stop-and-wait Data+ACK pairs in one burst, keeping `DO_WDI` well inside its 350 ms
+/// cadence while draining ~20+ queued vehicle CAN frames + Commander events without stalling).
+pub const VIP_PUMP_MAX_BURST: usize = 48;
+
+/// Idle sleep interval (ms) between menu iterations when VIP SPI is idle and no UI redraw ran
+/// (cut from 16 ms -> 4 ms for `< 8 ms` Commander responsiveness when idle).
+pub const VIP_MENU_IDLE_SLEEP_MS: u64 = 4;
 
 /// Return the inter-frame pacing delay between consecutive frames in a single `pump_vip` burst:
 /// `None` when hardware `VIP_IRQ` paces transfers, `Some(2 ms)` under blind polling.
@@ -834,6 +845,11 @@ pub struct VipMenuLink {
     tx_ctrl_kind: u8,
     pressed_msg_ids: Vec<u16>,
     logged_unknown_sw: Vec<u16>,
+    /// Authoritative CAN Day/Night state (`Some(true)` = Night, `Some(false)` = Day) latched from
+    /// `0x00e0` (`VIP_MSG_CAN_DAY_MODE`, active-high Day bit 0) so `0x00e0` and `0x0118` never
+    /// fight or oscillate UART1 brightness frames.
+    can_day_mode_night: Option<bool>,
+    last_rx_bad_checksum: bool,
     pub back_pressed_seen: bool,
     pub last_dimmer_pct: u8,
     pub desired_lvds_brightness: Option<u16>,
@@ -910,18 +926,31 @@ impl VipMenuLink {
         (VIP_FRAME_IDLE, false)
     }
 
+    /// True iff the stop-and-wait VIP link needs another immediate SPI transfer (to send a
+    /// pending `ACK`/`NACK`, transmit a queued command, or clock out VIP's `ACK` for an in-flight
+    /// command).
+    pub fn has_pending_tx(&self) -> bool {
+        self.tx_ctrl_kind != 0
+            || self.awaiting_ack
+            || self.in_flight.is_some()
+            || !self.tx_queue.is_empty()
+    }
+
     /// Process one 20-byte RX frame, updating heartbeat/ACK state and emitting any decoded
     /// Commander-only [`MenuInput`] events (strictly zero touch events).
+    ///
+    /// Returns `true` iff the received frame was non-idle (`!is_idle`).
     pub fn on_rx_frame(
         &mut self,
         raw: &[u8; VIP_FRAME_LEN],
         sent_data: bool,
         out: &mut Vec<MenuInput>,
-    ) {
+    ) -> bool {
         self.transfers = self.transfers.saturating_add(1);
         let is_idle = raw[0] == 0x00 && raw[1] == 0x00;
         let is_ack = raw[0] == 0xc1 && raw[1] == 0x03;
         let is_nack = raw[0] == 0xc2 && raw[1] == 0x03;
+        self.last_rx_bad_checksum = false;
 
         let pop_in_flight =
             self.awaiting_ack && self.in_flight.is_some() && (is_ack || self.send_count > 1);
@@ -935,6 +964,7 @@ impl VipMenuLink {
             self.tx_ctrl_kind = 0;
         } else if raw[19] != vip_checksum(&raw[..19]) {
             self.tx_ctrl_kind = 2;
+            self.last_rx_bad_checksum = true;
         } else {
             self.rx_valid = self.rx_valid.saturating_add(1);
             self.tx_ctrl_kind = 1;
@@ -965,6 +995,7 @@ impl VipMenuLink {
             self.tx_queue.clear();
             self.enqueue_startup_handshake();
         }
+        !is_idle
     }
 
     fn dispatch_vip_msg(&mut self, msg_id: u16, payload: &[u8], out: &mut Vec<MenuInput>) {
@@ -976,28 +1007,42 @@ impl VipMenuLink {
                     self.last_battery_mv = Some(mv);
                 }
             }
-            // Mazda CAN Day/Night illumination (`0x00e0`: payload[0] bit0 = night_mode, payload[1] = dimmer)
+            // Mazda CAN Day/Night illumination (`0x00e0`: payload[0] bit0 = active-high DAY mode:
+            // `0x01 = Day`, `0x00 = Night`; verified 173/173 on car + Stock 74.00.324A disassembly!).
+            // Optional payload[1] carries dimmer pct; 1-byte frames preserve `last_dimmer_pct`
+            // (defaulting to 50 only until `0x0118` / 2-byte `0x00e0` sets a real value, never
+            // clamping a <50% cluster dimmer back up to 50).
             VIP_MSG_CAN_DAY_MODE => {
                 if let Some(&b0) = payload.first() {
-                    let night_mode = (b0 & 0x01) != 0;
-                    let dimmer = payload
-                        .get(1)
-                        .copied()
-                        .unwrap_or_else(|| self.last_dimmer_pct.max(50));
-                    self.last_dimmer_pct = dimmer;
+                    let night_mode = (b0 & 0x01) == 0;
+                    self.can_day_mode_night = Some(night_mode);
+                    let dimmer = match payload.get(1).copied() {
+                        Some(d) => {
+                            self.last_dimmer_pct = d;
+                            d
+                        }
+                        None if self.last_dimmer_pct == 0 => 50,
+                        None => self.last_dimmer_pct,
+                    };
                     self.desired_lvds_brightness =
                         Some(compute_lvds_brightness_level(night_mode, dimmer));
                 }
             }
             // Mazda HEC cluster illumination (`0x0118`, 11 B real frame: [0] bit0 valid,
-            // [3]=headlights, [4]=dimmer 28..=100, [5]=dimmer_cancel)
+            // [3]=headlights, [4]=dimmer 28..=100, [5]=dimmer_cancel).
+            // Aligned with `mzdd`: once authoritative `0x00e0` (`MSG_CAN_DAY_MODE`) has arrived,
+            // `0x0118` updates `dimmer_pct` only and honors `0x00e0`'s `night_mode` so the two
+            // messages never fight or oscillate UART1 brightness frames; before the first `0x00e0`,
+            // fall back to `headlights && !dimmer_cancel`.
             VIP_MSG_HEC_ILLUMINATION_STATUS => {
                 if payload.len() >= 11 && (payload[0] & 0x01) != 0 {
                     let headlights = payload[3] != 0;
                     let dimmer_pct = payload[4];
                     let dimmer_cancel = payload[5] != 0;
                     self.last_dimmer_pct = dimmer_pct;
-                    let night_mode = headlights && !dimmer_cancel;
+                    let night_mode = self
+                        .can_day_mode_night
+                        .unwrap_or(headlights && !dimmer_cancel);
                     self.desired_lvds_brightness =
                         Some(compute_lvds_brightness_level(night_mode, dimmer_pct));
                 }
@@ -1081,6 +1126,204 @@ impl VipMenuLink {
             }
             _ => {}
         }
+    }
+}
+
+/// Result of one bounded [`pump_vip_burst`] Renesas VIP SPI drain cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VipPumpStats {
+    pub transfers: usize,
+    pub non_idle_rx: usize,
+    pub hit_burst_cap: bool,
+}
+
+impl VipPumpStats {
+    /// True iff VIP had active RX traffic or hit the burst cap (caller should skip idle sleep
+    /// and loop immediately to keep draining live-car CAN traffic with zero added latency).
+    #[inline]
+    pub const fn is_busy(self) -> bool {
+        self.hit_burst_cap || self.non_idle_rx > 0
+    }
+}
+
+/// Drain pending Renesas VIP SPI frames in a single bounded burst, immediately transmitting
+/// `VIP_FRAME_ACK`/`VIP_FRAME_NACK` in the same burst. Under Stock `3.0.35` blind polling
+/// (`has_hw_irq == false`), probes once after any `ACK`/`NACK` so a stop-and-wait VIP slave
+/// (which returns `IDLE` while clocking in our `ACK` and only advances its TX FIFO afterward)
+/// empties its live-car CAN backlog without 16 ms/frame stalls. When hardware `VIP_IRQ` is live
+/// (`has_hw_irq == true`), `is_irq_asserted()` paces draining directly with zero blind-poll sleeps.
+pub fn pump_vip_burst<X, I, S>(
+    link: &mut VipMenuLink,
+    out_events: &mut Vec<MenuInput>,
+    max_burst: usize,
+    has_hw_irq: bool,
+    mut xfer: X,
+    mut is_irq_asserted: I,
+    mut sleep: S,
+) -> VipPumpStats
+where
+    X: FnMut(&[u8; VIP_FRAME_LEN], &mut [u8; VIP_FRAME_LEN], u8) -> bool,
+    I: FnMut() -> bool,
+    S: FnMut(Duration),
+{
+    let mut rx = [0u8; VIP_FRAME_LEN];
+    let mut transfers = 0usize;
+    let mut non_idle_rx = 0usize;
+    let mut bad_csum_streak = 0usize;
+    let cap = max_burst.max(1);
+    let mut hit_burst_cap = false;
+
+    loop {
+        let (tx, sd) = link.next_tx_frame();
+        let sent_ctrl = tx == VIP_FRAME_ACK || tx == VIP_FRAME_NACK;
+        let rx_was_non_idle = if xfer(&tx, &mut rx, link.cs_change) {
+            let non_idle = link.on_rx_frame(&rx, sd, out_events);
+            if non_idle {
+                non_idle_rx += 1;
+            }
+            if link.last_rx_bad_checksum {
+                bad_csum_streak += 1;
+            } else {
+                bad_csum_streak = 0;
+            }
+            non_idle
+        } else {
+            break;
+        };
+        transfers += 1;
+
+        let irq_now = is_irq_asserted();
+        let blind_ack_probe = !has_hw_irq && sent_ctrl;
+        let keep_draining = irq_now || link.has_pending_tx() || rx_was_non_idle || blind_ack_probe;
+        if bad_csum_streak >= 4 {
+            break;
+        }
+        // Never exit with an un-ACKed valid RX frame pending (`tx_ctrl_kind != 0`): allow at most
+        // one extra transfer (`cap + 1`) to flush the final `VIP_FRAME_ACK`/`VIP_FRAME_NACK`.
+        if transfers >= cap && (link.tx_ctrl_kind == 0 || transfers > cap) {
+            hit_burst_cap = keep_draining;
+            break;
+        }
+        if !keep_draining {
+            break;
+        }
+        if let Some(gap) = vip_blind_poll_inter_frame_delay(irq_now) {
+            sleep(gap);
+        }
+    }
+
+    VipPumpStats {
+        transfers,
+        non_idle_rx,
+        hit_burst_cap,
+    }
+}
+
+/// Pre-opened sysfs GPIO input pin for `VIP_IRQ` (`gpio42`), reading via zero-alloc `pread`
+/// (`FileExt::read_at` at offset 0) with zero `open()`/`close()` syscalls per SPI frame.
+///
+/// Degrades cleanly to `is_asserted() == false` (0 syscalls) when Stock `3.0.35` leaves `gpio42`
+/// unexported, while honoring sibling `active_low` polarity if a named alias or Linux 7 sysfs
+/// node is present.
+#[cfg(unix)]
+pub struct VipIrqPin {
+    file: Option<std::fs::File>,
+    asserted_byte: u8,
+}
+
+#[cfg(unix)]
+impl VipIrqPin {
+    /// Resolve (exporting once if needed), configure `direction = in`, and pre-open `value` under
+    /// `sys_gpio_root`. Logs `MZD_BOOT_GPIO_IN_WARN` once if missing or unreadable.
+    pub fn open_at(sys_gpio_root: &Path, gpio: u32, aliases: &[&str]) -> Self {
+        let dir = match find_exported_sysfs_gpio_dir(sys_gpio_root, aliases, gpio) {
+            Some(d) => d,
+            None => {
+                let payload = format!("{gpio}\n");
+                let _ =
+                    write_existing_sysfs_attr(&sys_gpio_root.join("export"), payload.as_bytes());
+                match find_exported_sysfs_gpio_dir(sys_gpio_root, aliases, gpio) {
+                    Some(d) => d,
+                    None => {
+                        eprintln!("MZD_BOOT_GPIO_IN_WARN: gpio{gpio} missing after export");
+                        return Self {
+                            file: None,
+                            asserted_byte: b'0',
+                        };
+                    }
+                }
+            }
+        };
+        let dir_attr = dir.join("direction");
+        if dir_attr.exists() {
+            if let Err(e) = write_existing_sysfs_attr(&dir_attr, b"in\n") {
+                eprintln!("MZD_BOOT_GPIO_IN_WARN: {}: {e}", dir.display());
+            }
+        }
+        // Raw hardware `GPIO42` (`VIP_IRQ`) is active-LOW (`0` = asserted). If a boardfile alias
+        // sets sysfs `active_low = 1`, the kernel inverts `value` so `1` = asserted.
+        let asserted_byte = if std::fs::read_to_string(dir.join("active_low"))
+            .ok()
+            .is_some_and(|s| s.trim() == "1")
+        {
+            b'1'
+        } else {
+            b'0'
+        };
+        let val_path = dir.join("value");
+        if std::fs::symlink_metadata(&val_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            eprintln!(
+                "MZD_BOOT_GPIO_IN_WARN: refusing symlink {}",
+                val_path.display()
+            );
+            return Self {
+                file: None,
+                asserted_byte,
+            };
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(linux_hw::O_NOFOLLOW | linux_hw::O_CLOEXEC);
+        }
+        match opts.open(&val_path) {
+            Ok(file) => Self {
+                file: Some(file),
+                asserted_byte,
+            },
+            Err(e) => {
+                eprintln!("MZD_BOOT_GPIO_IN_WARN: open {}: {e}", val_path.display());
+                Self {
+                    file: None,
+                    asserted_byte,
+                }
+            }
+        }
+    }
+
+    /// Return `true` iff the cached sysfs `value` file is present and reads as asserted.
+    /// Costs `0` syscalls when `VIP_IRQ` is unexported, and `1` zero-alloc `pread` otherwise.
+    #[inline]
+    pub fn is_asserted(&self) -> bool {
+        use std::os::unix::fs::FileExt;
+        let Some(ref f) = self.file else {
+            return false;
+        };
+        let mut buf = [0u8; 8];
+        f.read_at(&mut buf, 0)
+            .ok()
+            .is_some_and(|n| n > 0 && buf[0] == self.asserted_byte)
+    }
+
+    /// Return `true` iff a live sysfs `value` fd is cached.
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
     }
 }
 
@@ -2783,14 +3026,6 @@ mod linux_hw {
         probe_reverse_engaged(None, None).unwrap_or(true)
     }
 
-    fn is_vip_irq_asserted() -> bool {
-        let val_path = format!("/sys/class/gpio/gpio{VIP_IRQ_GPIO}/value");
-        fs::read_to_string(&val_path)
-            .ok()
-            .map(|s| s.trim() == "0")
-            .unwrap_or(false)
-    }
-
     struct VipSpiDevice {
         file: File,
     }
@@ -3169,7 +3404,8 @@ mod linux_hw {
         }
 
         // 2. Fast VIP SPI Back-held check (zero DRM touched!)
-        ensure_gpio_input(VIP_IRQ_GPIO, &[]);
+        let vip_irq =
+            VipIrqPin::open_at(Path::new("/sys/class/gpio"), VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
         let Ok(spi) = VipSpiDevice::open() else {
             return Ok((false, None));
         };
@@ -3177,7 +3413,7 @@ mod linux_hw {
         let mut events = Vec::new();
         let mut rx = [0u8; VIP_FRAME_LEN];
         let deadline = Instant::now() + Duration::from_millis(probe_ms);
-        let max_instant = if is_vip_irq_asserted() { 32 } else { 10 };
+        let max_instant = if vip_irq.is_asserted() { 32 } else { 10 };
 
         // Send verified live-silicon minimal handshake (`0x0002` + `0x0160` + `0x0030`) so VIP
         // enables RX edge-only Commander Back (`0x00b3 [0x01]` / dev `0x009b [0x01]`) events.
@@ -3193,7 +3429,7 @@ mod linux_hw {
                 return Ok((true, None));
             }
             if probe_ms == 0 {
-                if xfers >= max_instant && !is_vip_irq_asserted() {
+                if xfers >= max_instant && !vip_irq.is_asserted() {
                     break;
                 }
                 if xfers >= 36 {
@@ -3201,7 +3437,7 @@ mod linux_hw {
                 }
             } else if Instant::now() >= deadline {
                 break;
-            } else if !is_vip_irq_asserted() && tx == VIP_FRAME_IDLE {
+            } else if !vip_irq.is_asserted() && tx == VIP_FRAME_IDLE {
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -3849,7 +4085,8 @@ mod linux_hw {
     where
         F: FnMut(DefaultOsChoice) -> Result<(), String>,
     {
-        ensure_gpio_input(VIP_IRQ_GPIO, &[]);
+        let vip_irq =
+            VipIrqPin::open_at(Path::new("/sys/class/gpio"), VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
         ensure_gpio_input(REVERSE_GPIO, &["Reverse"]);
         if cfg.display_backend == MenuDisplayBackend::Fb0 {
             ensure_stock_wdi_disable_high_best_effort();
@@ -3873,14 +4110,14 @@ mod linux_hw {
 
         let mut last_hb = Instant::now();
         let mut last_wdi = Instant::now();
-        let mut rx = [0u8; VIP_FRAME_LEN];
         let mut settle_discard_events = Vec::new();
 
-        let mut pump_vip = |spi_opt: &Option<VipSpiDevice>,
-                            link: &mut VipMenuLink,
-                            last_wdi: &mut Instant,
-                            last_hb: &mut Instant,
-                            out_events: &mut Vec<MenuInput>| {
+        let pump_vip = |spi_opt: &Option<VipSpiDevice>,
+                        link: &mut VipMenuLink,
+                        last_wdi: &mut Instant,
+                        last_hb: &mut Instant,
+                        out_events: &mut Vec<MenuInput>|
+         -> VipPumpStats {
             let now = Instant::now();
             if now.saturating_duration_since(*last_wdi) >= Duration::from_millis(350) {
                 kick_hw_wdi();
@@ -3891,25 +4128,17 @@ mod linux_hw {
                 *last_hb = now;
             }
             if let Some(ref dev) = spi_opt {
-                let mut burst = 0;
-                loop {
-                    let (tx, sd) = link.next_tx_frame();
-                    let need_tx = tx != VIP_FRAME_IDLE;
-                    if !need_tx && !is_vip_irq_asserted() && burst > 0 {
-                        break;
-                    }
-                    if dev.xfer(&tx, &mut rx, link.cs_change) {
-                        link.on_rx_frame(&rx, sd, out_events);
-                    }
-                    burst += 1;
-                    let irq_now = is_vip_irq_asserted();
-                    if burst >= 8 || (!irq_now && !need_tx) {
-                        break;
-                    }
-                    if let Some(gap) = vip_blind_poll_inter_frame_delay(irq_now) {
-                        thread::sleep(gap);
-                    }
-                }
+                pump_vip_burst(
+                    link,
+                    out_events,
+                    VIP_PUMP_MAX_BURST,
+                    vip_irq.is_open(),
+                    |tx, rx, cs_change| dev.xfer(tx, rx, cs_change),
+                    || vip_irq.is_asserted(),
+                    thread::sleep,
+                )
+            } else {
+                VipPumpStats::default()
             }
         };
 
@@ -4127,7 +4356,7 @@ mod linux_hw {
             let now = Instant::now();
             let mut dirty = false;
 
-            pump_vip(&spi, &mut link, &mut last_wdi, &mut last_hb, &mut events);
+            let vip_stats = pump_vip(&spi, &mut link, &mut last_wdi, &mut last_hb, &mut events);
             if let Some(ref mut stdin_guard) = bench_stdin {
                 stdin_guard.poll(&mut events, now);
             }
@@ -4145,7 +4374,12 @@ mod linux_hw {
                 wake_lvds_backlight_write_only(last_sent_brightness);
             }
             if now.saturating_duration_since(last_usb) >= Duration::from_millis(250) {
-                if cfg.display_backend == MenuDisplayBackend::Fb0 {
+                // Skip redundant `/sys/bus/usb/devices` walks on steady `ConfirmInstall` once the
+                // verified USB bundle is already mounted (eliminates 4 Hz synchronous sysfs scans).
+                let skip_usb_auth =
+                    matches!(state.screen, crate::state::Screen::ConfirmInstall { .. })
+                        && state.usb.is_some();
+                if cfg.display_backend == MenuDisplayBackend::Fb0 && !skip_usb_auth {
                     authorize_usb_devices_best_effort();
                 }
                 if !watched_media_removed {
@@ -4218,9 +4452,14 @@ mod linux_hw {
             }
 
             for ev in events.drain(..) {
-                let rev = is_reverse_gpio_engaged();
+                let rev = if state.input_needs_reverse_check(&ev) {
+                    is_reverse_gpio_engaged()
+                } else {
+                    false
+                };
                 let prev_default = state.default_os;
-                let (act, suppressed) = state.handle_input_with_reverse_guard_report(ev, rev);
+                let (act, suppressed, visual_changed) =
+                    state.handle_input_with_change_report(ev, rev);
                 if let Some(ref sup) = suppressed {
                     eprintln!(
                         "MZD_BOOT_REVERSE_SUPPRESSED: action={} screen={:?}",
@@ -4228,15 +4467,18 @@ mod linux_hw {
                         state.screen
                     );
                 }
-                dirty = true;
+                if visual_changed {
+                    dirty = true;
+                }
                 if let MenuAction::PersistDefaultOs(choice) = act {
                     eprintln!("MZD_BOOT_MENU_ACTION: {}", act.log_label());
                     if let Err(err) = on_default_changed(choice) {
                         eprintln!("MZD_BOOT_DEFAULT_PERSIST_ERR: {err}");
                         state.default_os = prev_default;
                         state.status_notice = Some("Could not save default.".to_string());
-                    } else {
-                        state.status_notice = None;
+                        dirty = true;
+                    } else if state.status_notice.take().is_some() {
+                        dirty = true;
                     }
                     continue;
                 }
@@ -4322,7 +4564,9 @@ mod linux_hw {
                 render_menu(state, &mut canvas);
                 disp.present(&canvas, false)?;
             }
-            thread::sleep(Duration::from_millis(16));
+            if !dirty && !vip_stats.is_busy() {
+                thread::sleep(Duration::from_millis(VIP_MENU_IDLE_SLEEP_MS));
+            }
         }
     }
 }
@@ -5873,5 +6117,341 @@ Wireless CarPlay on stock hardware. No dongles or hub swap.
         let rx_low = encode_vip_frame(VIP_MSG_ATOD_RESPONSE_1, &580u16.to_le_bytes());
         link.on_rx_frame(&rx_low, false, &mut out);
         assert_eq!(link.last_battery_mv, Some(10_839));
+    }
+
+    #[test]
+    fn pump_vip_burst_drains_20_frame_can_flood_and_commander_rotate_with_immediate_acks() {
+        // Simulate a real stop-and-wait Renesas VIP MCU on Stock 3.0.35 (`VIP_IRQ` unexported ->
+        // `irq == false`): VIP returns `VIP_FRAME_IDLE` while clocking in our `VIP_FRAME_ACK` and
+        // ONLY advances its TX FIFO to the next queued frame AFTER receiving `VIP_FRAME_ACK`!
+        let can_ids: [u16; 20] = [
+            0x0100, 0x0107, 0x0118, 0x0119, 0x011a, 0x011b, 0x0123, 0x015b, 0x0100, 0x0107, 0x0119,
+            0x011a, 0x011b, 0x0123, 0x015b, 0x0100, 0x0107, 0x0119, 0x011b, 0x0123,
+        ];
+        let mut vip_fifo: VecDeque<[u8; VIP_FRAME_LEN]> = can_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| encode_vip_frame(id, &[0x01, i as u8, 0x00, 0x00]))
+            .collect();
+        vip_fifo.push_back(encode_vip_frame(0x0086, &[1])); // Trailing Commander RotateCw!
+
+        let mut link = VipMenuLink::new();
+        let mut out = Vec::new();
+        let mut sleeps = Vec::new();
+        let mut acks_seen_by_vip = 0usize;
+        let mut awaiting_host_ack = false;
+
+        let stats = pump_vip_burst(
+            &mut link,
+            &mut out,
+            VIP_PUMP_MAX_BURST,
+            false,
+            |tx, rx, _cs| {
+                if *tx == VIP_FRAME_ACK {
+                    acks_seen_by_vip += 1;
+                    if awaiting_host_ack {
+                        let _ = vip_fifo.pop_front();
+                        awaiting_host_ack = false;
+                    }
+                    // Realistic stop-and-wait VIP returns IDLE during host's ACK transfer!
+                    *rx = VIP_FRAME_IDLE;
+                    true
+                } else if !awaiting_host_ack {
+                    if let Some(&front) = vip_fifo.front() {
+                        *rx = front;
+                        awaiting_host_ack = true;
+                    } else {
+                        *rx = VIP_FRAME_IDLE;
+                    }
+                    true
+                } else {
+                    *rx = VIP_FRAME_IDLE;
+                    true
+                }
+            },
+            || false, // Stock 3.0.35 blind polling (`gpio42` unexported)
+            |d| sleeps.push(d),
+        );
+
+        assert!(
+            vip_fifo.is_empty(),
+            "entire 21-frame VIP FIFO must drain in one burst"
+        );
+        assert_eq!(out, vec![MenuInput::RotateCw]);
+        assert_eq!(
+            acks_seen_by_vip, 21,
+            "every received frame must be ACKed in-burst"
+        );
+        assert!(!link.has_pending_tx(), "ZERO un-ACKed exits permitted");
+        assert_eq!(stats.non_idle_rx, 21);
+        assert_eq!(stats.transfers, 43, "21 Data + 21 ACK + 1 final IDLE probe");
+        assert!(!stats.hit_burst_cap);
+        assert!(stats.is_busy());
+        assert_eq!(sleeps.len(), 42);
+        assert!(sleeps
+            .iter()
+            .all(|&d| d == Duration::from_millis(VIP_BLIND_POLL_INTER_FRAME_DELAY_MS)));
+
+        // Idle follow-up poll exits in 1 transfer with 0 sleeps and `is_busy() == false`.
+        let mut idle_sleeps = 0usize;
+        let idle_stats = pump_vip_burst(
+            &mut link,
+            &mut out,
+            VIP_PUMP_MAX_BURST,
+            false,
+            |_tx, rx, _cs| {
+                *rx = VIP_FRAME_IDLE;
+                true
+            },
+            || false,
+            |_| idle_sleeps += 1,
+        );
+        assert_eq!(idle_stats.transfers, 1);
+        assert_eq!(idle_stats.non_idle_rx, 0);
+        assert!(!idle_stats.is_busy());
+        assert_eq!(idle_sleeps, 0);
+
+        // Hardware `VIP_IRQ` active drains multi-frame bursts with 0 blind-poll sleeps.
+        let mut irq_fifo: VecDeque<[u8; VIP_FRAME_LEN]> = VecDeque::from([
+            encode_vip_frame(0x0100, &[0x01, 0x02, 0x03, 0x04]),
+            encode_vip_frame(0x0087, &[1]),
+        ]);
+        let irq_low = std::cell::Cell::new(!irq_fifo.is_empty());
+        let mut irq_sleeps = 0usize;
+        let mut irq_await_ack = false;
+        out.clear();
+        let irq_stats = pump_vip_burst(
+            &mut link,
+            &mut out,
+            VIP_PUMP_MAX_BURST,
+            true,
+            |tx, rx, _cs| {
+                if *tx == VIP_FRAME_ACK {
+                    if irq_await_ack {
+                        let _ = irq_fifo.pop_front();
+                        irq_await_ack = false;
+                    }
+                    *rx = VIP_FRAME_IDLE;
+                } else if let Some(&f) = irq_fifo.front() {
+                    *rx = f;
+                    irq_await_ack = true;
+                } else {
+                    *rx = VIP_FRAME_IDLE;
+                }
+                irq_low.set(!irq_fifo.is_empty());
+                true
+            },
+            || irq_low.get(),
+            |_| irq_sleeps += 1,
+        );
+        assert_eq!(out, vec![MenuInput::RotateCcw]);
+        assert_eq!(irq_sleeps, 0);
+        assert_eq!(irq_stats.non_idle_rx, 2);
+        assert_eq!(
+            irq_stats.transfers, 4,
+            "2 Data + 2 ACK, 0 wasted blind probe"
+        );
+        assert!(!link.has_pending_tx());
+
+        // Heavy 30-frame flood exceeding `VIP_PUMP_MAX_BURST` flushes the final ACK (zero un-ACKed
+        // frames on exit!) and reports `hit_burst_cap == true` so caller skips idle sleep.
+        let mut heavy_fifo: VecDeque<[u8; VIP_FRAME_LEN]> = (0..30u8)
+            .map(|i| encode_vip_frame(0x0100, &[i, 0, 0, 0]))
+            .collect();
+        let mut heavy_await_ack = false;
+        let mut heavy_link = VipMenuLink::new();
+        let heavy_stats = pump_vip_burst(
+            &mut heavy_link,
+            &mut out,
+            VIP_PUMP_MAX_BURST,
+            false,
+            |tx, rx, _cs| {
+                if *tx == VIP_FRAME_ACK {
+                    if heavy_await_ack {
+                        let _ = heavy_fifo.pop_front();
+                        heavy_await_ack = false;
+                    }
+                    *rx = VIP_FRAME_IDLE;
+                } else if let Some(&f) = heavy_fifo.front() {
+                    *rx = f;
+                    heavy_await_ack = true;
+                } else {
+                    *rx = VIP_FRAME_IDLE;
+                }
+                true
+            },
+            || false,
+            |_| {},
+        );
+        assert!(heavy_stats.hit_burst_cap);
+        assert!(heavy_stats.is_busy());
+        assert_eq!(
+            heavy_link.tx_ctrl_kind, 0,
+            "must never exit with un-ACKed frame"
+        );
+        assert!(!heavy_await_ack);
+
+        // Noisy / disconnected 0xFF SPI bus is bounded to 4 transfers (never burns 48 x 2 ms).
+        let mut noisy_link = VipMenuLink::new();
+        let noisy_stats = pump_vip_burst(
+            &mut noisy_link,
+            &mut out,
+            VIP_PUMP_MAX_BURST,
+            false,
+            |_tx, rx, _cs| {
+                *rx = [0xff; VIP_FRAME_LEN];
+                true
+            },
+            || false,
+            |_| {},
+        );
+        assert_eq!(noisy_stats.transfers, 4);
+    }
+
+    #[test]
+    fn vip_0x00e0_active_high_day_polarity_and_zero_0x0118_oscillation() {
+        let mut link = VipMenuLink::new();
+        let mut out = Vec::new();
+
+        // 1. Real-car `0x00e0` polarity: bit 0 is active-high DAY mode (`0x01 = Day`, `0x00 = Night`).
+        let f_day_00e0 = encode_vip_frame(VIP_MSG_CAN_DAY_MODE, &[0x01]);
+        assert!(link.on_rx_frame(&f_day_00e0, false, &mut out));
+        assert_eq!(
+            link.desired_lvds_brightness,
+            Some(LVDS_BRIGHTNESS_DAY),
+            "0x00e0 [0x01] MUST decode as DAY (8000)"
+        );
+
+        // 2. Alternating `0x00e0 [0x01]` (Day) with `0x0118` (headlights=1, dimmer=28, cancel=0)
+        //    MUST NEVER fight or oscillate brightness!
+        let f_hec_hl_on = encode_vip_frame(
+            VIP_MSG_HEC_ILLUMINATION_STATUS,
+            &[0x1f, 0, 1, 1, 28, 0, 0, 0, 0, 0, 0],
+        );
+        let mut last_sent = LVDS_BRIGHTNESS_DAY;
+        let mut uart_writes = 0usize;
+        for _ in 0..8 {
+            link.on_rx_frame(&f_hec_hl_on, false, &mut out);
+            let lvl = link.desired_lvds_brightness.unwrap();
+            assert_eq!(lvl, LVDS_BRIGHTNESS_DAY);
+            if lvl.abs_diff(last_sent) >= 150 {
+                uart_writes += 1;
+                last_sent = lvl;
+            }
+            link.on_rx_frame(&f_day_00e0, false, &mut out);
+            let lvl = link.desired_lvds_brightness.unwrap();
+            assert_eq!(lvl, LVDS_BRIGHTNESS_DAY);
+            if lvl.abs_diff(last_sent) >= 150 {
+                uart_writes += 1;
+                last_sent = lvl;
+            }
+        }
+        assert_eq!(
+            uart_writes, 0,
+            "0x00e0 and 0x0118 must never oscillate brightness"
+        );
+        assert_eq!(link.last_dimmer_pct, 28);
+
+        // 3. Night transition via 1-byte `0x00e0 [0x00]` MUST preserve cluster dimmer `28%`
+        //    (never clamping <50% back up to 50%) so alternating 1-byte `0x00e0` + `0x0118`
+        //    produces identical `LVDS_BRIGHTNESS_NIGHT_MIN` (`1800`) with 0 oscillation!
+        let f_night_00e0 = encode_vip_frame(VIP_MSG_CAN_DAY_MODE, &[0x00]);
+        link.on_rx_frame(&f_night_00e0, false, &mut out);
+        assert_eq!(
+            link.desired_lvds_brightness,
+            Some(LVDS_BRIGHTNESS_NIGHT_MIN)
+        );
+        assert_eq!(link.last_dimmer_pct, 28);
+        last_sent = LVDS_BRIGHTNESS_NIGHT_MIN;
+        for _ in 0..8 {
+            link.on_rx_frame(&f_hec_hl_on, false, &mut out);
+            assert_eq!(
+                link.desired_lvds_brightness,
+                Some(LVDS_BRIGHTNESS_NIGHT_MIN)
+            );
+            assert!(link.desired_lvds_brightness.unwrap().abs_diff(last_sent) < 150);
+            link.on_rx_frame(&f_night_00e0, false, &mut out);
+            assert_eq!(
+                link.desired_lvds_brightness,
+                Some(LVDS_BRIGHTNESS_NIGHT_MIN)
+            );
+            assert!(link.desired_lvds_brightness.unwrap().abs_diff(last_sent) < 150);
+        }
+
+        // 4. Optional 2-byte `0x00e0 [0x00, 84]` updates `last_dimmer_pct` and matches `0x0118`.
+        let f_night_84 = encode_vip_frame(VIP_MSG_CAN_DAY_MODE, &[0x00, 84]);
+        link.on_rx_frame(&f_night_84, false, &mut out);
+        let expected_84 = compute_lvds_brightness_level(true, 84);
+        assert_eq!(link.last_dimmer_pct, 84);
+        assert_eq!(link.desired_lvds_brightness, Some(expected_84));
+        let f_hec_84 = encode_vip_frame(
+            VIP_MSG_HEC_ILLUMINATION_STATUS,
+            &[0x1f, 0, 1, 1, 84, 0, 0, 0, 0, 0, 0],
+        );
+        link.on_rx_frame(&f_hec_84, false, &mut out);
+        assert_eq!(link.desired_lvds_brightness, Some(expected_84));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vip_irq_pin_cached_pread_handles_missing_active_low_and_aliases() {
+        let base = std::env::temp_dir().join(format!(
+            "mzd-boot-vip-irq-pin-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Missing gpio42 (Stock 3.0.35 unexported) -> closed fd, always false (0 syscalls).
+        let missing = VipIrqPin::open_at(&base, VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
+        assert!(!missing.is_open());
+        assert!(!missing.is_asserted());
+
+        // 2. Numeric gpio42 (Linux 7 active-low hardware, sysfs active_low=0): "0" = asserted.
+        let g42 = base.join("gpio42");
+        std::fs::create_dir_all(&g42).unwrap();
+        std::fs::write(g42.join("direction"), "out\n").unwrap();
+        std::fs::write(g42.join("active_low"), "0\n").unwrap();
+        std::fs::write(g42.join("value"), "1\n").unwrap();
+        let pin = VipIrqPin::open_at(&base, VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
+        assert!(pin.is_open());
+        assert_eq!(
+            std::fs::read_to_string(g42.join("direction")).unwrap(),
+            "in\n"
+        );
+        assert!(!pin.is_asserted());
+        // Toggle underlying file in-place: cached `pread` fd observes updated value immediately!
+        std::fs::write(g42.join("value"), "0\n").unwrap();
+        assert!(pin.is_asserted());
+        std::fs::write(g42.join("value"), "1\n").unwrap();
+        assert!(!pin.is_asserted());
+
+        // 3. Named alias with sysfs `active_low=1` (inverted): "1" = asserted, "0" = idle.
+        let alias = base.join("VIP Interrupt");
+        std::fs::create_dir_all(&alias).unwrap();
+        std::fs::write(alias.join("active_low"), "1\n").unwrap();
+        std::fs::write(alias.join("value"), "1\n").unwrap();
+        let alias_pin = VipIrqPin::open_at(&base, VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
+        assert!(alias_pin.is_open());
+        assert!(alias_pin.is_asserted());
+        std::fs::write(alias.join("value"), "0\n").unwrap();
+        assert!(!alias_pin.is_asserted());
+
+        // 4. Symlink `value` file is rejected fail-closed.
+        let sym_root = base.join("sym-root");
+        let sym_dir = sym_root.join("gpio42");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        let target = sym_root.join("real_val");
+        std::fs::write(&target, "0\n").unwrap();
+        std::os::unix::fs::symlink(&target, sym_dir.join("value")).unwrap();
+        let sym_pin = VipIrqPin::open_at(&sym_root, VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
+        assert!(!sym_pin.is_open());
+        assert!(!sym_pin.is_asserted());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

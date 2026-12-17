@@ -1528,6 +1528,47 @@ impl MenuState {
         }
     }
 
+    /// Return `true` iff `input` can potentially emit an FMVSS 111 Reverse-guarded action
+    /// (`BootStock`, `TryUsb`, `InstallUsb`, `UninstallStock`, `Restart`), allowing callers to
+    /// skip redundant sysfs Reverse GPIO reads on non-action inputs (`Tick1s` outside active
+    /// `Recovery`, `OkRelease`, rotary focus movement, media polls, etc.).
+    pub fn input_needs_reverse_check(&self, input: &MenuInput) -> bool {
+        match input {
+            MenuInput::OkPress | MenuInput::Back => true,
+            MenuInput::Tick1s => matches!(self.screen, Screen::Recovery { paused: false, .. }),
+            _ => false,
+        }
+    }
+
+    /// Apply one input event while enforcing the FMVSS 111 Reverse interlock and report whether
+    /// any rendered menu state actually changed (`visual_changed == false` for no-op `Tick1s`,
+    /// `OkRelease`, clamped scrolls past row ends, Reverse-suppressed clicks, or unchanged media
+    /// polls), eliminating wasted full-screen `/dev/fb0` redraws.
+    pub fn handle_input_with_change_report(
+        &mut self,
+        input: MenuInput,
+        reverse_engaged: bool,
+    ) -> (MenuAction, Option<MenuAction>, bool) {
+        let prev_screen = self.screen;
+        let prev_default = self.default_os;
+        let prev_scratch_media = self.scratch_media;
+        let prev_scratch_issue = self.scratch_issue;
+        let prev_status_notice = self.status_notice.clone();
+        let usb_would_change = match &input {
+            MenuInput::UsbInserted(info) => self.usb.as_ref() != Some(info.as_ref()),
+            MenuInput::UsbRemoved => self.usb.is_some(),
+            _ => false,
+        };
+        let (act, suppressed) = self.handle_input_with_reverse_guard_report(input, reverse_engaged);
+        let visual_changed = self.screen != prev_screen
+            || self.default_os != prev_default
+            || self.scratch_media != prev_scratch_media
+            || self.scratch_issue != prev_scratch_issue
+            || self.status_notice != prev_status_notice
+            || usb_would_change;
+        (act, suppressed, visual_changed)
+    }
+
     /// Apply one input event while enforcing the FMVSS 111 Reverse interlock, returning
     /// `(effective_action, suppressed_action)` so callers can log explicit
     /// `MZD_BOOT_REVERSE_SUPPRESSED` diagnostics strictly when an action was actually blocked
@@ -2412,5 +2453,73 @@ mod tests {
         );
         assert_eq!(unsup.handle_input(MenuInput::Back), MenuAction::Restart);
         assert_eq!(unsup.handle_input(MenuInput::OkPress), MenuAction::Restart);
+    }
+
+    #[test]
+    fn visual_change_report_skips_redraw_on_noop_tick_release_and_clamped_scroll() {
+        let mut st = MenuState::new_main(
+            "v2.0.0",
+            Some("Greenlight"),
+            Some(sample_usb("Greenlight")),
+            true,
+            false,
+        );
+        st.is_first_time_install = true;
+        st.apply_initial_screen(InitialScreen::ConfirmInstall);
+        assert_eq!(
+            st.screen,
+            Screen::ConfirmInstall {
+                focus: 0,
+                return_to: ReturnScreen::ExitToCaller,
+            }
+        );
+
+        // No-op inputs on ConfirmInstall MUST report `visual_changed == false` and skip Reverse IO.
+        assert!(!st.input_needs_reverse_check(&MenuInput::Tick1s));
+        let (act, sup, changed) = st.handle_input_with_change_report(MenuInput::Tick1s, false);
+        assert_eq!((act, sup, changed), (MenuAction::None, None, false));
+
+        assert!(!st.input_needs_reverse_check(&MenuInput::OkRelease));
+        let (act, sup, changed) = st.handle_input_with_change_report(MenuInput::OkRelease, false);
+        assert_eq!((act, sup, changed), (MenuAction::None, None, false));
+
+        // Clamped scroll past row 0 -> 0 redraws!
+        assert!(!st.input_needs_reverse_check(&MenuInput::RotateCcw));
+        let (act, sup, changed) = st.handle_input_with_change_report(MenuInput::RotateCcw, false);
+        assert_eq!((act, sup, changed), (MenuAction::None, None, false));
+
+        // Real scroll 0 -> 1 triggers redraw!
+        let (act, sup, changed) = st.handle_input_with_change_report(MenuInput::RotateCw, false);
+        assert_eq!((act, sup, changed), (MenuAction::None, None, true));
+        assert_eq!(
+            st.screen,
+            Screen::ConfirmInstall {
+                focus: 1,
+                return_to: ReturnScreen::ExitToCaller,
+            }
+        );
+
+        // Clamped scroll past row 1 -> 0 redraws!
+        let (act, sup, changed) = st.handle_input_with_change_report(MenuInput::RotateCw, false);
+        assert_eq!((act, sup, changed), (MenuAction::None, None, false));
+
+        // Reverse-suppressed OK click rolls back `Progress` -> `visual_changed == false`!
+        assert!(st.input_needs_reverse_check(&MenuInput::OkPress));
+        let (act, sup, changed) = st.handle_input_with_change_report(MenuInput::OkPress, true);
+        assert_eq!(act, MenuAction::None);
+        assert!(matches!(sup, Some(MenuAction::InstallUsb(_))));
+        assert!(!changed);
+
+        // Active Recovery countdown STILL needs Reverse check + redraw on Tick1s; paused does not.
+        let mut rec = MenuState::new_recovery("v2.0.0", Some("Greenlight"), 3, false, false);
+        assert!(rec.input_needs_reverse_check(&MenuInput::Tick1s));
+        let (act, _, changed) = rec.handle_input_with_change_report(MenuInput::Tick1s, false);
+        assert_eq!(act, MenuAction::None);
+        assert!(changed);
+        let (_, _, changed_pause) = rec.handle_input_with_change_report(MenuInput::Back, false);
+        assert!(changed_pause);
+        assert!(!rec.input_needs_reverse_check(&MenuInput::Tick1s));
+        let (act, _, changed_idle) = rec.handle_input_with_change_report(MenuInput::Tick1s, false);
+        assert_eq!((act, changed_idle), (MenuAction::None, false));
     }
 }

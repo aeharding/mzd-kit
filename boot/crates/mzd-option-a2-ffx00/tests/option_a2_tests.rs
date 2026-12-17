@@ -1269,6 +1269,68 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         "performance"
     ));
 
+    // Wave 15B cpufreq helper: `performance` preferred; Stock 3.0.35 `userspace` sets max kHz!
+    {
+        let dir_perf = TempDir::new("cpufreq-perf");
+        fs::write(
+            dir_perf.path().join("scaling_available_governors"),
+            "ondemand userspace performance\n",
+        )
+        .unwrap();
+        let st = option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_perf.path());
+        assert_eq!(st, "performance");
+        assert_eq!(
+            fs::read_to_string(dir_perf.path().join("scaling_governor")).unwrap(),
+            "performance\n"
+        );
+
+        let dir_user = TempDir::new("cpufreq-stock-userspace");
+        fs::write(
+            dir_user.path().join("scaling_available_governors"),
+            "userspace\n",
+        )
+        .unwrap();
+        fs::write(dir_user.path().join("scaling_governor"), "userspace\n").unwrap();
+        fs::write(dir_user.path().join("scaling_max_freq"), "996000\n").unwrap();
+        let st = option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_user.path());
+        assert_eq!(st, "userspace (setspeed=996000 kHz)");
+        assert_eq!(
+            fs::read_to_string(dir_user.path().join("scaling_setspeed")).unwrap(),
+            "996000\n"
+        );
+
+        // Fallback to `cpuinfo_max_freq` when `scaling_max_freq` is absent, and select `userspace`
+        // governor when currently on another governor.
+        let dir_fb = TempDir::new("cpufreq-userspace-cpuinfo-fb");
+        fs::write(
+            dir_fb.path().join("scaling_available_governors"),
+            "interactive userspace\n",
+        )
+        .unwrap();
+        fs::write(dir_fb.path().join("scaling_governor"), "interactive\n").unwrap();
+        fs::write(dir_fb.path().join("cpuinfo_max_freq"), "792000\n").unwrap();
+        let st = option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_fb.path());
+        assert_eq!(st, "userspace (setspeed=792000 kHz)");
+        assert_eq!(
+            fs::read_to_string(dir_fb.path().join("scaling_governor")).unwrap(),
+            "userspace\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir_fb.path().join("scaling_setspeed")).unwrap(),
+            "792000\n"
+        );
+
+        // Neither `performance` nor `userspace` supported -> loud diagnostic without overwriting.
+        let dir_none = TempDir::new("cpufreq-unsupported");
+        fs::write(
+            dir_none.path().join("scaling_available_governors"),
+            "conservative\n",
+        )
+        .unwrap();
+        let st = option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_none.path());
+        assert_eq!(st, "none (unsupported; available=conservative)");
+    }
+
     let mut sent_frames: Vec<Vec<u8>> = Vec::new();
     let mut sleeps: Vec<u64> = Vec::new();
     let ok = option_a2_ffx00::pid1_helper::run_lvds_wake_passes(
