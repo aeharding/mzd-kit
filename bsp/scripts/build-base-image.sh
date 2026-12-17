@@ -1523,6 +1523,7 @@ A2_ELF_PYEOF
     "bsp/mazda-gen1/patches/0021-arm-compressed-decompress-O3.patch" \
     "bsp/mazda-gen1/patches/0022-spi-imx-silence-expected-pio-enodev-dma.patch" \
     "bsp/mazda-gen1/patches/0023-usb-chipidea-imx-fast-shutdown.patch" \
+    "bsp/mazda-gen1/patches/0024-clk-imx6q-mazda-cko2-div-reset.patch" \
     "bsp/mazda-gen1/init/init" \
     "bsp/mazda-gen1/init/lib-boot-fast.sh" \
     "bsp/mazda-gen1/init/slot-init-c/slot-init.c" \
@@ -1566,7 +1567,8 @@ A2_ELF_PYEOF
       0020-wifi-wlcore-sdio-skip-redundant-hw-reset.patch|\
       0021-arm-compressed-decompress-O3.patch|\
       0022-spi-imx-silence-expected-pio-enodev-dma.patch|\
-      0023-usb-chipidea-imx-fast-shutdown.patch) ;;
+      0023-usb-chipidea-imx-fast-shutdown.patch|\
+      0024-clk-imx6q-mazda-cko2-div-reset.patch) ;;
       *) report_miss "unregistered kernel patch in bsp/mazda-gen1/patches/: $pbase" ;;
     esac
   done
@@ -3048,6 +3050,7 @@ KERNEL_PATCHES=(
   /gl/bsp/mazda-gen1/patches/0021-arm-compressed-decompress-O3.patch
   /gl/bsp/mazda-gen1/patches/0022-spi-imx-silence-expected-pio-enodev-dma.patch
   /gl/bsp/mazda-gen1/patches/0023-usb-chipidea-imx-fast-shutdown.patch
+  /gl/bsp/mazda-gen1/patches/0024-clk-imx6q-mazda-cko2-div-reset.patch
 )
 for pf in /gl/bsp/mazda-gen1/patches/*.patch; do
   [ -e "$pf" ] || continue
@@ -3095,6 +3098,7 @@ grep -Fq "if (!was_off && glue->powered_once)" drivers/net/wireless/ti/wlcore/sd
 grep -Fq "CFLAGS_decompress.o += -O3" arch/arm/boot/compressed/Makefile || { echo "PATCH_GATE_VIOLATION: 0021 compressed decompress -O3 marker missing!" >&2; exit 1; }
 grep -Fq "no TX DMA channel, using PIO" drivers/spi/spi-imx.c || { echo "PATCH_GATE_VIOLATION: 0022 spi-imx ENODEV PIO debug marker missing!" >&2; exit 1; }
 grep -Fq "USBCMD_RS | CMD_PSE | CMD_ASE" drivers/usb/chipidea/ci_hdrc_imx.c && grep -Fq "system_state == SYSTEM_RESTART" drivers/usb/chipidea/ci_hdrc_imx.c || { echo "PATCH_GATE_VIOLATION: 0023 ci_hdrc_imx fast-shutdown EHCI quiesce marker missing!" >&2; exit 1; }
+grep -Fq "mazda,cmu-gen1: failed to reset/enable CKO2 12MHz" drivers/clk/imx/clk-imx6q.c && grep -Fq "clk_set_rate(cko2_podf, 24000000);" drivers/clk/imx/clk-imx6q.c && grep -Fq "clk_prepare_enable(cko2)" drivers/clk/imx/clk-imx6q.c || { echo "PATCH_GATE_VIOLATION: 0024 clk-imx6q Mazda CKO2 divider-reset marker missing!" >&2; exit 1; }
 
 if [ -f /gl/bsp/mazda-gen1/init/slot-init-c/slot-init.c ]; then
   arm-linux-gnueabihf-gcc -DMZD_SLOT_INIT_FREESTANDING -static -no-pie -nostdlib -ffreestanding -fno-builtin -Os \

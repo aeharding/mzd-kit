@@ -1,0 +1,78 @@
+From: mzd-kit <mzd-kit@local>
+Subject: [PATCH] clk: imx6q: reset CLKO2 divider and keep CKO2 enabled on Mazda Gen-1
+
+On i.MX6Q rev 1.2 (Mazda Connect Gen-1 CMU), CCM_CCOSR CLKO2_DIV=/2
+(24 MHz osc / 2 = 12 MHz MCLK for the TI TLV320AIC310x codec on
+NANDF_CS2) can latch flatline HIGH across both cold and warm boots even
+while CCM_CCOSR reads CLKO2_EN=1 (0x012e008e). Because the codec acts as
+I2S BCLK/WCLK master, a flatlined MCLK stalls SSI1 and SDMA at zero
+interrupts, causing -EIO on every ALSA playback and capture stream.
+
+Live silicon probing proved that toggling CLKO2_EN (bit 24) alone does
+not clear the latched divider, whereas gating CLKO2 off, briefly running
+DIV=/1 (24 MHz), gating off again, and re-selecting DIV=/2 (12 MHz)
+reliably resets the divider and restores 12 MHz MCLK immediately.
+
+When booting on `mazda,cmu-gen1`:
+1. Skip upstream `clk_set_parent(CKO, CKO2)` so `CKO` stays on `CKO1`
+   (32.768 kHz WL1285Q SLOW_CLK) with zero transient glitch.
+2. Gate CLKO2 off, run a bounded gated DIV=/1 -> DIV=/2 cycle through
+   the Common Clock Framework (using MMIO barrier spins safe before
+   `mxc_timer1` init), and leave `IMX6QDL_CLK_CKO2` prepared/enabled
+   (matching Stock always-on `0x012e008e` so PCM close/open never drops
+   `CLKO2_EN` to 0).
+---
+diff --git a/drivers/clk/imx/clk-imx6q.c b/drivers/clk/imx/clk-imx6q.c
+--- a/drivers/clk/imx/clk-imx6q.c
++++ b/drivers/clk/imx/clk-imx6q.c
+@@ -964,11 +964,45 @@
+ 	 * Let's initially set up CLKO with OSC24M, since this configuration
+ 	 * is widely used by imx6q board designs to clock audio codec.
+ 	 */
+-	ret = clk_set_parent(hws[IMX6QDL_CLK_CKO2_SEL]->clk, hws[IMX6QDL_CLK_OSC]->clk);
+-	if (!ret)
+-		ret = clk_set_parent(hws[IMX6QDL_CLK_CKO]->clk, hws[IMX6QDL_CLK_CKO2]->clk);
+-	if (ret)
+-		pr_warn("failed to set up CLKO: %d\n", ret);
++	if (of_machine_is_compatible("mazda,cmu-gen1")) {
++		struct clk *cko2_sel = hws[IMX6QDL_CLK_CKO2_SEL]->clk;
++		struct clk *cko2_podf = hws[IMX6QDL_CLK_CKO2_PODF]->clk;
++		struct clk *cko2 = hws[IMX6QDL_CLK_CKO2]->clk;
++		int spin;
++
++		/*
++		 * Mazda Gen-1: keep CKO on CKO1 (32.768 kHz WL1285Q SLOW_CLK),
++		 * run a gated CLKO2 DIV=/1 (24 MHz) -> DIV=/2 (12 MHz) cycle to
++		 * clear i.MX6Q rev 1.2 CLKO2_DIV flatline-high lockups, and hold
++		 * CKO2 enabled so PCM close never gates codec MCLK off.
++		 */
++		writel_relaxed(readl_relaxed(base + 0x60) & ~BIT(24), base + 0x60);
++		for (spin = 0; spin < 256; spin++)
++			(void)readl_relaxed(base + 0x60);
++
++		ret = clk_set_parent(cko2_sel, hws[IMX6QDL_CLK_OSC]->clk);
++		if (!ret)
++			ret = clk_set_rate(cko2_podf, 24000000);
++		if (!ret && !clk_prepare_enable(cko2)) {
++			for (spin = 0; spin < 2048; spin++)
++				(void)readl_relaxed(base + 0x60);
++			clk_disable_unprepare(cko2);
++			for (spin = 0; spin < 256; spin++)
++				(void)readl_relaxed(base + 0x60);
++		}
++		if (!ret)
++			ret = clk_set_rate(cko2_podf, 12000000);
++		if (!ret)
++			ret = clk_prepare_enable(cko2);
++		if (ret)
++			pr_warn("mazda,cmu-gen1: failed to reset/enable CKO2 12MHz: %d\n", ret);
++	} else {
++		ret = clk_set_parent(hws[IMX6QDL_CLK_CKO2_SEL]->clk, hws[IMX6QDL_CLK_OSC]->clk);
++		if (!ret)
++			ret = clk_set_parent(hws[IMX6QDL_CLK_CKO]->clk, hws[IMX6QDL_CLK_CKO2]->clk);
++		if (ret)
++			pr_warn("failed to set up CLKO: %d\n", ret);
++	}
+ 
+ 	/* Audio-related clocks configuration */
+ 	clk_set_parent(hws[IMX6QDL_CLK_SPDIF_SEL]->clk, hws[IMX6QDL_CLK_PLL3_PFD3_454M]->clk);

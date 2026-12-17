@@ -2767,7 +2767,7 @@ else
     fail "Flight Recorder, opt-in H.264 ring, or CPU1 CarPlay IRQ affinity check failed"
 fi
 
-# 20j: Reproducible Linux 7.3.7 kernel patch series completeness (0001..0006, 0008..0023, zero silent orphans)
+# 20j: Reproducible Linux 7.3.7 kernel patch series completeness (0001..0006, 0008..0024, zero silent orphans)
 KPATCH_MISSING=""
 KPATCH_COUNT=0
 for kp in "${REPO_DIR}"/bsp/mazda-gen1/patches/*.patch; do
@@ -2781,8 +2781,8 @@ for kp in "${REPO_DIR}"/bsp/mazda-gen1/patches/*.patch; do
         KPATCH_MISSING="${KPATCH_MISSING} ${kp_base}"
     fi
 done
-if [ "$KPATCH_COUNT" -eq 22 ] && [ -z "$KPATCH_MISSING" ]; then
-    pass "Reproducible kernel patch series: all 22 patches (0001..0006, 0008..0023) wired into build-base-image.sh preflight, apply loop & PATCH_GATE_VIOLATION"
+if [ "$KPATCH_COUNT" -eq 23 ] && [ -z "$KPATCH_MISSING" ]; then
+    pass "Reproducible kernel patch series: all 23 patches (0001..0006, 0008..0024) wired into build-base-image.sh preflight, apply loop & PATCH_GATE_VIOLATION"
 else
     fail "Reproducible kernel patch series mismatch (count=${KPATCH_COUNT}, unwired=${KPATCH_MISSING:-none})"
 fi
@@ -6184,6 +6184,92 @@ if printf '%s\n' "$W17_RT_OUT1" | grep -Fq 'max_boots=50' \
     pass "Wave 17C road-trip rolling logs (21n-5): MAX_BOOT_DIRS=50, 32 MiB/16 MiB caps, <64 MiB pruning, incremental delta append (0 B unchanged!), shrink fallback, & partial-dst invalidation/relock verified"
 else
     fail "Wave 17C road-trip rolling logs (21n-5): failed (cmd_mt=${W17_MT_CMD_BEFORE}/${W17_MT_CMD_AFTER} dbus_mt=${W17_MT_DBUS_BEFORE}/${W17_MT_DBUS_AFTER} ino=${W17_INO_CPRX_BEFORE}/${W17_INO_CPRX_AFTER} inv=${W17_OFF_INVALIDATED} off5='${W17_OFF_F5}' relock=${W17_INO_RELOCK_BEFORE}/${W17_INO_RELOCK_AFTER} f6='${W17_CPRX_AFTER_F6}')"
+fi
+
+# 21o-1 (Wave 18A): Live codec MCLK (CCM_CLKO2 on NANDF_CS2) verification & gated /1->/2 recovery
+# preserving CLKO1 bits [15:0] (32.768 kHz WL1285Q SLOW_CLK) and restoring NANDF_CS2 MUX.
+W18_MCLK_DIR="${TMP_ROOT}/w18-mclk"
+mkdir -p "$W18_MCLK_DIR"
+awk '/^ensure_codec_mclk_oscillating\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init" > "${W18_MCLK_DIR}/fn.sh"
+cat > "${W18_MCLK_DIR}/mock-devmem" <<'W18_DM_EOF'
+#!/bin/sh
+state="$W18_MOCK_STATE"
+log="$W18_MOCK_LOG"
+addr="$1"; width="$2"; val="${3:-}"
+if [ -n "$val" ]; then
+    printf 'W %s %s\n' "$addr" "$val" >> "$log"
+    case "$addr" in
+        0x020e02ec) printf '%s\n' "$val" > "${state}.mux" ;;
+        0x020c4060)
+            printf '%s\n' "$val" > "${state}.ccosr"
+            # Mark divider unstuck once gated /1 (0x010e____) -> /2 (0x012e____) runs
+            case "$val" in
+                0x010e*) printf '1\n' > "${state}.saw_div1" ;;
+                0x012e*)
+                    [ -f "${state}.saw_div1" ] && printf '1\n' > "${state}.osc"
+                    ;;
+            esac
+            ;;
+    esac
+    exit 0
+fi
+case "$addr" in
+    0x020e02ec) cat "${state}.mux" ;;
+    0x020c4060) cat "${state}.ccosr" ;;
+    0x020b0008)
+        n=0; [ -f "${state}.cnt" ] && n=$(cat "${state}.cnt")
+        n=$((n + 1)); printf '%s\n' "$n" > "${state}.cnt"
+        if [ -f "${state}.osc" ]; then
+            if [ $((n % 2)) -eq 0 ]; then echo "0x1001c030"; else echo "0x10014030"; fi
+        else
+            echo "0x1001c030"
+        fi
+        ;;
+esac
+W18_DM_EOF
+chmod +x "${W18_MCLK_DIR}/mock-devmem"
+
+# Case A: Already oscillating -> logs MCLK_CLKO2_OK, zero CCM_CCOSR writes, restores 0x00000004
+printf '0x00000004\n' > "${W18_MCLK_DIR}/sA.mux"
+printf '0x012e008e\n' > "${W18_MCLK_DIR}/sA.ccosr"
+printf '1\n' > "${W18_MCLK_DIR}/sA.osc"
+: > "${W18_MCLK_DIR}/sA.log"
+W18_OUT_A=$(W18_MOCK_STATE="${W18_MCLK_DIR}/sA" W18_MOCK_LOG="${W18_MCLK_DIR}/sA.log" \
+    MZD_MCLK_DEVMEM_CMD="${W18_MCLK_DIR}/mock-devmem" \
+    sh -c 'init_log() { printf "%s\n" "$*"; }; . "'"${W18_MCLK_DIR}/fn.sh"'"; ensure_codec_mclk_oscillating')
+
+# Case B: Flatlined HIGH with custom low16 (0x008e) -> runs gated /1->/2 preserving 0x008e, logs RECOVERED, restores 0x00000004
+printf '0x00000004\n' > "${W18_MCLK_DIR}/sB.mux"
+printf '0x012e008e\n' > "${W18_MCLK_DIR}/sB.ccosr"
+: > "${W18_MCLK_DIR}/sB.log"
+W18_OUT_B=$(W18_MOCK_STATE="${W18_MCLK_DIR}/sB" W18_MOCK_LOG="${W18_MCLK_DIR}/sB.log" \
+    MZD_MCLK_DEVMEM_CMD="${W18_MCLK_DIR}/mock-devmem" \
+    sh -c 'init_log() { printf "%s\n" "$*"; }; . "'"${W18_MCLK_DIR}/fn.sh"'"; ensure_codec_mclk_oscillating')
+
+# Case C: Non-ALT4 MUX (e.g. 0x00000005 GPIO) -> strictly no-op (zero writes)
+printf '0x00000005\n' > "${W18_MCLK_DIR}/sC.mux"
+printf '0x012e008e\n' > "${W18_MCLK_DIR}/sC.ccosr"
+: > "${W18_MCLK_DIR}/sC.log"
+W18_OUT_C=$(W18_MOCK_STATE="${W18_MCLK_DIR}/sC" W18_MOCK_LOG="${W18_MCLK_DIR}/sC.log" \
+    MZD_MCLK_DEVMEM_CMD="${W18_MCLK_DIR}/mock-devmem" \
+    sh -c 'init_log() { printf "%s\n" "$*"; }; . "'"${W18_MCLK_DIR}/fn.sh"'"; ensure_codec_mclk_oscillating')
+
+if printf '%s\n' "$W18_OUT_A" | grep -Fq 'MCLK_CLKO2_OK: m0=8 m1=8 recovered=0' \
+    && ! grep -Fq '0x020c4060' "${W18_MCLK_DIR}/sA.log" \
+    && [ "$(cat "${W18_MCLK_DIR}/sA.mux")" = "0x00000004" ] \
+    && printf '%s\n' "$W18_OUT_B" | grep -Fq 'MCLK_CLKO2_RECOVERED: m0=8 m1=8 attempt=1' \
+    && grep -Fq 'W 0x020c4060 0x000e008e' "${W18_MCLK_DIR}/sB.log" \
+    && grep -Fq 'W 0x020c4060 0x010e008e' "${W18_MCLK_DIR}/sB.log" \
+    && grep -Fq 'W 0x020c4060 0x002e008e' "${W18_MCLK_DIR}/sB.log" \
+    && grep -Fq 'W 0x020c4060 0x012e008e' "${W18_MCLK_DIR}/sB.log" \
+    && [ "$(cat "${W18_MCLK_DIR}/sB.mux")" = "0x00000004" ] \
+    && [ -z "$W18_OUT_C" ] \
+    && [ ! -s "${W18_MCLK_DIR}/sC.log" ] \
+    && grep -Fq 'ensure_codec_mclk_oscillating' "${INIT_DIR}/init" \
+    && grep -Fq 'clk_set_rate(cko2_podf, 24000000);' "${REPO_DIR}/bsp/mazda-gen1/patches/0024-clk-imx6q-mazda-cko2-div-reset.patch"; then
+    pass "Wave 18A codec MCLK CLKO2_DIV lockup fix (21o-1): kernel 0024 + /init live SION check & gated /1->/2 recovery preserving CLKO1 verified"
+else
+    fail "Wave 18A codec MCLK CLKO2_DIV lockup fix (21o-1): failed (outA='${W18_OUT_A}' outB='${W18_OUT_B}' outC='${W18_OUT_C}' muxB='$(cat "${W18_MCLK_DIR}/sB.mux")')"
 fi
 
 echo ""

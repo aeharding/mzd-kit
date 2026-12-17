@@ -149,9 +149,95 @@ launch_dbus() {
     fi
 }
 
+# Belt-and-suspenders live hardware verification of TI TLV320AIC310x 12 MHz MCLK on NANDF_CS2
+# (IOMUXC 0x020e02ec ALT4 = CCM_CLKO2, GPIO6_PSR 0x020b0008 bit 15).
+# If i.MX6Q rev 1.2 CCM_CCOSR CLKO2_DIV=/2 ever latches flatline HIGH/LOW (e.g. older kernel or
+# silicon glitch), performs the gated DIV=/1 (24 MHz) -> DIV=/2 (12 MHz) reset while preserving
+# CCM_CCOSR bits [15:0] (CLKO1 = 32.768 kHz WL1285Q SLOW_CLK) untouched and restores NANDF_CS2 MUX.
+ensure_codec_mclk_oscillating() {
+    _dm="${MZD_MCLK_DEVMEM_CMD:-}"
+    if [ -z "$_dm" ]; then
+        [ -c /dev/mem ] && command -v devmem >/dev/null 2>&1 || return 0
+        _dm="devmem"
+    fi
+
+    _orig_mux=$("$_dm" 0x020e02ec 32 2>/dev/null || true)
+    case "$_orig_mux" in
+        0x[0-9a-fA-F]*) ;;
+        *) return 0 ;;
+    esac
+    # Only verify/recover when NANDF_CS2 is muxed to ALT4 (CCM_CLKO2).
+    if [ $(( _orig_mux & 7 )) -ne 4 ]; then
+        return 0
+    fi
+
+    _sion_mux=$(printf '0x%08x' $(( _orig_mux | 0x10 )))
+    "$_dm" 0x020e02ec 32 "$_sion_mux" >/dev/null 2>&1 || return 0
+
+    _mclk_attempt=0
+    _m0=0
+    _m1=0
+    while [ "$_mclk_attempt" -le 2 ]; do
+        _m0=0
+        _m1=0
+        _k=0
+        while [ "$_k" -lt 16 ]; do
+            _psr=$("$_dm" 0x020b0008 32 2>/dev/null || echo 0x0)
+            case "$_psr" in
+                0x[0-9a-fA-F]*)
+                    if [ $(( _psr & 0x8000 )) -ne 0 ]; then
+                        _m1=$(( _m1 + 1 ))
+                    else
+                        _m0=$(( _m0 + 1 ))
+                    fi
+                    ;;
+            esac
+            _k=$(( _k + 1 ))
+        done
+
+        if [ "$_m0" -gt 0 ] && [ "$_m1" -gt 0 ]; then
+            "$_dm" 0x020e02ec 32 "$_orig_mux" >/dev/null 2>&1 || true
+            if [ "$_mclk_attempt" -eq 0 ]; then
+                init_log "MCLK_CLKO2_OK: m0=${_m0} m1=${_m1} recovered=0"
+            else
+                init_log "MCLK_CLKO2_RECOVERED: m0=${_m0} m1=${_m1} attempt=${_mclk_attempt}"
+            fi
+            return 0
+        fi
+
+        _mclk_attempt=$(( _mclk_attempt + 1 ))
+        [ "$_mclk_attempt" -le 2 ] || break
+
+        _ccosr=$("$_dm" 0x020c4060 32 2>/dev/null || true)
+        case "$_ccosr" in
+            0x[0-9a-fA-F]*)
+                _low16=$(( _ccosr & 0xffff ))
+                _c_div1_off=$(printf '0x%08x' $(( _low16 | 0x000e0000 )))
+                _c_div1_on=$(printf '0x%08x' $(( _low16 | 0x010e0000 )))
+                _c_div2_off=$(printf '0x%08x' $(( _low16 | 0x002e0000 )))
+                _c_div2_on=$(printf '0x%08x' $(( _low16 | 0x012e0000 )))
+                "$_dm" 0x020c4060 32 "$_c_div1_off" >/dev/null 2>&1 || true
+                usleep 1000 2>/dev/null || true
+                "$_dm" 0x020c4060 32 "$_c_div1_on" >/dev/null 2>&1 || true
+                usleep 2000 2>/dev/null || true
+                "$_dm" 0x020c4060 32 "$_c_div2_off" >/dev/null 2>&1 || true
+                usleep 1000 2>/dev/null || true
+                "$_dm" 0x020c4060 32 "$_c_div2_on" >/dev/null 2>&1 || true
+                usleep 1000 2>/dev/null || true
+                ;;
+        esac
+    done
+
+    "$_dm" 0x020e02ec 32 "$_orig_mux" >/dev/null 2>&1 || true
+    _final_ccosr=$("$_dm" 0x020c4060 32 2>/dev/null || echo unknown)
+    init_log "MCLK_CLKO2_FAIL: m0=${_m0} m1=${_m1} ccosr=${_final_ccosr}"
+    return 0
+}
+
 # Idempotent ALSA unmute + backup camera pipeline (runs async, NEVER blocks Wi-Fi/BT!).
 launch_alsa_and_camera() {
     if [ -e /dev/snd/controlC0 ] && [ -x /usr/bin/amixer ] && mkdir /run/mzd-init/alsa.lock 2>/dev/null; then
+        ensure_codec_mclk_oscillating
         /usr/bin/amixer -D hw:0 sset "PCM" 127 >/dev/null 2>&1 || true
         /usr/bin/amixer -D hw:0 sset "Left DAC Mux" "DAC_L1" >/dev/null 2>&1 || true
         /usr/bin/amixer -D hw:0 sset "Right DAC Mux" "DAC_R1" >/dev/null 2>&1 || true
