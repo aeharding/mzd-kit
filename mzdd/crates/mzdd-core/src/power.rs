@@ -57,7 +57,7 @@ pub enum PowerAction {
 ///
 /// Requires [`GPIO106_DEBOUNCE_SAMPLES`] (`3` consecutive `5 ms` samples = `15 ms`) of a changed
 /// state before emitting `Some(acc_on)`. Emits strictly on confirmed edges so steady bench CMUs
-/// (`raw == 0` continuously) emit zero events and never fight VIP `0x0041 [0x02]` ACC-OFF frames.
+/// (`raw == 0` continuously) emit zero spurious edges.
 /// Transient sysfs read errors (`Err(())`) hold the last confirmed state and reset any pending
 /// transition streak (fail-safe: never triggers a false ACC-OFF shutdown on a sysfs glitch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +124,11 @@ impl Default for PowerConfig {
 pub struct PowerSupervisor {
     cfg: PowerConfig,
     pub acc_on: bool,
+    /// Authoritative hardware `GPIO106` (`DI_ACC_SENSE`) state once observed (`Some(false)` when
+    /// booted with `init_acc_on == false` such as Door-Open Stealth Pre-Wake, or updated by
+    /// `on_gpio106_acc`). When `Some(false)`, lagging 1 Hz CAN ignition telemetry (`0x0118[9]` /
+    /// `0x00E2`) MUST NEVER re-assert `acc_on = true`, clear `stealth_dark`, or cancel `AccOff`.
+    gpio106_acc: Option<bool>,
     pub ignition: IgnitionState,
     pub battery_mv: Option<u16>,
     pub battery_ts_ms: Option<u64>,
@@ -152,6 +157,7 @@ impl PowerSupervisor {
         Self {
             cfg,
             acc_on: cfg.init_acc_on,
+            gpio106_acc: (!cfg.init_acc_on).then_some(false),
             ignition: if cfg.init_acc_on {
                 IgnitionState::Acc
             } else {
@@ -300,15 +306,37 @@ impl PowerSupervisor {
     }
 
     pub fn on_ignition(&mut self, ign: IgnitionState, now_ms: u64) -> Vec<PowerAction> {
+        // Hardware `GPIO106` (`DI_ACC_SENSE`) and VIP `0x00E1` (`MSG_SAFE_SHUTDOWN`) are
+        // authoritative over periodic 1 Hz CAN ignition frames (`0x0118[9]` / `0x00E2`):
+        // - Whenever `GPIO106` is known OFF (after a debounced `on_gpio106_acc(false)` edge or
+        //   during Door-Open Stealth Pre-Wake with `init_acc_on == false`), lagging 1 Hz CAN
+        //   ignition frames (`0x0118[9] = 2|4|5|6` or `0x00E2 = 1`) MUST NEVER cancel
+        //   `AccOffDebounce`, clear `stealth_dark`, or re-assert `acc_on = true`!
+        // - Once VIP `0x00E1` `SafeShutdown` (`safe_shutdown_seen`) or final `powerdown_sent`
+        //   has triggered, lagging periodic CAN ignition frames MUST NEVER cancel shutdown!
+        if self.gpio106_acc == Some(false) || self.safe_shutdown_seen || self.powerdown_sent {
+            return Vec::new();
+        }
         self.ignition = ign;
         // Never synthesize AccOff from IgnitionState::Off: in Mazda3 ACC-only mode (push-button
         // once: ACC ON, IGN OFF) and bench CMUs without CAN (VIP 0x00e2 = [0x00]), ACC stays ON.
-        // Only genuine VIP 0x0041/0x0044 [0x02] or GPIO106 may transition ACC OFF.
+        // Only hardware `GPIO106` (`DI_ACC_SENSE`) or VIP `0x00E1` (`SafeShutdown`) transitions ACC OFF.
         if ign != IgnitionState::Off {
             self.on_acc_changed(true, now_ms)
         } else {
             Vec::new()
         }
+    }
+
+    /// Apply an authoritative debounced edge from hardware `GPIO106` (`DI_ACC_SENSE`).
+    pub fn on_gpio106_acc(
+        &mut self,
+        on: bool,
+        now_ms: u64,
+        reverse_active: bool,
+    ) -> Vec<PowerAction> {
+        self.gpio106_acc = Some(on);
+        self.on_acc_changed_with_reverse(on, now_ms, reverse_active)
     }
 
     pub fn on_acc_changed(&mut self, on: bool, now_ms: u64) -> Vec<PowerAction> {
@@ -1007,7 +1035,7 @@ mod tests {
         assert_eq!(deb.sample_raw_high(Ok(false)), Some(true));
         assert!(deb.confirmed_acc_on());
 
-        // Steady raw=0 (bench CMU / driving) emits zero subsequent edges (never fights VIP 0x0041).
+        // Steady raw=0 (bench CMU / driving) emits zero subsequent edges.
         for _ in 0..20 {
             assert_eq!(deb.sample_raw_high(Ok(false)), None);
         }
@@ -1119,7 +1147,7 @@ mod tests {
         assert!(!p.quiescing);
         assert!(p.tick(15_000, false).is_empty());
 
-        // Genuine VIP 0x0041/0x0044 [0x02] AccChanged(false) MUST still trigger AccOff after 6 s debounce.
+        // Genuine ACC-OFF MUST still trigger AccOff after 6 s debounce.
         assert!(p.on_acc_changed(false, 20_000).is_empty());
         assert!(!p.acc_on);
         assert!(p.tick(25_999, false).is_empty());
@@ -1164,5 +1192,110 @@ mod tests {
             !p.is_battery_fresh_and_safe(2_000 + BATTERY_MAX_AGE_MS + 1),
             "stale 11.0 V reading must fail closed"
         );
+    }
+
+    #[test]
+    fn gpio106_acc_off_and_stealth_prewake_ignore_lagging_can_ignition_frames() {
+        // 1. Active drive -> hardware GPIO106 ACC OFF -> lagging 1 Hz CAN 0x0118[9] (5->4->2)
+        //    and 0x00E2 (Run) MUST NEVER cancel 6 s AccOffDebounce or re-assert acc_on!
+        let mut p = PowerSupervisor::new(PowerConfig {
+            prewake_enabled: false,
+            prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+            init_acc_on: true,
+        });
+        let _ = p.on_ignition(IgnitionState::Run, 1_000);
+        assert!(p.acc_on);
+        assert_eq!(p.ignition, IgnitionState::Run);
+
+        assert!(p.on_gpio106_acc(false, 10_000, false).is_empty());
+        assert!(!p.acc_on);
+        assert_eq!(p.ignition, IgnitionState::Off);
+        assert_eq!(p.power_phase(), PowerPhase::AccOffDebounce);
+
+        for (ts, ign) in [
+            (10_200u64, IgnitionState::Run),
+            (10_800, IgnitionState::Acc),
+            (11_500, IgnitionState::Start),
+            (12_000, IgnitionState::Run),
+        ] {
+            let acts = p.on_ignition(ign, ts);
+            assert!(
+                acts.is_empty(),
+                "lagging CAN ignition {ign:?} @ {ts}ms must produce 0 actions under GPIO106 ACC OFF"
+            );
+            assert!(!p.acc_on);
+            assert_eq!(p.ignition, IgnitionState::Off);
+            assert_eq!(p.power_phase(), PowerPhase::AccOffDebounce);
+        }
+
+        // 6 s AccOffDebounce still completes cleanly on schedule!
+        assert!(p.tick(15_999, false).is_empty());
+        assert_eq!(
+            p.tick(16_000, false),
+            vec![PowerAction::EmitShutdown {
+                reason: ShutdownReason::AccOff,
+                deadline_ms: GUEST_QUIESCE_BUDGET_MS,
+            }]
+        );
+        assert!(p.quiescing);
+
+        // Even while quiescing, lagging CAN ignition MUST NOT cancel shutdown!
+        assert!(p.on_ignition(IgnitionState::Run, 16_050).is_empty());
+        assert!(!p.acc_on);
+        assert!(p.quiescing);
+
+        // Only a genuine hardware GPIO106 ACC-ON rising edge may wake back up.
+        let wake = p.on_gpio106_acc(true, 16_100, false);
+        assert!(p.acc_on);
+        assert!(!p.quiescing);
+        assert!(wake.contains(&PowerAction::SetPowerHold(true)));
+        let _ = p.on_ignition(IgnitionState::Run, 16_200);
+        assert_eq!(p.ignition, IgnitionState::Run);
+
+        // 2. Door-Open Stealth Pre-Wake (`init_acc_on == false`): lagging/stale CAN ignition
+        //    MUST NEVER clear `stealth_dark` or false-wake the screen/amp!
+        let mut pw = PowerSupervisor::new(PowerConfig {
+            prewake_enabled: true,
+            prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+            init_acc_on: false,
+        });
+        assert!(pw.prewake_active);
+        assert!(pw.stealth_dark);
+        assert!(!pw.acc_on);
+        for ign in [IgnitionState::Acc, IgnitionState::Run, IgnitionState::Start] {
+            assert!(pw.on_ignition(ign, 500).is_empty());
+            assert!(pw.prewake_active);
+            assert!(pw.stealth_dark);
+            assert!(!pw.acc_on);
+            assert_eq!(pw.ignition, IgnitionState::Off);
+        }
+        // Genuine GPIO106 ACC-ON wakes stealth pre-wake cleanly.
+        let pw_wake = pw.on_gpio106_acc(true, 2_000, false);
+        assert!(!pw.prewake_active);
+        assert!(!pw.stealth_dark);
+        assert!(pw.acc_on);
+        assert!(pw_wake.contains(&PowerAction::SyncStealth {
+            stealth_dark: false,
+            stealth_muted: false,
+        }));
+
+        // 3. VIP `0x00E1` `SafeShutdown` even while `GPIO106` is still ON: lagging 1 Hz CAN
+        //    ignition frames (`0x0118[9] = 4|5`) MUST NEVER cancel `safe_shutdown_seen`/`quiescing`!
+        let mut ss = PowerSupervisor::new(PowerConfig {
+            prewake_enabled: false,
+            prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+            init_acc_on: true,
+        });
+        let _ = ss.on_gpio106_acc(true, 100, false);
+        let ss_acts = ss.on_safe_shutdown(1_000);
+        assert!(ss.safe_shutdown_seen);
+        assert!(ss.quiescing);
+        assert!(ss_acts.contains(&PowerAction::EmitShutdown {
+            reason: ShutdownReason::LowVoltage,
+            deadline_ms: GUEST_QUIESCE_BUDGET_MS,
+        }));
+        assert!(ss.on_ignition(IgnitionState::Run, 1_100).is_empty());
+        assert!(ss.safe_shutdown_seen);
+        assert!(ss.quiescing);
     }
 }

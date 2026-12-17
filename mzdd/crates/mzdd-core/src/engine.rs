@@ -1725,7 +1725,7 @@ impl MzdCoreEngine {
                     }
                 }
                 HwBusEvent::AccChanged(on) => {
-                    self.apply_acc_changed(*on, "vip", now_ms, &mut out);
+                    self.apply_acc_changed(*on, "vip", false, now_ms, &mut out);
                     need_lifecycle = true;
                 }
                 HwBusEvent::IgnitionChanged(ign) => {
@@ -1986,6 +1986,7 @@ impl MzdCoreEngine {
         &mut self,
         on: bool,
         source: &str,
+        from_gpio106: bool,
         now_ms: u64,
         out: &mut EngineStepOutput,
     ) {
@@ -1993,7 +1994,11 @@ impl MzdCoreEngine {
             .record(now_ms, "power", &format!("acc_changed={on} src={source}"));
         let was_acc = self.power.acc_on;
         let rev = self.dual_rev.is_effective_reverse();
-        let acts = self.power.on_acc_changed_with_reverse(on, now_ms, rev);
+        let acts = if from_gpio106 {
+            self.power.on_gpio106_acc(on, now_ms, rev)
+        } else {
+            self.power.on_acc_changed_with_reverse(on, now_ms, rev)
+        };
         self.apply_power_actions(acts, out);
         if !was_acc && on && self.backlight.on_acc_on(now_ms) {
             out.desired_pwm = Some(self.effective_lvds_pwm());
@@ -2016,7 +2021,7 @@ impl MzdCoreEngine {
     /// Apply a debounced edge from Mazda Gen-1 `GPIO106` (`DI_ACC_SENSE`, active-low).
     pub fn on_gpio106_acc(&mut self, acc_on: bool, now_ms: u64) -> EngineStepOutput {
         let mut out = EngineStepOutput::default();
-        self.apply_acc_changed(acc_on, "gpio106", now_ms, &mut out);
+        self.apply_acc_changed(acc_on, "gpio106", true, now_ms, &mut out);
         out.hal_events.push(self.lifecycle_event(now_ms));
         out
     }

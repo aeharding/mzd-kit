@@ -340,12 +340,13 @@ impl AmpStatus2 {
 
     /// Resolve the primary `(stream, volume, sw_mute)` update carried by this `0x019B` frame.
     ///
-    /// Whenever `bit 11` (`AMP Vol`, Media) or `bit 1` (`sw_mute`) is present, attribute strictly
-    /// to `AudioStream::Media` so non-zero saved BTHF/Ringtone/Navi volume levels in a full 12-bit
-    /// Bose snapshot never hijack Media volume changes away from `Media`. Sparse delta frames
-    /// containing only `bit 7`/`5`/`6` (without `bit 11`/`bit 1`) route to `Nav`/`Call`/`Voice`.
+    /// Whenever `bit 11` (`AMP Vol`, Media) is present, attribute strictly to `AudioStream::Media`
+    /// so non-zero saved BTHF/Ringtone/Navi volume levels in a full 12-bit Bose snapshot never
+    /// hijack Media volume changes away from `Media`. Sparse delta frames without `bit 11` route
+    /// `bit 7`/`5`/`6` cleanly to `Nav`/`Call`/`Voice` (even if paired with `bit 1` `sw_mute`),
+    /// and mute-only `bit 1` deltas attribute cleanly to `AudioStream::Media`.
     pub const fn resolve_volume_event(&self) -> Option<(AudioStream, Option<u8>, Option<bool>)> {
-        if self.volume.is_some() || self.sw_mute.is_some() {
+        if self.volume.is_some() {
             return Some((AudioStream::Media, self.volume, self.sw_mute));
         }
         if let Some(v) = self.navi_vol {
@@ -356,6 +357,9 @@ impl AmpStatus2 {
         }
         if let Some(v) = self.ringtone_vol {
             return Some((AudioStream::Voice, Some(v), None));
+        }
+        if self.sw_mute.is_some() {
+            return Some((AudioStream::Media, None, self.sw_mute));
         }
         None
     }
@@ -3923,7 +3927,8 @@ mod tests {
             .handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &sw_mute_only_sna), 3_100)
             .is_empty());
 
-        //    (c) Sparse non-Media delta frames (bit 5/6/7 alone, no bit 11) route cleanly.
+        //    (c) Sparse non-Media delta frames (bit 5/6/7 alone or paired with bit 1 sw_mute,
+        //        without bit 11 amp_vol) route cleanly, and mute-only bit 1 frames route to Media.
         assert_eq!(
             link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &[0x20, 22]), 3_200),
             vec![HwBusEvent::AmpVolumeStatus {
@@ -3948,5 +3953,88 @@ mod tests {
                 sw_mute: None,
             }]
         );
+        // P2-1: sparse bit 1 (sw_mute=0) + bit 7 (navi_vol=29) without bit 11 -> Nav(29), not dropped!
+        assert_eq!(
+            link.handle_rx(
+                VipMessage::new(MSG_AMP_STATUS_2, &[0x82, 0x01, 0x00, 29]),
+                3_450
+            ),
+            vec![HwBusEvent::AmpVolumeStatus {
+                stream: AudioStream::Nav,
+                volume: Some(29),
+                sw_mute: None,
+            }]
+        );
+        // Mute-only bit 1 frame (no bit 11, no prompt vols) -> Media sw_mute update!
+        assert_eq!(
+            link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &[0x02, 0x01]), 3_480),
+            vec![HwBusEvent::AmpVolumeStatus {
+                stream: AudioStream::Media,
+                volume: None,
+                sw_mute: Some(true),
+            }]
+        );
+
+        // 7. P1-1 end-to-end regression: lagging 1 Hz CAN `0x0118[9] = 5 -> 4 -> 2` (and `0x00E2 = 1`)
+        //    arriving after hardware `GPIO106` ACC-OFF MUST NEVER cancel 6 s `EvtShutdownRequested`,
+        //    and during Door-Open Stealth Pre-Wake (`init_acc_on=false`) MUST NEVER wake `stealth_dark`!
+        use mzd_protocol::HalEvent;
+        use mzdd_core::power::{
+            PowerConfig, PowerPhase, ACC_OFF_DEBOUNCE_MS, PREWAKE_DEFAULT_HOLD_MS,
+        };
+        let _ = eng.on_gpio106_acc(false, 10_000);
+        assert!(!eng.snapshot(10_000).is_acc_on());
+        assert_eq!(eng.power.power_phase(), PowerPhase::AccOffDebounce);
+
+        for (ts, b9) in [(10_200u64, 5u8), (10_800, 4), (11_400, 2)] {
+            let lagging_hec = [
+                0x1f, 0x00, 0x00, 0x00, 0x64, 0x00, 0x01, 0x00, 0x00, b9, 0x00,
+            ];
+            let evs = link.handle_rx(
+                VipMessage::new(MSG_HEC_ILLUMINATION_STATUS, &lagging_hec),
+                ts,
+            );
+            let _ = eng.on_bus_events(&evs, ts);
+            assert!(
+                !eng.snapshot(ts).is_acc_on(),
+                "lagging 0x0118[9]={b9} @ {ts}ms must NEVER re-assert acc_on after GPIO106 ACC OFF"
+            );
+            assert_eq!(eng.power.power_phase(), PowerPhase::AccOffDebounce);
+        }
+        let lagging_e2 = link.handle_rx(VipMessage::new(MSG_CAN_IGNITION, &[0x01]), 12_000);
+        let _ = eng.on_bus_events(&lagging_e2, 12_000);
+        assert!(!eng.snapshot(12_000).is_acc_on());
+        let shut = eng.tick(10_000 + ACC_OFF_DEBOUNCE_MS);
+        assert!(eng.power.quiescing);
+        assert!(shut
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::ShutdownRequested { .. })));
+
+        // Door-Open Stealth Pre-Wake (`init_acc_on=false`): non-Off `0x0118[9]=4|5|2` must stay dark!
+        let mut pw_eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                bose_amp: true,
+                power: PowerConfig {
+                    prewake_enabled: true,
+                    prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+                    init_acc_on: false,
+                },
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        assert!(pw_eng.power.stealth_dark);
+        for (ts, b9) in [(500u64, 4u8), (1_000, 5), (1_500, 2)] {
+            let hec = [
+                0x1f, 0x00, 0x01, 0x00, 0x64, 0x00, 0x01, 0x00, 0x00, b9, 0x00,
+            ];
+            let evs = link.handle_rx(VipMessage::new(MSG_HEC_ILLUMINATION_STATUS, &hec), ts);
+            let _ = pw_eng.on_bus_events(&evs, ts);
+            assert!(pw_eng.power.stealth_dark);
+            assert!(!pw_eng.power.acc_on);
+            assert_eq!(pw_eng.effective_lvds_pwm(), 0);
+        }
     }
 }
