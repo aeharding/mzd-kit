@@ -149,7 +149,7 @@ _Static_assert(MZD_INITRD_LOAD_ADDR >= 0x18300000UL &&
 /* ARM32 zImage, FDT, and IBC 1.68.21 ATAGS constants */
 #define ARM_ZIMAGE_MAGIC		0x016F2818U
 #define FDT_MAGIC_BE			0xEDFE0DD0U
-#define MZD_STOCK_MACH_TYPE		0x00000EFDU
+#define MZD_STOCK_MACH_TYPE		MZD_STOCK_MACH_TYPE_ID
 #define MZD_STOCK_DEFAULT_REV		0x00063000U
 #define MZD_ATAG_NONE			0x00000000U
 #define MZD_ATAG_CORE			0x54410001U
@@ -840,6 +840,55 @@ static void quiesce_usdhc3_for_linux(struct mmc *mmc, struct blk_desc *desc)
 	}
 }
 
+/*
+ * Bounded 3-attempt eMMC initialization with full uSDHC3 SYSCTL.RSTA reset +
+ * 5 ms settle between attempts. Recovers cleanly from transient -ECOMM (-70)
+ * / CRC errors after warm WDOG1 resets while petting DO_WDI on every retry.
+ */
+#define MZD_MMC_INIT_MAX_ATTEMPTS	3U
+
+static void usdhc3_rsta_reset_and_settle(void)
+{
+	u32 t0;
+
+	setbits_le32(MZD_USDHC3_SYSCTL, MZD_USDHC_SYSCTL_RSTA);
+	t0 = read_gpt1();
+	while (readl(MZD_USDHC3_SYSCTL) & MZD_USDHC_SYSCTL_RSTA) {
+		if ((u32)(read_gpt1() - t0) > 30000U) /* 10 ms @ 3 MHz GPT1 */
+			break;
+	}
+	wdi_ensure_disabled_and_kick();
+	udelay(5000); /* 5 ms controller + eMMC card settle */
+	wdi_ensure_disabled_and_kick();
+}
+
+static int mmc_init_with_retry(struct mmc *mmc, u32 *out_retries)
+{
+	u32 attempt;
+	int ret = -ENODEV;
+
+	if (out_retries)
+		*out_retries = 0U;
+	if (!mmc)
+		return -ENODEV;
+
+	for (attempt = 0U; attempt < MZD_MMC_INIT_MAX_ATTEMPTS; attempt++) {
+		if (attempt > 0U) {
+			if (out_retries)
+				*out_retries = attempt;
+			mmc->has_init = 0;
+			mmc->init_in_progress = 0;
+			mmc->op_cond_pending = 0;
+			mmc->ddr_mode = 0;
+			usdhc3_rsta_reset_and_settle();
+		}
+		ret = mmc_init(mmc);
+		if (ret == 0)
+			return 0;
+	}
+	return ret;
+}
+
 static void uart2_flush_and_quiesce(bool mask_irqs)
 {
 	u32 t0 = read_gpt1();
@@ -1039,6 +1088,8 @@ struct mzd_s1_prof {
 	u32 clk_mhz;
 	u32 sclk_mhz;
 	u32 sd3_mux;
+	u32 mmc_retries;
+	u32 warm;
 };
 
 static const char *mmc_mode_short_tag(enum bus_mode mode)
@@ -1086,11 +1137,11 @@ static int format_s1_prof(char *buf, size_t sz, const struct mzd_s1_prof *p)
 		return 0;
 	}
 	n = snprintf(buf, sz,
-		     "core:%u,vip:%u,mmc:%u,mzb_r:%u,mzb_w:%u,mnt:%u,k:%u,d:%u,i:%u,mode:%s,w:%u,clk:%u,sclk:%u,sd3:%x",
+		     "core:%u,vip:%u,mmc:%u,mzb_r:%u,mzb_w:%u,mnt:%u,k:%u,d:%u,i:%u,mode:%s,w:%u,clk:%u,sclk:%u,sd3:%x,mmc_r:%u,warm:%u",
 		     p->core_us, p->vip_us, p->mmc_us, p->mzb_r_us, p->mzb_w_us,
 		     p->mnt_us, p->k_us, p->d_us, p->i_us,
 		     p->mode ? p->mode : "UNK", p->width, p->clk_mhz,
-		     p->sclk_mhz, p->sd3_mux);
+		     p->sclk_mhz, p->sd3_mux, p->mmc_retries, p->warm);
 	if (n < 0 || (size_t)n >= sz)
 		return -ENOSPC;
 	return 0;
@@ -1735,19 +1786,21 @@ int board_late_init(void)
 	struct blk_desc *desc = NULL;
 	u32 ibc_rev = MZD_STOCK_DEFAULT_REV;
 	char ibc_cmdline[MZD_MAX_CMDLINE_BYTES + 1];
+	u32 entry_r1;
 	u32 srsr;
 	bool is_warm_reset;
 
 	u32 pm_late_start, gpt_late_start;
 	u32 gpt_vip_s, gpt_vip_e;
 	u32 vip_extra_us = 0;
-	u32 gpt_mmc_s, gpt_mmc_mid, gpt_mmc_mid2, gpt_mmc_e;
+	u32 gpt_mmc_s, gpt_mmc_e;
 	u32 gpt_mzb_s, gpt_mzb_e;
 	u32 gpt_raw_s = 0, gpt_raw_e = 0;
 	u32 gpt_ext4_s = 0, gpt_ext4_e = 0;
 	u32 pm_bench_end;
 
 	int mmc_ret = -ENODEV;
+	u32 mmc_retries = 0U;
 	int p3_ret = -ENODEV;
 	int ext4_ret = -ENODEV;
 	ulong raw_blks_read = 0;
@@ -1765,8 +1818,7 @@ int board_late_init(void)
 
 	/* Read-only SRC_SRSR check (never clear bits; preserves exact Stock/Linux telemetry) */
 	srsr = readl(MZD_SRC_SRSR);
-	is_warm_reset = mzd_src_srsr_is_warm_reset(
-		srsr, telem->magic == 0x4D5A4431U ? telem->entry_r1 : 0U);
+	entry_r1 = (telem->magic == 0x4D5A4431U) ? telem->entry_r1 : 0U;
 
 	/* Snapshot incoming IBC ATAGS (revision + cmdline) before anything uses low RAM */
 	ibc_cmdline[0] = '\0';
@@ -1774,32 +1826,36 @@ int board_late_init(void)
 		parse_incoming_ibc_atags(telem->entry_r2, &ibc_rev,
 					 ibc_cmdline, sizeof(ibc_cmdline));
 
-	/* Phase 1+2 (Overlapped): Kick off uSDHC3 eMMC CMD0+CMD1 first so MMC04G's
-	 * cold-12V FTL busy wait runs in parallel with ECSPI2 VIP early probe (-3.6 ms),
-	 * then finish mmc_init() (DDR52 8-bit 3.3V). */
-	gpt_mmc_s = read_gpt1();
-	if (uclass_get_device_by_seq(UCLASS_MMC, 2, &mmc_dev) != 0)
-		uclass_first_device(UCLASS_MMC, &mmc_dev);
-	if (mmc_dev) {
-		mmc = mmc_get_mmc_dev(mmc_dev);
-		if (mmc)
-			(void)mmc_start_init(mmc);
-	}
-	gpt_mmc_mid = read_gpt1();
-
+	/* Phase 1: ECSPI2 VIP early handshake + Back-key probe FIRST (~3.6 ms),
+	 * before mainline synchronous eMMC CMD1 FTL polling (~500 ms cold 12V),
+	 * so VIP receives 0x0002 + 0x0160 + 0x0030 immediately at T+20 ms. */
 	gpt_vip_s = read_gpt1();
 	vip_session_init(&vip_sess);
 	vip_session_drain(&vip_sess, 15000U, 40U,
 			  vip_sess.res.irq_at_start ? 24U : 11U);
 	gpt_vip_e = read_gpt1();
 
-	gpt_mmc_mid2 = read_gpt1();
-	if (mmc) {
-		mmc_ret = mmc_init(mmc);
-		if (mmc_ret == 0)
-			desc = mmc_get_blk_desc(mmc);
+	/* Phase 2: Unmodified mainline U-Boot eMMC init (DDR52 8-bit 3.3V) with
+	 * bounded 3-attempt uSDHC3 SYSCTL.RSTA + 5 ms settle retry on error. */
+	gpt_mmc_s = read_gpt1();
+	if (uclass_get_device_by_seq(UCLASS_MMC, 2, &mmc_dev) != 0)
+		uclass_first_device(UCLASS_MMC, &mmc_dev);
+	if (mmc_dev) {
+		mmc = mmc_get_mmc_dev(mmc_dev);
+		if (mmc) {
+			mmc_ret = mmc_init_with_retry(mmc, &mmc_retries);
+			if (mmc_ret == 0)
+				desc = mmc_get_blk_desc(mmc);
+		}
 	}
 	gpt_mmc_e = read_gpt1();
+	us_mmc_init = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_e);
+
+	/* IBC 1.68.21 clears SRC_SRSR to 0x00000000 before Stage 1 entry, so combine
+	 * SRC_SRSR / kexec entry_r1 with Toshiba MMC04G init duration (< 100 ms warm
+	 * vs ~500 ms cold 12V FTL wake). */
+	is_warm_reset = mzd_stage1_is_warm_boot(srsr, entry_r1, us_mmc_init,
+						mmc && mmc_ret == 0);
 
 	/* Phase 2b: Non-blocking post-mmc_init VIP drain (< 0.1 ms when idle!).
 	 * Catches any Back press/release edge buffered during the ~500 ms MMC04G
@@ -1857,14 +1913,15 @@ int board_late_init(void)
 		memset(&prof, 0, sizeof(prof));
 		prof.core_us = pm_delta_to_us(pm_late_start);
 		prof.vip_us = gpt_delta_to_us(gpt_vip_s, gpt_vip_e) + vip_extra_us;
-		prof.mmc_us = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_mid) +
-			      gpt_delta_to_us(gpt_mmc_mid2, gpt_mmc_e);
+		prof.mmc_us = us_mmc_init;
 		prof.mzb_r_us = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
 		prof.mode = mmc_mode_short_tag(mmc->selected_mode);
 		prof.width = mmc->bus_width;
 		prof.clk_mhz = mmc->clock / 1000000U;
 		prof.sclk_mhz = mxc_get_clock(MXC_ESDHC3_CLK) / 1000000U;
 		prof.sd3_mux = read_sd3_upper_mux_nibbles();
+		prof.mmc_retries = mmc_retries;
+		prof.warm = is_warm_reset ? 1U : 0U;
 
 		mzb1_plan_boot(&mzb.active, MZD_STAGE1_ABI, vip_sess.res.back_seen, &dec);
 
@@ -1956,14 +2013,15 @@ int board_late_init(void)
 		memset(&prof, 0, sizeof(prof));
 		prof.core_us = pm_delta_to_us(pm_late_start);
 		prof.vip_us = gpt_delta_to_us(gpt_vip_s, gpt_vip_e) + vip_extra_us;
-		prof.mmc_us = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_mid) +
-			      gpt_delta_to_us(gpt_mmc_mid2, gpt_mmc_e);
+		prof.mmc_us = us_mmc_init;
 		prof.mzb_r_us = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
 		prof.mode = mmc_mode_short_tag(mmc->selected_mode);
 		prof.width = mmc->bus_width;
 		prof.clk_mhz = mmc->clock / 1000000U;
 		prof.sclk_mhz = mxc_get_clock(MXC_ESDHC3_CLK) / 1000000U;
 		prof.sd3_mux = read_sd3_upper_mux_nibbles();
+		prof.mmc_retries = mmc_retries;
+		prof.warm = is_warm_reset ? 1U : 0U;
 
 		unsilence_console();
 		printf("[MZD1_WARN] legacy MZB1 schema_ver=1 (seq=%llu); entering Stage 2 on p%u (0 boot1 writes)\n",
@@ -2032,8 +2090,6 @@ int board_late_init(void)
 	us_uboot_core = pm_delta_to_us(g_pm_board_init);
 	us_late_init = pm_delta_to_us(pm_late_start);
 	us_vip = gpt_delta_to_us(gpt_vip_s, gpt_vip_e) + vip_extra_us;
-	us_mmc_init = gpt_delta_to_us(gpt_mmc_s, gpt_mmc_mid) +
-		      gpt_delta_to_us(gpt_mmc_mid2, gpt_mmc_e);
 	us_mzb1 = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
 	us_raw_read = gpt_delta_to_us(gpt_raw_s, gpt_raw_e);
 	us_ext4 = gpt_delta_to_us(gpt_ext4_s, gpt_ext4_e);
@@ -2082,7 +2138,8 @@ int board_late_init(void)
 	printf("]\n");
 
 	if (mmc && mmc_ret == 0) {
-		printf("[MZD1_MMC] ok mode=%s width=%u clk=%uMHz b_max=%u cap_user=%lluMiB cap_boot=%lluKiB prot=0x%08x sys=0x%08x wml=0x%08x mix=0x%08x vend=0x%08x\n",
+		printf("[MZD1_MMC] ok retries=%u mode=%s width=%u clk=%uMHz b_max=%u cap_user=%lluMiB cap_boot=%lluKiB prot=0x%08x sys=0x%08x wml=0x%08x mix=0x%08x vend=0x%08x\n",
+		       mmc_retries,
 		       mmc_mode_name(mmc->selected_mode),
 		       mmc->bus_width,
 		       mmc->clock / 1000000U,
@@ -2091,7 +2148,8 @@ int board_late_init(void)
 		       (unsigned long long)(mmc->capacity_boot >> 10),
 		       sdhc_prot, sdhc_sys, sdhc_wml, sdhc_mix, sdhc_vend);
 	} else {
-		printf("[MZD1_MMC] FAIL ret=%d dev=%p\n", mmc_ret, mmc_dev);
+		printf("[MZD1_MMC] FAIL ret=%d retries=%u dev=%p\n",
+		       mmc_ret, mmc_retries, mmc_dev);
 	}
 
 	printf("[MZD1_BOOT1] s0=0x%08x s1=0x%08x s2=0x%08x s4=0x%08x s5=0x%08x s6=0x%08x mzb1_valid=%d legacy_v1=%d",
@@ -2125,9 +2183,24 @@ int board_late_init(void)
 	       us_raw_read / 1000U, us_raw_read % 1000U,
 	       us_ext4 / 1000U, us_ext4 % 1000U);
 
-	/* Clean halt / recovery prompt: quiesce ECSPI2 + uSDHC3 & service WDI ('r' = WDOG1 warm reset) */
+	/* Quiesce ECSPI2 + uSDHC3 cleanly before either production WDOG1 recovery
+	 * reset or interactive blank-MZB1 / QEMU UART2 bench prompt. */
 	ecspi2_quiesce_for_linux(&vip_sess);
 	quiesce_usdhc3_for_linux(mmc_ret == 0 ? mmc : NULL, mmc_ret == 0 ? desc : NULL);
+
+	if (mzd_stage1_should_auto_reset_on_halt(mmc && mmc_ret == 0,
+						 mzb.valid || mzb.legacy_v1,
+						 entry_r1)) {
+		printf("[MZD1_FATAL_RESET] mmc_ret=%d retries=%u mzb1=%d legacy_v1=%d entry_r1=0x%08x; triggering WDOG1 reset...\n",
+		       mmc_ret, mmc_retries, mzb.valid ? 1 : 0,
+		       mzb.legacy_v1 ? 1 : 0, entry_r1);
+		uart2_flush_and_quiesce(false);
+		udelay(20000);
+		writew(0x0004U, MZD_WDOG1_WCR);
+		for (;;)
+			;
+	}
+
 	printf("[MZD1_BENCH_DONE] uSDHC3 quiesced (PART=0 + CMD0 + RSTA). Send 'r' on UART2 to warm-reboot.\n");
 	uart2_flush_and_quiesce(false);
 

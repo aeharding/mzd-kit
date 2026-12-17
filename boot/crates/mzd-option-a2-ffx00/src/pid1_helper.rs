@@ -1340,8 +1340,9 @@ pub fn run_as_pid1() -> ! {
     let _ = linux_sys::mount_fs("none", "/sys", "sysfs", 0, "");
     let _ = linux_sys::mount_fs("none", "/dev", "devtmpfs", 0, "size=8M");
     linux_sys::attach_console();
+    mzd_boot_menu::diag_log::init_session("stage2-pid1");
 
-    println!("GL_FLASH_HELPER_START: pid=1");
+    mzd_boot_menu::diag_log::log_stdout("GL_FLASH_HELPER_START: pid=1");
 
     // Parse and validate action.env up front before mounting/loading extra modules.
     // When invoked as `rdinit=/mzd-boot` without `/gl-fh/action.env`, enter interactive Pure-Stock
@@ -1408,10 +1409,10 @@ pub fn run_as_pid1() -> ! {
         Duration::from_millis(50),
     );
     let mut fb_prog = Fb0ProgressPresenter::open_best_effort();
-    println!(
+    mzd_boot_menu::diag_log::log_stdout(&format!(
         "GL_FLASH_HELPER_FB0: {}",
         if fb_prog.is_active() { "ok" } else { "none" }
-    );
+    ));
     if !is_stage2_menu {
         fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
             kind: fb_kind,
@@ -1441,11 +1442,14 @@ pub fn run_as_pid1() -> ! {
     for mpath in &mods {
         if let Err(e) = linux_sys::insmod_file(mpath) {
             let err_msg = format!("insmod {}: {e}", mpath.display());
-            eprintln!("GL_FLASH_HELPER_FAIL: {err_msg}");
+            mzd_boot_menu::diag_log::log_stderr(&format!("GL_FLASH_HELPER_FAIL: {err_msg}"));
             let copy = crate::fb_progress::classify_pid1_error(fb_kind, &err_msg, false);
             linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy, is_stage2_menu);
         }
-        println!("GL_FLASH_HELPER_INSMOD_OK: {}", mpath.display());
+        mzd_boot_menu::diag_log::log_stdout(&format!(
+            "GL_FLASH_HELPER_INSMOD_OK: {}",
+            mpath.display()
+        ));
     }
 
     // Wait up to 5 s for `/dev/ffx00` (with SYS_mknodat fallback from `/sys/block/ffx00/dev`).
@@ -1457,7 +1461,7 @@ pub fn run_as_pid1() -> ! {
         Duration::from_millis(100),
     ) {
         let err_msg = "/dev/ffx00 did not appear within 5 s";
-        eprintln!("GL_FLASH_HELPER_FAIL: {err_msg}");
+        mzd_boot_menu::diag_log::log_stderr(&format!("GL_FLASH_HELPER_FAIL: {err_msg}"));
         let copy = crate::fb_progress::classify_pid1_error(fb_kind, err_msg, false);
         linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy, is_stage2_menu);
     }
@@ -1477,7 +1481,7 @@ pub fn run_as_pid1() -> ! {
     ) {
         Ok(g) => g,
         Err((maybe_guard, e)) => {
-            eprintln!("GL_FLASH_HELPER_FAIL: {e}");
+            mzd_boot_menu::diag_log::log_stderr(&format!("GL_FLASH_HELPER_FAIL: {e}"));
             let copy = crate::fb_progress::classify_pid1_error(fb_kind, &e, false);
             linux_sys::wait_error_and_reboot(&mut fb_prog, maybe_guard, &copy, is_stage2_menu);
         }
@@ -1947,7 +1951,9 @@ pub(crate) mod linux_sys {
 
         let vip_guard = match spidev_res.and_then(|()| VipKeepaliveGuard::start()) {
             Ok(g) => {
-                println!("GL_FLASH_HELPER_VIP_STARTED: dev={VIP_SPI_DEV} required={need_vip}");
+                mzd_boot_menu::diag_log::log_stdout(&format!(
+                    "GL_FLASH_HELPER_VIP_STARTED: dev={VIP_SPI_DEV} required={need_vip}"
+                ));
                 Some(g)
             }
             Err(e) if need_vip => {
@@ -1958,9 +1964,9 @@ pub(crate) mod linux_sys {
                 ));
             }
             Err(e) => {
-                eprintln!(
+                mzd_boot_menu::diag_log::log_stderr(&format!(
                     "GL_FLASH_HELPER_VIP_WARN: {e} (proceeding with fast 512 B Sector-0 revert)"
-                );
+                ));
                 None
             }
         };
@@ -2323,9 +2329,11 @@ pub(crate) mod linux_sys {
             |ms| std::thread::sleep(Duration::from_millis(ms)),
         );
         if ok {
-            println!("GL_FLASH_HELPER_LVDS_WAKE: ok (passes={LVDS_WAKE_PASSES})");
+            mzd_boot_menu::diag_log::log_stdout(&format!(
+                "GL_FLASH_HELPER_LVDS_WAKE: ok (passes={LVDS_WAKE_PASSES})"
+            ));
         } else {
-            println!("GL_FLASH_HELPER_LVDS_WAKE: warn=write");
+            mzd_boot_menu::diag_log::log_stdout("GL_FLASH_HELPER_LVDS_WAKE: warn=write");
         }
     }
 
@@ -2362,13 +2370,12 @@ pub(crate) mod linux_sys {
                     let _ = unsafe { ioctl(fd, TCSETS, &tio) };
                 }
                 let blank = encode_lvds_brightness_cmd(0);
-                let mut write_res = Ok(());
-                for _pass in 0..2 {
-                    if let Err(e) = tty.write_all(&blank) {
-                        write_res = Err(e);
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
+                let mut write_res = tty.write_all(&blank);
+                std::thread::sleep(Duration::from_millis(8));
+                if let Err(e) = tty.write_all(&mzd_boot_menu::hw_linux::LVDS_SLEEP_MODE_CMD) {
+                    write_res = Err(e);
                 }
+                std::thread::sleep(Duration::from_millis(8));
                 match write_res {
                     Ok(()) => "ok".to_string(),
                     Err(e) => format!("warn=write({e})"),
@@ -2390,7 +2397,9 @@ pub(crate) mod linux_sys {
             }
             Err(e) => format!("warn({e})"),
         };
-        println!("GL_FLASH_HELPER_LVDS_BLANK: {tty_status} pwrdwn={pwrdwn_status}");
+        mzd_boot_menu::diag_log::log_stdout(&format!(
+            "GL_FLASH_HELPER_LVDS_BLANK: {tty_status} pwrdwn={pwrdwn_status}"
+        ));
     }
 
     fn is_bench_cmdline() -> bool {
@@ -2438,7 +2447,7 @@ pub(crate) mod linux_sys {
     fn stop_vip_and_log(vip_guard: Option<VipKeepaliveGuard>) {
         if let Some(guard) = vip_guard {
             let stats = guard.stop_and_join();
-            println!(
+            mzd_boot_menu::diag_log::log_stdout(&format!(
                 "GL_FLASH_HELPER_VIP: transfers={} acks={} valid={} nacks={} hb={} wdi={} cs_change={}",
                 stats.transfers,
                 stats.rx_acks,
@@ -2447,7 +2456,7 @@ pub(crate) mod linux_sys {
                 stats.hb_queued,
                 stats.wdi_kicks,
                 stats.cs_change
-            );
+            ));
         }
     }
 
@@ -2520,7 +2529,7 @@ pub(crate) mod linux_sys {
             media_removed,
             auto_restart_s,
         });
-        println!("GL_FLASH_HELPER_WAIT_CONFIRM: kind=complete");
+        mzd_boot_menu::diag_log::log_stdout("GL_FLASH_HELPER_WAIT_CONFIRM: kind=complete");
 
         let bench_stdin = enable_bench_stdin_nonblock();
         let mut last_tick = Instant::now();
@@ -2587,6 +2596,7 @@ pub(crate) mod linux_sys {
         fb_prog.blank_black();
         blank_lvds_display_best_effort();
         stop_vip_and_log(vip_guard);
+        mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
         sync_and_reboot();
     }
 
@@ -2605,10 +2615,10 @@ pub(crate) mod linux_sys {
             }
             wake_lvds_display_best_effort();
         }
-        println!(
+        mzd_boot_menu::diag_log::log_stdout(&format!(
             "GL_FLASH_HELPER_WAIT_CONFIRM: kind=error title=\"{}\"",
             copy.title
-        );
+        ));
 
         let bench_stdin = enable_bench_stdin_nonblock();
         if let Some(ref guard) = vip_guard {
@@ -2634,6 +2644,7 @@ pub(crate) mod linux_sys {
         fb_prog.blank_black();
         blank_lvds_display_best_effort();
         stop_vip_and_log(vip_guard);
+        mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
         sync_and_reboot();
     }
 
@@ -3053,12 +3064,12 @@ pub(crate) mod linux_sys {
             if !emit_ui && matches!(kind, ProgressEmitKind::Skip) {
                 return;
             }
-            println!(
+            mzd_boot_menu::diag_log::log_stdout(&format!(
                 "GL_FLASH_HELPER_PROGRESS: phase={} pct={} eta={}",
                 phase.label(),
                 mono_pct,
                 eta.unwrap_or("")
-            );
+            ));
             if emit_ui {
                 self.last_tip_idx = tip_idx;
                 self.fb_prog
@@ -3687,7 +3698,9 @@ pub(crate) mod linux_sys {
             20,
             Duration::from_millis(50),
         ) {
-            eprintln!("STAGE2_MMC_P1_WARN: /dev/mmcblk0p1 did not appear via sysfs");
+            mzd_boot_menu::diag_log::log_stderr(
+                "STAGE2_MMC_P1_WARN: /dev/mmcblk0p1 did not appear via sysfs",
+            );
         }
         let has_p4 = wait_block_dev(
             Path::new("/dev/mmcblk0p4"),
@@ -3733,15 +3746,21 @@ pub(crate) mod linux_sys {
         if !storage_unsupported && let Some(data_dev) = select_stage2_os_data_dev(has_p4) {
             let data_str = data_dir.to_string_lossy().to_string();
             if let Err(e) = mount_fs(data_dev, &data_str, "ext4", MS_NOATIME, "") {
-                eprintln!("STAGE2_MOUNT_DATA_WARN: mount {data_dev} -> {data_str}: {e}");
+                mzd_boot_menu::diag_log::log_stderr(&format!(
+                    "STAGE2_MOUNT_DATA_WARN: mount {data_dev} -> {data_str}: {e}"
+                ));
             } else {
                 match crate::path_a::recover_interrupted_os_swap(&data_dir) {
                     Ok(crate::path_a::OsSwapRecovery::NoOp) => {}
                     Ok(rec) => {
-                        println!("STAGE2_OS_SWAP_RECOVERED: {rec:?}");
+                        mzd_boot_menu::diag_log::log_stdout(&format!(
+                            "STAGE2_OS_SWAP_RECOVERED: {rec:?}"
+                        ));
                         sync_all_filesystems();
                     }
-                    Err(e) => eprintln!("STAGE2_OS_SWAP_RECOVER_WARN: {e}"),
+                    Err(e) => mzd_boot_menu::diag_log::log_stderr(&format!(
+                        "STAGE2_OS_SWAP_RECOVER_WARN: {e}"
+                    )),
                 }
             }
             if has_p3 {
@@ -3753,7 +3772,7 @@ pub(crate) mod linux_sys {
                     MS_RDONLY | MS_NOATIME,
                     "",
                 ) {
-                    eprintln!("STAGE2_MOUNT_P3_RO_WARN: {e}");
+                    mzd_boot_menu::diag_log::log_stderr(&format!("STAGE2_MOUNT_P3_RO_WARN: {e}"));
                 }
             }
         }
@@ -3808,8 +3827,10 @@ pub(crate) mod linux_sys {
             Some(initial_storage_state),
         );
         match run_stage2_session(&cfg, &mut store, &mut hw) {
-            Ok(reason) => println!("STAGE2_MENU_EXIT: {reason:?}"),
-            Err(e) => eprintln!("STAGE2_MENU_FAIL: {e}"),
+            Ok(reason) => {
+                mzd_boot_menu::diag_log::log_stdout(&format!("STAGE2_MENU_EXIT: {reason:?}"))
+            }
+            Err(e) => mzd_boot_menu::diag_log::log_stderr(&format!("STAGE2_MENU_FAIL: {e}")),
         }
 
         let final_carrier = hw.carrier_bin_path().to_path_buf();
@@ -3817,6 +3838,7 @@ pub(crate) mod linux_sys {
         umount_path("/tmp/mzd-p3");
         umount_path("/tmp/mzd-data");
         blank_lvds_display_best_effort();
+        mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
         sync_and_reboot_with_carrier(Some(&final_carrier));
     }
 }

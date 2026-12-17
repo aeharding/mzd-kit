@@ -402,6 +402,10 @@ static inline bool mzd_parse_bt_mac_le(const char *s, u8 out_le[6])
 
 /* i.MX6Q SRC_SRSR warm-reset cause bits: warm_boot(3), wdog_rst_b(4), wdog3_rst_b(6). */
 #define MZD_SRC_SRSR_WARM_MASK		((1U << 3) | (1U << 4) | (1U << 6))
+/* Mazda Gen-1 IBC 1.68.21 ARM mach_id passed in r1 on real hardware boots. */
+#define MZD_STOCK_MACH_TYPE_ID		0x00000EFDU
+/* Soldered Toshiba MMC04G cold-12V FTL wake is ~500 ms vs warm-reset ~15–40 ms. */
+#define MZD_MMC_WARM_INIT_THRESHOLD_US	100000U
 
 /*
  * Renesas VIP 0x00B3 / 0x009B Back-key frames are strictly edge-only: accept
@@ -419,27 +423,66 @@ static inline bool mzd_src_srsr_is_warm_reset(u32 srsr, u32 entry_r1)
 }
 
 /*
+ * Classify warm vs cold boot cleanly on Mazda Connect Gen-1: IBC 1.68.21 clears
+ * SRC_SRSR to 0x00000000 before entering Stage 1 (proven on live silicon), so
+ * combine SRC_SRSR / kexec mach_id with Toshiba MMC04G init duration
+ * (`mmc_ok && mmc_init_us < 100 ms`: ~15–40 ms warm vs ~500 ms cold 12V FTL).
+ */
+static inline bool mzd_stage1_is_warm_boot(u32 srsr, u32 entry_r1,
+					   u32 mmc_init_us, bool mmc_ok)
+{
+	if (mzd_src_srsr_is_warm_reset(srsr, entry_r1))
+		return true;
+	return mmc_ok && mmc_init_us < MZD_MMC_WARM_INIT_THRESHOLD_US;
+}
+
+/*
  * Open a bounded ~900 ms live VIP Back-key drain window ONLY when:
  *   - Back edge has not already been seen,
- *   - Stage 1 ABI is sufficient and no explicit one-shot next_action is armed, AND
- *   - Either default_os == Stock (where Stage 1 Back is the primary escape back to
- *     mzd-boot) OR this is a warm reset (e.g. Nav+Back+Mute / WDOG1 restart).
+ *   - No explicit one-shot next_action is armed,
+ *   - Dry-run `mzb1_plan_boot(..., false)` does NOT already route to Stage 2
+ *     (single-sourcing ABI-too-old, BootMenu, and 3-strike Recovery!), AND
+ *   - Either the planned target is Stock (where Stage 1 Back is the primary
+ *     escape back to mzd-boot) OR this is a warm reset (e.g. Nav+Back+Mute /
+ *     WDOG1 restart).
  *
  * Cold 12V Greenlight boot (default_os == Custom, next_action == NONE, cold POR)
  * returns false -> strictly 0.000 ms added cold-boot tax!
  */
 static inline bool mzd_stage1_should_open_back_window(const struct mzb1_block *cur,
 						      u32 stage1_abi,
-						      bool is_warm_reset,
+						      bool is_warm_boot,
 						      bool back_seen)
 {
+	struct mzb1_decision dec;
+
 	if (!cur || back_seen)
-		return false;
-	if (cur->min_stage1_abi > stage1_abi)
 		return false;
 	if (cur->next_action != MZB1_ACTION_NONE)
 		return false;
-	return cur->default_os == MZB1_DEFAULT_STOCK || is_warm_reset;
+	mzb1_plan_boot(cur, stage1_abi, false, &dec);
+	if (dec.kind == MZB1_TARGET_STAGE2)
+		return false;
+	return dec.kind == MZB1_TARGET_STOCK || is_warm_boot;
+}
+
+/*
+ * Consumer-car anti-halt guard: keep interactive UART2 'r' bench loop strictly
+ * for genuine blank-MZB1 RAM-bench mode (`mmc_ok && !has_mzb1`) and QEMU
+ * loader smoke (`!mmc_ok && entry_r1 == 0`). On any real IBC-booted Mazda CMU
+ * (`entry_r1 == 0x0EFD`) where eMMC init failed after retries, OR whenever an
+ * installed MZB1 (v2 or legacy v1) exhausted all boot targets, flush UART2 and
+ * trigger a clean WDOG1 hardware reset instead of halting dark forever.
+ */
+static inline bool mzd_stage1_should_auto_reset_on_halt(bool mmc_ok,
+							bool has_mzb1,
+							u32 entry_r1)
+{
+	if (has_mzb1)
+		return true;
+	if (!mmc_ok && entry_r1 == MZD_STOCK_MACH_TYPE_ID)
+		return true;
+	return false;
 }
 
 static inline bool mzd_is_ascii_space(char c)

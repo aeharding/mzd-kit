@@ -760,6 +760,11 @@ pub const LVDS_BACKLIGHT_BLANK_CMD: [u8; 11] = [
     0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0x87,
 ];
 
+/// Verified 11-byte Stock-matched `LVDS_SendSleepMode()` command (mode 6 sleep, checksum `0x87`).
+pub const LVDS_SLEEP_MODE_CMD: [u8; 11] = [
+    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x87,
+];
+
 /// Best-effort write-only LVDS backlight blank (`PWM = 0`) + 25 ms UART/MCU settle before
 /// tearing down DRM or kexecing into another kernel (eliminates pulsing static flicker!).
 pub fn blank_lvds_backlight_write_only() {
@@ -1642,6 +1647,9 @@ pub struct StandaloneMenuOutcome {
     /// Latest calibrated 12 V automotive battery voltage (`mV`) received from VIP ATOD (`0x0081`),
     /// used by Stage 2's pre-install `MIN_SAFE_BATTERY_MV` (`11.0 V`) interlock.
     pub last_battery_mv: Option<u16>,
+    /// True iff `run_standalone_menu_linux` already blanked `/dev/fb0` / LVDS dark (`PWM = 0` +
+    /// `LVDS_SLEEP_MODE_CMD` + `LVDS Powerdown LOW`) immediately upon exit (e.g. `Restart` / `BootStock`).
+    pub lvds_blanked: bool,
     #[cfg(target_os = "linux")]
     _guard: linux_hw::StandaloneMenuGuard,
 }
@@ -1654,6 +1662,18 @@ impl StandaloneMenuOutcome {
         #[cfg(target_os = "linux")]
         {
             self._guard.fb0_display.take()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Return the active RO USB mount directory retained by this outcome (if any).
+    pub fn usb_mount_dir(&self) -> Option<&Path> {
+        #[cfg(target_os = "linux")]
+        {
+            self._guard.usb_mount_dir.as_deref()
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -2061,6 +2081,31 @@ pub fn is_reverse_gpio_engaged() -> bool {
 /// perform strictly ZERO RW mounts, ZERO FAT32 `statvfs` scans, and ZERO `.mzd-boot-probe` fsyncs!
 pub fn should_poll_scratch_scanner(allow_uninstall: bool, screen: &crate::state::Screen) -> bool {
     allow_uninstall && matches!(screen, crate::state::Screen::ConfirmUninstall { .. })
+}
+
+/// True iff leaving `Screen::ConfirmUninstall` should invalidate cached `LiveScratchScanner` state
+/// (any transition out of `ConfirmUninstall` except committing `MenuAction::UninstallStock`, which
+/// still consumes the verified `scratch_dev` handle).
+pub fn should_reset_scratch_on_transition(
+    prev: &crate::state::Screen,
+    next: &crate::state::Screen,
+    action: &MenuAction,
+) -> bool {
+    matches!(prev, crate::state::Screen::ConfirmUninstall { .. })
+        && !matches!(next, crate::state::Screen::ConfirmUninstall { .. })
+        && !matches!(action, MenuAction::UninstallStock)
+}
+
+/// Optional short transition screen title painted when leaving the standalone menu.
+/// Both `BootStock` (Exit) and `Restart` (Install/Update/Restore complete OK or 3 s countdown)
+/// return `None` so Stage 2 blanks LVDS dark immediately with zero `"Restarting..."` flash!
+pub fn standalone_transition_title(act: &MenuAction, installed_base_name: &str) -> Option<String> {
+    match act {
+        MenuAction::BootStock | MenuAction::Restart => None,
+        MenuAction::BootInstalled => Some(format!("Starting {installed_base_name}...")),
+        MenuAction::TryUsb(b) => Some(format!("Starting {}...", b.name_and_version().0)),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2838,7 +2883,7 @@ mod linux_hw {
     }
 
     pub(super) struct StandaloneMenuGuard {
-        usb_mount_dir: Option<PathBuf>,
+        pub(super) usb_mount_dir: Option<PathBuf>,
         _drm_display: Option<DrmDumbDisplay>,
         pub(super) fb0_display: Option<crate::fbdev::Fb0Display>,
     }
@@ -3011,22 +3056,24 @@ mod linux_hw {
         write_lvds_frame_best_effort(file.as_raw_fd(), &cmd, "brightness");
     }
 
-    /// Two-pass blank LVDS backlight (`PWM = 0`, 15 ms spacing + 15 ms drain) before DRM teardown /
-    /// kexec handover so the MAX9259/panel never flashes pulsing static while the next kernel
-    /// initializes IPU.
+    /// Blank LVDS cleanly (`PWM = 0` + 8 ms settle + Stock `LVDS_SLEEP_MODE_CMD` mode 6 + 8 ms
+    /// settle) before DRM teardown, `WDOG1` reset, or kexec handover so the MAX9259/panel stays
+    /// pitch dark with zero pulsing static or backlight linger.
     pub(super) fn blank_lvds_backlight_write_only_linux() {
         let file = match open_lvds_tx_only() {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("MZD_BOOT_LVDS_TTY_WARN: blank skipped ({e})");
+                crate::diag_log::log_stderr(&format!(
+                    "MZD_BOOT_LVDS_TTY_WARN: blank skipped ({e})"
+                ));
                 return;
             }
         };
         let fd = file.as_raw_fd();
-        for _pass in 0..2 {
-            write_lvds_frame_best_effort(fd, &LVDS_BACKLIGHT_BLANK_CMD, "blank");
-            thread::sleep(Duration::from_millis(15));
-        }
+        write_lvds_frame_best_effort(fd, &LVDS_BACKLIGHT_BLANK_CMD, "blank");
+        thread::sleep(Duration::from_millis(8));
+        write_lvds_frame_best_effort(fd, &LVDS_SLEEP_MODE_CMD, "sleep");
+        thread::sleep(Duration::from_millis(8));
     }
 
     pub(super) fn remount_p3_mountpoint_linux(
@@ -3069,10 +3116,12 @@ mod linux_hw {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("gpio148");
-                eprintln!("MZD_BOOT_LVDS_PWRDWN: high ({name})");
+                crate::diag_log::log_stderr(&format!("MZD_BOOT_LVDS_PWRDWN: high ({name})"));
             }
             Err(e) => {
-                eprintln!("MZD_BOOT_LVDS_PWRDWN_WARN: high failed: {e}");
+                crate::diag_log::log_stderr(&format!(
+                    "MZD_BOOT_LVDS_PWRDWN_WARN: high failed: {e}"
+                ));
             }
         }
     }
@@ -3407,10 +3456,10 @@ mod linux_hw {
                 mount_errs.push(format!("{fstype}={}", std::io::Error::last_os_error()));
             }
             if !mounted {
-                eprintln!(
+                crate::diag_log::log_stderr(&format!(
                     "MZD_BOOT_USB_MOUNT_SKIP: dev={dev} ({})",
                     mount_errs.join(", ")
-                );
+                ));
                 return UsbProbeOutcome::NotBundle;
             }
             if cancel.load(Ordering::Relaxed) {
@@ -3439,10 +3488,10 @@ mod linux_hw {
                         umount2_detach_best_effort(mount_dir);
                         return UsbProbeOutcome::Cancelled;
                     }
-                    eprintln!(
+                    crate::diag_log::log_stderr(&format!(
                         "MZD_BOOT_USB_VERIFIED: dev={} name={} ms={}",
                         dev, rep.name, elapsed_ms
-                    );
+                    ));
                     let recovered_stock_toob = stock_toob_fallback_dst
                         .and_then(|dst| stage_usb_stock_toob_fallback_blocking(worker, &dir, dst));
                     if cancel.load(Ordering::Relaxed) {
@@ -3492,18 +3541,18 @@ mod linux_hw {
                     }
                 }
                 Err(KexecError::Cancelled) => {
-                    eprintln!(
+                    crate::diag_log::log_stderr(&format!(
                         "MZD_BOOT_USB_VERIFY_CANCELLED: dev={} ms={}",
                         dev, elapsed_ms
-                    );
+                    ));
                     umount2_detach_best_effort(mount_dir);
                     UsbProbeOutcome::Cancelled
                 }
                 Err(err) => {
-                    eprintln!(
+                    crate::diag_log::log_stderr(&format!(
                         "MZD_BOOT_USB_VERIFY_ERR: dev={} ms={} err={}",
                         dev, elapsed_ms, err
-                    );
+                    ));
                     // Not a valid OS USB stick (e.g. music/charging) -> immediately unmount!
                     umount2_detach_best_effort(mount_dir);
                     UsbProbeOutcome::NotBundle
@@ -3882,12 +3931,12 @@ mod linux_hw {
     /// detecting RO/exFAT/NTFS/low-space SD cards explicitly so the driver gets clear guidance and
     /// coordinating cleanly with `LiveUsbScanner`'s RO mount so an inserted OS USB stick never hits `-EBUSY`).
     /// Strictly non-blocking (`try_recv()`) and gated strictly to `Screen::ConfirmUninstall`.
-    struct LiveScratchScanner {
+    pub(super) struct LiveScratchScanner {
         mount_dir: PathBuf,
-        ready_dev: Option<(String, ScratchMedia)>,
-        rejected_devs: Vec<(String, Option<ScratchIssue>)>,
-        busy_backoff: Vec<(String, Instant)>,
-        last_issue: Option<ScratchIssue>,
+        pub(super) ready_dev: Option<(String, ScratchMedia)>,
+        pub(super) rejected_devs: Vec<(String, Option<ScratchIssue>)>,
+        pub(super) busy_backoff: Vec<(String, Instant)>,
+        pub(super) last_issue: Option<ScratchIssue>,
         in_flight: Option<ScratchInFlight>,
     }
 
@@ -3895,7 +3944,7 @@ mod linux_hw {
         const MIN_FREE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
         const BUSY_BACKOFF: Duration = Duration::from_secs(2);
 
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let mount_dir = if Path::new("/run").is_dir() {
                 PathBuf::from("/run/mzd-boot/scratch")
             } else {
@@ -4290,6 +4339,18 @@ mod linux_hw {
             self.emit_updated_issue(out);
         }
 
+        fn clear_cached_state(&mut self) {
+            self.ready_dev = None;
+            self.rejected_devs.clear();
+            self.busy_backoff.clear();
+            self.last_issue = None;
+        }
+
+        pub(super) fn reset_on_leave_confirm_uninstall<K: FnMut()>(&mut self, keepalive: K) {
+            self.cancel_and_join_with_keepalive(keepalive);
+            self.clear_cached_state();
+        }
+
         fn cancel_and_join_with_keepalive<K: FnMut()>(&mut self, keepalive: K) {
             if let Some(active) = self.in_flight.take() {
                 let res =
@@ -4312,6 +4373,114 @@ mod linux_hw {
                 if res.is_err() && !active.is_active_usb {
                     umount2_detach_best_effort(&self.mount_dir);
                 }
+            }
+        }
+    }
+
+    type DiagFlushJobResult = (Result<crate::diag_log::FlushOutcome, String>, Vec<String>);
+
+    /// Non-blocking ~5 s periodic USB diagnostic log flusher (`mzd-drive-logs/mzd-boot.log`).
+    /// Strictly opt-in (`MZD_DRIVE_DIAG` regular non-symlink file on a removable FAT32 USB drive),
+    /// runs off the VIP SPI Commander thread via [`NonBlockingJob`], and stays mutually exclusive
+    /// with `LiveUsbScanner` and `LiveScratchScanner`.
+    struct LiveDiagLogFlusher {
+        ignored_devs: Vec<String>,
+        in_flight: Option<NonBlockingJob<DiagFlushJobResult>>,
+    }
+
+    impl LiveDiagLogFlusher {
+        fn new() -> Self {
+            Self {
+                ignored_devs: Vec::new(),
+                in_flight: None,
+            }
+        }
+
+        fn is_busy(&self) -> bool {
+            self.in_flight.is_some()
+        }
+
+        fn try_collect_in_flight(&mut self) {
+            let Some(mut job) = self.in_flight.take() else {
+                return;
+            };
+            match job.try_take() {
+                None => self.in_flight = Some(job),
+                Some(Ok((res, updated_ignored))) => {
+                    self.ignored_devs = updated_ignored;
+                    if let Err(err) = res {
+                        // Use plain eprintln! (never record_line) so warnings cannot self-feed!
+                        eprintln!("MZD_BOOT_DIAG_LOG_WARN: {err}");
+                    }
+                }
+                Some(Err(worker_err)) => {
+                    eprintln!("MZD_BOOT_DIAG_LOG_WORKER_ERR: {worker_err}");
+                }
+            }
+        }
+
+        fn poll_nonblocking(&mut self, active_usb_mount: Option<(&str, &Path)>) {
+            self.try_collect_in_flight();
+            if self.in_flight.is_some() || !crate::diag_log::has_pending_bytes() {
+                return;
+            }
+            let active_owned = active_usb_mount.map(|(d, p)| (d.to_string(), p.to_path_buf()));
+            let mut ignored_owned = self.ignored_devs.clone();
+            match spawn_blocking_io_job("mzd-diag-log", move |_worker, _cancel| {
+                let mut skip_dev: Option<String> = None;
+                if let Some((ref dev, ref mnt)) = active_owned {
+                    skip_dev = Some(dev.clone());
+                    if !ignored_owned.iter().any(|d| d == dev) {
+                        match crate::diag_log::flush_to_existing_ro_mount(mnt) {
+                            Ok(crate::diag_log::FlushOutcome::Written { bytes, rotated }) => {
+                                return (
+                                    Ok(crate::diag_log::FlushOutcome::Written { bytes, rotated }),
+                                    ignored_owned,
+                                );
+                            }
+                            Ok(crate::diag_log::FlushOutcome::NothingToWrite) => {
+                                return (
+                                    Ok(crate::diag_log::FlushOutcome::NothingToWrite),
+                                    ignored_owned,
+                                );
+                            }
+                            Ok(crate::diag_log::FlushOutcome::NotArmed) => {
+                                ignored_owned.push(dev.clone());
+                            }
+                            Err(e) => return (Err(e), ignored_owned),
+                        }
+                    }
+                }
+                let res = crate::diag_log::flush_to_any_armed_usb_blocking(
+                    skip_dev.as_deref(),
+                    Some(&mut ignored_owned),
+                );
+                (res, ignored_owned)
+            }) {
+                Ok(job) => self.in_flight = Some(job),
+                Err(e) => eprintln!("MZD_BOOT_DIAG_LOG_WORKER_ERR: {e}"),
+            }
+        }
+
+        fn join_with_keepalive<K: FnMut()>(&mut self, keepalive: K) {
+            if let Some(job) = self.in_flight.take() {
+                match job.join_with_keepalive(true, Duration::from_millis(20), keepalive) {
+                    Ok((res, updated_ignored)) => {
+                        self.ignored_devs = updated_ignored;
+                        if let Err(err) = res {
+                            eprintln!("MZD_BOOT_DIAG_LOG_WARN: {err}");
+                        }
+                    }
+                    Err(e) => eprintln!("MZD_BOOT_DIAG_LOG_WORKER_ERR: {e}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for LiveDiagLogFlusher {
+        fn drop(&mut self) {
+            if let Some(job) = self.in_flight.take() {
+                let _ = job.join_with_keepalive(true, Duration::from_millis(10), || {});
             }
         }
     }
@@ -4507,6 +4676,7 @@ mod linux_hw {
     where
         F: FnMut(DefaultOsChoice) -> Result<(), String>,
     {
+        crate::diag_log::init_session("mzd-boot-menu");
         let vip_irq =
             VipIrqPin::open_at(Path::new("/sys/class/gpio"), VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
         ensure_gpio_input(REVERSE_GPIO, &["Reverse"]);
@@ -4521,7 +4691,7 @@ mod linux_hw {
         let spi = match VipSpiDevice::open() {
             Ok(dev) => Some(dev),
             Err(e) => {
-                eprintln!("MZD_BOOT_VIP_OPEN_ERR: {e}");
+                crate::diag_log::log_stderr(&format!("MZD_BOOT_VIP_OPEN_ERR: {e}"));
                 None
             }
         };
@@ -4566,6 +4736,7 @@ mod linux_hw {
 
         let mut scanner = LiveUsbScanner::new();
         let mut scratch_scanner = LiveScratchScanner::new();
+        let mut diag_flusher = LiveDiagLogFlusher::new();
         let mut recovered_stock_toob: Option<PathBuf> = None;
 
         // Immediately pump startup VIP frames so active-mode watchdog gets an instant 0x0030.
@@ -4718,6 +4889,7 @@ mod linux_hw {
         let mut last_sec = Instant::now();
         let mut last_atod = Instant::now();
         let mut last_usb = Instant::now();
+        let mut last_diag_flush = Instant::now();
         // Kick off first async USB / (if ConfirmUninstall) scratch worker on tick 0 immediately!
         let mut force_media_poll = true;
         let mut events = Vec::new();
@@ -4746,6 +4918,7 @@ mod linux_hw {
 
             // Always harvest completed background worker results non-blockingly (`try_recv()`,
             // 0 ms stall, 0 sysfs I/O) on every tick so completion latency is < 16 ms!
+            diag_flusher.try_collect_in_flight();
             let (usb_done, usb_probe_next) = scanner.try_collect_in_flight();
             if let Some(ev) = usb_done {
                 events.push(apply_usb_scan_event(ev, &mut recovered_stock_toob, state));
@@ -4789,8 +4962,8 @@ mod linux_hw {
                     let on_confirm_uninstall =
                         should_poll_scratch_scanner(state.allow_uninstall, &state.screen);
                     // Never race `LiveUsbScanner` unmount/mount against an active `LiveScratchScanner`
-                    // job (which may be briefly remounting `scanner.mount_dir()`).
-                    if !scratch_scanner.is_busy() {
+                    // or `LiveDiagLogFlusher` job (which may be briefly remounting `scanner.mount_dir()`).
+                    if !scratch_scanner.is_busy() && !diag_flusher.is_busy() {
                         let fallback_dst = if recovered_stock_toob.is_none() {
                             cfg.stock_toob_fallback_dst.as_deref()
                         } else {
@@ -4811,7 +4984,7 @@ mod linux_hw {
                     // Gate `LiveScratchScanner` STRICTLY to `Screen::ConfirmUninstall`: ZERO RW
                     // mounts, ZERO FAT32 `statvfs` scans, and ZERO `.mzd-boot-probe` fsyncs on
                     // `Main`, `MainWithUsb`, `Recovery`, or `ConfirmInstall`!
-                    if on_confirm_uninstall && !scanner.is_busy() {
+                    if on_confirm_uninstall && !scanner.is_busy() && !diag_flusher.is_busy() {
                         let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
                         let mut scratch_events = Vec::new();
                         scratch_scanner.poll_nonblocking(active_usb, &mut scratch_events);
@@ -4819,6 +4992,18 @@ mod linux_hw {
                     }
                 }
                 last_usb = Instant::now();
+            }
+            // Non-blocking ~5 s periodic flush of Stage 2 diagnostic log to any armed FAT32 USB
+            // stick carrying regular non-symlink `MZD_DRIVE_DIAG` (0 ms VIP thread stall!).
+            if now.saturating_duration_since(last_diag_flush)
+                >= crate::diag_log::PERIODIC_FLUSH_INTERVAL
+                && !diag_flusher.is_busy()
+                && !scanner.is_busy()
+                && !scratch_scanner.is_busy()
+            {
+                let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
+                diag_flusher.poll_nonblocking(active_usb);
+                last_diag_flush = now;
             }
             if now.saturating_duration_since(last_atod) >= Duration::from_secs(2) {
                 link.enqueue_battery_poll();
@@ -4840,14 +5025,31 @@ mod linux_hw {
                 let (act, suppressed, visual_changed) =
                     state.handle_input_with_change_report(ev, rev);
                 if let Some(ref sup) = suppressed {
-                    eprintln!(
+                    crate::diag_log::log_stderr(&format!(
                         "MZD_BOOT_REVERSE_SUPPRESSED: action={} screen={:?}",
                         sup.log_label(),
                         state.screen
-                    );
+                    ));
                 }
                 if visual_changed {
                     dirty = true;
+                }
+                // Clear cached `LiveScratchScanner` & `MenuState` scratch state upon leaving
+                // `ConfirmUninstall` (except when committing `UninstallStock`) so unplugging the
+                // scratch drive while on `Main` never leaves a stale Ready handle on re-entry!
+                if should_reset_scratch_on_transition(&prev_screen, &state.screen, &act) {
+                    scratch_scanner.reset_on_leave_confirm_uninstall(|| {
+                        pump_vip(
+                            &spi,
+                            &mut link,
+                            &mut last_wdi,
+                            &mut last_hb,
+                            &mut settle_discard_events,
+                        );
+                        settle_discard_events.clear();
+                    });
+                    state.scratch_media = None;
+                    state.scratch_issue = None;
                 }
                 // Kick off scratch probing immediately upon entering `ConfirmUninstall` (instead
                 // of waiting up to 250 ms for the next timer tick).
@@ -4857,9 +5059,14 @@ mod linux_hw {
                     force_media_poll = true;
                 }
                 if let MenuAction::PersistDefaultOs(choice) = act {
-                    eprintln!("MZD_BOOT_MENU_ACTION: {}", act.log_label());
+                    crate::diag_log::log_stderr(&format!(
+                        "MZD_BOOT_MENU_ACTION: {}",
+                        act.log_label()
+                    ));
                     if let Err(err) = on_default_changed(choice) {
-                        eprintln!("MZD_BOOT_DEFAULT_PERSIST_ERR: {err}");
+                        crate::diag_log::log_stderr(&format!(
+                            "MZD_BOOT_DEFAULT_PERSIST_ERR: {err}"
+                        ));
                         state.default_os = prev_default;
                         state.status_notice = Some("Could not save default.".to_string());
                         dirty = true;
@@ -4869,22 +5076,16 @@ mod linux_hw {
                     continue;
                 }
                 if act != MenuAction::None {
-                    eprintln!("MZD_BOOT_MENU_ACTION: {}", act.log_label());
+                    crate::diag_log::log_stderr(&format!(
+                        "MZD_BOOT_MENU_ACTION: {}",
+                        act.log_label()
+                    ));
                     let keep_usb = matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb(_));
                     let keep_progress_display =
                         matches!(act, MenuAction::InstallUsb(_) | MenuAction::UninstallStock);
-                    let transition_title: Option<String> = match &act {
-                        // Instant blank + WDOG1 on Exit / BootStock (no "Returning to Mazda Connect..." flash!).
-                        MenuAction::BootStock => None,
-                        MenuAction::BootInstalled => {
-                            Some(format!("Starting {}...", state.installed_base_name()))
-                        }
-                        MenuAction::TryUsb(b) => {
-                            Some(format!("Starting {}...", b.name_and_version().0))
-                        }
-                        MenuAction::Restart => Some("Restarting...".to_string()),
-                        _ => None,
-                    };
+                    let transition_title =
+                        standalone_transition_title(&act, state.installed_base_name());
+                    let mut lvds_blanked = false;
                     if keep_progress_display {
                         render_menu(state, &mut canvas);
                         let _ = disp.present(&canvas, false);
@@ -4892,10 +5093,36 @@ mod linux_hw {
                         let status_canvas =
                             crate::render::render_standalone_status(title, None, &state.version);
                         let _ = disp.present(&status_canvas, false);
+                    } else if matches!(act, MenuAction::BootStock | MenuAction::Restart) {
+                        // Instant pitch-black LVDS blank on Exit / BootStock / Restart (zero
+                        // "Restarting..." flash screen!): blank `/dev/fb0` + PWM=0 + LVDS Sleep
+                        // Mode 6 + MAX9259 PWDNB LOW immediately before worker join / unmount!
+                        if let StandaloneDisplay::Fb0 {
+                            ref mut display, ..
+                        } = disp
+                        {
+                            display.blank_black();
+                        }
+                        blank_lvds_backlight_write_only_linux();
+                        if matches!(disp, StandaloneDisplay::Fb0 { .. }) {
+                            let _ = set_lvds_pwrdwn_gpio(false);
+                        }
+                        lvds_blanked = true;
                     }
-                    // Cleanly cancel & join any in-flight background scanner workers BEFORE
-                    // taking ownership of mounts or returning (scratch first so any brief remount
-                    // on `scanner.mount_dir()` finishes before `scanner` hands off or unmounts!).
+                    // Cleanly cancel & join any in-flight background workers BEFORE taking
+                    // ownership of mounts or returning (`diag_flusher` & `scratch_scanner` first
+                    // so any brief remount on `scanner.mount_dir()` completes before `scanner`
+                    // hands off or unmounts!).
+                    diag_flusher.join_with_keepalive(|| {
+                        pump_vip(
+                            &spi,
+                            &mut link,
+                            &mut last_wdi,
+                            &mut last_hb,
+                            &mut settle_discard_events,
+                        );
+                        settle_discard_events.clear();
+                    });
                     scratch_scanner.cancel_and_join_with_keepalive(|| {
                         pump_vip(
                             &spi,
@@ -4922,6 +5149,7 @@ mod linux_hw {
                             None => (None, None),
                         }
                     } else {
+                        scanner.unmount_current();
                         (None, None)
                     };
                     let (drm_guard, fb0_guard) = match disp {
@@ -4938,19 +5166,28 @@ mod linux_hw {
                                     if transition_title.is_some() {
                                         thread::sleep(Duration::from_millis(150));
                                     }
-                                    blank_lvds_backlight_write_only_linux();
+                                    if !lvds_blanked {
+                                        blank_lvds_backlight_write_only_linux();
+                                        lvds_blanked = true;
+                                    }
                                 }
                                 drop(drm);
+                                if matches!(act, MenuAction::BootStock | MenuAction::Restart) {
+                                    crate::diag_log::flush_final_before_reboot_best_effort(None);
+                                }
                                 (None, None)
                             }
                         }
                         StandaloneDisplay::Fb0 { display, .. } => {
-                            // Keep `/dev/fb0` and LVDS awake on handoff to `stage2_menu.rs` so the
-                            // painted transition screen stays visible for ~150 ms while mounts
-                            // unmount, then `stage2_menu.rs` clears `/dev/fb0` black, issues
-                            // `FBIOBLANK(POWERDOWN)` + 2-pass `PWM=0` + `LVDS Powerdown LOW`, and
-                            // triggers instant `WDOG1` warm reset / kexec!
-                            (None, Some(display))
+                            if lvds_blanked {
+                                drop(display);
+                                (None, None)
+                            } else {
+                                // Keep `/dev/fb0` and LVDS awake on handoff to `stage2_menu.rs` so
+                                // painted progress / "Starting <OS>..." frames stay visible until
+                                // `stage2_menu.rs` blanks cleanly before reboot / kexec!
+                                (None, Some(display))
+                            }
                         }
                     };
                     let scratch_dev = scratch_scanner.active_dev().map(PathBuf::from);
@@ -4960,6 +5197,7 @@ mod linux_hw {
                         usb_dev,
                         recovered_stock_toob,
                         last_battery_mv: link.last_battery_mv,
+                        lvds_blanked,
                         _guard: StandaloneMenuGuard {
                             usb_mount_dir,
                             _drm_display: drm_guard,
@@ -6958,5 +7196,75 @@ Wireless CarPlay on stock hardware. No dongles or hub swap.
                 return_to: crate::state::ReturnScreen::Main,
             }
         ));
+
+        // 4. Wave 17B: LVDS sleep mode 6 command checksum, zero "Restarting..." transition screen,
+        //    and stale LiveScratchScanner reset on leaving ConfirmUninstall!
+        let sleep_sum: u8 = LVDS_SLEEP_MODE_CMD[..10]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        assert_eq!(sleep_sum, LVDS_SLEEP_MODE_CMD[10]);
+        assert_eq!(LVDS_SLEEP_MODE_CMD[10], 0x87);
+
+        assert_eq!(
+            standalone_transition_title(&MenuAction::Restart, "Greenlight"),
+            None,
+            "Restart must blank LVDS dark immediately with zero 'Restarting...' flash!"
+        );
+        assert_eq!(
+            standalone_transition_title(&MenuAction::BootStock, "Greenlight"),
+            None
+        );
+        assert_eq!(
+            standalone_transition_title(&MenuAction::BootInstalled, "Greenlight"),
+            Some("Starting Greenlight...".to_string())
+        );
+
+        let confirm_uninstall = crate::state::Screen::ConfirmUninstall {
+            focus: 0,
+            return_to: crate::state::ReturnScreen::Main,
+        };
+        let main_screen = crate::state::Screen::Main { focus: 0 };
+        let progress_screen = crate::state::Screen::Progress {
+            kind: crate::state::ProgressKind::Uninstalling,
+            step_idx: 0,
+            pct_override: None,
+            eta_secs_override: None,
+        };
+        assert!(should_reset_scratch_on_transition(
+            &confirm_uninstall,
+            &main_screen,
+            &MenuAction::None
+        ));
+        assert!(!should_reset_scratch_on_transition(
+            &confirm_uninstall,
+            &progress_screen,
+            &MenuAction::UninstallStock
+        ));
+        assert!(!should_reset_scratch_on_transition(
+            &main_screen,
+            &confirm_uninstall,
+            &MenuAction::None
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_scratch_scanner_reset_clears_cached_media_and_rejections() {
+        let mut scanner = linux_hw::LiveScratchScanner::new();
+        scanner.ready_dev = Some(("/dev/sdb1".to_string(), ScratchMedia::UsbDrive));
+        scanner
+            .rejected_devs
+            .push(("/dev/sda1".to_string(), Some(ScratchIssue::ExfatSd)));
+        scanner.busy_backoff.push((
+            "/dev/sdc1".to_string(),
+            Instant::now() + Duration::from_secs(2),
+        ));
+        scanner.last_issue = Some(ScratchIssue::ExfatSd);
+
+        scanner.reset_on_leave_confirm_uninstall(|| {});
+        assert!(scanner.ready_dev.is_none());
+        assert!(scanner.rejected_devs.is_empty());
+        assert!(scanner.busy_backoff.is_empty());
+        assert!(scanner.last_issue.is_none());
     }
 }

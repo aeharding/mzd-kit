@@ -136,6 +136,25 @@ fn open_regular_bounded_ro(path: &Path, max_bytes: u64) -> Result<(File, u64), T
     Ok((file, len))
 }
 
+/// Read one chunk from `reader`, retrying on `ErrorKind::Interrupted` (`EINTR`) while checking
+/// `cancel` between retries. Returns `Ok(None)` iff cancelled before a chunk completes.
+fn read_chunk_retry_eintr<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> std::io::Result<Option<usize>> {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match reader.read(buf) {
+            Ok(n) => return Ok(Some(n)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Open and read a bounded regular file with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, polling
 /// `cancel` every 64 KiB so interactive UI cancellation aborts slow USB reads in `< 5 ms`.
 /// Returns `Ok(None)` iff cancelled before completion.
@@ -151,12 +170,11 @@ pub fn read_regular_bounded_cancellable(
     let mut out = Vec::with_capacity(initial_len as usize);
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        let Some(n) = read_chunk_retry_eintr(&mut file, &mut chunk, cancel)
+            .map_err(|e| ToobError(format!("read {}: {e}", path.display())))?
+        else {
             return Ok(None);
-        }
-        let n = file
-            .read(&mut chunk)
-            .map_err(|e| ToobError(format!("read {}: {e}", path.display())))?;
+        };
         if n == 0 {
             break;
         }
@@ -198,12 +216,11 @@ pub fn stream_hash_regular_bounded_cancellable(
     let mut prefix = [0u8; 16];
     let mut prefix_len = 0usize;
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        let Some(n) = read_chunk_retry_eintr(&mut file, &mut chunk, cancel)
+            .map_err(|e| ToobError(format!("read {}: {e}", path.display())))?
+        else {
             return Ok(None);
-        }
-        let n = file
-            .read(&mut chunk)
-            .map_err(|e| ToobError(format!("read {}: {e}", path.display())))?;
+        };
         if n == 0 {
             break;
         }
@@ -642,6 +659,55 @@ mod tests {
 
         s0[MBR_SIG_OFFSET] = 0x00;
         assert!(parse_mbr_sector0(&s0, HARDWARE_EMMC_TOTAL_SECTORS).is_err());
+    }
+
+    #[test]
+    fn read_chunk_retries_eintr_and_respects_cancel() {
+        struct FlakyReader {
+            eintr_left: usize,
+            payload: &'static [u8],
+            pos: usize,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.eintr_left > 0 {
+                    self.eintr_left -= 1;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
+                }
+                let rem = &self.payload[self.pos..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut r = FlakyReader {
+            eintr_left: 3,
+            payload: b"hello-eintr",
+            pos: 0,
+        };
+        let mut buf = [0u8; 32];
+        let n = read_chunk_retry_eintr(&mut r, &mut buf, &cancel)
+            .expect("retries EINTR cleanly")
+            .expect("not cancelled");
+        assert_eq!(&buf[..n], b"hello-eintr");
+        assert_eq!(r.eintr_left, 0);
+
+        let cancel_now = AtomicBool::new(true);
+        let mut r2 = FlakyReader {
+            eintr_left: 5,
+            payload: b"ignored",
+            pos: 0,
+        };
+        assert_eq!(
+            read_chunk_retry_eintr(&mut r2, &mut buf, &cancel_now).unwrap(),
+            None
+        );
     }
 
     #[cfg(target_os = "linux")]

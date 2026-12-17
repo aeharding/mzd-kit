@@ -464,6 +464,44 @@ static void test_ibc_stock_tokens_and_back_window_policy(void)
 	EXPECT(mzd_src_srsr_is_warm_reset(0x00000001U, 0xFFFFFFFFU),
 	       "kexec entry_r1=0xFFFFFFFF must be warm reset");
 
+	/* 2b. Full Stage 1 warm-boot classifier (handles IBC 1.68.21 clearing SRC_SRSR=0):
+	 *     cold 12V MMC04G FTL (~500 ms) -> false; warm MMC04G (~15–40 ms < 100 ms) -> true;
+	 *     failed MMC init with SRSR=0 -> false (never misclassify failed cold init as warm). */
+	EXPECT(!mzd_stage1_is_warm_boot(0x00000000U, 0x00000EFDU, 500000U, true),
+	       "cold 12V POR (SRSR=0, mmc_init=500ms) must NOT be warm boot");
+	EXPECT(!mzd_stage1_is_warm_boot(0x00000001U, 0x00000EFDU, 100000U, true),
+	       "boundary mmc_init == 100ms with cold SRSR must NOT be warm boot");
+	EXPECT(mzd_stage1_is_warm_boot(0x00000000U, 0x00000EFDU, 25000U, true),
+	       "IBC-cleared SRSR=0 with warm mmc_init=25ms MUST be warm boot");
+	EXPECT(mzd_stage1_is_warm_boot(0x00000000U, 0x00000EFDU, 99999U, true),
+	       "just below 100ms threshold MUST be warm boot");
+	EXPECT(!mzd_stage1_is_warm_boot(0x00000000U, 0x00000EFDU, 10508U, false),
+	       "failed mmc_init (10.5ms) with SRSR=0 must NOT be warm boot");
+	EXPECT(mzd_stage1_is_warm_boot(0x00000010U, 0x00000EFDU, 500000U, true),
+	       "explicit WDOG1 SRSR bit wins even if mmc_init took 500ms");
+	EXPECT(mzd_stage1_is_warm_boot(0x00000000U, 0xFFFFFFFFU, 500000U, false),
+	       "kexec entry_r1=0xFFFFFFFF is always warm boot");
+
+	/* 2c. Consumer-car anti-halt auto-reset policy:
+	 *     - QEMU sabrelite loader smoke (!mmc_ok, !has_mzb1, r1=0) -> bench prompt (false)
+	 *     - Blank-MZB1 RAM-bench (mmc_ok, !has_mzb1, any r1) -> bench prompt (false)
+	 *     - Real IBC CMU (r1=0x0EFD) with failed eMMC (!mmc_ok) -> WDOG1 auto-reset (true)
+	 *     - Any installed MZB1 (v2 or legacy v1) exhausting all targets -> WDOG1 auto-reset (true) */
+	EXPECT(!mzd_stage1_should_auto_reset_on_halt(false, false, 0x00000000U),
+	       "QEMU sabrelite (!mmc_ok, !mzb1, r1=0) stays on [MZD1_BENCH_DONE] for Gate 4");
+	EXPECT(!mzd_stage1_should_auto_reset_on_halt(true, false, 0x00000EFDU),
+	       "blank-MZB1 IBC RAM-bench stays on [MZD1_BENCH_DONE]");
+	EXPECT(!mzd_stage1_should_auto_reset_on_halt(true, false, 0xFFFFFFFFU),
+	       "blank-MZB1 kexec RAM-bench stays on [MZD1_BENCH_DONE]");
+	EXPECT(!mzd_stage1_should_auto_reset_on_halt(false, false, 0xFFFFFFFFU),
+	       "kexec bench with failed eMMC stays on [MZD1_BENCH_DONE]");
+	EXPECT(mzd_stage1_should_auto_reset_on_halt(false, false, MZD_STOCK_MACH_TYPE_ID),
+	       "real IBC CMU (r1=0x0EFD) with failed eMMC MUST auto-reset via WDOG1");
+	EXPECT(mzd_stage1_should_auto_reset_on_halt(true, true, MZD_STOCK_MACH_TYPE_ID),
+	       "installed MZB1 exhausting all targets MUST auto-reset via WDOG1");
+	EXPECT(mzd_stage1_should_auto_reset_on_halt(true, true, 0xFFFFFFFFU),
+	       "installed MZB1 under kexec exhausting all targets MUST auto-reset via WDOG1");
+
 	/* 3. Back window policy: ZERO ms tax on cold Greenlight boot; opens on Stock default OR warm reset */
 	b = make_settled_default();
 	EXPECT(!mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, false, false),
@@ -496,6 +534,13 @@ static void test_ibc_stock_tokens_and_back_window_policy(void)
 	b.min_stage1_abi = MZB1_STAGE1_ABI_V2 + 1U;
 	EXPECT(!mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, true, false),
 	       "ABI-too-old skips Back window");
+	/* 3-strike exhausted trial already routes to Stage 2 via mzb1_plan_boot -> skip Back window */
+	b = make_settled_default();
+	b.trial_pending = 1U;
+	b.boot_attempts = 3U;
+	b.max_attempts = 3U;
+	EXPECT(!mzd_stage1_should_open_back_window(&b, MZB1_STAGE1_ABI_V2, true, false),
+	       "3-strike exhausted trial already targeting Stage 2 skips Back window");
 	EXPECT(!mzd_stage1_should_open_back_window(NULL, MZB1_STAGE1_ABI_V2, true, false),
 	       "NULL block skips Back window");
 

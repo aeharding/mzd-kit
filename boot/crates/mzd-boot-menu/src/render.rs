@@ -1758,7 +1758,7 @@ pub fn render_standalone_progress(spec: &StandaloneProgressFrame<'_>) -> Canvas 
 }
 
 /// Render a calm 800×480 `XRGB8888` transition status screen (e.g. `"Returning to Mazda Connect..."`,
-/// `"Starting Greenlight..."`, `"Restarting..."`) immediately on user exit actions so the screen
+/// `"Starting Greenlight..."`) immediately on OS-boot exit actions so the screen
 /// never appears frozen while unmounting, blanking LVDS, or triggering reset/kexec.
 pub fn render_standalone_status(title: &str, subtitle: Option<&str>, version: &str) -> Canvas {
     let mut c = Canvas::new();

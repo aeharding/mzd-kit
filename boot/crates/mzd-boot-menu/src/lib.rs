@@ -5,6 +5,7 @@
 //! Strictly OS-agnostic (zero `mzdd`, zero `libmzd`, zero `mzd-protocol`, zero external crates)
 //! and strictly Commander-knob-only (zero touchscreen RX / 100% Gen-1 ghost-touch immune).
 
+pub mod diag_log;
 pub mod fbdev;
 pub mod font_inter;
 pub mod hw_linux;

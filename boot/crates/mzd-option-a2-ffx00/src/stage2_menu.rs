@@ -861,7 +861,9 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
     match hw.classify_storage() {
         CmuStorageState::UnsupportedStorage(reason) => {
             let code = reason.code();
-            eprintln!("STAGE2_STORAGE_REFUSED: code={code} reason={reason}");
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_STORAGE_REFUSED: code={code} reason={reason}"
+            ));
             let mut refusal_state = MenuState::new_error(
                 &cfg.version,
                 ErrorScreenKind::UnsupportedStorage { code },
@@ -880,9 +882,9 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
         }
         CmuStorageState::LegacyThreePartInstalled => {
             let code = "CMU-LEG-01";
-            eprintln!(
+            mzd_boot_menu::diag_log::log_stderr(&format!(
                 "STAGE2_STORAGE_REFUSED: code={code} reason=legacy 3-partition Split-TOOB layout is retired; restore factory Mazda Connect with a legacy recovery build before reinstalling Two-Stage"
-            );
+            ));
             let mut refusal_state = MenuState::new_error(
                 &cfg.version,
                 ErrorScreenKind::UnsupportedStorage { code },
@@ -900,20 +902,28 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
             };
         }
         CmuStorageState::IncompleteRecovery { ref detail } => {
-            println!("STAGE2_STORAGE_CLASS: IncompleteRecovery detail={detail}");
+            mzd_boot_menu::diag_log::log_stdout(&format!(
+                "STAGE2_STORAGE_CLASS: IncompleteRecovery detail={detail}"
+            ));
         }
         other => {
-            println!("STAGE2_STORAGE_CLASS: {}", other.as_str());
+            mzd_boot_menu::diag_log::log_stdout(&format!(
+                "STAGE2_STORAGE_CLASS: {}",
+                other.as_str()
+            ));
         }
     }
 
     let mut effective_initial = cfg.initial_screen;
     if let Some(intent) = store.consume_next_action() {
+        mzd_boot_menu::diag_log::log_stdout(&format!("STAGE2_NEXT_ACTION: {intent:?}"));
         match intent {
             Stage2BootIntent::BootStock => match hw.boot_stock_mazda_connect(store) {
                 Ok(()) => return Ok(Stage2ExitReason::BootedStock),
                 Err(e) => {
-                    eprintln!("STAGE2_NEXT_ACTION_BOOT_STOCK_FAIL: {e}");
+                    mzd_boot_menu::diag_log::log_stderr(&format!(
+                        "STAGE2_NEXT_ACTION_BOOT_STOCK_FAIL: {e}"
+                    ));
                     effective_initial = Stage2InitialScreen::Menu;
                 }
             },
@@ -967,7 +977,9 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                 match target.and_then(|meta| hw.boot_installed_os(&meta, store)) {
                     Ok(()) => return Ok(Stage2ExitReason::BootedInstalled),
                     Err(e) => {
-                        eprintln!("STAGE2_BOOT_INSTALLED_FAIL: {e}");
+                        mzd_boot_menu::diag_log::log_stderr(&format!(
+                            "STAGE2_BOOT_INSTALLED_FAIL: {e}"
+                        ));
                         watch_removed_dev = None;
                         state.screen = Screen::Error {
                             kind: ErrorScreenKind::InstallFailedPreWrite,
@@ -979,7 +991,7 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
             MenuAction::BootStock => match hw.boot_stock_mazda_connect(store) {
                 Ok(()) => return Ok(Stage2ExitReason::BootedStock),
                 Err(e) => {
-                    eprintln!("STAGE2_BOOT_STOCK_FAIL: {e}");
+                    mzd_boot_menu::diag_log::log_stderr(&format!("STAGE2_BOOT_STOCK_FAIL: {e}"));
                     watch_removed_dev = None;
                     state.screen = Screen::Error {
                         kind: ErrorScreenKind::RestoreFailedPreWrite,
@@ -992,7 +1004,7 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                 match hw.try_usb_bundle(&bundle, res.usb_dev.as_deref()) {
                     Ok(()) => return Ok(Stage2ExitReason::TriedUsb { os_name }),
                     Err(e) => {
-                        eprintln!("STAGE2_TRY_USB_FAIL: {e}");
+                        mzd_boot_menu::diag_log::log_stderr(&format!("STAGE2_TRY_USB_FAIL: {e}"));
                         watch_removed_dev = None;
                         state.screen = Screen::Error {
                             kind: ErrorScreenKind::InstallFailedPreWrite,
@@ -1003,10 +1015,10 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
             }
             MenuAction::InstallUsb(bundle) => {
                 if let Err(mv) = check_stage2_battery_mv(res.last_battery_mv) {
-                    eprintln!(
+                    mzd_boot_menu::diag_log::log_stderr(&format!(
                         "STAGE2_LOW_BATTERY_REFUSED: action=install battery_mv={mv} min_mv={}",
                         mzd_boot_layout::MIN_SAFE_BATTERY_MV
-                    );
+                    ));
                     watch_removed_dev = None;
                     state.screen = Screen::Error {
                         kind: ErrorScreenKind::LowBatteryPreWrite,
@@ -1016,6 +1028,16 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                 }
                 let is_first_time = state.is_first_time_install
                     || usb_bundle_has_install_resume_journal(&bundle.bundle_dir);
+                mzd_boot_menu::diag_log::log_stdout(&format!(
+                    "STAGE2_INSTALL_START: mode={} os={} ver={}",
+                    if is_first_time {
+                        "first_time"
+                    } else {
+                        "update"
+                    },
+                    bundle.name,
+                    bundle.version.as_deref().unwrap_or("")
+                ));
                 let outcome = if is_first_time {
                     hw.execute_first_time_install(
                         &bundle,
@@ -1028,6 +1050,14 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                 };
                 match outcome {
                     Stage2ActionOutcome::Succeeded { watched_dev: _ } => {
+                        mzd_boot_menu::diag_log::log_stdout(&format!(
+                            "STAGE2_INSTALL_OK: mode={}",
+                            if is_first_time {
+                                "first_time"
+                            } else {
+                                "update"
+                            }
+                        ));
                         refresh_menu_state_from_store(&mut state, store);
                         // Both First-Time Install and OS Update commit `MZB1_ACTION_INSTALL_COMPLETE`
                         // which boots directly into the installed custom OS (NOT Stock Mazda Connect),
@@ -1048,7 +1078,9 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                         err,
                         recovery_in_progress,
                     } => {
-                        eprintln!("STAGE2_INSTALL_FAIL: recovery={recovery_in_progress} {err}");
+                        mzd_boot_menu::diag_log::log_stderr(&format!(
+                            "STAGE2_INSTALL_FAIL: recovery={recovery_in_progress} {err}"
+                        ));
                         watch_removed_dev = None;
                         state.screen = Screen::Error {
                             kind: if recovery_in_progress {
@@ -1065,10 +1097,10 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
             }
             MenuAction::UninstallStock => {
                 if let Err(mv) = check_stage2_battery_mv(res.last_battery_mv) {
-                    eprintln!(
+                    mzd_boot_menu::diag_log::log_stderr(&format!(
                         "STAGE2_LOW_BATTERY_REFUSED: action=restore battery_mv={mv} min_mv={}",
                         mzd_boot_layout::MIN_SAFE_BATTERY_MV
-                    );
+                    ));
                     watch_removed_dev = None;
                     state.screen = Screen::Error {
                         kind: ErrorScreenKind::LowBatteryPreWrite,
@@ -1077,8 +1109,10 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                     continue;
                 }
                 let os_name = state.installed_name.clone();
+                mzd_boot_menu::diag_log::log_stdout(&format!("STAGE2_RESTORE_START: os={os_name}"));
                 match hw.execute_restore_factory(&os_name, res.scratch_dev.as_deref()) {
                     Stage2ActionOutcome::Succeeded { watched_dev } => {
+                        mzd_boot_menu::diag_log::log_stdout("STAGE2_RESTORE_OK");
                         state.is_first_time_install = true;
                         state.allow_uninstall = false;
                         state.installed_version = None;
@@ -1099,7 +1133,9 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                         err,
                         recovery_in_progress,
                     } => {
-                        eprintln!("STAGE2_RESTORE_FAIL: recovery={recovery_in_progress} {err}");
+                        mzd_boot_menu::diag_log::log_stderr(&format!(
+                            "STAGE2_RESTORE_FAIL: recovery={recovery_in_progress} {err}"
+                        ));
                         watch_removed_dev = None;
                         state.screen = Screen::Error {
                             kind: if recovery_in_progress {
@@ -1587,12 +1623,22 @@ pub mod linux_stage2 {
                     ));
                 }
             }
-            // Keep painted transition screen ("Starting <OS>...") visible briefly (~150 ms), then
-            // clear `/dev/fb0` black + powerdown + 2-pass PWM=0 + LVDS Powerdown LOW before kexec.
-            std::thread::sleep(Duration::from_millis(150));
+            // Keep painted transition screen ("Starting <OS>...") visible briefly (~150 ms) if
+            // LVDS is still awake, then clear `/dev/fb0` black + powerdown + PWM=0 + LVDS Sleep
+            // Mode 6 + LVDS Powerdown LOW before flushing `mzd-boot.log` and invoking kexec.
+            if self.lvds_awake || self.fb0.is_some() {
+                std::thread::sleep(Duration::from_millis(150));
+                self.blank_display_before_reboot();
+                blank_lvds_display_best_effort();
+            }
+            mzd_boot_menu::diag_log::log_stdout(&format!("STAGE2_CARRIER_EXEC: ctx={ctx}"));
+            let existing_ro = self.active_usb_guard.as_ref().and_then(|g| {
+                let dev = g.usb_dev.as_deref()?.to_str()?;
+                let mnt = g.usb_mount_dir()?;
+                Some((dev, mnt))
+            });
+            mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(existing_ro);
             sync_all_filesystems();
-            self.blank_display_before_reboot();
-            blank_lvds_display_best_effort();
             let out = Command::new(&self.paths.carrier_bin)
                 .args(args)
                 .output()
@@ -1653,9 +1699,9 @@ pub mod linux_stage2 {
                 store.save_default_os(c)
             })?;
             self.fb0 = outcome.take_fb0_display();
-            // `run_standalone_menu_with_fb0` keeps `/dev/fb0` and LVDS awake so painted exit
-            // transition frames stay visible until `reboot_system()` / `run_carrier()` blanks cleanly.
-            self.lvds_awake = true;
+            // Track whether `run_standalone_menu_with_fb0` already blanked `/dev/fb0` + LVDS dark
+            // (instant blank on `Restart` / `BootStock`) vs kept it awake for progress / "Starting".
+            self.lvds_awake = !outcome.lvds_blanked;
             let res = Stage2MenuRunResult {
                 action: outcome.action.clone(),
                 usb_dev: outcome.usb_dev.clone(),
@@ -2158,16 +2204,16 @@ pub mod linux_stage2 {
                 match kind {
                     ProgressEmitKind::Skip => {}
                     ProgressEmitKind::SerialHeartbeatOnly => {
-                        println!(
+                        mzd_boot_menu::diag_log::log_stdout(&format!(
                             "GL_FLASH_HELPER_PROGRESS: phase=\"{}\" pct={mono_pct}% (heartbeat)",
                             phase.label()
-                        );
+                        ));
                     }
                     ProgressEmitKind::FullUiAndSerial => {
-                        println!(
+                        mzd_boot_menu::diag_log::log_stdout(&format!(
                             "GL_FLASH_HELPER_PROGRESS: phase=\"{}\" pct={mono_pct}%",
                             phase.label()
-                        );
+                        ));
                         fb_prog.present_detailed(&FbProgressSpec {
                             kind: FbProgressKind::Installing,
                             os_name: &os_label,
@@ -2673,14 +2719,22 @@ pub mod linux_stage2 {
         }
 
         fn reboot_system(&mut self) -> Result<(), String> {
+            // Blank immediately if LVDS/fb0 is still awake (on `Restart` / `BootStock`,
+            // `hw_linux.rs` already blanked dark immediately before returning!).
+            if self.lvds_awake || self.fb0.is_some() {
+                self.blank_display_before_reboot();
+                blank_lvds_display_best_effort();
+            }
+            mzd_boot_menu::diag_log::log_stdout(
+                "STAGE2_REBOOT: unmounting filesystems and flushing diag log",
+            );
             self.active_usb_guard = None;
             umount_path(&self.paths.data_dir.to_string_lossy());
             if self.paths.p3_dir != self.paths.data_dir {
                 umount_path(&self.paths.p3_dir.to_string_lossy());
             }
+            mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
             sync_all_filesystems();
-            self.blank_display_before_reboot();
-            blank_lvds_display_best_effort();
             sync_and_reboot_with_carrier(Some(&self.paths.carrier_bin));
         }
     }
