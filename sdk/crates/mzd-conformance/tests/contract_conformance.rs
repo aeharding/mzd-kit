@@ -13,8 +13,8 @@
 //! If either implementation drifts from `PROTOCOL_V1`, CI fails immediately.
 
 use mzd_hal_mazda_gen1::vip::{
-    VipFrame, VipLinkState, VipMessage, MSG_ALL_BUTTONS_RELEASED, MSG_AMP_STATUS_1,
-    MSG_CAN_DAY_MODE, MSG_COMMANDER_ROTARY_CCW, MSG_COMMANDER_ROTARY_CW,
+    encode_can_day_mode, VipFrame, VipLinkState, VipMessage, MSG_ALL_BUTTONS_RELEASED,
+    MSG_AMP_STATUS_1, MSG_CAN_DAY_MODE, MSG_COMMANDER_ROTARY_CCW, MSG_COMMANDER_ROTARY_CW,
     MSG_ENGINE_VEHICLE_THROTTLE, MSG_EPAS_CONTROL, MSG_GCC_TELEMETRY, MSG_HEC_MULTI_SWITCH_FUEL,
     MSG_POWERTRAIN_DATA, MSG_SYS_HELLO, MSG_SYS_POWER_STATE, MSG_VOLUME_ROTARY_CCW,
     MSG_VOLUME_ROTARY_CW, STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
@@ -418,10 +418,14 @@ impl ConformanceBackend for RealMzddBackend {
                 night_mode,
                 dimmer_level,
             } => {
-                // Real Mazda3 VIP `0x00e0` (`MSG_CAN_DAY_MODE`: bit0=night_mode, byte1=dimmer).
+                // Real Mazda3 VIP `0x00e0` (`MSG_CAN_DAY_MODE`: bit0=1 Day / bit0=0 Night,
+                // byte1=dimmer — shared with `mzd-hal-mazda-gen1::vip::encode_can_day_mode`).
                 self.push_stim(TraceHwStim::VipWire(
-                    VipMessage::new(MSG_CAN_DAY_MODE, &[u8::from(night_mode), dimmer_level])
-                        .encode(),
+                    VipMessage::new(
+                        MSG_CAN_DAY_MODE,
+                        &[encode_can_day_mode(night_mode), dimmer_level],
+                    )
+                    .encode(),
                 ));
             }
             CarStimulus::WheelSpeed(speed_kph_x10) => {

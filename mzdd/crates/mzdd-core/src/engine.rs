@@ -336,6 +336,7 @@ pub struct MzdCoreEngine {
     consec_crashes_without_ready: u8,
     drm_failover_mode: DrmFailoverMode,
     last_effective_reverse: bool,
+    amp_trim_logged: bool,
     sim_input_seq: u32,
 }
 
@@ -438,7 +439,27 @@ impl MzdCoreEngine {
             consec_crashes_without_ready: 0,
             drm_failover_mode: DrmFailoverMode::Off,
             last_effective_reverse: init_rev,
+            amp_trim_logged: false,
             sim_input_seq: 0,
+        }
+    }
+
+    fn record_tau_stream_tx(&mut self, now_ms: u64, cmds: &[HwBusCommand]) {
+        for cmd in cmds {
+            match *cmd {
+                HwBusCommand::TauNaviInterrupt(active) => {
+                    self.flight
+                        .record(now_ms, "audio", &format!("tau_stream nav_int={active}"));
+                }
+                HwBusCommand::TauSourceSelect { new_src, old_src } => {
+                    self.flight.record(
+                        now_ms,
+                        "audio",
+                        &format!("tau_stream src=0x{new_src:02x}<-0x{old_src:02x}"),
+                    );
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1683,7 +1704,11 @@ impl MzdCoreEngine {
             match ev {
                 HwBusEvent::BusHello => {
                     self.set_hal_ready(true);
-                    self.flight.record(now_ms, "vip", "MSG_SYS_HELLO");
+                    self.flight.record(
+                        now_ms,
+                        "vip",
+                        "MSG_SYS_HELLO vbs_tau_probe_tx 0x0144+0x01d5+0x0241",
+                    );
                 }
                 HwBusEvent::VbsReady => {
                     self.audio.tau_gate.on_vbs_ready(now_ms);
@@ -1746,6 +1771,14 @@ impl MzdCoreEngine {
                         .backlight
                         .on_can_illumination(*night_mode, *dimmer_level, now_ms)
                     {
+                        let eff_night = self.backlight.effective_night_mode();
+                        self.flight.record(
+                            now_ms,
+                            "display",
+                            &format!(
+                                "illumination night={eff_night} can_night={night_mode} dimmer={dimmer_level}"
+                            ),
+                        );
                         out.desired_pwm = Some(self.effective_lvds_pwm());
                         out.hal_events
                             .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
@@ -1815,20 +1848,56 @@ impl MzdCoreEngine {
                     volume,
                     sw_mute,
                 } => {
+                    let first_amp = !self.audio.has_seen_amp_status();
+                    let prev_hw = self.audio.hw_target();
+                    let prev_vol = self.audio.stream_volume(*stream);
+                    let prev_mute = self.audio.is_music_muted();
                     let ui = self
                         .audio
                         .on_amp_volume_status(*stream, *volume, *sw_mute, now_ms);
+                    let new_hw = self.audio.hw_target();
+                    let cur_vol = self.audio.stream_volume(*stream);
+                    let cur_mute = self.audio.is_music_muted();
+                    if new_hw != prev_hw || cur_mute != prev_mute {
+                        out.audio_hw = Some(new_hw);
+                    }
+                    if first_amp || cur_vol != prev_vol || cur_mute != prev_mute {
+                        self.flight.record(
+                            now_ms,
+                            "audio",
+                            &format!("amp_vol stream={stream:?} vol={cur_vol} sw_mute={sw_mute:?}"),
+                        );
+                    }
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
                     out.hal_events.push(HalEvent::VolumeUi(ui));
                 }
                 HwBusEvent::AmpTrim { bose_amp } => {
+                    let prev_bose = self.audio.is_bose();
+                    let prev_hw = self.audio.hw_target();
                     self.audio.set_bose_amp(*bose_amp);
-                    self.flight
-                        .record(now_ms, "audio", &format!("amp_trim bose={bose_amp}"));
+                    let new_hw = self.audio.hw_target();
+                    if new_hw != prev_hw || prev_bose != *bose_amp {
+                        out.audio_hw = Some(new_hw);
+                    }
+                    if !self.amp_trim_logged || prev_bose != *bose_amp {
+                        self.amp_trim_logged = true;
+                        self.flight
+                            .record(now_ms, "audio", &format!("amp_trim bose={bose_amp}"));
+                    }
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
                 }
                 HwBusEvent::EntertainmentMute(muted) => {
+                    let prev_muted = self.audio.is_music_muted();
+                    let prev_hw = self.audio.hw_target();
                     let _ = self.audio.set_mute(*muted);
+                    let new_hw = self.audio.hw_target();
+                    if new_hw != prev_hw || prev_muted != *muted {
+                        out.audio_hw = Some(new_hw);
+                    }
+                    if prev_muted != *muted {
+                        self.flight
+                            .record(now_ms, "audio", &format!("ent_mute muted={muted}"));
+                    }
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
                     out.hal_events
                         .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
@@ -1845,13 +1914,23 @@ impl MzdCoreEngine {
                     broadcast_src,
                     current_src,
                 } => {
-                    self.audio.tau_gate.on_last_mode(CachedLastMode {
+                    let lm = CachedLastMode {
                         ent_muted: *ent_muted,
                         active_src: *active_src,
                         prev_src: *prev_src,
                         broadcast_src: *broadcast_src,
                         current_src: *current_src,
-                    });
+                    };
+                    if self.audio.tau_gate.cached_last_mode() != Some(lm) {
+                        self.flight.record(
+                            now_ms,
+                            "audio",
+                            &format!(
+                                "last_mode ent_muted={ent_muted} active=0x{active_src:02x} prev=0x{prev_src:02x} current=0x{current_src:02x}"
+                            ),
+                        );
+                    }
+                    self.audio.tau_gate.on_last_mode(lm);
                 }
                 HwBusEvent::TimeObservation(obs) => {
                     let mut normalized = *obs;
@@ -2015,8 +2094,26 @@ impl MzdCoreEngine {
         }
 
         let audio_allowed = !self.power.stealth_dark && self.power.acc_on;
-        out.bus_tx
-            .extend(self.audio.tau_gate.poll_route(now_ms, audio_allowed));
+        let had_last_mode = self.audio.tau_gate.has_last_mode();
+        let route_cmds = self.audio.tau_gate.poll_route(now_ms, audio_allowed);
+        if !route_cmds.is_empty() {
+            let off_src = route_cmds
+                .iter()
+                .find_map(|c| match *c {
+                    HwBusCommand::TauSourceSelect { old_src, .. } => Some(old_src),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            self.flight.record(
+                now_ms,
+                "audio",
+                &format!(
+                    "tau_routed cmumedia off_src=0x{off_src:02x} timeout={}",
+                    !had_last_mode
+                ),
+            );
+            out.bus_tx.extend(route_cmds);
+        }
 
         if let Some(en) = self.cam_pwr.evaluate(
             now_ms,
@@ -2301,14 +2398,17 @@ impl MzdCoreEngine {
                 ok_ack("mute updated", true)
             }
             HalCommand::SetAudioFocus { stream, active } => {
-                out.bus_tx
-                    .extend(self.audio.set_focus(stream, active, now_ms));
+                let focus_tx = self.audio.set_focus(stream, active, now_ms);
+                self.record_tau_stream_tx(now_ms, &focus_tx);
+                out.bus_tx.extend(focus_tx);
                 out.audio_hw = Some(self.audio.hw_target());
                 out.hal_events.push(self.audio.to_hal_event(now_ms));
                 ok_ack("focus updated", false)
             }
             HalCommand::SetVolumeHudHold { active } => {
-                out.bus_tx.extend(self.audio.set_volume_hud_hold(active));
+                let hold_tx = self.audio.set_volume_hud_hold(active);
+                self.record_tau_stream_tx(now_ms, &hold_tx);
+                out.bus_tx.extend(hold_tx);
                 ok_ack("volume hud hold updated", false)
             }
             HalCommand::SetEq { param, value } => match self.audio.set_eq(param, value, rev) {

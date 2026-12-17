@@ -437,7 +437,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "CanDayMode",
-        summary: "1 B authoritative illumination day/night status bit from VIP MCU",
+        summary: "1 B authoritative illumination day/night status bit from VIP MCU (1=Day, 0=Night)",
     },
     VipMsgEntry {
         msg_id: 0x00e1,
@@ -2426,10 +2426,10 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         dir: VipDirection::Tx,
         domain: VipDomain::System,
         framing: VipFraming::Raw,
-        provenance: VipProvenance::DecodedStaticUnverified,
-        car_observed: false,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: true,
         name: "GenericVipPollReqTx",
-        summary: "2 B [id_lo, id_hi] generic on-demand VIP snapshot poll for a target MsgID (e.g. 0x0118, 0x0121)",
+        summary: "2 B [id_lo, id_hi] generic on-demand VIP snapshot poll for a target MsgID (e.g. 0x0195 TAU status)",
     },
     VipMsgEntry {
         msg_id: 0x01d6,
@@ -2677,10 +2677,10 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         dir: VipDirection::Tx,
         domain: VipDomain::Audio,
         framing: VipFraming::Raw,
-        provenance: VipProvenance::DecodedStaticUnverified,
-        car_observed: false,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: true,
         name: "AmGetLastModeTx",
-        summary: "1 B request for VIP audio last-mode snapshot (replied via 0x0242)",
+        summary: "1 B [0xff] request for VIP audio last-mode snapshot (replied via 0x0242)",
     },
     VipMsgEntry {
         msg_id: 0x0242,
@@ -2793,7 +2793,9 @@ mod tests {
             vip::MSG_RADIO_DIRECT_CONTROL,
             vip::MSG_ENTERTAINMENT_MUTE_STATUS,
             vip::MSG_AM_SOURCE_SELECT,
+            vip::MSG_GENERIC_VIP_POLL_REQ,
             vip::MSG_AM_SET_LAST_MODE,
+            vip::MSG_AM_GET_LAST_MODE,
             vip::MSG_LAST_MODE_STATUS,
         ];
         for id in core_ids {

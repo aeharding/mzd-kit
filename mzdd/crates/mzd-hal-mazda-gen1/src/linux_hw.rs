@@ -1155,6 +1155,28 @@ pub struct AsyncAlsaWorker {
     shared: Arc<(Mutex<AlsaQueueState>, Condvar)>,
 }
 
+/// Pure ALSA control-delta calculation for TI TLV320AIC310x card 0.
+///
+/// - On Bose-amplified vehicles (`bose_amp == true`), `PCM Playback Volume` stays at unity
+///   (`127`) and is only written when transitioning dynamically from non-Bose -> Bose.
+/// - On standard (non-Bose) vehicles, `PCM Playback Volume` tracks `volume_to_tlv320_pcm`.
+fn compute_alsa_ops(t: AudioHwTarget, prev: Option<AudioHwTarget>) -> (bool, bool, u8) {
+    let pcm = if t.bose_amp {
+        127
+    } else {
+        volume_to_tlv320_pcm(t.step, t.max_volume)
+    };
+    let mute_changed = prev.map_or(true, |p| p.muted != t.muted);
+    let vol_changed = if t.bose_amp {
+        prev.is_some_and(|p| !p.bose_amp)
+    } else {
+        prev.map_or(true, |p| {
+            p.bose_amp || p.step != t.step || p.max_volume != t.max_volume
+        })
+    };
+    (mute_changed, vol_changed, pcm)
+}
+
 impl AsyncAlsaWorker {
     pub fn spawn() -> Self {
         let shared = Arc::new((Mutex::new(AlsaQueueState::default()), Condvar::new()));
@@ -1211,10 +1233,7 @@ impl AsyncAlsaWorker {
         t: AudioHwTarget,
         prev: Option<AudioHwTarget>,
     ) -> bool {
-        let pcm = volume_to_tlv320_pcm(t.step, t.max_volume);
-        let mute_changed = prev.map_or(true, |p| p.muted != t.muted);
-        let vol_changed =
-            !t.bose_amp && prev.map_or(true, |p| p.step != t.step || p.max_volume != t.max_volume);
+        let (mute_changed, vol_changed, pcm) = compute_alsa_ops(t, prev);
         if !mute_changed && !vol_changed {
             return true;
         }
@@ -2056,5 +2075,40 @@ Station 00:00:00:00:00:00 (on wlan0)
             ]),
         };
         assert!(ensure_bt_audio_service_class_with(&mut mock_no_audio, 0).is_err());
+    }
+
+    #[test]
+    fn compute_alsa_ops_handles_bose_steady_and_dynamic_trim_transitions() {
+        let bose_hot = AudioHwTarget {
+            step: 24,
+            max_volume: 63,
+            muted: false,
+            duck_db: 0,
+            bose_amp: true,
+        };
+        // Initial Bose ACC-ON: sets Line Playback Switch unmute, leaves PCM unity untouched.
+        assert_eq!(compute_alsa_ops(bose_hot, None), (true, false, 127));
+        // Repeated identical Bose target: zero ioctls.
+        assert_eq!(
+            compute_alsa_ops(bose_hot, Some(bose_hot)),
+            (false, false, 127)
+        );
+        // Dynamic Bose -> Standard trim change: writes scaled TLV320 PCM volume.
+        let std_target = AudioHwTarget {
+            step: 20,
+            max_volume: 40,
+            muted: false,
+            duck_db: 0,
+            bose_amp: false,
+        };
+        let (m_changed, v_changed, pcm) = compute_alsa_ops(std_target, Some(bose_hot));
+        assert!(!m_changed);
+        assert!(v_changed);
+        assert_eq!(pcm, volume_to_tlv320_pcm(20, 40));
+        // Dynamic Standard -> Bose trim change: restores PCM = 127 unity gain.
+        assert_eq!(
+            compute_alsa_ops(bose_hot, Some(std_target)),
+            (false, true, 127)
+        );
     }
 }

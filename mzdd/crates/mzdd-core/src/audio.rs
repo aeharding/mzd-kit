@@ -63,6 +63,14 @@ impl TauRouteGate {
         self.cached_last_mode = Some(lm);
     }
 
+    pub fn cached_last_mode(&self) -> Option<CachedLastMode> {
+        self.cached_last_mode
+    }
+
+    pub fn has_last_mode(&self) -> bool {
+        self.cached_last_mode.is_some()
+    }
+
     pub fn poll_route(&mut self, now_ms: u64, audio_allowed: bool) -> Vec<HwBusCommand> {
         if self.routed || !audio_allowed {
             return Vec::new();
@@ -323,6 +331,10 @@ impl AudioController {
 
     pub fn is_music_muted(&self) -> bool {
         self.music_muted
+    }
+
+    pub fn has_seen_amp_status(&self) -> bool {
+        self.first_amp_rx_ms.is_some()
     }
 
     pub fn media_volume(&self) -> u8 {
@@ -712,10 +724,20 @@ impl AudioController {
             AudioStream::Nav | AudioStream::Chime => 12,
             AudioStream::Media => 0,
         };
+        // On Bose-amplified vehicles, the external Bose TAU owns normal entertainment mute
+        // (`0x0187` on Private CAN). Mute TLV320 `Line Playback Switch` ONLY for `stealth_muted`
+        // (Door-Open Pre-Wake) so CAN-side hardware mute/unmute transitions (`0x019b` / `0x01aa`)
+        // can never leave the analog line-out latch stuck muted. Standard (non-Bose) vehicles
+        // directly own both `stealth_muted` and `music_muted` on TLV320.
+        let tlv_muted = if self.bose_amp {
+            self.stealth_muted
+        } else {
+            self.is_muted_for_state()
+        };
         AudioHwTarget {
             step: self.stream_volume(active),
             max_volume: self.max_volume(),
-            muted: self.is_muted_for_state(),
+            muted: tlv_muted,
             duck_db,
             bose_amp: self.bose_amp,
         }
@@ -806,5 +828,16 @@ mod tests {
         assert_eq!(tx, vec![HwBusCommand::MicPower(true)]);
         let tx_off = std_audio.set_focus(AudioStream::Voice, false, 500);
         assert_eq!(tx_off, vec![HwBusCommand::MicPower(false)]);
+
+        // Standard (non-Bose) TLV320 tracks `music_muted`; Bose TLV320 mutes ONLY for `stealth_muted`.
+        assert!(std_audio.hw_target().muted);
+        let mut bose_audio = AudioController::new(true, false);
+        bose_audio.set_mute(true);
+        assert!(bose_audio.is_muted_for_state());
+        assert!(!bose_audio.hw_target().muted);
+        bose_audio.set_stealth_muted(true);
+        assert!(bose_audio.hw_target().muted);
+        bose_audio.set_stealth_muted(false);
+        assert!(!bose_audio.hw_target().muted);
     }
 }

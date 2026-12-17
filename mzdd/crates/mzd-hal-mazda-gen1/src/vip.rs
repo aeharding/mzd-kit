@@ -71,7 +71,9 @@ pub const MSG_AMP_STATUS_1: u16 = 0x019c;
 pub const MSG_RADIO_DIRECT_CONTROL: u16 = 0x01a1;
 pub const MSG_ENTERTAINMENT_MUTE_STATUS: u16 = 0x01aa;
 pub const MSG_AM_SOURCE_SELECT: u16 = 0x01b4;
+pub const MSG_GENERIC_VIP_POLL_REQ: u16 = 0x01d5;
 pub const MSG_AM_SET_LAST_MODE: u16 = 0x0240;
+pub const MSG_AM_GET_LAST_MODE: u16 = 0x0241;
 pub const MSG_LAST_MODE_STATUS: u16 = 0x0242;
 
 pub const VBS_CMD_PREFIX: u8 = 0xa0;
@@ -409,6 +411,27 @@ impl WheelSpeedFrame {
         }
         let avg_x100 = (sum + count / 2) / count;
         ((avg_x100 + 5) / 10).min(u32::from(u16::MAX)) as u16
+    }
+}
+
+/// Decode Mazda Gen-1 VIP `0x00E0` (`MSG_CAN_DAY_MODE`) payload byte 0 into `night_mode`.
+///
+/// Stock `74.00.324A` (`vim_app` -> `lvds_service::LVDS_getBrightnessModeCAN`) and 173/173
+/// live-vehicle paired `0x00E0`/`0x0118` captures: `bit 0 == 1` is `BrightMode_Day`
+/// (`night_mode = false`), `bit 0 == 0` is `BrightMode_Night` (`night_mode = true`).
+#[inline]
+pub const fn decode_can_day_mode(b0: u8) -> bool {
+    (b0 & 0x01) == 0
+}
+
+/// Encode `night_mode` into Mazda Gen-1 VIP `0x00E0` (`MSG_CAN_DAY_MODE`) payload byte 0
+/// (`0x01 = BrightMode_Day`, `0x00 = BrightMode_Night`).
+#[inline]
+pub const fn encode_can_day_mode(night_mode: bool) -> u8 {
+    if night_mode {
+        0x00
+    } else {
+        0x01
     }
 }
 
@@ -1102,10 +1125,19 @@ impl VipLinkState {
         let p = msg.payload_slice();
         match msg.msg_id {
             MSG_SYS_HELLO => {
-                // Mirror vim_app / GpioChip.ko: reply with SPI Comm Ready (0x0160) + Mic enable;
-                // never echo MSG_SYS_HELLO back or disturb active CameraPowerPolicy.
+                // Mirror vim_app / GpioChip.ko + VBS/TAU startup handshake (verified against
+                // live Bose vehicle captures): reply with SPI Comm Ready (0x0160), Mic enable
+                // (0x004a), VBS Ready (0x0144 [0x01]), generic VIP snapshot poll for TAU status
+                // (0x01d5 [0x95, 0x01]), and LastMode query (0x0241 [0xff]).
+                // Note: 0x0144/0x01d5/0x0241 are observe-only/handshake probes — actual TAU
+                // source select (`0x01b4`) and unmute (`0x0187`) remain strictly gated by
+                // `TauRouteGate::poll_route(now_ms, !stealth_dark && acc_on)`.
+                // Never echo MSG_SYS_HELLO back or disturb active CameraPowerPolicy.
                 self.enqueue(VipMessage::empty(MSG_SPI_COMM_READY));
                 self.enqueue(VipMessage::ascii_bool(MSG_MIC_PWR_EN, true));
+                self.enqueue(VipMessage::new(MSG_VBS_READY, &[0x01]));
+                self.enqueue(VipMessage::new(MSG_GENERIC_VIP_POLL_REQ, &[0x95, 0x01]));
+                self.enqueue(VipMessage::new(MSG_AM_GET_LAST_MODE, &[0xff]));
                 out.push(HwBusEvent::BusHello);
             }
             MSG_HB_REQ => {
@@ -1138,21 +1170,29 @@ impl VipLinkState {
                 if let Some(&b0) = p.first() {
                     let dimmer_level = p.get(1).copied().unwrap_or(self.last_dimmer_level);
                     out.push(HwBusEvent::Illumination {
-                        night_mode: (b0 & 0x01) != 0,
+                        night_mode: decode_can_day_mode(b0),
                         dimmer_level,
                     });
                 }
             }
             MSG_HEC_ILLUMINATION_STATUS => {
-                // `0x0118` carries HEC cluster dimmer, parking brake, and un-debounced CAN reverse
-                // lamp (`payload[1]`). NEVER emit `HwBusEvent::ReverseRaw` here: `0x0118[1]` leads
-                // VIP `0x00C0[3]` by ~430 ms and pulses 37–59 ms during AT P<->D sweeps, so mixing
-                // both into `ReverseRaw` causes phase-skew cancellation. Reverse is strictly owned
-                // by hardware `GPIO43` (`DI_VIP_SHIFTR`) + debounced VIP `0x00C0[3]`.
+                // `0x0118` carries HEC cluster dimmer, parking brake, headlights/dimmer-cancel,
+                // and un-debounced CAN reverse lamp (`payload[1]`). NEVER emit
+                // `HwBusEvent::ReverseRaw` here: `0x0118[1]` leads VIP `0x00C0[3]` by ~430 ms
+                // and pulses 37–59 ms during AT P<->D sweeps, so mixing both into `ReverseRaw`
+                // causes phase-skew cancellation. Reverse is strictly owned by hardware `GPIO43`
+                // (`DI_VIP_SHIFTR`) + debounced VIP `0x00C0[3]`.
+                // Emit `DimmerLevel` before `Illumination` so cluster dimmer-only tweaks do not
+                // re-trigger `on_can_illumination` while warm boots without a fresh `0x00E0`
+                // still settle immediately to the exact day/night state.
                 if let Some(hec) = HecIlluminationStatus::decode(p) {
                     self.last_dimmer_level = hec.dimmer_pct;
                     out.push(HwBusEvent::ParkingBrake(hec.parking_brake));
                     out.push(HwBusEvent::DimmerLevel(hec.dimmer_pct));
+                    out.push(HwBusEvent::Illumination {
+                        night_mode: hec.headlights_active && !hec.dimmer_cancel,
+                        dimmer_level: hec.dimmer_pct,
+                    });
                 }
             }
             MSG_GPIO_STATUS => {
@@ -2692,30 +2732,53 @@ mod tests {
         );
         assert!(evs.contains(&HwBusEvent::ParkingBrake(false)));
         assert!(evs.contains(&HwBusEvent::DimmerLevel(84)));
+        assert!(evs.contains(&HwBusEvent::Illumination {
+            night_mode: true,
+            dimmer_level: 84,
+        }));
 
         let out = eng.on_bus_events(&evs, 1_000);
         let _ = eng.tick(1_500);
         assert!(!eng.snapshot(1_500).is_reverse());
         assert!(!eng.snapshot(1_500).has_flag(MzdFlags::PARKING_BRAKE));
+        assert!(
+            eng.snapshot(1_500).has_flag(MzdFlags::NIGHT_MODE),
+            "0x0118 headlights_active=1 && dimmer_cancel=0 must immediately set night_mode=true"
+        );
         assert!(out.hal_events.iter().any(|e| matches!(
             e,
             HalEvent::Vehicle {
                 parking_brake: false,
                 dimmer_level: 84,
+                night_mode: true,
                 ..
             }
         )));
 
-        // 2. Subsequent 1-byte `0x00E0` night-mode frame MUST preserve the `0x0118` dimmer level (84).
-        let e0_evs = link.handle_rx(roundtrip_wire(MSG_CAN_DAY_MODE, &[0x01]), 1_600);
+        // 2. Subsequent 1-byte `0x00E0`: `0x01` = Day (`BrightMode_Day`, night_mode=false),
+        //    `0x00` = Night (`BrightMode_Night`, night_mode=true), preserving `0x0118` dimmer=84!
+        let e0_day_evs = link.handle_rx(roundtrip_wire(MSG_CAN_DAY_MODE, &[0x01]), 1_600);
         assert_eq!(
-            e0_evs,
+            e0_day_evs,
+            vec![HwBusEvent::Illumination {
+                night_mode: false,
+                dimmer_level: 84,
+            }]
+        );
+        let _ = eng.on_bus_events(&e0_day_evs, 1_600);
+        assert!(!eng.backlight.effective_night_mode());
+        assert_eq!(eng.backlight.dimmer_level(), 84);
+
+        let e0_night_evs = link.handle_rx(roundtrip_wire(MSG_CAN_DAY_MODE, &[0x00]), 1_700);
+        assert_eq!(
+            e0_night_evs,
             vec![HwBusEvent::Illumination {
                 night_mode: true,
                 dimmer_level: 84,
             }]
         );
-        let _ = eng.on_bus_events(&e0_evs, 1_600);
+        let _ = eng.on_bus_events(&e0_night_evs, 1_700);
+        assert!(eng.backlight.effective_night_mode());
         assert_eq!(eng.backlight.dimmer_level(), 84);
 
         // 3. Real Reverse via debounced `0x00C0[3] = 1` stays latched even when `0x0118` sends
@@ -2746,6 +2809,10 @@ mod tests {
         );
         assert!(eng.snapshot(2_300).has_flag(MzdFlags::PARKING_BRAKE));
         assert_eq!(eng.backlight.dimmer_level(), 100);
+        assert!(
+            !eng.backlight.effective_night_mode(),
+            "0x0118 headlights_active=1 && dimmer_cancel=1 must set Daylight override (night_mode=false)"
+        );
 
         // Truncated `0x0118` payload fails closed (never falls back to reading mask byte 0!).
         assert_eq!(HecIlluminationStatus::decode(&[0x1f]), None);
@@ -3185,5 +3252,417 @@ mod tests {
             .is_empty());
         let bit_95 = 1u64 << (0x0095 - 0x008b);
         assert_eq!(link.unmapped_switch_seen_mask(), bit_a5 | bit_95);
+    }
+
+    #[test]
+    fn replay_real_car_day_night_0x00e0_polarity_and_0x0118_fallback_no_spam() {
+        use mzd_protocol::{HalCommand, HalEvent, MzdFlags};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        fn roundtrip_wire(msg_id: u16, payload: &[u8]) -> VipMessage {
+            let wire = VipMessage::new(msg_id, payload).encode();
+            match VipFrame::decode(&wire) {
+                VipFrame::Data(m) => m,
+                other => panic!("expected valid 20B VIP frame, got {other:?}"),
+            }
+        }
+
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        eng.on_guest_count_changed(1, 50);
+        let (ack_r, _) =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 1 }, Some(2001), 1, 100);
+        assert_eq!(ack_r.status, mzd_protocol::AckStatus::Ok);
+
+        // 1. Real-car Drive #4 warm-boot `0x0118` (headlights ON, dimmer=84%, dimmer_cancel=0)
+        //    WITHOUT any prior `0x00E0`: immediately enters Night mode (`PWM < day PWM`).
+        let day_pwm = eng.effective_lvds_pwm();
+        assert!(day_pwm > 0, "GuestReady must reveal non-zero Day PWM");
+        let hec_night = [
+            0x1f, 0x00, 0x00, 0x01, 0x54, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00,
+        ];
+        let out_n1 = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(MSG_HEC_ILLUMINATION_STATUS, &hec_night),
+                1_000,
+            ),
+            1_000,
+        );
+        assert!(eng.backlight.effective_night_mode());
+        assert!(eng.snapshot(1_000).has_flag(MzdFlags::NIGHT_MODE));
+        let night_pwm = out_n1.desired_pwm.expect("night transition updates PWM");
+        assert!(
+            night_pwm < day_pwm,
+            "night PWM ({night_pwm}) must be strictly dimmer than day PWM ({day_pwm})"
+        );
+
+        // 2. Repeating the identical 1 Hz `0x0118` frame produces ZERO PWM writes, ZERO events,
+        //    and ZERO extra flight-recorder entries.
+        let out_n2 = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(MSG_HEC_ILLUMINATION_STATUS, &hec_night),
+                2_000,
+            ),
+            2_000,
+        );
+        assert_eq!(out_n2.desired_pwm, None);
+        assert!(out_n2.hal_events.is_empty());
+
+        // 3. Explicit `0x00E0` Day (`[0x01]`) -> Daylight PWM; Night (`[0x00]`) -> Night PWM.
+        assert_eq!(encode_can_day_mode(false), 0x01);
+        assert_eq!(encode_can_day_mode(true), 0x00);
+        assert!(!decode_can_day_mode(encode_can_day_mode(false)));
+        assert!(decode_can_day_mode(encode_can_day_mode(true)));
+        let out_day = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(MSG_CAN_DAY_MODE, &[encode_can_day_mode(false)]),
+                3_000,
+            ),
+            3_000,
+        );
+        assert!(!eng.backlight.effective_night_mode());
+        assert!(!eng.snapshot(3_000).has_flag(MzdFlags::NIGHT_MODE));
+        assert_eq!(out_day.desired_pwm, Some(day_pwm));
+
+        let out_night = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(MSG_CAN_DAY_MODE, &[encode_can_day_mode(true)]),
+                4_000,
+            ),
+            4_000,
+        );
+        assert!(eng.backlight.effective_night_mode());
+        assert_eq!(out_night.desired_pwm, Some(night_pwm));
+
+        // 4. `0x0118` headlights ON + dimmer_cancel=1 (daylight override) -> Day (`night=false`).
+        let hec_cancel = [
+            0x1f, 0x00, 0x01, 0x01, 0x64, 0x01, 0x01, 0x00, 0x00, 0x04, 0x00,
+        ];
+        let out_cancel = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(MSG_HEC_ILLUMINATION_STATUS, &hec_cancel),
+                5_000,
+            ),
+            5_000,
+        );
+        assert!(!eng.backlight.effective_night_mode());
+        assert_eq!(out_cancel.desired_pwm, Some(day_pwm));
+
+        // 5. Flight recorder captured exact 4 real day/night transitions (0 duplicates from 1 Hz poll).
+        let (_, dump) = eng.handle_command(HalCommand::DumpFlightRecorder, 5_100);
+        let log: String = dump
+            .unicast_events
+            .iter()
+            .filter_map(|e| match e {
+                HalEvent::FlightRecorder { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let illum_lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("illumination night="))
+            .collect();
+        assert_eq!(
+            illum_lines.len(),
+            4,
+            "expected exactly 4 illumination transitions, got:\n{log}"
+        );
+    }
+
+    #[test]
+    fn replay_real_car_drive8_bose_vbs_tau_handshake_routing_mute_sync_and_flight_log() {
+        use mzd_protocol::{HalCommand, HalEvent, MzdFlags};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        fn roundtrip_wire(msg_id: u16, payload: &[u8]) -> VipMessage {
+            let wire = VipMessage::new(msg_id, payload).encode();
+            match VipFrame::decode(&wire) {
+                VipFrame::Data(m) => m,
+                other => panic!("expected valid 20B VIP frame, got {other:?}"),
+            }
+        }
+
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                bose_amp: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // 1. Exact real-car Drive #8/#9a boot: RX `MSG_SYS_HELLO` (`0x0002`) MUST enqueue all 5
+        //    reply/probe frames (`0x0160`, `0x004a "1"`, `0x0144 [01]`, `0x01d5 [95, 01]`, `0x0241 [ff]`).
+        let hello_evs = link.handle_rx(roundtrip_wire(MSG_SYS_HELLO, &[]), 706);
+        assert_eq!(hello_evs, vec![HwBusEvent::BusHello]);
+        let mut hello_tx = Vec::new();
+        while let Some(m) = link.next_tx_frame() {
+            hello_tx.push((m.msg_id, m.payload_slice().to_vec()));
+        }
+        assert_eq!(
+            hello_tx,
+            vec![
+                (MSG_SPI_COMM_READY, vec![]),
+                (MSG_MIC_PWR_EN, b"1".to_vec()),
+                (MSG_VBS_READY, vec![0x01]),
+                (MSG_GENERIC_VIP_POLL_REQ, vec![0x95, 0x01]),
+                (MSG_AM_GET_LAST_MODE, vec![0xff]),
+            ],
+            "RX MSG_SYS_HELLO must enqueue exact Drive #8/#9a VBS/TAU startup probe"
+        );
+        let _ = eng.on_bus_events(&hello_evs, 706);
+
+        // 2. VIP responds with exact Drive #8 `RX 0x0144 [01]` + `RX 0x0242 [02, 03, 03, 03, 03, 00, 00, 00]`.
+        let _ = eng.on_bus_events(
+            &link.handle_rx(roundtrip_wire(MSG_VBS_READY, &[0x01]), 830),
+            830,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(
+                    MSG_LAST_MODE_STATUS,
+                    &[0x02, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00],
+                ),
+                832,
+            ),
+            832,
+        );
+
+        // 3. `tick()` fires exact 4-frame Bose CMUMEDIA routing sequence matching Drive #8 (`t=833..837ms`).
+        let route_out = eng.tick(833);
+        let encoded_route: Vec<(u16, Vec<u8>)> = route_out
+            .bus_tx
+            .iter()
+            .map(|c| {
+                let m = encode_hw_command(*c);
+                (m.msg_id, m.payload_slice().to_vec())
+            })
+            .filter(|(id, _)| *id != MSG_CAM_PWR_EN)
+            .collect();
+        assert_eq!(
+            encoded_route,
+            vec![
+                (MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x02, 0x02]),
+                (MSG_AM_SOURCE_SELECT, vec![0xa0, 0x68, 0x10, 0x03]),
+                (MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x02]),
+                (MSG_AM_SET_LAST_MODE, vec![0x23, 0x03, 0x03]),
+            ],
+            "TauRouteGate must emit exact Drive #8/#9a CMUMEDIA route sequence"
+        );
+        assert!(eng.audio.tau_gate.routed);
+
+        // 4. Replay exact Drive #8 Bose `0x019b` + `0x019c` boot burst + `0x01aa` hardware unmute:
+        //    TLV320 `hw_target().muted` MUST stay `false` on Bose ACC-ON even when `sw_mute=true`,
+        //    while `MzdFlags::MUTED` accurately tracks `music_muted` and `audio_hw` syncs on mute changes.
+        let bose_vol_unmuted = [
+            0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09,
+        ];
+        let bose_vol_muted = [
+            0xff, 0x1f, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09,
+        ];
+        let bose_trim = [0xff, 0x01, 0x01, 0x01, 0x01, 0x00, 0xff, 0x00, 0x00, 0x00];
+
+        let _ = eng.on_bus_events(
+            &link.handle_rx(roundtrip_wire(MSG_AMP_STATUS_2, &bose_vol_unmuted), 964),
+            964,
+        );
+        assert_eq!(eng.audio.media_volume(), 9);
+        assert!(!eng.audio.is_music_muted());
+
+        // Repeat identical `0x019c` 3x (real car echoes it after every volume click): flight log must dedupe!
+        for t in [965u64, 1_015, 74_454] {
+            let _ = eng.on_bus_events(
+                &link.handle_rx(roundtrip_wire(MSG_AMP_STATUS_1, &bose_trim), t),
+                t,
+            );
+        }
+        assert!(eng.audio.is_bose());
+
+        // Bose amp reports `sw_mute=true` at t=1012ms: UI/SHM shows MUTED, TLV320 line-out stays HOT!
+        let out_m = eng.on_bus_events(
+            &link.handle_rx(roundtrip_wire(MSG_AMP_STATUS_2, &bose_vol_muted), 1_012),
+            1_012,
+        );
+        assert!(eng.audio.is_music_muted());
+        assert!(eng.snapshot(1_012).has_flag(MzdFlags::MUTED));
+        let hw_m = out_m
+            .audio_hw
+            .expect("mute transition must emit audio_hw sync");
+        assert!(hw_m.bose_amp);
+        assert!(
+            !hw_m.muted,
+            "Bose normal ACC-ON music_muted must NOT mute TLV320 Line Playback Switch"
+        );
+
+        // Hardware volume knob unmute (`0x01aa [0x01]` -> `0x019b sw_mute=0 vol=11`):
+        let out_ent_unmute = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(MSG_ENTERTAINMENT_MUTE_STATUS, &[0x01]),
+                74_419,
+            ),
+            74_419,
+        );
+        assert!(!eng.audio.is_music_muted());
+        assert!(!eng.snapshot(74_419).has_flag(MzdFlags::MUTED));
+        assert_eq!(out_ent_unmute.audio_hw.map(|h| h.muted), Some(false));
+
+        // 5. Nav audio focus switches TAU stream via `0x0187` Navi interrupt & logs `tau_stream`.
+        let (_, nav_on) = eng.handle_command(
+            HalCommand::SetAudioFocus {
+                stream: AudioStream::Nav,
+                active: true,
+            },
+            75_000,
+        );
+        assert_eq!(nav_on.bus_tx, vec![HwBusCommand::TauNaviInterrupt(true)]);
+
+        // 6. Verify all real-car flight-recorder telemetry entries (and deduplicated `amp_trim`).
+        let (_, dump) = eng.handle_command(HalCommand::DumpFlightRecorder, 75_100);
+        let log: String = dump
+            .unicast_events
+            .iter()
+            .filter_map(|e| match e {
+                HalEvent::FlightRecorder { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            log.contains("vbs_tau_probe_tx 0x0144+0x01d5+0x0241"),
+            "{log}"
+        );
+        assert!(
+            log.contains("last_mode ent_muted=true active=0x03"),
+            "{log}"
+        );
+        assert!(
+            log.contains("tau_routed cmumedia off_src=0x03 timeout=false"),
+            "{log}"
+        );
+        assert!(log.contains("amp_vol stream=Media vol=9"), "{log}");
+        assert!(log.contains("ent_mute muted=false"), "{log}");
+        assert!(log.contains("tau_stream nav_int=true"), "{log}");
+        assert_eq!(
+            log.lines()
+                .filter(|l| l.contains("amp_trim bose=true"))
+                .count(),
+            1,
+            "repeated 0x019c frames must be deduplicated in flight recorder:\n{log}"
+        );
+    }
+
+    #[test]
+    fn replay_stealth_prewake_probes_vbs_safely_holds_tau_routing_and_unmutes_tlv_on_acc_on() {
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::power::{PowerConfig, PREWAKE_DEFAULT_HOLD_MS};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        fn roundtrip_wire(msg_id: u16, payload: &[u8]) -> VipMessage {
+            let wire = VipMessage::new(msg_id, payload).encode();
+            match VipFrame::decode(&wire) {
+                VipFrame::Data(m) => m,
+                other => panic!("expected valid 20B VIP frame, got {other:?}"),
+            }
+        }
+
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                bose_amp: true,
+                power: PowerConfig {
+                    prewake_enabled: true,
+                    prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+                    init_acc_on: false,
+                },
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // During stealth dark, TLV320 IS muted (`stealth_muted == true`) even on Bose.
+        assert!(eng.power.stealth_dark);
+        assert!(eng.audio.hw_target().muted);
+
+        // RX `MSG_SYS_HELLO` enqueues observe-only VBS/TAU probes (`0x0144`, `0x01d5`, `0x0241`).
+        let _ = eng.on_bus_events(
+            &link.handle_rx(roundtrip_wire(MSG_SYS_HELLO, &[]), 700),
+            700,
+        );
+        let mut tx_ids = Vec::new();
+        while let Some(m) = link.next_tx_frame() {
+            tx_ids.push(m.msg_id);
+        }
+        assert!(tx_ids.contains(&MSG_VBS_READY));
+        assert!(tx_ids.contains(&MSG_GENERIC_VIP_POLL_REQ));
+        assert!(tx_ids.contains(&MSG_AM_GET_LAST_MODE));
+
+        // VIP replies with `0x0144`, `0x0242`, and `0x019b` (`sw_mute=true`) during stealth dark:
+        // TAU MUST NOT route or unmute while stealth_dark!
+        let _ = eng.on_bus_events(
+            &link.handle_rx(roundtrip_wire(MSG_VBS_READY, &[0x01]), 820),
+            820,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(
+                    MSG_LAST_MODE_STATUS,
+                    &[0x02, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00],
+                ),
+                825,
+            ),
+            825,
+        );
+        let bose_vol_muted = [
+            0xff, 0x1f, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09,
+        ];
+        let _ = eng.on_bus_events(
+            &link.handle_rx(roundtrip_wire(MSG_AMP_STATUS_2, &bose_vol_muted), 900),
+            900,
+        );
+        let dark_tick = eng.tick(1_500);
+        assert!(
+            dark_tick.bus_tx.iter().all(|c| !matches!(
+                c,
+                HwBusCommand::TauSourceSelect { .. }
+                    | HwBusCommand::TauMute { .. }
+                    | HwBusCommand::TauSetLastMode { .. }
+            )),
+            "stealth pre-wake must NEVER transmit TAU mute/source commands: {:?}",
+            dark_tick.bus_tx
+        );
+        assert!(!eng.audio.tau_gate.routed);
+        assert!(eng.audio.hw_target().muted);
+
+        // ACC turns ON via GPIO106: `SyncStealth` MUST immediately unmute TLV320 (`muted=false`)
+        // on Bose even though `music_muted == true` from `0x019b`, AND next tick routes CMUMEDIA!
+        let acc_out = eng.on_gpio106_acc(true, 2_000);
+        assert!(!eng.power.stealth_dark);
+        let hw_acc = acc_out
+            .audio_hw
+            .expect("ACC ON SyncStealth must emit audio_hw");
+        assert!(hw_acc.bose_amp);
+        assert!(
+            !hw_acc.muted,
+            "ACC ON on Bose must immediately unmute TLV320 line-out even if music_muted=true"
+        );
+
+        let route_tick = eng.tick(2_010);
+        assert!(eng.audio.tau_gate.routed);
+        assert!(route_tick.bus_tx.contains(&HwBusCommand::TauSourceSelect {
+            new_src: 0x10,
+            old_src: 0x03,
+        }));
     }
 }
