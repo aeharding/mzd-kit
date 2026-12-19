@@ -37,6 +37,202 @@ const SHA256_POOL_SLOTS: usize = 6;
 const TREE_HASH_POOL_SLOTS: usize = 4;
 const MAX_LONG_NAME_BYTES: usize = 4096;
 const MAX_PAX_HEADER_BYTES: usize = 64 * 1024;
+/// Minimum incremental writeback batch (`64 KiB` — ensures small archives still exercise pacing).
+const WRITEBACK_BATCH_MIN_BYTES: u64 = 64 * 1024;
+/// Maximum incremental writeback batch (`512 KiB` = ~250 ms on Toshiba `MMC04G` ~2 MiB/s write).
+const WRITEBACK_BATCH_MAX_BYTES: u64 = 512 * 1024;
+/// Hard cap on open file descriptors per writeback batch (total open FDs across `inflight` +
+/// `staging` + current output file <= `2 * WRITEBACK_MAX_BATCH_FILES` = 96).
+const WRITEBACK_MAX_BATCH_FILES: usize = 48;
+
+/// Controls whether tar extraction paces ext4 page writeback incrementally during extraction.
+///
+/// - `Disabled`: default for RelFS `mmcblk0p1` backup/restore and tests that do not need eMMC
+///   writeback pacing.
+/// - `Incremental`: double-buffered `sync_file_range` writeback for OS `rootfs.tar` extraction
+///   onto `mmcblk0p4` (`ext4`), draining dirty data pages continuously in bounded batches without
+///   per-file `jbd2` journal commit barriers while leaving clean pages warm in RAM for readback
+///   tree verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TarWritebackMode {
+    Disabled,
+    Incremental,
+}
+
+trait WritebackBackend {
+    fn kick_async(&mut self, file: &File, offset: u64, len: u64);
+    fn wait_range(&mut self, file: &File, offset: u64, len: u64);
+}
+
+struct OsWritebackBackend;
+
+impl WritebackBackend for OsWritebackBackend {
+    fn kick_async(&mut self, file: &File, offset: u64, len: u64) {
+        crate::sync_file_range_writeback(file, offset, len, false);
+    }
+
+    fn wait_range(&mut self, file: &File, offset: u64, len: u64) {
+        crate::sync_file_range_writeback(file, offset, len, true);
+    }
+}
+
+struct PendingWritebackSlice {
+    file: File,
+    offset: u64,
+    len: u64,
+}
+
+struct WritebackPacer<B: WritebackBackend> {
+    backend: B,
+    batch_bytes: u64,
+    max_batch_files: usize,
+    inflight: Vec<PendingWritebackSlice>,
+    inflight_bytes: u64,
+    staging: Vec<PendingWritebackSlice>,
+    staging_bytes: u64,
+    midfile_bytes: u64,
+}
+
+impl<B: WritebackBackend> WritebackPacer<B> {
+    fn new(backend: B, total_tar_bytes: u64) -> Self {
+        let batch_bytes =
+            (total_tar_bytes / 16).clamp(WRITEBACK_BATCH_MIN_BYTES, WRITEBACK_BATCH_MAX_BYTES);
+        Self::with_limits(backend, batch_bytes, WRITEBACK_MAX_BATCH_FILES)
+    }
+
+    fn with_limits(backend: B, batch_bytes: u64, max_batch_files: usize) -> Self {
+        Self {
+            backend,
+            batch_bytes: batch_bytes.max(1),
+            max_batch_files: max_batch_files.max(1),
+            inflight: Vec::new(),
+            inflight_bytes: 0,
+            staging: Vec::new(),
+            staging_bytes: 0,
+            midfile_bytes: 0,
+        }
+    }
+
+    fn batch_bytes(&self) -> u64 {
+        self.batch_bytes
+    }
+
+    fn pending_bytes(&self) -> u64 {
+        self.inflight_bytes
+            .saturating_add(self.staging_bytes)
+            .saturating_add(self.midfile_bytes)
+    }
+
+    fn note_midfile_written(&mut self, n: u64) {
+        self.midfile_bytes = self.midfile_bytes.saturating_add(n);
+    }
+
+    fn drain_inflight(&mut self) -> bool {
+        if self.inflight.is_empty() {
+            return false;
+        }
+        for slice in self.inflight.drain(..) {
+            self.backend
+                .wait_range(&slice.file, slice.offset, slice.len);
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(slice.len);
+        }
+        debug_assert_eq!(self.inflight_bytes, 0);
+        true
+    }
+
+    fn drain_staging(&mut self) -> bool {
+        if self.staging.is_empty() {
+            return false;
+        }
+        for slice in self.staging.drain(..) {
+            self.backend
+                .wait_range(&slice.file, slice.offset, slice.len);
+            self.staging_bytes = self.staging_bytes.saturating_sub(slice.len);
+        }
+        debug_assert_eq!(self.staging_bytes, 0);
+        true
+    }
+
+    fn on_midfile_chunk_ready(
+        &mut self,
+        file: &File,
+        chunk_off: u64,
+        chunk_len: u64,
+        prev_inflight: &mut Option<(u64, u64)>,
+    ) -> bool {
+        self.backend.kick_async(file, chunk_off, chunk_len);
+        if let Some((prev_off, prev_len)) = prev_inflight.replace((chunk_off, chunk_len)) {
+            self.backend.wait_range(file, prev_off, prev_len);
+            self.midfile_bytes = self.midfile_bytes.saturating_sub(prev_len);
+            true
+        } else if !self.inflight.is_empty() {
+            let waited = self.drain_inflight();
+            if !self.staging.is_empty() {
+                std::mem::swap(&mut self.inflight, &mut self.staging);
+                std::mem::swap(&mut self.inflight_bytes, &mut self.staging_bytes);
+            }
+            waited
+        } else {
+            self.drain_staging()
+        }
+    }
+
+    fn finish_file(
+        &mut self,
+        file: File,
+        tail_off: u64,
+        tail_len: u64,
+        prev_inflight: Option<(u64, u64)>,
+    ) -> bool {
+        let mut waited = false;
+        if tail_len > 0 {
+            self.backend.kick_async(&file, tail_off, tail_len);
+            if let Some((prev_off, prev_len)) = prev_inflight {
+                self.backend.wait_range(&file, prev_off, prev_len);
+                self.midfile_bytes = self.midfile_bytes.saturating_sub(prev_len);
+                waited = true;
+            }
+            self.midfile_bytes = self.midfile_bytes.saturating_sub(tail_len);
+            self.staging_bytes = self.staging_bytes.saturating_add(tail_len);
+            self.staging.push(PendingWritebackSlice {
+                file,
+                offset: tail_off,
+                len: tail_len,
+            });
+        } else if let Some((last_off, last_len)) = prev_inflight {
+            // File size was an exact multiple of `batch_bytes`; final chunk was already kicked async.
+            self.midfile_bytes = self.midfile_bytes.saturating_sub(last_len);
+            self.staging_bytes = self.staging_bytes.saturating_add(last_len);
+            self.staging.push(PendingWritebackSlice {
+                file,
+                offset: last_off,
+                len: last_len,
+            });
+        } else {
+            drop(file);
+        }
+
+        if self.staging_bytes >= self.batch_bytes || self.staging.len() >= self.max_batch_files {
+            if self.drain_inflight() {
+                waited = true;
+            }
+            std::mem::swap(&mut self.inflight, &mut self.staging);
+            std::mem::swap(&mut self.inflight_bytes, &mut self.staging_bytes);
+        }
+        waited
+    }
+
+    fn finish_with_progress<F: FnMut(u64)>(&mut self, mut on_pending_changed: F) {
+        debug_assert_eq!(self.midfile_bytes, 0);
+        if self.drain_inflight() {
+            on_pending_changed(self.pending_bytes());
+        }
+        if self.drain_staging() {
+            on_pending_changed(self.pending_bytes());
+        }
+        debug_assert_eq!(self.pending_bytes(), 0);
+    }
+}
 
 #[derive(Debug, Default)]
 struct PaxOverrides {
@@ -1452,15 +1648,73 @@ where
     )
 }
 
-/// Policy-parameterized variant of [`extract_tar_to_dir`].
+/// Policy-parameterized variant of [`extract_tar_to_dir`] (writeback pacing disabled).
 pub fn extract_tar_to_dir_with_policy<F>(
     tar_path: &Path,
     dst_dir: &Path,
     expected_tar_sha256: Option<Digest>,
     policy: TarTreePolicy,
+    on_progress: F,
+) -> Result<TarExtractReport, OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
+    extract_tar_to_dir_with_writeback(
+        tar_path,
+        dst_dir,
+        expected_tar_sha256,
+        policy,
+        TarWritebackMode::Disabled,
+        on_progress,
+    )
+}
+
+/// Policy- and writeback-parameterized variant of [`extract_tar_to_dir`].
+///
+/// With [`TarWritebackMode::Incremental`], extracted regular-file data is flushed continuously in
+/// double-buffered `sync_file_range` batches (64 KiB..512 KiB, max 48 files/batch) so slow eMMC
+/// targets never stall in a multi-second end-of-extract `sync(2)` while `on_progress` tracks
+/// actual committed bytes monotonically from `0` to `total_tar_bytes`.
+pub fn extract_tar_to_dir_with_writeback<F>(
+    tar_path: &Path,
+    dst_dir: &Path,
+    expected_tar_sha256: Option<Digest>,
+    policy: TarTreePolicy,
+    writeback: TarWritebackMode,
+    on_progress: F,
+) -> Result<TarExtractReport, OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
+    let meta = fs::symlink_metadata(tar_path)
+        .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", tar_path.display())))?;
+    let total_tar_bytes = meta.len();
+    let mut pacer = match writeback {
+        TarWritebackMode::Disabled => None,
+        TarWritebackMode::Incremental => {
+            Some(WritebackPacer::new(OsWritebackBackend, total_tar_bytes))
+        }
+    };
+    extract_tar_to_dir_inner(
+        tar_path,
+        dst_dir,
+        expected_tar_sha256,
+        policy,
+        &mut pacer,
+        on_progress,
+    )
+}
+
+fn extract_tar_to_dir_inner<B, F>(
+    tar_path: &Path,
+    dst_dir: &Path,
+    expected_tar_sha256: Option<Digest>,
+    policy: TarTreePolicy,
+    pacer: &mut Option<WritebackPacer<B>>,
     mut on_progress: F,
 ) -> Result<TarExtractReport, OptionA2Error>
 where
+    B: WritebackBackend,
     F: FnMut(u64, u64),
 {
     let meta = fs::symlink_metadata(tar_path)
@@ -1630,6 +1884,9 @@ where
                     }
                 };
                 let mut rem = size;
+                let mut file_kicked_end = 0u64;
+                let mut file_pending_tail = 0u64;
+                let mut file_midfile_inflight: Option<(u64, u64)> = None;
                 while rem > 0 {
                     let want = rem.min(io_buf.len() as u64) as usize;
                     if !reader.read_exact_hashed(&mut io_buf[..want])? {
@@ -1643,7 +1900,29 @@ where
                     })?;
                     rem -= want as u64;
                     extracted_bytes += want as u64;
-                    on_progress(reader.read_bytes.min(total_tar_bytes), total_tar_bytes);
+                    if let Some(p) = pacer.as_mut() {
+                        p.note_midfile_written(want as u64);
+                        file_pending_tail = file_pending_tail.saturating_add(want as u64);
+                        if file_pending_tail >= p.batch_bytes() {
+                            let waited = p.on_midfile_chunk_ready(
+                                &out_f,
+                                file_kicked_end,
+                                file_pending_tail,
+                                &mut file_midfile_inflight,
+                            );
+                            file_kicked_end = file_kicked_end.saturating_add(file_pending_tail);
+                            file_pending_tail = 0;
+                            if waited {
+                                let committed = reader
+                                    .read_bytes
+                                    .saturating_sub(p.pending_bytes())
+                                    .min(total_tar_bytes);
+                                on_progress(committed, total_tar_bytes);
+                            }
+                        }
+                    } else {
+                        on_progress(reader.read_bytes.min(total_tar_bytes), total_tar_bytes);
+                    }
                 }
                 reader.skip_zero_pad(size)?;
                 // Only inspect/fixup mode when `mode` includes bits not yet proven umask-clear.
@@ -1658,6 +1937,14 @@ where
                     } else {
                         let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(mode));
                     }
+                }
+                if let Some(p) = pacer.as_mut() {
+                    let _ = p.finish_file(
+                        out_f,
+                        file_kicked_end,
+                        file_pending_tail,
+                        file_midfile_inflight,
+                    );
                 }
                 extracted_files += 1;
             }
@@ -1733,7 +2020,22 @@ where
                 )));
             }
         }
-        on_progress(reader.read_bytes.min(total_tar_bytes), total_tar_bytes);
+        let pending = pacer.as_ref().map_or(0, WritebackPacer::pending_bytes);
+        let committed = reader
+            .read_bytes
+            .saturating_sub(pending)
+            .min(total_tar_bytes);
+        on_progress(committed, total_tar_bytes);
+    }
+
+    // Drain any remaining double-buffered writeback batches BEFORE tightening directory modes
+    // (e.g. 0o555) and BEFORE finalizing the tar SHA-256 stream.
+    if let Some(p) = pacer.as_mut() {
+        let read_bytes = reader.read_bytes;
+        p.finish_with_progress(|pending| {
+            let committed = read_bytes.saturating_sub(pending).min(total_tar_bytes);
+            on_progress(committed, total_tar_bytes);
+        });
     }
 
     // Apply directory modes deepest-first so read-only dirs do not block child extraction!
@@ -2242,6 +2544,223 @@ mod tests {
         fs::write(&tar2, &raw2).unwrap();
         assert!(extract_tar_to_dir(&tar2, &base.join("dst2"), None, |_, _| {}).is_err());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incremental_writeback_pacer_covers_all_bytes_double_buffered_and_monotonic() {
+        #[derive(Default)]
+        struct MockWriteback {
+            /// Map of `(ino, offset, len)` -> kicked but not yet waited.
+            inflight_ranges: BTreeMap<(u64, u64, u64), usize>,
+            /// Map of `ino` -> all completed `(offset, len)` slices in order.
+            waited_by_ino: BTreeMap<u64, Vec<(u64, u64)>>,
+            kicks: usize,
+            waits: usize,
+            max_concurrent_open_inos: usize,
+        }
+
+        impl WritebackBackend for MockWriteback {
+            fn kick_async(&mut self, file: &File, offset: u64, len: u64) {
+                let ino = file.metadata().expect("fstat ino").ino();
+                assert!(len > 0, "zero-length kick_async");
+                let prev = self.inflight_ranges.insert((ino, offset, len), self.kicks);
+                assert!(
+                    prev.is_none(),
+                    "duplicate kick_async for ({ino}, {offset}, {len})"
+                );
+                self.kicks += 1;
+                let distinct_inos: HashSet<u64> =
+                    self.inflight_ranges.keys().map(|&(i, _, _)| i).collect();
+                self.max_concurrent_open_inos =
+                    self.max_concurrent_open_inos.max(distinct_inos.len());
+            }
+
+            fn wait_range(&mut self, file: &File, offset: u64, len: u64) {
+                let ino = file.metadata().expect("fstat ino").ino();
+                assert!(
+                    self.inflight_ranges.remove(&(ino, offset, len)).is_some(),
+                    "wait_range without prior kick_async for ({ino}, {offset}, {len})"
+                );
+                self.waits += 1;
+                self.waited_by_ino
+                    .entry(ino)
+                    .or_default()
+                    .push((offset, len));
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "mzd-tar-wb-pacer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        fs::create_dir_all(src.join("small")).unwrap();
+        fs::create_dir_all(src.join("big")).unwrap();
+        fs::create_dir_all(src.join("ro_dir")).unwrap();
+
+        // 1. 72 tiny files (> max_batch_files=16) exercising FD-cap batch rotation.
+        for i in 0..72u32 {
+            fs::write(
+                src.join(format!("small/f-{i:03}.txt")),
+                format!("tiny-payload-{i:04}-data").as_bytes(),
+            )
+            .unwrap();
+        }
+        // 2. Empty file (`size == 0`) — must never emit zero-length kicks/waits.
+        fs::write(src.join("small/empty.bin"), b"").unwrap();
+        // 3. Exact-batch-multiple file (`2 * 64 KiB = 128 KiB`).
+        fs::write(
+            src.join("big/exact_two_batches.bin"),
+            vec![0xA5u8; 128 * 1024],
+        )
+        .unwrap();
+        // 4. Non-multiple multi-batch file (`3 * 64 KiB + 17,321 B = 213,929 B`).
+        let mut odd_big = vec![0u8; 3 * 64 * 1024 + 17_321];
+        for (idx, b) in odd_big.iter_mut().enumerate() {
+            *b = (idx % 251) as u8;
+        }
+        fs::write(src.join("big/non_multiple.bin"), &odd_big).unwrap();
+        // 5. Read-only regular file inside a directory whose mode will be tightened to 0o555.
+        fs::write(src.join("ro_dir/const.bin"), vec![0x3Cu8; 9_000]).unwrap();
+        fs::set_permissions(
+            src.join("ro_dir/const.bin"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(src.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let tar_path = base.join("rootfs.tar");
+        let archived =
+            archive_dir_to_tar_with_policy(&src, &tar_path, TarTreePolicy::OsRootfs, |_, _| {})
+                .expect("archive_dir_to_tar_with_policy");
+
+        // Extract with mock pacer (`batch_bytes = 64 KiB`, `max_batch_files = 16`).
+        let dst_mock = base.join("dst_mock");
+        let mut pacer = Some(WritebackPacer::with_limits(
+            MockWriteback::default(),
+            64 * 1024,
+            16,
+        ));
+        let mut progress: Vec<(u64, u64)> = Vec::new();
+        let ext_mock = extract_tar_to_dir_inner(
+            &tar_path,
+            &dst_mock,
+            Some(archived.tar_sha256),
+            TarTreePolicy::OsRootfs,
+            &mut pacer,
+            |done, total| progress.push((done, total)),
+        )
+        .expect("incremental mock extract");
+
+        let pacer = pacer.unwrap();
+        assert_eq!(pacer.pending_bytes(), 0);
+        assert!(pacer.backend.inflight_ranges.is_empty());
+        assert_eq!(pacer.backend.kicks, pacer.backend.waits);
+        assert!(
+            pacer.backend.kicks >= 75,
+            "expected kicks for all non-empty files + mid-file chunks, got {}",
+            pacer.backend.kicks
+        );
+        // Concurrent open FDs in pacer MUST stay bounded by `<= 2 * max_batch_files`.
+        assert!(
+            pacer.backend.max_concurrent_open_inos <= 32,
+            "exceeded FD cap: max_concurrent_open_inos={}",
+            pacer.backend.max_concurrent_open_inos
+        );
+
+        // Verify 100% contiguous byte coverage `[0, file_size)` for EVERY non-empty extracted file!
+        let mut checked_non_empty = 0usize;
+        for entry in collect_sorted_entries(&dst_mock, TarTreePolicy::OsRootfs).unwrap() {
+            if let EntryKind::File { size } = entry.kind {
+                let ino = fs::symlink_metadata(&entry.abs_path).unwrap().ino();
+                if size == 0 {
+                    assert!(
+                        !pacer.backend.waited_by_ino.contains_key(&ino),
+                        "empty file must not be scheduled for writeback"
+                    );
+                } else {
+                    let mut slices = pacer
+                        .backend
+                        .waited_by_ino
+                        .get(&ino)
+                        .expect("non-empty file must be waited")
+                        .clone();
+                    slices.sort_by_key(|&(off, _)| off);
+                    let mut cursor = 0u64;
+                    for (off, len) in slices {
+                        assert_eq!(
+                            off, cursor,
+                            "gap or overlap in writeback slices for {}",
+                            entry.rel_posix
+                        );
+                        cursor += len;
+                    }
+                    assert_eq!(
+                        cursor, size,
+                        "incomplete writeback coverage for {}",
+                        entry.rel_posix
+                    );
+                    checked_non_empty += 1;
+                }
+            }
+        }
+        assert_eq!(checked_non_empty, 75);
+
+        // Strictly monotonically non-decreasing progress `0 -> tar_bytes` with real intermediate steps!
+        assert_eq!(progress.first().copied(), Some((0, archived.tar_bytes)));
+        assert_eq!(
+            progress.last().copied(),
+            Some((archived.tar_bytes, archived.tar_bytes))
+        );
+        let mut prev_done = 0u64;
+        let mut distinct_done = HashSet::new();
+        for &(done, total) in &progress {
+            assert_eq!(total, archived.tar_bytes);
+            assert!(done <= total);
+            assert!(
+                done >= prev_done,
+                "committed progress regressed: {done} < {prev_done}"
+            );
+            prev_done = done;
+            distinct_done.insert(done);
+        }
+        assert!(
+            distinct_done.len() >= 10,
+            "expected smooth intermediate progress points, got {}",
+            distinct_done.len()
+        );
+
+        // Real OS `TarWritebackMode::Incremental` matches `Disabled` bit-for-bit (`tree_sha256` & `tar_sha256`)!
+        let dst_inc = base.join("dst_inc");
+        let ext_inc = extract_tar_to_dir_with_writeback(
+            &tar_path,
+            &dst_inc,
+            Some(archived.tar_sha256),
+            TarTreePolicy::OsRootfs,
+            TarWritebackMode::Incremental,
+            |_, _| {},
+        )
+        .expect("OS incremental extract");
+        assert_eq!(ext_inc.tar_sha256, ext_mock.tar_sha256);
+        assert_eq!(ext_inc.extracted_files, ext_mock.extracted_files);
+        assert_eq!(ext_inc.extracted_bytes, ext_mock.extracted_bytes);
+        let hashed_mock =
+            hash_dir_tree_with_policy(&dst_mock, TarTreePolicy::OsRootfs, |_, _| {}).unwrap();
+        let hashed_inc =
+            hash_dir_tree_with_policy(&dst_inc, TarTreePolicy::OsRootfs, |_, _| {}).unwrap();
+        assert_eq!(hashed_mock.tree_sha256, archived.tree_sha256);
+        assert_eq!(hashed_inc.tree_sha256, archived.tree_sha256);
+
+        // Restore write bit before removing temp test dir so macOS/Linux cleanup always succeeds.
+        for root in [&src, &dst_mock, &dst_inc] {
+            let _ = fs::set_permissions(root.join("ro_dir"), fs::Permissions::from_mode(0o755));
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

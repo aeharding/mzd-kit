@@ -31,15 +31,16 @@ use crate::mzf1::{resolve_factory_sector0_with_fallback, scrub_boot1_to_factory_
 use crate::scratch::{ScratchMediaKind, probe_scratch_directory};
 use crate::sha256::{Digest, Sha256};
 use crate::tar_stream::{
-    TarTreePolicy, archive_dir_to_tar, archive_dir_to_tar_with_policy, extract_tar_to_dir,
-    extract_tar_to_dir_with_policy, hash_dir_tree_with_policy, measure_dir_tree,
-    verify_dir_tree_metadata_counts, verify_tar_file_sha256,
+    TarTreePolicy, TarWritebackMode, archive_dir_to_tar, archive_dir_to_tar_with_policy,
+    extract_tar_to_dir, extract_tar_to_dir_with_writeback, hash_dir_tree_with_policy,
+    measure_dir_tree, verify_dir_tree_metadata_counts, verify_tar_file_sha256,
 };
 use crate::{
     ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, DEFAULT_STAGE1_CMDLINE, FDT_MAGIC_BE,
     OptionA2Error, RevertOptions, SECTOR_SIZE, Stage1InstallOptions, WriteSafetyAuth,
     extract_stock_components_from_ffx00, inspect_installed_stage1_mzd1, install_stage1_toob,
     revert_to_factory_from_bytes, validate_factory_sector0, write_atomic_regular_backup,
+    write_atomic_regular_backup_with_progress,
 };
 use mzd_boot_layout::mzb1::{
     MZB1_DEFAULT_MAX_ATTEMPTS, MZB1_DEFAULT_OS_PART, MZB1_DEFAULT_STAGE2_PART, MZB1_STAGE1_ABI_V2,
@@ -947,14 +948,23 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     })?
                     .to_path_buf();
 
-                // Populate 16 MiB kernel-RO Stage 2 + factory partition (`p3`)
-                stage_two_stage_p3_factory_files(
+                // Populate 16 MiB kernel-RO Stage 2 + factory partition (`p3`) with incremental
+                // double-buffered writeback so `stock-zimage` (~3.2 MiB) + `stage2-overlay` glide
+                // smoothly from 84% -> 86%.
+                let ffx00_path = ops.ffx00_path().to_path_buf();
+                stage_two_stage_p3_factory_files_with_progress(
                     &p3,
                     &raw_mbr,
                     &raw_s0,
-                    ops.ffx00_path(),
+                    &ffx00_path,
                     &ts.stage2_overlay_path,
                     ts.expected_stage2_overlay_sha256,
+                    |done, total| {
+                        let pct = lerp_pct(84, 86, done, total);
+                        let rem = (u64::from(96u8.saturating_sub(pct)) * 2).max(6);
+                        let eta = overall_eta.on_milestone_remaining_secs(rem);
+                        ops.on_progress(PathAProgressPhase::InstallingOs, pct, Some(&eta), true);
+                    },
                 )?;
 
                 // Populate ~1.97 GiB OS sandbox partition (`p4:/mzd-boot/os/{boot,rootfs,meta.toml}`)
@@ -971,7 +981,7 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     })?;
                 let stage1_ver = stage1_hdr.semver_string();
                 let mut emit_stage = |phase: PathAProgressPhase, pct: u8| {
-                    let rem = if pct >= 89 { 10 } else { 18 };
+                    let rem = (u64::from(96u8.saturating_sub(pct)) * 2).max(6);
                     let eta = overall_eta.on_milestone_remaining_secs(rem);
                     ops.on_progress(phase, pct, Some(&eta), true);
                 };
@@ -985,13 +995,15 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     ts.slot_cmdline.as_deref(),
                     Some(&stage1_ver),
                     StageProgressRange {
-                        extract_start: 84,
-                        extract_end: 88,
-                        verify_end: 90,
-                        boot_pct: 90,
+                        extract_start: 86,
+                        extract_end: 91,
+                        verify_end: 92,
+                        boot_start: 92,
+                        boot_end: 94,
                     },
                     &mut emit_stage,
                 )?;
+                sync_os_partition_durable(&p4.join("mzd-boot"));
 
                 journal.stage = RecoveryStage::InstallP3Populated;
                 save_journal_durable(ops, &journal_path, &journal)?;
@@ -1000,7 +1012,7 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 let flash_eta = overall_eta.on_milestone_remaining_secs(6);
                 ops.on_progress(
                     PathAProgressPhase::UpdatingBootloader,
-                    91,
+                    95,
                     Some(&flash_eta),
                     true,
                 );
@@ -1453,18 +1465,38 @@ pub fn stage_two_stage_p3_factory_files(
     stage2_overlay_path: &Path,
     expected_stage2_overlay_sha256: Option<Digest>,
 ) -> Result<(), OptionA2Error> {
+    stage_two_stage_p3_factory_files_with_progress(
+        p3_dir,
+        raw_mbr,
+        raw_s0,
+        ffx00_path,
+        stage2_overlay_path,
+        expected_stage2_overlay_sha256,
+        |_, _| {},
+    )
+}
+
+/// Progress-reporting variant of [`stage_two_stage_p3_factory_files`] using incremental
+/// double-buffered `sync_file_range` writeback for `stock-zimage`, `stock-initrd`, and
+/// `stage2-overlay`.
+fn stage_two_stage_p3_factory_files_with_progress<F>(
+    p3_dir: &Path,
+    raw_mbr: &[u8; SECTOR_SIZE],
+    raw_s0: &[u8; SECTOR_SIZE],
+    ffx00_path: &Path,
+    stage2_overlay_path: &Path,
+    expected_stage2_overlay_sha256: Option<Digest>,
+    mut on_progress: F,
+) -> Result<(), OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
     let factory_dir = p3_dir.join("mzd-boot/factory");
     fs::create_dir_all(&factory_dir)
         .map_err(|e| OptionA2Error::Io(format!("create {}: {e}", factory_dir.display())))?;
 
-    write_atomic_regular_backup(&p3_dir.join(FACTORY_MBR_REL_PATH), raw_mbr)?;
-    write_atomic_regular_backup(&p3_dir.join(FACTORY_SECTOR0_REL_PATH), raw_s0)?;
-
     let stock = extract_stock_components_from_ffx00(ffx00_path, raw_s0)?;
-    write_atomic_regular_backup(&p3_dir.join(STAGE2_STOCK_ZIMAGE_REL), &stock.stock_zimage)?;
-    write_atomic_regular_backup(&p3_dir.join(STAGE2_STOCK_INITRD_REL), &stock.stock_initrd)?;
     let cmd_bytes = format!("{}\n", stock.stock_cmdline.trim());
-    write_atomic_regular_backup(&p3_dir.join(STAGE2_STOCK_CMDLINE_REL), cmd_bytes.as_bytes())?;
 
     let ov_bytes = fs::read(stage2_overlay_path).map_err(|e| {
         OptionA2Error::Io(format!(
@@ -1481,25 +1513,106 @@ pub fn stage_two_stage_p3_factory_files(
             "stage2_overlay SHA-256 mismatch (expected {exp}, got {actual_ov_sha})"
         )));
     }
+
+    let total_bytes = (raw_mbr.len()
+        + raw_s0.len()
+        + stock.stock_zimage.len()
+        + stock.stock_initrd.len()
+        + cmd_bytes.len()
+        + ov_bytes.len()) as u64;
+    let mut done_bytes = 0u64;
+    on_progress(0, total_bytes);
+
+    write_atomic_regular_backup_with_progress(
+        &p3_dir.join(FACTORY_MBR_REL_PATH),
+        raw_mbr,
+        |done, _| {
+            on_progress(
+                done_bytes.saturating_add(done).min(total_bytes),
+                total_bytes,
+            )
+        },
+    )?;
+    done_bytes = done_bytes.saturating_add(raw_mbr.len() as u64);
+
+    write_atomic_regular_backup_with_progress(
+        &p3_dir.join(FACTORY_SECTOR0_REL_PATH),
+        raw_s0,
+        |done, _| {
+            on_progress(
+                done_bytes.saturating_add(done).min(total_bytes),
+                total_bytes,
+            )
+        },
+    )?;
+    done_bytes = done_bytes.saturating_add(raw_s0.len() as u64);
+
+    write_atomic_regular_backup_with_progress(
+        &p3_dir.join(STAGE2_STOCK_ZIMAGE_REL),
+        &stock.stock_zimage,
+        |done, _| {
+            on_progress(
+                done_bytes.saturating_add(done).min(total_bytes),
+                total_bytes,
+            )
+        },
+    )?;
+    done_bytes = done_bytes.saturating_add(stock.stock_zimage.len() as u64);
+
+    write_atomic_regular_backup_with_progress(
+        &p3_dir.join(STAGE2_STOCK_INITRD_REL),
+        &stock.stock_initrd,
+        |done, _| {
+            on_progress(
+                done_bytes.saturating_add(done).min(total_bytes),
+                total_bytes,
+            )
+        },
+    )?;
+    done_bytes = done_bytes.saturating_add(stock.stock_initrd.len() as u64);
+
+    write_atomic_regular_backup_with_progress(
+        &p3_dir.join(STAGE2_STOCK_CMDLINE_REL),
+        cmd_bytes.as_bytes(),
+        |done, _| {
+            on_progress(
+                done_bytes.saturating_add(done).min(total_bytes),
+                total_bytes,
+            )
+        },
+    )?;
+    done_bytes = done_bytes.saturating_add(cmd_bytes.len() as u64);
+
     let sibling = if target_name == "stage2-overlay.cpio.gz" {
         "stage2-overlay.cpio"
     } else {
         "stage2-overlay.cpio.gz"
     };
     let _ = fs::remove_file(factory_dir.join(sibling));
-    let written_sha = write_atomic_regular_backup(&factory_dir.join(target_name), &ov_bytes)?;
+    let written_sha = write_atomic_regular_backup_with_progress(
+        &factory_dir.join(target_name),
+        &ov_bytes,
+        |done, _| {
+            on_progress(
+                done_bytes.saturating_add(done).min(total_bytes),
+                total_bytes,
+            )
+        },
+    )?;
     if written_sha != actual_ov_sha {
         return Err(OptionA2Error::IntegrityMismatch(
             "stage2_overlay write SHA-256 mismatch".to_string(),
         ));
     }
     sync_os_partition_durable(&factory_dir);
+    on_progress(total_bytes, total_bytes);
     Ok(())
 }
 
 /// Stage Stage 1's canonical single-slot OS boot files (`zImage`, `board.dtb`, optional
 /// `initramfs.cpio.{lz4,zst,gz}` / `initrd.cpio`, sanitized `cmdline`) inside `<os_dir>/boot/` —
 /// 100% matching `boot/stage1/board/mazda/cmu_gen1/cmu_gen1.c::try_boot_linux_dir`.
+#[cfg(test)]
 fn stage_os_boot_files(
     os_dir: &Path,
     kernel_path: &Path,
@@ -1507,6 +1620,29 @@ fn stage_os_boot_files(
     initramfs_path: Option<&Path>,
     cmdline: Option<&str>,
 ) -> Result<(), OptionA2Error> {
+    stage_os_boot_files_with_progress(
+        os_dir,
+        kernel_path,
+        dtb_path,
+        initramfs_path,
+        cmdline,
+        |_, _| {},
+    )
+}
+
+/// Progress-reporting variant of [`stage_os_boot_files`] streaming `zImage`, `board.dtb`,
+/// optional initramfs, and `cmdline` with double-buffered `512 KiB` `sync_file_range` writeback.
+fn stage_os_boot_files_with_progress<F>(
+    os_dir: &Path,
+    kernel_path: &Path,
+    dtb_path: &Path,
+    initramfs_path: Option<&Path>,
+    cmdline: Option<&str>,
+    mut on_progress: F,
+) -> Result<(), OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
     let boot_dir = os_dir.join("boot");
     fs::create_dir_all(&boot_dir)
         .map_err(|e| OptionA2Error::Io(format!("create {}: {e}", boot_dir.display())))?;
@@ -1514,36 +1650,91 @@ fn stage_os_boot_files(
     let k_bytes = fs::read(kernel_path)
         .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", kernel_path.display())))?;
     validate_zimage_bytes(&k_bytes, "OS zImage")?;
-    let _ = write_atomic_regular_backup(&boot_dir.join("zImage"), &k_bytes)?;
 
     let d_bytes = fs::read(dtb_path)
         .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", dtb_path.display())))?;
     validate_dtb_bytes(&d_bytes, "OS board.dtb")?;
-    let _ = write_atomic_regular_backup(&boot_dir.join("board.dtb"), &d_bytes)?;
+
+    let ir_staged = if let Some(ir_path) = initramfs_path {
+        let ir_bytes = fs::read(ir_path)
+            .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", ir_path.display())))?;
+        let ir_name = classify_slot_initramfs_filename(&ir_bytes)?;
+        Some((ir_name, ir_bytes))
+    } else {
+        None
+    };
+
+    let cmd_bytes = cmdline.and_then(|raw_cmd| {
+        let clean = sanitize_two_stage_slot_cmdline(raw_cmd);
+        if clean.is_empty() {
+            None
+        } else {
+            Some(format!("{clean}\n").into_bytes())
+        }
+    });
+
+    let total_bytes = (k_bytes.len()
+        + d_bytes.len()
+        + ir_staged.as_ref().map_or(0, |(_, b)| b.len())
+        + cmd_bytes.as_ref().map_or(0, Vec::len)) as u64;
+    let mut done_bytes = 0u64;
+    on_progress(0, total_bytes);
+
+    let _ = write_atomic_regular_backup_with_progress(
+        &boot_dir.join("zImage"),
+        &k_bytes,
+        |done, _| {
+            on_progress(
+                done_bytes.saturating_add(done).min(total_bytes),
+                total_bytes,
+            )
+        },
+    )?;
+    done_bytes = done_bytes.saturating_add(k_bytes.len() as u64);
+
+    let _ = write_atomic_regular_backup_with_progress(
+        &boot_dir.join("board.dtb"),
+        &d_bytes,
+        |done, _| {
+            on_progress(
+                done_bytes.saturating_add(done).min(total_bytes),
+                total_bytes,
+            )
+        },
+    )?;
+    done_bytes = done_bytes.saturating_add(d_bytes.len() as u64);
 
     // Remove all known initrd filenames first so Stage 1 can never pick a stale older format.
     for old_name in mzd_boot_layout::SlotInitramfsFormat::ALL_OS_BOOT_FILENAMES {
         let _ = fs::remove_file(boot_dir.join(old_name));
     }
-    if let Some(ir_path) = initramfs_path {
-        let ir_bytes = fs::read(ir_path)
-            .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", ir_path.display())))?;
-        let ir_name = classify_slot_initramfs_filename(&ir_bytes)?;
-        let _ = write_atomic_regular_backup(&boot_dir.join(ir_name), &ir_bytes)?;
+    if let Some((ir_name, ir_bytes)) = ir_staged {
+        let _ = write_atomic_regular_backup_with_progress(
+            &boot_dir.join(ir_name),
+            &ir_bytes,
+            |done, _| {
+                on_progress(
+                    done_bytes.saturating_add(done).min(total_bytes),
+                    total_bytes,
+                )
+            },
+        )?;
+        done_bytes = done_bytes.saturating_add(ir_bytes.len() as u64);
     }
 
     let cmd_file = boot_dir.join("cmdline");
-    if let Some(raw_cmd) = cmdline {
-        let clean = sanitize_two_stage_slot_cmdline(raw_cmd);
-        if !clean.is_empty() {
-            write_atomic_regular_backup(&cmd_file, format!("{clean}\n").as_bytes())?;
-        } else {
-            let _ = fs::remove_file(&cmd_file);
-        }
+    if let Some(bytes) = cmd_bytes {
+        write_atomic_regular_backup_with_progress(&cmd_file, &bytes, |done, _| {
+            on_progress(
+                done_bytes.saturating_add(done).min(total_bytes),
+                total_bytes,
+            )
+        })?;
     } else {
         let _ = fs::remove_file(&cmd_file);
     }
     sync_dir_durable(&boot_dir);
+    on_progress(total_bytes, total_bytes);
     Ok(())
 }
 
@@ -1687,9 +1878,11 @@ pub fn execute_single_slot_update(
 }
 
 /// Progress-reporting variant of [`execute_single_slot_update`]: emits strictly monotonic
-/// `(PathAProgressPhase, pct)` snapshots from `0%` (`Preparing`) through chunked `rootfs.tar`
-/// extraction (`5%..68%`), readback tree verification (`68%..84%`), boot-file & atomic swap
-/// (`86%`), optional Stage 1 update (`90%`), `MZB1 v2` finalize (`95%`), and `100%` (`Done`).
+/// `(PathAProgressPhase, pct)` snapshots weighted to real-car `MMC04G` wall-clock durations from
+/// `0%` (`Preparing`) through incremental writeback `rootfs.tar` extraction (`2%..72%`), readback
+/// tree verification (`72%..80%`), incremental boot-file staging (`80%..91%`), durable flush &
+/// atomic swap (`91%..94%`), optional Stage 1 update (`94%..97%`), `MZB1 v2` finalize (`97%`),
+/// and `100%` (`Done`).
 pub fn execute_single_slot_update_with_progress<F>(
     opts: &SingleSlotUpdateOptions,
     mut on_progress: F,
@@ -1708,7 +1901,7 @@ where
         ));
     }
 
-    on_progress(PathAProgressPhase::Verifying, 2);
+    on_progress(PathAProgressPhase::Verifying, 1);
     let existing_v2 = read_mzb1_from_boot1(&opts.boot1_path, opts.auth.allow_regular_file)
         .map_err(OptionA2Error::Io)?;
     let (upgraded_from_v1, v1_template) = if existing_v2.is_some() {
@@ -1758,7 +1951,7 @@ where
         staged_mzd_boot_ver = Some(live_s1.header.semver_string());
     }
 
-    on_progress(PathAProgressPhase::Preparing, 4);
+    on_progress(PathAProgressPhase::Preparing, 2);
     ensure_persist_dirs(&opts.p4_dir)?;
     let _ = recover_interrupted_os_swap(&opts.p4_dir)?;
 
@@ -1772,10 +1965,11 @@ where
         opts.slot_cmdline.as_deref(),
         staged_mzd_boot_ver.as_deref(),
         StageProgressRange {
-            extract_start: 5,
-            extract_end: 68,
-            verify_end: 84,
-            boot_pct: 86,
+            extract_start: 2,
+            extract_end: 72,
+            verify_end: 80,
+            boot_start: 80,
+            boot_end: 91,
         },
         &mut on_progress,
     )?;
@@ -1785,10 +1979,13 @@ where
     let os_next = opts.p4_dir.join(OS_NEXT_DIR_REL_PATH);
     let os_prev = opts.p4_dir.join(OS_PREV_DIR_REL_PATH);
 
-    // Flush staged `os.next/` durably BEFORE touching the live `os/` directory!
-    on_progress(PathAProgressPhase::InstallingOs, 88);
+    // Flush staged `os.next/` metadata durably BEFORE touching the live `os/` directory!
+    // Because `rootfs.tar` extraction + boot files already drained data pages incrementally via
+    // `sync_file_range`, this barrier only commits residual ext4 metadata (~0.5 s vs 14.35 s).
+    on_progress(PathAProgressPhase::InstallingOs, 91);
     sync_os_partition_durable(&mzd_boot_dir);
 
+    on_progress(PathAProgressPhase::InstallingOs, 93);
     let had_prev_os = fs::symlink_metadata(&os_dir).is_ok();
     if had_prev_os {
         remove_dir_or_file_nofollow(&os_prev)?;
@@ -1815,7 +2012,7 @@ where
 
     let mut mzd_boot_flash = None;
     if let Some(ref s1_path) = opts.stage1_bin_path {
-        on_progress(PathAProgressPhase::UpdatingBootloader, 90);
+        on_progress(PathAProgressPhase::UpdatingBootloader, 94);
         let factory_s0 = read_prefix_512(&opts.p3_dir.join(FACTORY_SECTOR0_REL_PATH))?;
         let ov_arg = if opts.allow_p3_overlay_refresh {
             opts.stage2_overlay_path.as_deref().map(|ov| {
@@ -1845,7 +2042,7 @@ where
         });
     }
 
-    on_progress(PathAProgressPhase::Finalizing, 95);
+    on_progress(PathAProgressPhase::Finalizing, 97);
     if let Some(mut v2_from_v1) = v1_template {
         v2_from_v1.trial_pending = true;
         v2_from_v1.boot_attempts = 0;
@@ -2269,7 +2466,8 @@ struct StageProgressRange {
     extract_start: u8,
     extract_end: u8,
     verify_end: u8,
-    boot_pct: u8,
+    boot_start: u8,
+    boot_end: u8,
 }
 
 fn lerp_pct(start: u8, end: u8, done: u64, total: u64) -> u8 {
@@ -2308,10 +2506,11 @@ fn stage_os_into_dir(
         cmdline,
         mzd_boot_version,
         StageProgressRange {
-            extract_start: 5,
-            extract_end: 68,
-            verify_end: 84,
-            boot_pct: 86,
+            extract_start: 2,
+            extract_end: 72,
+            verify_end: 80,
+            boot_start: 80,
+            boot_end: 91,
         },
         &mut noop,
     )
@@ -2357,11 +2556,12 @@ fn stage_os_into_dir_with_progress(
                     );
                 },
             )?;
-            let ext_res = extract_tar_to_dir_with_policy(
+            let ext_res = extract_tar_to_dir_with_writeback(
                 &tmp_tar,
                 &rootfs_dst,
                 Some(rep.tar_sha256),
                 TarTreePolicy::OsRootfs,
+                TarWritebackMode::Incremental,
                 |done, total| {
                     on_progress(
                         PathAProgressPhase::InstallingOs,
@@ -2390,13 +2590,15 @@ fn stage_os_into_dir_with_progress(
             path,
             expected_sha256,
         } => {
-            // Direct FAT32-safe `.tar` streaming straight into `os[.next]/rootfs` (zero temp
-            // copy on `mmcblk0p4`, preserving POSIX modes & symlinks!).
-            let ext = extract_tar_to_dir_with_policy(
+            // Direct FAT32-safe `.tar` streaming straight into `os[.next]/rootfs` with
+            // double-buffered incremental `sync_file_range` writeback (zero temp copy on
+            // `mmcblk0p4`, preserving POSIX modes & symlinks!).
+            let ext = extract_tar_to_dir_with_writeback(
                 path,
                 &rootfs_dst,
                 *expected_sha256,
                 TarTreePolicy::OsRootfs,
+                TarWritebackMode::Incremental,
                 |done, total| {
                     on_progress(
                         PathAProgressPhase::InstallingOs,
@@ -2422,13 +2624,19 @@ fn stage_os_into_dir_with_progress(
         }
     };
 
-    on_progress(PathAProgressPhase::InstallingOs, range.boot_pct);
-    stage_os_boot_files(
+    on_progress(PathAProgressPhase::InstallingOs, range.boot_start);
+    stage_os_boot_files_with_progress(
         os_dir.as_path(),
         kernel_path,
         dtb_path,
         initramfs_path,
         cmdline,
+        |done, total| {
+            on_progress(
+                PathAProgressPhase::InstallingOs,
+                lerp_pct(range.boot_start, range.boot_end, done, total),
+            );
+        },
     )?;
 
     let meta = OsMeta {
@@ -2441,6 +2649,7 @@ fn stage_os_into_dir_with_progress(
     save_os_meta_atomic(&os_dir.join("meta.toml"), &meta)
         .map_err(|e| OptionA2Error::Io(e.to_string()))?;
     sync_dir_durable(&os_dir);
+    on_progress(PathAProgressPhase::InstallingOs, range.boot_end);
 
     Ok((meta, rootfs_tree_sha))
 }
@@ -4618,10 +4827,13 @@ mod tests {
         .unwrap();
 
         let zimg_path = root.join("zImage");
-        let mut zimg = vec![0u8; 64];
+        // Multi-chunk (`1,536 KiB` > `2 * 512 KiB`) kernel so incremental boot-file writeback
+        // emits intermediate progress ticks across `80%..=91%` too!
+        let zimg_len = 1536 * 1024usize;
+        let mut zimg = vec![0x5Au8; zimg_len];
         zimg[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
         zimg[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
-        zimg[0x2c..0x30].copy_from_slice(&64u32.to_le_bytes());
+        zimg[0x2c..0x30].copy_from_slice(&(zimg_len as u32).to_le_bytes());
         fs::write(&zimg_path, &zimg).unwrap();
 
         let dtb_path = root.join("board.dtb");
@@ -4677,32 +4889,39 @@ mod tests {
         assert_eq!(rep.os_meta.version.as_deref(), Some("2.2.0"));
         assert_eq!(events.first(), Some(&(PathAProgressPhase::Preparing, 0)));
         assert_eq!(events.last(), Some(&(PathAProgressPhase::Done, 100)));
-        // Strictly monotonic percentages and genuine intermediate updates during extract + verify!
+        // Strictly monotonic percentages and genuine intermediate updates across extract (`2..72`),
+        // verify (`72..80`), and chunked boot-file staging (`80..91`)!
         let mut prev = 0u8;
-        let mut distinct_mid = std::collections::BTreeSet::new();
-        for &(_, pct) in &events {
+        let mut distinct_extract = std::collections::BTreeSet::new();
+        let mut distinct_verify = std::collections::BTreeSet::new();
+        let mut distinct_boot = std::collections::BTreeSet::new();
+        for &(phase, pct) in &events {
             assert!(
                 pct >= prev,
                 "progress regressed: {pct} < {prev} in {events:?}"
             );
             prev = pct;
-            if pct > 5 && pct < 95 {
-                distinct_mid.insert(pct);
+            if phase == PathAProgressPhase::InstallingOs && pct > 2 && pct < 72 {
+                distinct_extract.insert(pct);
+            }
+            if phase == PathAProgressPhase::Verifying && (72..=80).contains(&pct) {
+                distinct_verify.insert(pct);
+            }
+            if phase == PathAProgressPhase::InstallingOs && pct > 80 && pct < 91 {
+                distinct_boot.insert(pct);
             }
         }
         assert!(
-            distinct_mid.len() >= 5,
-            "expected smooth intermediate progress points between 5% and 95%, got {distinct_mid:?}"
+            distinct_extract.len() >= 4,
+            "expected smooth intermediate extract progress in (2..72), got {distinct_extract:?}"
         );
         assert!(
-            events
-                .iter()
-                .any(|(p, _)| *p == PathAProgressPhase::InstallingOs)
+            distinct_verify.len() >= 3,
+            "expected smooth intermediate verify progress in [72..=80], got {distinct_verify:?}"
         );
         assert!(
-            events
-                .iter()
-                .any(|(p, _)| *p == PathAProgressPhase::Verifying)
+            distinct_boot.len() >= 2,
+            "expected smooth intermediate boot-file progress in (80..91), got {distinct_boot:?}"
         );
         assert!(
             events
