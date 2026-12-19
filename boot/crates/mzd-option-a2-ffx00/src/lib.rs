@@ -23,6 +23,7 @@
 pub mod blkpg;
 pub mod cpio;
 pub mod fb_progress;
+pub mod gzip;
 pub mod mzf1;
 pub mod path_a;
 pub mod pid1_helper;

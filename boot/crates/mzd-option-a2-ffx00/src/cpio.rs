@@ -8,6 +8,11 @@ use crate::OptionA2Error;
 
 /// SVR4 `newc` magic (`"070701"`).
 pub const CPIO_NEWC_MAGIC: &[u8; 6] = b"070701";
+/// SVR4 `crc` magic (`"070702"`, identical 110-byte header layout to `newc`).
+pub const CPIO_CRC_MAGIC: &[u8; 6] = b"070702";
+/// POSIX `S_IFMT` file-type mask and `S_IFREG` regular-file mode bits.
+const S_IFMT: u32 = 0o170_000;
+const S_IFREG: u32 = 0o100_000;
 /// Fixed 110-byte `newc` header length.
 pub const CPIO_NEWC_HDR_LEN: usize = 110;
 /// Standard CPIO end-of-archive marker name.
@@ -175,12 +180,14 @@ pub struct ParsedCpioEntry<'a> {
     pub data: &'a [u8],
 }
 
-/// Parse an uncompressed `newc` (`070701`) CPIO archive and return parsed entries up to `TRAILER!!!`.
+/// Parse an uncompressed SVR4 `newc` (`070701`) or `crc` (`070702`) CPIO archive and return
+/// parsed entries up to `TRAILER!!!`.
 pub fn parse_newc_entries(archive: &[u8]) -> Result<Vec<ParsedCpioEntry<'_>>, OptionA2Error> {
     let mut pos = 0usize;
     let mut out = Vec::new();
     while pos + CPIO_NEWC_HDR_LEN <= archive.len() {
-        if &archive[pos..pos + 6] != CPIO_NEWC_MAGIC {
+        let magic = &archive[pos..pos + 6];
+        if magic != CPIO_NEWC_MAGIC && magic != CPIO_CRC_MAGIC {
             return Err(OptionA2Error::InvalidInput(format!(
                 "invalid CPIO newc magic at offset {pos}"
             )));
@@ -256,12 +263,154 @@ pub fn validate_initramfs_magic(initramfs: &[u8]) -> Result<&'static str, Option
         Ok("lz4")
     } else if initramfs.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
         Ok("xz")
-    } else if initramfs.starts_with(CPIO_NEWC_MAGIC) {
+    } else if initramfs.starts_with(CPIO_NEWC_MAGIC) || initramfs.starts_with(CPIO_CRC_MAGIC) {
         Ok("cpio")
     } else {
         Err(OptionA2Error::InvalidInput(format!(
             "unrecognized initramfs magic {:02x} {:02x} {:02x} {:02x} (expected zstd/gzip/lz4/xz/newc cpio)",
             initramfs[0], initramfs[1], initramfs[2], initramfs[3]
         )))
+    }
+}
+
+fn normalize_cpio_member_name(raw: &str) -> Option<String> {
+    let mut s = raw;
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    if s.is_empty()
+        || s.ends_with('/')
+        || s.contains('\0')
+        || s.contains('\\')
+        || s.split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Extract a single regular-file member (`wanted_rel`, e.g. `"mzd-boot"`) from a verified Stage 2
+/// overlay archive (`stage2-overlay.cpio.gz` or uncompressed `stage2-overlay.cpio`), enforcing a
+/// hard uncompressed byte cap (`max_uncompressed_bytes`) and rejecting symlinks, directories, or
+/// special nodes fail-closed.
+pub fn extract_stage2_overlay_member(
+    overlay_bytes: &[u8],
+    wanted_rel: &str,
+    max_uncompressed_bytes: usize,
+) -> Result<Vec<u8>, OptionA2Error> {
+    let wanted_norm = normalize_cpio_member_name(wanted_rel).ok_or_else(|| {
+        OptionA2Error::InvalidInput(format!("invalid wanted CPIO member name `{wanted_rel}`"))
+    })?;
+
+    let decompressed: Vec<u8>;
+    let cpio_slice: &[u8] = if overlay_bytes.starts_with(&[0x1f, 0x8b]) {
+        decompressed = crate::gzip::decompress_gzip_bounded(overlay_bytes, max_uncompressed_bytes)?;
+        &decompressed
+    } else if overlay_bytes.starts_with(CPIO_NEWC_MAGIC)
+        || overlay_bytes.starts_with(CPIO_CRC_MAGIC)
+    {
+        if overlay_bytes.len() > max_uncompressed_bytes {
+            return Err(OptionA2Error::InvalidInput(format!(
+                "uncompressed CPIO overlay exceeds maximum limit ({} > {max_uncompressed_bytes})",
+                overlay_bytes.len()
+            )));
+        }
+        overlay_bytes
+    } else {
+        return Err(OptionA2Error::InvalidInput(
+            "stage2-overlay must be gzip (1f 8b) or SVR4 newc/crc CPIO (070701/070702)".to_string(),
+        ));
+    };
+
+    let entries = parse_newc_entries(cpio_slice)?;
+    for entry in entries {
+        let Some(norm) = normalize_cpio_member_name(&entry.name) else {
+            continue;
+        };
+        if norm == wanted_norm {
+            if (entry.mode & S_IFMT) != S_IFREG {
+                return Err(OptionA2Error::InvalidInput(format!(
+                    "stage2-overlay member `{}` is not a regular file (mode=0o{:o})",
+                    entry.name, entry.mode
+                )));
+            }
+            return Ok(entry.data.to_vec());
+        }
+    }
+    Err(OptionA2Error::InvalidInput(format!(
+        "stage2-overlay does not contain regular member `{wanted_norm}`"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_mzd_boot_from_uncompressed_and_gzipped_stage2_overlay_and_rejects_symlinks() {
+        let payload = b"\x7fELF-fake-mzd-boot-payload-bytes";
+        let raw_cpio = build_newc_archive(&[
+            CpioEntry {
+                name: "bin/mzd-carrier",
+                mode: CPIO_MODE_REG_EXEC,
+                data: b"carrier",
+            },
+            CpioEntry {
+                name: "mzd-boot",
+                mode: CPIO_MODE_REG_EXEC,
+                data: payload,
+            },
+        ])
+        .unwrap();
+
+        // Uncompressed newc extraction works for both `"mzd-boot"` and `"/mzd-boot"`.
+        assert_eq!(
+            extract_stage2_overlay_member(&raw_cpio, "mzd-boot", 1024 * 1024).unwrap(),
+            payload
+        );
+        assert_eq!(
+            extract_stage2_overlay_member(&raw_cpio, "/mzd-boot", 1024 * 1024).unwrap(),
+            payload
+        );
+
+        // Missing member fails closed.
+        assert!(extract_stage2_overlay_member(&raw_cpio, "no-such-bin", 1024 * 1024).is_err());
+
+        // Symlink named `mzd-boot` (`S_IFLNK = 0o120_777`) MUST fail closed!
+        let sym_cpio = build_newc_archive(&[CpioEntry {
+            name: "mzd-boot",
+            mode: 0o120_777,
+            data: b"/tmp/evil",
+        }])
+        .unwrap();
+        assert!(extract_stage2_overlay_member(&sym_cpio, "mzd-boot", 1024 * 1024).is_err());
+
+        // Gzipped overlay (via system gzip when present) extracts bit-exact payload.
+        if let Ok(mut child) = std::process::Command::new("gzip")
+            .args(["-6", "-c"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&raw_cpio).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(
+                extract_stage2_overlay_member(&out.stdout, "mzd-boot", 1024 * 1024).unwrap(),
+                payload
+            );
+            // Bound enforcement fails closed.
+            assert!(extract_stage2_overlay_member(&out.stdout, "mzd-boot", 32).is_err());
+        }
     }
 }

@@ -2097,15 +2097,13 @@ pub fn should_reset_scratch_on_transition(
 }
 
 /// Optional short transition screen title painted when leaving the standalone menu.
-/// Both `BootStock` (Exit) and `Restart` (Install/Update/Restore complete OK or 3 s countdown)
-/// return `None` so Stage 2 blanks LVDS dark immediately with zero `"Restarting..."` flash!
-pub fn standalone_transition_title(act: &MenuAction, installed_base_name: &str) -> Option<String> {
-    match act {
-        MenuAction::BootStock | MenuAction::Restart => None,
-        MenuAction::BootInstalled => Some(format!("Starting {installed_base_name}...")),
-        MenuAction::TryUsb(b) => Some(format!("Starting {}...", b.name_and_version().0)),
-        _ => None,
-    }
+///
+/// Every exit/boot/restart action (`BootStock`, `Restart`, `BootInstalled`, `TryUsb`) returns
+/// `None` so Stage 2 / `mzd-boot` NEVER flashes a transient sub-second `"Restarting..."` or
+/// `"Starting <OS>..."` message right before blanking LVDS dark and executing warm reset / kexec.
+pub fn standalone_transition_title(act: &MenuAction, _installed_base_name: &str) -> Option<String> {
+    let _ = act;
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -5086,6 +5084,25 @@ mod linux_hw {
                     let transition_title =
                         standalone_transition_title(&act, state.installed_base_name());
                     let mut lvds_blanked = false;
+                    let should_blank_dark = match disp {
+                        // On Stock 3.0.35 Stage 2 (`/dev/fb0`), all four exit/boot/restart actions
+                        // immediately trigger warm reset or kexec -> blank dark with zero transient
+                        // `"Restarting..."` or `"Starting <OS>..."` flash!
+                        StandaloneDisplay::Fb0 { .. } => matches!(
+                            act,
+                            MenuAction::BootStock
+                                | MenuAction::Restart
+                                | MenuAction::BootInstalled
+                                | MenuAction::TryUsb(_)
+                        ),
+                        // On Linux 7 DRM (`mzd-boot menu`), `BootInstalled` returns to `/init` ->
+                        // `mzdd` -> guest without rebooting, while `BootStock`/`Restart`/`TryUsb`
+                        // reboot or kexec immediately -> blank LVDS dark immediately on those.
+                        StandaloneDisplay::Drm(_) => matches!(
+                            act,
+                            MenuAction::BootStock | MenuAction::Restart | MenuAction::TryUsb(_)
+                        ),
+                    };
                     if keep_progress_display {
                         render_menu(state, &mut canvas);
                         let _ = disp.present(&canvas, false);
@@ -5093,10 +5110,10 @@ mod linux_hw {
                         let status_canvas =
                             crate::render::render_standalone_status(title, None, &state.version);
                         let _ = disp.present(&status_canvas, false);
-                    } else if matches!(act, MenuAction::BootStock | MenuAction::Restart) {
-                        // Instant pitch-black LVDS blank on Exit / BootStock / Restart (zero
-                        // "Restarting..." flash screen!): blank `/dev/fb0` + PWM=0 + LVDS Sleep
-                        // Mode 6 + MAX9259 PWDNB LOW immediately before worker join / unmount!
+                    } else if should_blank_dark {
+                        // Instant pitch-black LVDS blank (zero transient `"Restarting..."` /
+                        // `"Starting..."` flash!): blank `/dev/fb0` + PWM=0 + LVDS Sleep Mode 6 +
+                        // MAX9259 PWDNB LOW immediately before worker join / unmount!
                         if let StandaloneDisplay::Fb0 {
                             ref mut display, ..
                         } = disp
@@ -5162,14 +5179,10 @@ mod linux_hw {
                                     MenuAction::BootStock
                                         | MenuAction::TryUsb(_)
                                         | MenuAction::Restart
-                                ) {
-                                    if transition_title.is_some() {
-                                        thread::sleep(Duration::from_millis(150));
-                                    }
-                                    if !lvds_blanked {
-                                        blank_lvds_backlight_write_only_linux();
-                                        lvds_blanked = true;
-                                    }
+                                ) && !lvds_blanked
+                                {
+                                    blank_lvds_backlight_write_only_linux();
+                                    lvds_blanked = true;
                                 }
                                 drop(drm);
                                 if matches!(act, MenuAction::BootStock | MenuAction::Restart) {
@@ -7197,14 +7210,33 @@ Wireless CarPlay on stock hardware. No dongles or hub swap.
             }
         ));
 
-        // 4. Wave 17B: LVDS sleep mode 6 command checksum, zero "Restarting..." transition screen,
-        //    and stale LiveScratchScanner reset on leaving ConfirmUninstall!
+        // 4. Wave 17B / Wave 20D: LVDS sleep mode 6 command checksum, zero transient sub-second
+        //    `"Restarting..."` / `"Starting <OS>..."` transition flash screens across ALL boot and
+        //    restart exit actions, and stale LiveScratchScanner reset on leaving ConfirmUninstall!
         let sleep_sum: u8 = LVDS_SLEEP_MODE_CMD[..10]
             .iter()
             .fold(0u8, |acc, &b| acc.wrapping_add(b));
         assert_eq!(sleep_sum, LVDS_SLEEP_MODE_CMD[10]);
         assert_eq!(LVDS_SLEEP_MODE_CMD[10], 0x87);
 
+        let dummy_usb = UsbBundleInfo {
+            bundle_dir: PathBuf::from("/tmp/usb"),
+            id: Some("greenlight".to_string()),
+            name: "Greenlight".to_string(),
+            version: Some("2.0.0".to_string()),
+            kernel_path: PathBuf::from("/tmp/usb/zImage"),
+            kernel_sha256: "00".repeat(32),
+            dtb_path: PathBuf::from("/tmp/usb/board.dtb"),
+            dtb_sha256: "11".repeat(32),
+            initramfs_path: None,
+            initramfs_sha256: None,
+            two_stage: None,
+            rootfs_tar_sha256: None,
+            cmdline: None,
+            bundled_mzd_boot_sha256: None,
+            bundled_mzd_boot_version: None,
+            install_tips: Vec::new(),
+        };
         assert_eq!(
             standalone_transition_title(&MenuAction::Restart, "Greenlight"),
             None,
@@ -7216,7 +7248,13 @@ Wireless CarPlay on stock hardware. No dongles or hub swap.
         );
         assert_eq!(
             standalone_transition_title(&MenuAction::BootInstalled, "Greenlight"),
-            Some("Starting Greenlight...".to_string())
+            None,
+            "BootInstalled must blank dark immediately with zero sub-second 'Starting...' flash!"
+        );
+        assert_eq!(
+            standalone_transition_title(&MenuAction::TryUsb(Box::new(dummy_usb)), "Greenlight"),
+            None,
+            "TryUsb must blank dark immediately with zero sub-second 'Starting...' flash!"
         );
 
         let confirm_uninstall = crate::state::Screen::ConfirmUninstall {

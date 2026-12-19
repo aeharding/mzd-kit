@@ -396,7 +396,8 @@ pub fn execute_flash_helper_action(
 }
 
 /// Return `true` iff this process was invoked directly as Stock 3.0.35 PID 1 via
-/// `rdinit=/gl-flash-helper` or `rdinit=/mzd-boot` (Linux `getpid() == 1`).
+/// `rdinit=/gl-flash-helper`, `rdinit=/mzd-boot`, or a verified USB PID-1 self-upgrade
+/// (`mzd-boot-usb-exec`) with Linux `getpid() == 1`.
 pub fn should_auto_run_pid1(argv0: Option<&str>) -> bool {
     let Some(a0) = argv0 else {
         return false;
@@ -405,7 +406,7 @@ pub fn should_auto_run_pid1(argv0: Option<&str>) -> bool {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if base != "gl-flash-helper" && base != "mzd-boot" {
+    if base != "gl-flash-helper" && base != "mzd-boot" && base != "mzd-boot-usb-exec" {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -417,6 +418,405 @@ pub fn should_auto_run_pid1(argv0: Option<&str>) -> bool {
     {
         false
     }
+}
+
+/// CLI sentinel flag passed when Stage 2 PID 1 `execve`s into a verified USB `mzd-boot`.
+pub const USB_REEXEC_FLAG: &str = "--usb-reexec";
+/// RAM sentinel created strictly before PID-1 `execve` to guarantee at most one re-exec per boot.
+pub const USB_REEXEC_SENTINEL_PATH: &str = "/run/mzd-boot-reexeced";
+/// RAM staging path (`0700`) for the verified USB `mzd-boot` ELF extracted from `stage2-overlay`.
+pub const USB_REEXEC_STAGED_BIN_PATH: &str = "/tmp/mzd-boot-usb-exec";
+/// Hard maximum executable size accepted for USB Stage 2 PID-1 self-upgrade (`8 MiB`).
+pub const USB_REEXEC_MAX_BIN_BYTES: usize = 8 * 1024 * 1024;
+/// Hard maximum uncompressed CPIO size accepted when extracting `/mzd-boot` (`16 MiB`).
+pub const USB_REEXEC_MAX_OVERLAY_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+/// Hard maximum compressed `stage2-overlay.cpio[.gz]` size (`12 MiB`, matching `mzd-boot-kexec`).
+const USB_REEXEC_MAX_OVERLAY_COMPRESSED_BYTES: u64 = 12 * 1024 * 1024;
+
+/// Return `true` iff this PID-1 boot has already executed a verified USB self-upgrade (either
+/// `--usb-reexec` is present in `args` or the RAM sentinel file exists). Fails closed on any
+/// sentinel inode type (even a symlink/dir) so a re-exec loop is impossible.
+pub fn is_usb_reexec_active(args: &[String], sentinel_path: &Path) -> bool {
+    args.iter().any(|a| a == USB_REEXEC_FLAG) || std::fs::symlink_metadata(sentinel_path).is_ok()
+}
+
+/// Build the `argv` vector passed to `execve` for a verified USB Stage 2 PID-1 self-upgrade:
+/// guarantees `argv[0]` triggers [`should_auto_run_pid1`] (`"/mzd-boot"` or preserved
+/// `mzd-boot`/`gl-flash-helper`) and includes [`USB_REEXEC_FLAG`] exactly once.
+pub fn build_usb_reexec_argv(orig_args: &[String]) -> Vec<String> {
+    let argv0 = orig_args
+        .first()
+        .filter(|a0| {
+            matches!(
+                Path::new(a0).file_name().and_then(|s| s.to_str()),
+                Some("mzd-boot" | "gl-flash-helper")
+            )
+        })
+        .cloned()
+        .unwrap_or_else(|| "/mzd-boot".to_string());
+    let mut out = Vec::with_capacity(orig_args.len() + 2);
+    out.push(argv0);
+    out.push(USB_REEXEC_FLAG.to_string());
+    for arg in orig_args.iter().skip(1) {
+        if !arg.is_empty() && arg != USB_REEXEC_FLAG {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+/// Strictly validate that `bytes` is a non-empty, bounded (`<= 8 MiB`), statically linked
+/// 32-bit little-endian ARM ELF executable (`ET_EXEC`/`ET_DYN`, `EM_ARM`, valid `PT_LOAD`,
+/// zero `PT_INTERP`) safe to `execve` directly as Stock `3.0.35` PID 1.
+pub fn validate_stage2_arm32_static_elf(bytes: &[u8]) -> Result<(), OptionA2Error> {
+    if bytes.len() < 52 || bytes.len() > USB_REEXEC_MAX_BIN_BYTES {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "USB mzd-boot ELF size {} out of bounds (52..={USB_REEXEC_MAX_BIN_BYTES})",
+            bytes.len()
+        )));
+    }
+    if &bytes[0..4] != b"\x7fELF" || bytes[4] != 1 || bytes[5] != 1 || bytes[6] != 1 {
+        return Err(OptionA2Error::InvalidInput(
+            "USB mzd-boot missing ELF32 little-endian v1 header".to_string(),
+        ));
+    }
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    if e_type != 2 && e_type != 3 {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "USB mzd-boot unexpected ELF e_type {e_type} (expected ET_EXEC=2 or ET_DYN=3)"
+        )));
+    }
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if e_machine != 40 {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "USB mzd-boot unexpected ELF e_machine {e_machine} (expected EM_ARM=40)"
+        )));
+    }
+    let e_phoff = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
+    let e_phentsize = u16::from_le_bytes([bytes[42], bytes[43]]) as usize;
+    let e_phnum = u16::from_le_bytes([bytes[44], bytes[45]]) as usize;
+    if e_phoff == 0 || e_phentsize < 32 || e_phnum == 0 || e_phnum > 64 {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "USB mzd-boot invalid ELF program header table (phoff={e_phoff}, phentsize={e_phentsize}, phnum={e_phnum})"
+        )));
+    }
+    let ph_table_end = e_phnum
+        .checked_mul(e_phentsize)
+        .and_then(|sz| e_phoff.checked_add(sz))
+        .ok_or_else(|| {
+            OptionA2Error::InvalidInput("USB mzd-boot ELF program header overflow".to_string())
+        })?;
+    if ph_table_end > bytes.len() {
+        return Err(OptionA2Error::InvalidInput(
+            "USB mzd-boot ELF program header table truncated".to_string(),
+        ));
+    }
+    let mut has_load = false;
+    for idx in 0..e_phnum {
+        let off = e_phoff + idx * e_phentsize;
+        let p_type =
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        if p_type == 1 {
+            let p_offset = u32::from_le_bytes([
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]) as usize;
+            let p_filesz = u32::from_le_bytes([
+                bytes[off + 16],
+                bytes[off + 17],
+                bytes[off + 18],
+                bytes[off + 19],
+            ]) as usize;
+            let seg_end = p_offset.checked_add(p_filesz).ok_or_else(|| {
+                OptionA2Error::InvalidInput("USB mzd-boot ELF PT_LOAD overflow".to_string())
+            })?;
+            if seg_end > bytes.len() {
+                return Err(OptionA2Error::InvalidInput(
+                    "USB mzd-boot ELF PT_LOAD segment extends past EOF".to_string(),
+                ));
+            }
+            if p_filesz > 0 {
+                has_load = true;
+            }
+        }
+    }
+    if !has_load {
+        return Err(OptionA2Error::InvalidInput(
+            "USB mzd-boot ELF contains no non-empty PT_LOAD segment".to_string(),
+        ));
+    }
+    if let Some(interp) = parse_elf_pt_interp(bytes) {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "refusing dynamically linked USB mzd-boot (PT_INTERP={interp}); static ARMv7 musl required for PID 1"
+        )));
+    }
+    Ok(())
+}
+
+/// Cross-check an artifact's verified SHA-256 against `SHA256SUMS` (if present in `bundle_dir`
+/// or its parent when `bundle_dir` is `.../boot`), refusing symlinks or digest mismatches.
+fn cross_check_sha256sums_entry(
+    bundle_dir: &Path,
+    rel_path: &Path,
+    expected_hex: &str,
+) -> Result<(), OptionA2Error> {
+    let rel_str = rel_path.to_string_lossy();
+    let rel_norm = rel_str.trim_start_matches("./");
+    let mut candidates = vec![(bundle_dir.join("SHA256SUMS"), vec![rel_norm.to_string()])];
+    if bundle_dir.file_name().and_then(|n| n.to_str()) == Some("boot")
+        && let Some(parent) = bundle_dir.parent()
+    {
+        candidates.push((
+            parent.join("SHA256SUMS"),
+            vec![format!("boot/{rel_norm}"), rel_norm.to_string()],
+        ));
+    }
+
+    for (sums_path, wanted_names) in candidates {
+        let meta = match std::fs::symlink_metadata(&sums_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(OptionA2Error::Io(format!(
+                    "lstat {}: {e}",
+                    sums_path.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(OptionA2Error::InvalidInput(format!(
+                "refusing non-regular or symlink {}",
+                sums_path.display()
+            )));
+        }
+        let raw = crate::read_bounded_regular(&sums_path, 64 * 1024)?;
+        let txt = std::str::from_utf8(&raw).map_err(|_| {
+            OptionA2Error::InvalidInput(format!("{} is not valid UTF-8", sums_path.display()))
+        })?;
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let (Some(hex), Some(rest)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let name = rest.trim().trim_start_matches('*').trim_start_matches("./");
+            if wanted_names.iter().any(|w| w == name) {
+                let parsed = Digest::from_hex(hex).map_err(|e| {
+                    OptionA2Error::InvalidInput(format!(
+                        "invalid SHA256SUMS digest for `{name}`: {e}"
+                    ))
+                })?;
+                if parsed.to_string() != expected_hex.to_ascii_lowercase() {
+                    return Err(OptionA2Error::IntegrityMismatch(format!(
+                        "SHA256SUMS mismatch for `{name}`: manifest={expected_hex}, SHA256SUMS={parsed}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decision returned by [`stage_verified_usb_mzd_boot_for_reexec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsbReexecDecision {
+    /// `--usb-reexec` flag or RAM sentinel is already active (guaranteed zero re-exec loop).
+    AlreadyReexeced,
+    /// Verified bundle does not include a `stage2_overlay` payload.
+    NotApplicable { reason: String },
+    /// Verified USB `/mzd-boot` is bit-exact identical to the currently running binary.
+    UpToDate { sha256: Digest },
+    /// Verified, newer/different static ARM32 `/mzd-boot` staged at `staged_path` (`0700`) and
+    /// SHA-256 readback verified; ready for in-place PID-1 `execve`.
+    ReadyToExec {
+        staged_path: PathBuf,
+        old_sha256: Digest,
+        new_sha256: Digest,
+        size_bytes: usize,
+    },
+}
+
+/// Read the currently running binary from `self_exe_path` (e.g. `/proc/self/exe`, which is a
+/// kernel magic symlink on Linux, so we open directly and validate `fstat().is_file()` + bound).
+fn read_self_exe_bounded(self_exe_path: &Path, max_bytes: usize) -> Result<Vec<u8>, OptionA2Error> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::os_o_cloexec())
+        .open(self_exe_path)
+        .map_err(|e| {
+            OptionA2Error::Io(format!("open self exe {}: {e}", self_exe_path.display()))
+        })?;
+    let meta = f.metadata().map_err(|e| {
+        OptionA2Error::Io(format!("fstat self exe {}: {e}", self_exe_path.display()))
+    })?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > max_bytes as u64 {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "self exe {} invalid regular size {} (1..={max_bytes})",
+            self_exe_path.display(),
+            meta.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(meta.len() as usize);
+    f.take((max_bytes as u64) + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| {
+            OptionA2Error::Io(format!("read self exe {}: {e}", self_exe_path.display()))
+        })?;
+    if out.len() > max_bytes {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "self exe {} grew beyond {max_bytes} bytes",
+            self_exe_path.display()
+        )));
+    }
+    Ok(out)
+}
+
+/// Write `bytes` atomically (`O_NOFOLLOW | O_CLOEXEC`, mode `0o700`, rename, SHA-256 readback) to
+/// `staged_bin_path`, refusing symlinks or directories at target or temp path.
+fn write_staged_usb_exec_atomic(
+    staged_bin_path: &Path,
+    bytes: &[u8],
+    expected_sha: Digest,
+) -> Result<(), OptionA2Error> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = staged_bin_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", parent.display())))?;
+    }
+    if let Ok(m) = std::fs::symlink_metadata(staged_bin_path)
+        && (m.file_type().is_symlink() || m.file_type().is_dir())
+    {
+        return Err(OptionA2Error::ForbiddenTarget(format!(
+            "refusing symlink or directory staged exec target {}",
+            staged_bin_path.display()
+        )));
+    }
+    let tmp_path = staged_bin_path.with_extension("tmp-exec");
+    if let Ok(m) = std::fs::symlink_metadata(&tmp_path)
+        && (m.file_type().is_symlink() || m.file_type().is_dir())
+    {
+        return Err(OptionA2Error::ForbiddenTarget(format!(
+            "refusing symlink or directory staged exec temp {}",
+            tmp_path.display()
+        )));
+    }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o700)
+        .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+        .open(&tmp_path)
+        .map_err(|e| OptionA2Error::Io(format!("create {}: {e}", tmp_path.display())))?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(OptionA2Error::Io(format!(
+            "write {}: {e}",
+            tmp_path.display()
+        )));
+    }
+    drop(f);
+    if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o700)) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(OptionA2Error::Io(format!(
+            "chmod 0700 {}: {e}",
+            tmp_path.display()
+        )));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, staged_bin_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(OptionA2Error::Io(format!(
+            "rename {} -> {}: {e}",
+            tmp_path.display(),
+            staged_bin_path.display()
+        )));
+    }
+    let readback = crate::read_bounded_regular(staged_bin_path, (bytes.len() as u64) + 1)?;
+    let actual_sha = crate::sha256::Sha256::hash_bytes(&readback);
+    if actual_sha != expected_sha {
+        let _ = std::fs::remove_file(staged_bin_path);
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "staged USB mzd-boot readback SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"
+        )));
+    }
+    Ok(())
+}
+
+/// Full fail-closed USB Stage 2 self-upgrade verification and staging pipeline:
+/// 1. Loop-guard check (`--usb-reexec` or sentinel file -> [`UsbReexecDecision::AlreadyReexeced`]).
+/// 2. Full `verify_os_bundle(bundle_dir)` (`cmu-boot.toml` + `SHA256SUMS` cross-check + all
+///    hashes) before reading `stage2-overlay.cpio[.gz]`.
+/// 3. Re-reads `stage2-overlay.cpio[.gz]` (`O_NOFOLLOW`, re-verified SHA-256 against TOCTOU),
+///    extracts regular member `/mzd-boot` via pure-Rust gzip + SVR4 CPIO, and validates static
+///    ARM32 ELF32 (`EM_ARM`, `PT_INTERP == None`, `<= 8 MiB`).
+/// 4. Compares SHA-256 against `self_exe_path`: identical -> [`UsbReexecDecision::UpToDate`];
+///    different -> atomically stages `0700` to `staged_bin_path` with readback verification and
+///    returns [`UsbReexecDecision::ReadyToExec`].
+pub fn stage_verified_usb_mzd_boot_for_reexec(
+    bundle_dir: &Path,
+    self_exe_path: &Path,
+    staged_bin_path: &Path,
+    sentinel_path: &Path,
+    argv: &[String],
+) -> Result<UsbReexecDecision, OptionA2Error> {
+    if is_usb_reexec_active(argv, sentinel_path) {
+        return Ok(UsbReexecDecision::AlreadyReexeced);
+    }
+
+    let rep = mzd_boot_menu::mzd_boot_kexec::kexec::verify_os_bundle(bundle_dir)
+        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("verify_os_bundle failed: {e}")))?;
+    let (Some(ov_rel), Some(ov_expected_sha)) = (
+        rep.stage2_overlay_path.as_deref(),
+        rep.stage2_overlay_sha256.as_deref(),
+    ) else {
+        return Ok(UsbReexecDecision::NotApplicable {
+            reason: "bundle omits stage2_overlay".to_string(),
+        });
+    };
+
+    cross_check_sha256sums_entry(bundle_dir, ov_rel, ov_expected_sha)?;
+
+    let ov_path = bundle_dir.join(ov_rel);
+    let ov_bytes = crate::read_bounded_regular(&ov_path, USB_REEXEC_MAX_OVERLAY_COMPRESSED_BYTES)?;
+    let ov_actual_sha = crate::sha256::Sha256::hash_bytes(&ov_bytes).to_string();
+    if ov_actual_sha != ov_expected_sha.to_ascii_lowercase() {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "stage2_overlay TOCTOU SHA-256 mismatch (expected {ov_expected_sha}, got {ov_actual_sha})"
+        )));
+    }
+
+    let new_bin = crate::cpio::extract_stage2_overlay_member(
+        &ov_bytes,
+        "mzd-boot",
+        USB_REEXEC_MAX_OVERLAY_UNCOMPRESSED_BYTES,
+    )?;
+    validate_stage2_arm32_static_elf(&new_bin)?;
+
+    let new_sha256 = crate::sha256::Sha256::hash_bytes(&new_bin);
+    let old_bin = read_self_exe_bounded(self_exe_path, USB_REEXEC_MAX_BIN_BYTES)?;
+    let old_sha256 = crate::sha256::Sha256::hash_bytes(&old_bin);
+    if new_sha256 == old_sha256 {
+        let _ = std::fs::remove_file(staged_bin_path);
+        return Ok(UsbReexecDecision::UpToDate { sha256: new_sha256 });
+    }
+
+    write_staged_usb_exec_atomic(staged_bin_path, &new_bin, new_sha256)?;
+    Ok(UsbReexecDecision::ReadyToExec {
+        staged_path: staged_bin_path.to_path_buf(),
+        old_sha256,
+        new_sha256,
+        size_bytes: new_bin.len(),
+    })
 }
 
 /// Relative paths of Stock Mazda Connect's FlashFX block modules in exact dependency order:
@@ -1330,19 +1730,36 @@ pub fn sync_scratch_media_device(scratch_dev: Option<&Path>) -> Result<(), Strin
 /// Execute the full Stock 3.0.35 PID-1 clean-room Flash-Helper sequence on Linux.
 #[cfg(target_os = "linux")]
 pub fn run_as_pid1() -> ! {
+    use std::os::unix::fs::FileTypeExt;
     use std::time::Duration;
+
+    let raw_args: Vec<String> = std::env::args().collect();
+    let is_usb_reexec = is_usb_reexec_active(&raw_args, Path::new(USB_REEXEC_SENTINEL_PATH));
 
     let _ = std::fs::create_dir_all("/proc");
     let _ = std::fs::create_dir_all("/sys");
     let _ = std::fs::create_dir_all("/dev");
 
-    let _ = linux_sys::mount_fs("none", "/proc", "proc", 0, "");
-    let _ = linux_sys::mount_fs("none", "/sys", "sysfs", 0, "");
-    let _ = linux_sys::mount_fs("none", "/dev", "devtmpfs", 0, "size=8M");
+    if !linux_sys::is_mountpoint_active("/proc") {
+        let _ = linux_sys::mount_fs("none", "/proc", "proc", 0, "");
+    }
+    if !linux_sys::is_mountpoint_active("/sys") {
+        let _ = linux_sys::mount_fs("none", "/sys", "sysfs", 0, "");
+    }
+    if !linux_sys::is_mountpoint_active("/dev") {
+        let _ = linux_sys::mount_fs("none", "/dev", "devtmpfs", 0, "size=8M");
+    }
     linux_sys::attach_console();
-    mzd_boot_menu::diag_log::init_session("stage2-pid1");
+    mzd_boot_menu::diag_log::init_session(if is_usb_reexec {
+        "stage2-pid1-usb-reexec"
+    } else {
+        "stage2-pid1"
+    });
 
     mzd_boot_menu::diag_log::log_stdout("GL_FLASH_HELPER_START: pid=1");
+    if is_usb_reexec {
+        mzd_boot_menu::diag_log::log_stdout("STAGE2_USB_REEXEC_ACTIVE: pid=1");
+    }
 
     // Parse and validate action.env up front before mounting/loading extra modules.
     // When invoked as `rdinit=/mzd-boot` without `/gl-fh/action.env`, enter interactive Pure-Stock
@@ -1381,22 +1798,29 @@ pub fn run_as_pid1() -> ! {
     let need_storage_mods = is_path_a || is_stage2_menu;
     let need_mmc = needs_mmc_modules(&cfg);
 
-    // Match Stock `/init` (`0x8c1c`): trigger deferred platform device init before loading FlashFX.
-    let _ = std::fs::write("/proc/deferred_init", b"1");
+    if !is_usb_reexec {
+        // Match Stock `/init` (`0x8c1c`): trigger deferred platform device init before loading FlashFX.
+        let _ = std::fs::write("/proc/deferred_init", b"1");
 
-    // Request `performance` cpufreq governor (996 MHz vs 396 MHz) early if exposed by Stock 3.0.35.
-    linux_sys::set_cpu_performance_governor_best_effort();
+        // Request `performance` cpufreq governor (996 MHz vs 396 MHz) early if exposed by Stock 3.0.35.
+        linux_sys::set_cpu_performance_governor_best_effort();
 
-    // Raise Stock 3.0.35 USB hub VBUS power rails early when Path A or Stage 2 menu needs USB media
-    // (`kexec_stock_shim.S` / `oc_kexec_jump_tramp.S` drops DO_HOST1_PWR/DO_OTG_PWR=0 to reset hubs).
-    if need_storage_mods {
-        linux_sys::enable_usb_hub_power_best_effort();
+        // Raise Stock 3.0.35 USB hub VBUS power rails early when Path A or Stage 2 menu needs USB media
+        // (`kexec_stock_shim.S` / `oc_kexec_jump_tramp.S` drops DO_HOST1_PWR/DO_OTG_PWR=0 to reset hubs).
+        // Skipped on `--usb-reexec` so already-enumerated USB hubs are never power-glitched.
+        if need_storage_mods {
+            linux_sys::enable_usb_hub_power_best_effort();
+        }
+
+        // Blank MAX9259 LVDS backlight (PWM=0) BEFORE opening/unblanking `/dev/fb0` so warm kexec
+        // from Stock 74.00.324A (`HdcpModeStatus=1` + 50% backlight) transitions cleanly
+        // `Stock -> solid black -> crisp Stage 2 UI` with 0 ms of HDCP confetti snow!
+        linux_sys::blank_lvds_display_best_effort();
+    } else {
+        // First PID-1 already blanked LVDS and held `DO_LVDS_PWRDWN` LOW; record that state so
+        // wake_lvds_display_best_effort() does not insert a redundant reset pulse.
+        linux_sys::mark_lvds_already_blanked_low();
     }
-
-    // Blank MAX9259 LVDS backlight (PWM=0) BEFORE opening/unblanking `/dev/fb0` so warm kexec
-    // from Stock 74.00.324A (`HdcpModeStatus=1` + 50% backlight) transitions cleanly
-    // `Stock -> solid black -> crisp Stage 2 UI` with 0 ms of HDCP confetti snow!
-    linux_sys::blank_lvds_display_best_effort();
 
     // Open, zero-fill black, and unblank `/dev/fb0`. For batch flash-helper actions, immediately
     // blit 0% "Preparing" and wake MAX9259 LVDS; for interactive Stage 2 Menu, keep LVDS dark
@@ -1436,24 +1860,32 @@ pub fn run_as_pid1() -> ! {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "3.0.35".to_string());
 
+    let ffx_path = Path::new("/dev/ffx00");
+    let ffx_already_ready = is_usb_reexec
+        && std::fs::symlink_metadata(ffx_path)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_block_device())
+            .unwrap_or(false);
+
     // Exact verified dependency order from Stock 74.00.324A initrd `/init`:
     // ffxos.ko (depends=) -> flashfx.ko (depends=ffxos) -> ffxblk.ko (depends=flashfx).
-    let mods = resolve_flashfx_module_paths(Path::new("/lib/modules"), &release);
-    for mpath in &mods {
-        if let Err(e) = linux_sys::insmod_file(mpath) {
-            let err_msg = format!("insmod {}: {e}", mpath.display());
-            mzd_boot_menu::diag_log::log_stderr(&format!("GL_FLASH_HELPER_FAIL: {err_msg}"));
-            let copy = crate::fb_progress::classify_pid1_error(fb_kind, &err_msg, false);
-            linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy, is_stage2_menu);
+    // Skipped cleanly when `--usb-reexec` inherits an already-initialized `/dev/ffx00`.
+    if !ffx_already_ready {
+        let mods = resolve_flashfx_module_paths(Path::new("/lib/modules"), &release);
+        for mpath in &mods {
+            if let Err(e) = linux_sys::insmod_file(mpath) {
+                let err_msg = format!("insmod {}: {e}", mpath.display());
+                mzd_boot_menu::diag_log::log_stderr(&format!("GL_FLASH_HELPER_FAIL: {err_msg}"));
+                let copy = crate::fb_progress::classify_pid1_error(fb_kind, &err_msg, false);
+                linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy, is_stage2_menu);
+            }
+            mzd_boot_menu::diag_log::log_stdout(&format!(
+                "GL_FLASH_HELPER_INSMOD_OK: {}",
+                mpath.display()
+            ));
         }
-        mzd_boot_menu::diag_log::log_stdout(&format!(
-            "GL_FLASH_HELPER_INSMOD_OK: {}",
-            mpath.display()
-        ));
     }
 
     // Wait up to 5 s for `/dev/ffx00` (with SYS_mknodat fallback from `/sys/block/ffx00/dev`).
-    let ffx_path = Path::new("/dev/ffx00");
     if !linux_sys::wait_block_dev(
         ffx_path,
         "/sys/block/ffx00/dev",
@@ -1498,6 +1930,16 @@ pub fn run_as_pid1() -> ! {
         cancel_exits_to_stock,
     } = cfg
     {
+        // Pillar 1 (Wave 20D): Before mounting p3/p4, consuming `next-action`, or painting any
+        // Stage 2 UI, check if a plugged-in USB stick carries a fully SHA-256-verified, newer
+        // `/mzd-boot` inside `stage2-overlay.cpio[.gz]`. If so, cleanly `execve` into it as PID 1
+        // so the driver immediately runs the newest installer/UX; on any error or absence, fall
+        // back seamlessly into `p3`'s proven `/mzd-boot`!
+        let (fb_prog, vip_guard) = if !is_usb_reexec {
+            linux_sys::try_usb_reexec_before_stage2_menu(fb_prog, vip_guard, &raw_args)
+        } else {
+            (fb_prog, vip_guard)
+        };
         linux_sys::run_pid1_stage2_menu(
             fb_prog,
             vip_guard,
@@ -1587,16 +2029,17 @@ pub(crate) mod linux_sys {
         PathAUninstallOptions, ProgressEmitKind, ProgressEmitThrottle, RECOVERY_DIR_NAME,
         RECOVERY_JOURNAL_FILE, RELFS_BULK_RESTORE_MOUNT_OPTS, RecoveryOperation, RecoveryStage,
         ScratchMediaKind, USB_HOST1_PWR_ALIASES, USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIASES,
-        USB_OTG_PWR_GPIO, USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS,
+        USB_OTG_PWR_GPIO, USB_REEXEC_SENTINEL_PATH, USB_REEXEC_STAGED_BIN_PATH,
+        USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, UsbReexecDecision, VFAT_OPTIONAL_MODULE_REL_PATHS,
         VIP_FRAME_LEN, VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
         VipKeepaliveStats, VipLinkMini, WriteSafetyAuth, blkpg, build_fsck_relfs_args,
-        build_mkfs_ext4_args, build_mkfs_relfs_args, configure_cpufreq_at,
+        build_mkfs_ext4_args, build_mkfs_relfs_args, build_usb_reexec_argv, configure_cpufreq_at,
         encode_lvds_brightness_cmd, execute_path_a_uninstall_or_resume,
         find_exported_sysfs_gpio_dir, load_recovery_journal, parse_elf_pt_interp,
         probe_scratch_directory, resolve_ext4_module_paths, resolve_mmc_module_paths,
         resolve_modules_dep_chain, resolve_relfs_module_paths, resolve_spidev_module_path,
         resolve_under_root, run_lvds_wake_passes, set_lvds_pwrdwn_gpio, set_sysfs_gpio_output,
-        validate_relfs_mount_opts, validate_vip_spi_dev,
+        stage_verified_usb_mzd_boot_for_reexec, validate_relfs_mount_opts, validate_vip_spi_dev,
     };
     use mzd_boot_menu::hw_linux::{
         SysfsDevKind, ensure_dev_node_major_minor, wait_dev_node_from_sysfs,
@@ -1616,6 +2059,9 @@ pub(crate) mod linux_sys {
     const O_NOCTTY: c_int = 0o400;
     const EEXIST: i32 = 17;
     const LINUX_REBOOT_CMD_RESTART: c_int = 0x0123_4567;
+    const MS_NOSUID: c_ulong = 0x0002;
+    const MS_NODEV: c_ulong = 0x0004;
+    const MS_NOEXEC: c_ulong = 0x0008;
     pub(crate) const MS_RDONLY: c_ulong = 0x0001;
     pub(crate) const MS_REMOUNT: c_ulong = 0x0020;
     pub(crate) const MS_NOATIME: c_ulong = 0x0400;
@@ -1703,6 +2149,11 @@ pub(crate) mod linux_sys {
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn syscall(num: c_long, ...) -> c_long;
+        fn execve(
+            path: *const c_char,
+            argv: *const *const c_char,
+            envp: *const *const c_char,
+        ) -> c_int;
     }
 
     const F_GETFL: c_int = 3;
@@ -1861,6 +2312,18 @@ pub(crate) mod linux_sys {
     ///    sdhci-platform -> mmc_block`) and Path A (`mbcache -> jbd2 -> ext4`, optional `vfat`,
     ///    `usb-storage`) modules, then unconditionally unmount `/newroot` via [`RoStockRootGuard`]
     ///    BEFORE returning (guaranteeing `/newroot` is NEVER mounted during `/dev/ffx00` writes!).
+    fn is_kernel_module_loaded(mod_name: &str) -> bool {
+        let Ok(txt) = std::fs::read_to_string("/proc/modules") else {
+            return false;
+        };
+        let norm = mod_name.replace('-', "_");
+        txt.lines().any(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|n| n.replace('-', "_") == norm)
+        })
+    }
+
     pub(super) fn load_stock_modules_and_start_vip(
         release: &str,
         need_mmc_mods: bool,
@@ -1871,11 +2334,18 @@ pub(crate) mod linux_sys {
         let spi_ready = std::fs::symlink_metadata(spi_path)
             .map(|m| m.file_type().is_char_device())
             .unwrap_or(false);
+        let mmc_ready = !need_mmc_mods || Path::new("/sys/block/mmcblk0/dev").exists();
+        let path_a_ready = !need_path_a_mods
+            || (is_fs_registered("ext4")
+                && (is_kernel_module_loaded("usb_storage")
+                    || Path::new("/sys/module/usb_storage").exists()));
 
-        if spi_ready && !need_mmc_mods && !need_path_a_mods {
+        if spi_ready && mmc_ready && path_a_ready {
             return match VipKeepaliveGuard::start() {
                 Ok(g) => {
-                    println!("GL_FLASH_HELPER_VIP_STARTED: dev={VIP_SPI_DEV} required={need_vip}");
+                    mzd_boot_menu::diag_log::log_stdout(&format!(
+                        "GL_FLASH_HELPER_VIP_STARTED: dev={VIP_SPI_DEV} required={need_vip}"
+                    ));
                     Ok(Some(g))
                 }
                 Err(e) if need_vip => Err((
@@ -1883,9 +2353,9 @@ pub(crate) mod linux_sys {
                     format!("VIP SPI keepalive required for long flash (>20s WDT): {e}"),
                 )),
                 Err(e) => {
-                    eprintln!(
+                    mzd_boot_menu::diag_log::log_stderr(&format!(
                         "GL_FLASH_HELPER_VIP_WARN: {e} (proceeding with fast 512 B Sector-0 revert)"
-                    );
+                    ));
                     Ok(None)
                 }
             };
@@ -2235,6 +2705,11 @@ pub(crate) mod linux_sys {
     /// Tracks whether `blank_lvds_display_best_effort()` already drove `DO_LVDS_PWRDWN` (`gpio148`)
     /// LOW so `wake_lvds_display_best_effort()` only inserts an extra 30 ms reset pulse when needed.
     static LVDS_PWRDWN_HELD_LOW: AtomicBool = AtomicBool::new(false);
+
+    /// Mark `LVDS_PWRDWN_HELD_LOW` true after `--usb-reexec` inherits an already-blanked display.
+    pub(super) fn mark_lvds_already_blanked_low() {
+        LVDS_PWRDWN_HELD_LOW.store(true, Ordering::Relaxed);
+    }
 
     /// Best-effort switch i.MX6Q cpufreq to full clock (`performance` governor or `userspace`
     /// `scaling_setspeed = scaling_max_freq` on Stock `3.0.35`) early in PID 1 so Stage 2 UI
@@ -3667,6 +4142,329 @@ pub(crate) mod linux_sys {
         sync_and_reboot_with_carrier(None)
     }
 
+    struct TempUsbReexecMountGuard {
+        mount_dir: PathBuf,
+    }
+
+    impl TempUsbReexecMountGuard {
+        fn dir(&self) -> &Path {
+            &self.mount_dir
+        }
+    }
+
+    impl Drop for TempUsbReexecMountGuard {
+        fn drop(&mut self) {
+            umount_path(&self.mount_dir.to_string_lossy());
+        }
+    }
+
+    fn count_usb_mass_storage_interfaces() -> usize {
+        let Ok(rd) = std::fs::read_dir("/sys/bus/usb/devices") else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for entry in rd.flatten() {
+            let cls_path = entry.path().join("bInterfaceClass");
+            if std::fs::read_to_string(&cls_path)
+                .map(|s| s.trim().eq_ignore_ascii_case("08"))
+                .unwrap_or(false)
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn count_sysfs_sd_disks() -> (usize, bool) {
+        let Ok(rd) = std::fs::read_dir("/sys/block") else {
+            return (0, false);
+        };
+        let mut disks = 0usize;
+        let mut unpartitioned_nonempty = false;
+        for entry in rd.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.starts_with("sd") || name.len() > 4 {
+                continue;
+            }
+            disks += 1;
+            let sz = std::fs::read_to_string(format!("/sys/block/{name}/size"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if sz > 0 {
+                let has_part = (1..=4u8)
+                    .any(|p| Path::new(&format!("/sys/block/{name}/{name}{p}/dev")).exists());
+                if !has_part {
+                    unpartitioned_nonempty = true;
+                }
+            }
+        }
+        (disks, unpartitioned_nonempty)
+    }
+
+    fn list_nonempty_pid1_removable_candidates() -> Vec<String> {
+        let mut out = Vec::new();
+        for dev in list_pid1_removable_candidates(None) {
+            let Some(name) = dev.strip_prefix("/dev/") else {
+                continue;
+            };
+            let disk: String = name.chars().take_while(|c| !c.is_ascii_digit()).collect();
+            let sz = std::fs::read_to_string(format!("/sys/block/{disk}/size"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if sz == 0 {
+                continue;
+            }
+            out.push(dev);
+        }
+        out
+    }
+
+    fn write_reexec_sentinel_atomic(sentinel_path: &Path, new_sha: &str) -> Result<(), String> {
+        if let Some(parent) = sentinel_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        if let Ok(m) = std::fs::symlink_metadata(sentinel_path)
+            && (m.file_type().is_symlink() || m.file_type().is_dir())
+        {
+            return Err(format!(
+                "refusing symlink or directory sentinel {}",
+                sentinel_path.display()
+            ));
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+            .open(sentinel_path)
+            .map_err(|e| format!("create sentinel {}: {e}", sentinel_path.display()))?;
+        f.write_all(format!("{new_sha}\n").as_bytes())
+            .and_then(|()| f.flush())
+            .map_err(|e| format!("write sentinel {}: {e}", sentinel_path.display()))
+    }
+
+    fn execve_in_place(exe_path: &Path, args: &[String]) -> Result<(), String> {
+        let c_path = CString::new(exe_path.to_string_lossy().as_bytes())
+            .map_err(|_| format!("invalid execve path {}", exe_path.display()))?;
+        let c_args: Vec<CString> = args
+            .iter()
+            .map(|a| CString::new(a.as_bytes()).map_err(|_| format!("invalid argv `{a}`")))
+            .collect::<Result<_, _>>()?;
+        let mut argv_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let c_envs: Vec<CString> = std::env::vars()
+            .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
+            .collect();
+        let mut envp_ptrs: Vec<*const c_char> = c_envs.iter().map(|s| s.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+
+        // SAFETY: `c_path`, `c_args`, `c_envs`, and both NULL-terminated pointer arrays live
+        // across `execve`. On success the process image is replaced and this never returns.
+        let _rc = unsafe { execve(c_path.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
+        Err(format!(
+            "execve({}) failed: {}",
+            exe_path.display(),
+            std::io::Error::last_os_error()
+        ))
+    }
+
+    /// Wave 20D Pillar 1: Probe removable USB partitions strictly read-only while `VipKeepaliveGuard`
+    /// is active (before mounting `p3`/`p4`, consuming `next-action`, or painting any Stage 2 UI).
+    /// If a fully SHA-256-verified USB bundle carries a newer/different static ARM32 `/mzd-boot`
+    /// inside `stage2-overlay.cpio[.gz]`, stage it to `/tmp/mzd-boot-usb-exec` (`0700`), flush
+    /// `mzd-boot.log`, stop VIP cleanly, write `/run/mzd-boot-reexeced`, and `execve` in-place as
+    /// PID 1! Any absence, mismatch, or failure falls back seamlessly to `p3`'s proven `/mzd-boot`.
+    pub(super) fn try_usb_reexec_before_stage2_menu(
+        fb_prog: Fb0ProgressPresenter,
+        vip_guard: Option<VipKeepaliveGuard>,
+        raw_args: &[String],
+    ) -> (Fb0ProgressPresenter, Option<VipKeepaliveGuard>) {
+        const MIN_SETTLE_MS: u64 = 800;
+        const MAX_SETTLE_MS: u64 = 2_500;
+        const USB_REEXEC_MOUNT_DIR: &str = "/tmp/mzd-boot-reexec-usb";
+
+        let mount_dir = PathBuf::from(USB_REEXEC_MOUNT_DIR);
+        if let Ok(m) = std::fs::symlink_metadata(&mount_dir)
+            && (m.file_type().is_symlink() || !m.file_type().is_dir())
+        {
+            mzd_boot_menu::diag_log::log_stderr(
+                "STAGE2_USB_REEXEC_SKIP: refusing non-dir/symlink /tmp/mzd-boot-reexec-usb",
+            );
+            return (fb_prog, vip_guard);
+        }
+        if let Err(e) = std::fs::create_dir_all(&mount_dir) {
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_USB_REEXEC_SKIP: mkdir {}: {e}",
+                mount_dir.display()
+            ));
+            return (fb_prog, vip_guard);
+        }
+
+        let self_exe = if Path::new("/proc/self/exe").exists() {
+            PathBuf::from("/proc/self/exe")
+        } else {
+            PathBuf::from("/mzd-boot")
+        };
+
+        let mut probed_devs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let started = Instant::now();
+        let mut last_auth = Instant::now();
+        authorize_usb_devices_best_effort();
+
+        loop {
+            let now = Instant::now();
+            if now.saturating_duration_since(last_auth) >= Duration::from_millis(200) {
+                authorize_usb_devices_best_effort();
+                last_auth = now;
+            }
+
+            let cands = list_nonempty_pid1_removable_candidates();
+            for dev in cands {
+                if !probed_devs.insert(dev.clone()) {
+                    continue;
+                }
+                if !ensure_sd_block_node(&dev) {
+                    continue;
+                }
+                let mnt_str = mount_dir.to_string_lossy().to_string();
+                let mut mounted = false;
+                for fstype in ["vfat", "ext4"] {
+                    if mount_fs(
+                        &dev,
+                        &mnt_str,
+                        fstype,
+                        MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                        "",
+                    )
+                    .is_ok()
+                    {
+                        mounted = true;
+                        break;
+                    }
+                }
+                if !mounted {
+                    continue;
+                }
+                let mnt_guard = TempUsbReexecMountGuard {
+                    mount_dir: mount_dir.clone(),
+                };
+
+                let bundle_dir = if mnt_guard.dir().join("cmu-boot.toml").is_file() {
+                    Some(mnt_guard.dir().to_path_buf())
+                } else if mnt_guard.dir().join("boot/cmu-boot.toml").is_file() {
+                    Some(mnt_guard.dir().join("boot"))
+                } else {
+                    None
+                };
+                let Some(bundle_dir) = bundle_dir else {
+                    drop(mnt_guard);
+                    continue;
+                };
+
+                match stage_verified_usb_mzd_boot_for_reexec(
+                    &bundle_dir,
+                    &self_exe,
+                    Path::new(USB_REEXEC_STAGED_BIN_PATH),
+                    Path::new(USB_REEXEC_SENTINEL_PATH),
+                    raw_args,
+                ) {
+                    Ok(UsbReexecDecision::AlreadyReexeced) => {
+                        drop(mnt_guard);
+                        return (fb_prog, vip_guard);
+                    }
+                    Ok(UsbReexecDecision::UpToDate { sha256 }) => {
+                        mzd_boot_menu::diag_log::log_stdout(&format!(
+                            "STAGE2_USB_REEXEC_SKIP: dev={dev} reason=up_to_date sha={sha256}"
+                        ));
+                        drop(mnt_guard);
+                        return (fb_prog, vip_guard);
+                    }
+                    Ok(UsbReexecDecision::NotApplicable { reason }) => {
+                        mzd_boot_menu::diag_log::log_stdout(&format!(
+                            "STAGE2_USB_REEXEC_SKIP: dev={dev} reason={reason}"
+                        ));
+                        drop(mnt_guard);
+                    }
+                    Err(e) => {
+                        mzd_boot_menu::diag_log::log_stderr(&format!(
+                            "STAGE2_USB_REEXEC_SKIP: dev={dev} err={e}"
+                        ));
+                        let _ = std::fs::remove_file(USB_REEXEC_STAGED_BIN_PATH);
+                        drop(mnt_guard);
+                    }
+                    Ok(UsbReexecDecision::ReadyToExec {
+                        staged_path,
+                        old_sha256,
+                        new_sha256,
+                        size_bytes,
+                    }) => {
+                        mzd_boot_menu::diag_log::log_stdout(&format!(
+                            "STAGE2_USB_REEXEC: dev={dev} old_sha={old_sha256} new_sha={new_sha256} bytes={size_bytes}"
+                        ));
+                        // Flush pre-reexec diagnostics while the verified USB partition is mounted
+                        // RO (zero writes unless `MZD_DRIVE_DIAG` regular marker is present!).
+                        mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(Some((
+                            dev.as_str(),
+                            mnt_guard.dir(),
+                        )));
+                        drop(mnt_guard);
+
+                        if let Err(e) = write_reexec_sentinel_atomic(
+                            Path::new(USB_REEXEC_SENTINEL_PATH),
+                            &new_sha256.to_string(),
+                        ) {
+                            mzd_boot_menu::diag_log::log_stderr(&format!(
+                                "STAGE2_USB_REEXEC_FAIL: {e}; falling back to p3 /mzd-boot"
+                            ));
+                            let _ = std::fs::remove_file(&staged_path);
+                            return (fb_prog, vip_guard);
+                        }
+
+                        // Release `/dev/spidev1.0` and `/dev/fb0` cleanly before replacing PID 1
+                        // (the new binary re-opens VIP within < 200 ms, well inside 7 s WDT).
+                        stop_vip_and_log(vip_guard);
+                        drop(fb_prog);
+
+                        let new_argv = build_usb_reexec_argv(raw_args);
+                        match execve_in_place(&staged_path, &new_argv) {
+                            Ok(()) => unreachable!("execve never returns Ok"),
+                            Err(err) => {
+                                mzd_boot_menu::diag_log::log_stderr(&format!(
+                                    "STAGE2_USB_REEXEC_FAIL: {err}; falling back to p3 /mzd-boot"
+                                ));
+                                let _ = std::fs::remove_file(&staged_path);
+                                let recovered_fb = Fb0ProgressPresenter::open_best_effort();
+                                let recovered_vip = VipKeepaliveGuard::start().ok();
+                                return (recovered_fb, recovered_vip);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+            if elapsed_ms >= MAX_SETTLE_MS {
+                break;
+            }
+            let usb_msc = count_usb_mass_storage_interfaces();
+            let (sd_disks, unpart_nonempty) = count_sysfs_sd_disks();
+            if elapsed_ms >= MIN_SETTLE_MS && sd_disks >= usb_msc && !unpart_nonempty {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        (fb_prog, vip_guard)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_pid1_stage2_menu(
         fb_prog: Fb0ProgressPresenter,
@@ -3840,5 +4638,302 @@ pub(crate) mod linux_sys {
         blank_lvds_display_best_effort();
         mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
         sync_and_reboot_with_carrier(Some(&final_carrier));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpio::{CPIO_MODE_REG_EXEC, CpioEntry, build_newc_archive};
+    use crate::sha256::Sha256;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Build a minimal valid static ARM32 little-endian ELF32 binary (`EM_ARM=40`, `ET_EXEC=2`,
+    /// 1 `PT_LOAD` segment, zero `PT_INTERP`) parameterized by `tag_byte` so tests can generate
+    /// distinct valid ELF images with different SHA-256 digests.
+    fn make_synthetic_static_arm32_elf(tag_byte: u8) -> Vec<u8> {
+        let mut elf = vec![0u8; 4096];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 1; // ELFCLASS32
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+        elf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+        elf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
+        elf[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        elf[44..46].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+        // Program header 0: PT_LOAD covering [0..4096]
+        elf[52..56].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+        elf[56..60].copy_from_slice(&0u32.to_le_bytes()); // p_offset
+        elf[68..72].copy_from_slice(&4096u32.to_le_bytes()); // p_filesz
+        elf[72..76].copy_from_slice(&4096u32.to_le_bytes()); // p_memsz
+        elf[128..256].fill(tag_byte);
+        elf
+    }
+
+    fn make_synthetic_dynamic_arm32_elf() -> Vec<u8> {
+        let mut elf = make_synthetic_static_arm32_elf(0x33);
+        elf[44..46].copy_from_slice(&2u16.to_le_bytes()); // 2 program headers
+        // Program header 1: PT_INTERP @ offset 512
+        let interp = b"/lib/ld-linux-armhf.so.3\0";
+        elf[512..512 + interp.len()].copy_from_slice(interp);
+        let ph1 = 52 + 32;
+        elf[ph1..ph1 + 4].copy_from_slice(&3u32.to_le_bytes()); // p_type = PT_INTERP
+        elf[ph1 + 4..ph1 + 8].copy_from_slice(&512u32.to_le_bytes());
+        elf[ph1 + 16..ph1 + 20].copy_from_slice(&(interp.len() as u32).to_le_bytes());
+        elf
+    }
+
+    fn write_verified_bundle_fixture(dir: &Path, overlay_bytes: &[u8], stage2_name: &str) {
+        fs::create_dir_all(dir).unwrap();
+
+        let mut zimg = vec![0u8; 256];
+        zimg[0x24..0x28].copy_from_slice(&crate::ARM_ZIMAGE_MAGIC_LE);
+        zimg[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        zimg[0x2c..0x30].copy_from_slice(&256u32.to_le_bytes());
+        fs::write(dir.join("zImage"), &zimg).unwrap();
+        let k_sha = Sha256::hash_bytes(&zimg);
+
+        // Minimal valid FDT v17 header with empty structure block.
+        let mut dtb = vec![0u8; 64];
+        dtb[0..4].copy_from_slice(&crate::FDT_MAGIC_BE);
+        dtb[4..8].copy_from_slice(&64u32.to_be_bytes()); // totalsize
+        dtb[8..12].copy_from_slice(&40u32.to_be_bytes()); // off_dt_struct
+        dtb[12..16].copy_from_slice(&60u32.to_be_bytes()); // off_dt_strings
+        dtb[16..20].copy_from_slice(&40u32.to_be_bytes()); // off_mem_rsvmap
+        dtb[20..24].copy_from_slice(&17u32.to_be_bytes()); // version
+        dtb[24..28].copy_from_slice(&16u32.to_be_bytes()); // last_comp_version
+        dtb[32..36].copy_from_slice(&0u32.to_be_bytes()); // size_dt_strings
+        dtb[36..40].copy_from_slice(&20u32.to_be_bytes()); // size_dt_struct
+        // FDT_BEGIN_NODE(""), FDT_END_NODE, FDT_END
+        dtb[40..44].copy_from_slice(&1u32.to_be_bytes());
+        dtb[44..48].copy_from_slice(&0u32.to_be_bytes());
+        dtb[48..52].copy_from_slice(&2u32.to_be_bytes());
+        dtb[52..56].copy_from_slice(&9u32.to_be_bytes());
+        fs::write(dir.join("board.dtb"), &dtb).unwrap();
+        let d_sha = Sha256::hash_bytes(&dtb);
+
+        // Minimal valid MZD1 v2 stage1_bin.
+        let payload = vec![0x11u8; 256];
+        let s1 = mzd_boot_layout::mzd1::build_synthetic_mzd1_image(2, 0, 0, 2, &payload);
+        fs::write(dir.join("mzd-stage1.bin"), &s1).unwrap();
+        let s1_sha = Sha256::hash_bytes(&s1);
+
+        fs::write(dir.join(stage2_name), overlay_bytes).unwrap();
+        let ov_sha = Sha256::hash_bytes(overlay_bytes);
+
+        let manifest = format!(
+            "schema = 1\nid = \"greenlight\"\nname = \"Greenlight\"\nversion = \"2.0.0\"\nboard = \"mazda-gen1-imx6q\"\nkernel = \"zImage\"\ndtb = \"board.dtb\"\nstage1_bin = \"mzd-stage1.bin\"\nstage2_overlay = \"{stage2_name}\"\n\n[sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\nstage1_bin = \"{s1_sha}\"\nstage2_overlay = \"{ov_sha}\"\n"
+        );
+        fs::write(dir.join("cmu-boot.toml"), manifest).unwrap();
+        let sums = format!(
+            "{k_sha}  zImage\n{d_sha}  board.dtb\n{s1_sha}  mzd-stage1.bin\n{ov_sha}  {stage2_name}\n"
+        );
+        fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+    }
+
+    #[test]
+    fn usb_reexec_argv_and_loop_guard_prevent_double_exec() {
+        let base = std::env::temp_dir().join(format!(
+            "mzd-usb-reexec-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let sentinel = base.join("reexeced");
+
+        // Fresh boot: neither flag nor sentinel active.
+        let orig = vec!["/mzd-boot".to_string()];
+        assert!(!is_usb_reexec_active(&orig, &sentinel));
+
+        // Built argv carries `/mzd-boot` + `--usb-reexec` exactly once.
+        let reexec_argv = build_usb_reexec_argv(&orig);
+        assert_eq!(
+            reexec_argv,
+            vec!["/mzd-boot".to_string(), USB_REEXEC_FLAG.to_string()]
+        );
+        assert!(is_usb_reexec_active(&reexec_argv, &sentinel));
+
+        // Idempotent when called on args already containing `--usb-reexec`, and normalizes unknown argv0.
+        let weird = vec![
+            "/tmp/custom-path".to_string(),
+            USB_REEXEC_FLAG.to_string(),
+            "--extra".to_string(),
+        ];
+        assert_eq!(
+            build_usb_reexec_argv(&weird),
+            vec![
+                "/mzd-boot".to_string(),
+                USB_REEXEC_FLAG.to_string(),
+                "--extra".to_string()
+            ]
+        );
+
+        // Sentinel file alone blocks re-exec even if argv lacks `--usb-reexec`.
+        fs::write(&sentinel, b"done\n").unwrap();
+        assert!(is_usb_reexec_active(&orig, &sentinel));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn usb_reexec_staging_handles_identical_upgrade_loop_guard_and_corrupt_elf_failsafe() {
+        let base = std::env::temp_dir().join(format!(
+            "mzd-usb-reexec-stage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let old_elf = make_synthetic_static_arm32_elf(0x11);
+        let new_elf = make_synthetic_static_arm32_elf(0x22);
+        let old_sha = Sha256::hash_bytes(&old_elf);
+        let new_sha = Sha256::hash_bytes(&new_elf);
+
+        let self_exe = base.join("self-mzd-boot");
+        fs::write(&self_exe, &old_elf).unwrap();
+        let staged = base.join("mzd-boot-usb-exec");
+        let sentinel = base.join("reexeced");
+        let argv = vec!["/mzd-boot".to_string()];
+
+        // 1. Matching SHA-256 -> UpToDate (zero staging, removes any stale staged file).
+        let same_cpio = build_newc_archive(&[CpioEntry {
+            name: "mzd-boot",
+            mode: CPIO_MODE_REG_EXEC,
+            data: &old_elf,
+        }])
+        .unwrap();
+        let b_same = base.join("bundle-same");
+        write_verified_bundle_fixture(&b_same, &same_cpio, "stage2-overlay.cpio");
+        fs::write(&staged, b"stale").unwrap();
+        assert_eq!(
+            stage_verified_usb_mzd_boot_for_reexec(&b_same, &self_exe, &staged, &sentinel, &argv)
+                .expect("identical SHA must succeed as UpToDate"),
+            UsbReexecDecision::UpToDate { sha256: old_sha }
+        );
+        assert!(!staged.exists(), "stale staged file must be removed");
+
+        // 2. Different SHA-256 inside gzipped `stage2-overlay.cpio.gz` (or raw CPIO fallback if
+        //    host lacks `gzip`) -> ReadyToExec with exact SHA, 0700 perms, and readback bytes!
+        let new_cpio = build_newc_archive(&[CpioEntry {
+            name: "mzd-boot",
+            mode: CPIO_MODE_REG_EXEC,
+            data: &new_elf,
+        }])
+        .unwrap();
+        let (ov_bytes, ov_name) = if let Ok(mut child) = std::process::Command::new("gzip")
+            .args(["-6", "-c"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&new_cpio).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            (out.stdout, "stage2-overlay.cpio.gz")
+        } else {
+            (new_cpio, "stage2-overlay.cpio")
+        };
+        let b_new = base.join("bundle-new");
+        write_verified_bundle_fixture(&b_new, &ov_bytes, ov_name);
+        let dec =
+            stage_verified_usb_mzd_boot_for_reexec(&b_new, &self_exe, &staged, &sentinel, &argv)
+                .expect("newer verified USB mzd-boot must stage cleanly");
+        assert_eq!(
+            dec,
+            UsbReexecDecision::ReadyToExec {
+                staged_path: staged.clone(),
+                old_sha256: old_sha,
+                new_sha256: new_sha,
+                size_bytes: new_elf.len(),
+            }
+        );
+        assert_eq!(fs::read(&staged).unwrap(), new_elf);
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // 3. Loop prevention: `--usb-reexec` argv OR sentinel file short-circuits immediately.
+        let argv_reexec = build_usb_reexec_argv(&argv);
+        assert_eq!(
+            stage_verified_usb_mzd_boot_for_reexec(
+                &b_new,
+                &self_exe,
+                &staged,
+                &sentinel,
+                &argv_reexec
+            )
+            .unwrap(),
+            UsbReexecDecision::AlreadyReexeced
+        );
+        fs::write(&sentinel, b"1\n").unwrap();
+        assert_eq!(
+            stage_verified_usb_mzd_boot_for_reexec(&b_new, &self_exe, &staged, &sentinel, &argv)
+                .unwrap(),
+            UsbReexecDecision::AlreadyReexeced
+        );
+        fs::remove_file(&sentinel).unwrap();
+
+        // 4. Corrupt / non-ELF payload inside a validly hashed overlay MUST fail closed!
+        let bad_cpio = build_newc_archive(&[CpioEntry {
+            name: "mzd-boot",
+            mode: CPIO_MODE_REG_EXEC,
+            data: b"#!/bin/sh\necho not an elf\n",
+        }])
+        .unwrap();
+        let b_corrupt = base.join("bundle-corrupt-elf");
+        write_verified_bundle_fixture(&b_corrupt, &bad_cpio, "stage2-overlay.cpio");
+        assert!(
+            stage_verified_usb_mzd_boot_for_reexec(
+                &b_corrupt, &self_exe, &staged, &sentinel, &argv
+            )
+            .is_err()
+        );
+
+        // 5. Dynamically-linked ARM32 ELF (has PT_INTERP) MUST fail closed for Stock 3.0.35 PID 1!
+        let dyn_elf = make_synthetic_dynamic_arm32_elf();
+        assert!(validate_stage2_arm32_static_elf(&dyn_elf).is_err());
+
+        // 6. Wrong-architecture ELF (x86_64 e_machine=62) MUST fail closed!
+        let mut x86_elf = make_synthetic_static_arm32_elf(0x44);
+        x86_elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        assert!(validate_stage2_arm32_static_elf(&x86_elf).is_err());
+
+        // 7. Tampered SHA256SUMS entry MUST fail closed!
+        let b_bad_sums = base.join("bundle-bad-sums");
+        write_verified_bundle_fixture(&b_bad_sums, &ov_bytes, ov_name);
+        fs::write(
+            b_bad_sums.join("SHA256SUMS"),
+            format!("{}  {ov_name}\n", "ff".repeat(32)),
+        )
+        .unwrap();
+        assert!(matches!(
+            stage_verified_usb_mzd_boot_for_reexec(
+                &b_bad_sums,
+                &self_exe,
+                &staged,
+                &sentinel,
+                &argv
+            ),
+            Err(OptionA2Error::IntegrityMismatch(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

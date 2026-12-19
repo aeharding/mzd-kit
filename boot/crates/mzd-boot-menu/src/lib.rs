@@ -5,6 +5,8 @@
 //! Strictly OS-agnostic (zero `mzdd`, zero `libmzd`, zero `mzd-protocol`, zero external crates)
 //! and strictly Commander-knob-only (zero touchscreen RX / 100% Gen-1 ghost-touch immune).
 
+pub use mzd_boot_kexec;
+
 pub mod diag_log;
 pub mod fbdev;
 pub mod font_inter;

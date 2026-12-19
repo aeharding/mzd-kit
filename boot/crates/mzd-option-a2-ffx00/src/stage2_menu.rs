@@ -1623,11 +1623,10 @@ pub mod linux_stage2 {
                     ));
                 }
             }
-            // Keep painted transition screen ("Starting <OS>...") visible briefly (~150 ms) if
-            // LVDS is still awake, then clear `/dev/fb0` black + powerdown + PWM=0 + LVDS Sleep
-            // Mode 6 + LVDS Powerdown LOW before flushing `mzd-boot.log` and invoking kexec.
+            // Blank immediately if LVDS/fb0 is still awake (zero 150 ms transient transition hold!):
+            // clear `/dev/fb0` black + powerdown + PWM=0 + LVDS Sleep Mode 6 + LVDS Powerdown LOW
+            // before flushing `mzd-boot.log` and invoking kexec.
             if self.lvds_awake || self.fb0.is_some() {
-                std::thread::sleep(Duration::from_millis(150));
                 self.blank_display_before_reboot();
                 blank_lvds_display_best_effort();
             }
@@ -1700,7 +1699,7 @@ pub mod linux_stage2 {
             })?;
             self.fb0 = outcome.take_fb0_display();
             // Track whether `run_standalone_menu_with_fb0` already blanked `/dev/fb0` + LVDS dark
-            // (instant blank on `Restart` / `BootStock`) vs kept it awake for progress / "Starting".
+            // (instant blank on all exit/boot/restart actions) vs kept it awake for progress UI.
             self.lvds_awake = !outcome.lvds_blanked;
             let res = Stage2MenuRunResult {
                 action: outcome.action.clone(),
