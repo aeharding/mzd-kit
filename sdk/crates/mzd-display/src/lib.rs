@@ -37,9 +37,10 @@ pub mod gl;
 
 pub use display::Display;
 pub use drm_common::{
-    compute_swap_telemetry, select_kms_card, DisplayBackendKind, DrmCardProbe, FlipSubmission,
-    PageFlipTracker, SwapTelemetry, DEFAULT_HEIGHT, DEFAULT_WIDTH, DRM_FORMAT_ARGB8888,
-    DRM_FORMAT_XRGB8888, PIXEL_COUNT, VSYNC_MISS_THRESHOLD_US,
+    compute_swap_telemetry, select_kms_card, DirectOverlaySlotDesc, DisplayBackendKind,
+    DrmCardProbe, FlipSubmission, PageFlipTracker, SwapTelemetry, DEFAULT_HEIGHT, DEFAULT_WIDTH,
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12, DRM_FORMAT_XRGB8888, PIXEL_COUNT,
+    VSYNC_MISS_THRESHOLD_US,
 };
 pub use error::DisplayError;
 #[cfg(feature = "gl")]
@@ -541,6 +542,126 @@ mod tests {
                 Err(DisplayError::LibraryLoad(_)) => break,
                 Err(e) => panic!("GlDisplay::open_sim_shm({cfg:?}) failed: {e}"),
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_overlay_slot_validation_gem_dedup_and_flip_state_machine() {
+        use crate::drm_common::{
+            dedup_overlay_gem_handles, validate_direct_overlay_slot, OverlayFlipState,
+            PendingFlipKind,
+        };
+
+        // 1. Valid 800x480 CODA960 linear NV12 slot passes 8-byte alignment & 2-plane layout
+        let nv12_ok = DirectOverlaySlotDesc {
+            dmabuf_fd: 17,
+            width: 800,
+            height: 480,
+            fourcc: DRM_FORMAT_NV12,
+            y_stride: 800,
+            u_offset: 384_000,
+            uv_stride: 800,
+        };
+        assert_eq!(
+            validate_direct_overlay_slot(&nv12_ok),
+            Ok((2, [800, 800, 0, 0], [0, 384_000, 0, 0]))
+        );
+
+        // Negative fd, misaligned u_offset, zero uv_stride fail closed
+        assert!(validate_direct_overlay_slot(&DirectOverlaySlotDesc {
+            dmabuf_fd: -1,
+            ..nv12_ok
+        })
+        .is_err());
+        assert!(validate_direct_overlay_slot(&DirectOverlaySlotDesc {
+            u_offset: 384_004,
+            ..nv12_ok
+        })
+        .is_err());
+        assert!(validate_direct_overlay_slot(&DirectOverlaySlotDesc {
+            uv_stride: 0,
+            ..nv12_ok
+        })
+        .is_err());
+
+        // Single-plane RGB slot validates cleanly as 1-plane
+        let xrgb = DirectOverlaySlotDesc {
+            dmabuf_fd: 18,
+            width: 800,
+            height: 480,
+            fourcc: DRM_FORMAT_XRGB8888,
+            y_stride: 3200,
+            u_offset: 0,
+            uv_stride: 0,
+        };
+        assert_eq!(
+            validate_direct_overlay_slot(&xrgb),
+            Ok((1, [3200, 0, 0, 0], [0, 0, 0, 0]))
+        );
+
+        // 2. GEM handle deduplication skips 0, duplicates, AND any live GBM swapchain handle
+        assert_eq!(
+            dedup_overlay_gem_handles(&[0, 10, 11, 10, 12, 7, 13], &[7, 11]),
+            vec![10, 12, 13]
+        );
+
+        // 3. OverlayFlipState: pure DP-FG flips NEVER release Primary GBM front_bo;
+        //    atomic exit flips release Primary front_bo AND clear overlay_active!
+        let mut st = OverlayFlipState::new();
+        assert!(!st.is_overlay_active());
+        assert_eq!(st.pending_kind(), PendingFlipKind::None);
+
+        // Normal GLES flip releases Primary BO
+        st.on_gles_flip_submitted();
+        assert!(st.on_flip_completed());
+        assert!(!st.is_overlay_active());
+
+        // DP-FG enter + steady-state slot swaps leave Primary BO pinned
+        st.on_overlay_flip_submitted();
+        assert!(st.is_overlay_active());
+        assert_eq!(st.pending_kind(), PendingFlipKind::OverlayOnly);
+        assert!(
+            !st.on_flip_completed(),
+            "pure DP-FG overlay flip MUST NOT release Primary GBM front_bo"
+        );
+        assert!(st.is_overlay_active());
+
+        // Atomic exit back to GLES flips Primary + disables DP-FG together
+        st.on_gles_exit_flip_submitted();
+        assert_eq!(st.pending_kind(), PendingFlipKind::GlesWithOverlayDisable);
+        assert!(st.on_flip_completed());
+        assert!(!st.is_overlay_active());
+    }
+
+    #[cfg(feature = "gl")]
+    #[test]
+    fn gl_display_sim_shm_direct_overlay_methods_fail_closed_cleanly() {
+        let dir = temp_dir("gl-direct-ovl");
+        let shm_path = dir.join("display.shm");
+        let _host = DisplayShmHost::create(&shm_path).unwrap();
+
+        match GlDisplay::open_sim_shm(&shm_path, GlConfig::default()) {
+            Ok(mut disp) => {
+                assert!(!disp.supports_direct_overlay());
+                assert!(!disp.is_direct_overlay_active());
+                let slot = DirectOverlaySlotDesc {
+                    dmabuf_fd: 0,
+                    width: 800,
+                    height: 480,
+                    fourcc: DRM_FORMAT_NV12,
+                    y_stride: 800,
+                    u_offset: 384_000,
+                    uv_stride: 800,
+                };
+                assert!(!disp.register_direct_overlay_pool(&[slot]).unwrap());
+                assert!(disp.begin_direct_overlay_flip(0).is_err());
+                disp.clear_direct_overlay_pool();
+                assert!(!disp.is_direct_overlay_active());
+            }
+            #[cfg(target_os = "linux")]
+            Err(DisplayError::LibraryLoad(_)) => {}
+            Err(e) => panic!("GlDisplay::open_sim_shm failed: {e}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

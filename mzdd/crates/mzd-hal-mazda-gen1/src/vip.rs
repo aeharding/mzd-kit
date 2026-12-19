@@ -8,7 +8,7 @@ use mzd_protocol::{
     RadioBand, RotaryId, VehicleGear, MAX_PLAUSIBLE_BATTERY_MV, MIN_PLAUSIBLE_BATTERY_MV,
 };
 use mzdd_core::audio::AMP_MAX_VOLUME;
-use mzdd_core::bus::{HwBusCommand, HwBusEvent};
+use mzdd_core::bus::{AmpStatus2Snapshot, HwBusCommand, HwBusEvent};
 use mzdd_core::tuner::{AM_MIN_KHZ, AM_STEP_KHZ, FM_MIN_KHZ, FM_STEP_KHZ};
 use std::collections::VecDeque;
 
@@ -197,10 +197,12 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
         ),
         HwBusCommand::TauNaviInterrupt(active) => VipMessage::new(
             MSG_AM_VOLUME_MUTE,
-            // Stock `libjcimod_am` `VBS_AM_SourceSelect_svc` (`0x6070..0x618c`):
-            // `0x01 = InterruptOff`, `0x02 = InterruptOn` (with music ducking),
-            // `0x03 = InterruptDuckingOff` (no ducking).
-            &[VBS_CMD_PREFIX, 0x4d, if active { 0x02 } else { 0x01 }, 0x01],
+            // Stock `libjcimod_am.so` `VBS_AM_SourceSelect_svc` (`0x6070..0x618c`) + single-DAC
+            // Mazda Gen-1 `CMUMEDIA` (`hw:0,0` stereo TLV320AIC3106) architecture:
+            // `0x01 = InterruptOff`, `0x02 = InterruptOn` (Bose hardware ducks non-CMU tuner/CD),
+            // `0x03 = InterruptDuckingOff` (`NAVI_INTERRUPT_ON_NO_DUCK`: switches Bose volume bank
+            // to `AMP_NAVI_VOL` WITHOUT double-ducking the already software-mixed `CMUMEDIA` stream!).
+            &[VBS_CMD_PREFIX, 0x4d, if active { 0x03 } else { 0x01 }, 0x01],
         ),
         HwBusCommand::TauSetLastMode {
             active,
@@ -299,12 +301,23 @@ pub fn parse_continuation_pid_mask(data: &[u8]) -> Option<(u16, usize)> {
     }
 }
 
+#[inline]
+const fn decode_amp_bool_flag(val: u8) -> Option<bool> {
+    match val {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None, // SNA (e.g. 0xFF) or invalid
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AmpStatus2 {
+    pub event_mute: Option<bool>,
     pub sw_mute: Option<bool>,
-    pub bthf_vol: Option<u8>,
-    pub ringtone_vol: Option<u8>,
-    pub navi_vol: Option<u8>,
+    pub system_mute: Option<bool>,
+    pub bthf_vol_active: Option<bool>,
+    pub ringtone_vol_active: Option<bool>,
+    pub navi_vol_active: Option<bool>,
     pub volume: Option<u8>,
 }
 
@@ -317,19 +330,17 @@ impl AmpStatus2 {
                 let val = *payload.get(idx)?;
                 idx += 1;
                 match bit {
-                    1 => {
-                        // Stock `VBS_BUS_CAN_AMP_Status`: `0 = Off`, `1 = On`; ignore SNA (e.g. `0xFF`).
-                        out.sw_mute = match val {
-                            0 => Some(false),
-                            1 => Some(true),
-                            _ => None,
-                        };
-                    }
-                    // Stock `MODCAN_DataReadyToParse_Private:19a1c` + `VBS_BUS_CAN_AMP_Status`:
-                    // bits 5/6/7/11 carry independent `0..=63` volume levels (`0xFF` = SNA).
-                    5 if val <= AMP_MAX_VOLUME => out.bthf_vol = Some(val),
-                    6 if val <= AMP_MAX_VOLUME => out.ringtone_vol = Some(val),
-                    7 if val <= AMP_MAX_VOLUME => out.navi_vol = Some(val),
+                    // Verified against 411/411 real-car Bose 0x019b frames across Drives 7/8/9a &
+                    // Wave 18A: mask is `ff 1f` (0x0FFF, all 12 bits present). Bits 0/1/2 are mute
+                    // booleans; bits 5/6/7 (`AMP_BTHF_VOL`, `AMP_RINGTONE_VOL`, `AMP_NAVI_VOL`) are
+                    // 1-byte boolean active-group flags (`0=inactive`, `1=active`, other=SNA); bit 11
+                    // (`AMP_VOL`) carries the single shared `0..=63` volume of the active group.
+                    0 => out.event_mute = decode_amp_bool_flag(val),
+                    1 => out.sw_mute = decode_amp_bool_flag(val),
+                    2 => out.system_mute = decode_amp_bool_flag(val),
+                    5 => out.bthf_vol_active = decode_amp_bool_flag(val),
+                    6 => out.ringtone_vol_active = decode_amp_bool_flag(val),
+                    7 => out.navi_vol_active = decode_amp_bool_flag(val),
                     11 if val <= AMP_MAX_VOLUME => out.volume = Some(val),
                     _ => {}
                 }
@@ -338,36 +349,29 @@ impl AmpStatus2 {
         Some(out)
     }
 
-    /// Resolve the primary `(stream, volume, sw_mute)` update carried by this `0x019B` frame.
-    ///
-    /// Whenever `bit 11` (`AMP Vol`, Media) is present, attribute strictly to `AudioStream::Media`
-    /// so non-zero saved BTHF/Ringtone/Navi volume levels in a full 12-bit Bose snapshot never
-    /// hijack Media volume changes away from `Media`. Sparse delta frames without `bit 11` route
-    /// `bit 7`/`5`/`6` cleanly to `Nav`/`Call`/`Voice` (even if paired with `bit 1` `sw_mute`),
-    /// and mute-only `bit 1` deltas attribute cleanly to `AudioStream::Media`.
-    pub const fn resolve_volume_event(&self) -> Option<(AudioStream, Option<u8>, Option<bool>)> {
-        if self.volume.is_some() {
-            return Some((AudioStream::Media, self.volume, self.sw_mute));
+    pub const fn to_snapshot(&self) -> AmpStatus2Snapshot {
+        AmpStatus2Snapshot {
+            event_mute: self.event_mute,
+            sw_mute: self.sw_mute,
+            system_mute: self.system_mute,
+            bthf_vol_active: self.bthf_vol_active,
+            ringtone_vol_active: self.ringtone_vol_active,
+            navi_vol_active: self.navi_vol_active,
+            volume: self.volume,
         }
-        if let Some(v) = self.navi_vol {
-            return Some((AudioStream::Nav, Some(v), None));
-        }
-        if let Some(v) = self.bthf_vol {
-            return Some((AudioStream::Call, Some(v), None));
-        }
-        if let Some(v) = self.ringtone_vol {
-            return Some((AudioStream::Voice, Some(v), None));
-        }
-        if self.sw_mute.is_some() {
-            return Some((AudioStream::Media, None, self.sw_mute));
-        }
-        None
     }
 
+    /// Stateless single-frame active group resolution (`Nav > Call > Voice > Media`).
+    /// Full stateful partial-mask sticky tracking lives in `AudioController::on_amp_status2`.
     pub const fn resolve_stream(&self) -> AudioStream {
-        match self.resolve_volume_event() {
-            Some((stream, _, _)) => stream,
-            None => AudioStream::Media,
+        if matches!(self.navi_vol_active, Some(true)) {
+            AudioStream::Nav
+        } else if matches!(self.bthf_vol_active, Some(true)) {
+            AudioStream::Call
+        } else if matches!(self.ringtone_vol_active, Some(true)) {
+            AudioStream::Voice
+        } else {
+            AudioStream::Media
         }
     }
 }
@@ -1331,12 +1335,9 @@ impl VipLinkState {
             }
             MSG_AMP_STATUS_2 => {
                 if let Some(st) = AmpStatus2::decode(p) {
-                    if let Some((stream, volume, sw_mute)) = st.resolve_volume_event() {
-                        out.push(HwBusEvent::AmpVolumeStatus {
-                            stream,
-                            volume,
-                            sw_mute,
-                        });
+                    let snap = st.to_snapshot();
+                    if snap.has_any_field() {
+                        out.push(HwBusEvent::AmpStatus2(snap));
                     }
                 }
             }
@@ -1964,9 +1965,9 @@ mod tests {
         }
         assert_eq!(eng.audio.media_volume(), 26);
 
-        // Stream switch echo to Nav (t=2000ms): sparse `bit 7` (`navi_vol = 28`) without `bit 11`
-        // (`[0x80, 0x01, 28]`) updates Nav volume silently (`user_initiated == false`).
-        let nav_echo = VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x01, 28]);
+        // Stream switch echo to Nav (t=2000ms): real-car Bose `bit 7` (`navi_vol_active = 1`) +
+        // `bit 11` (`volume = 28`) updates Nav volume silently (`user_initiated == false`).
+        let nav_echo = VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x11, 0x01, 28]);
         let out_nav = eng.on_bus_events(&link.handle_rx(nav_echo, 2_000), 2_000);
         let nav_ui = out_nav
             .hal_events
@@ -2262,10 +2263,14 @@ mod tests {
         assert!(!eng.power.quiescing);
         assert!(t10.bus_tx.contains(&HwBusCommand::CameraPower(true)));
 
-        // 6. Drive #9a Nav-latch (sparse bit-7 `navi_vol` = 22 -> 25) + prompt-end silent Media + 0x01aa music mute
+        // 6. Real-car Bose 12-bit (`0x0FFF`, `ff 1f`) Nav-latch (`navi_vol_active=1`, vol 22 -> 25)
+        //    + prompt-end silent Media (`navi_vol_active=0`, vol=14) + `0x01aa` music mute
         let n1 = eng.on_bus_events(
             &link.handle_rx(
-                parse_vip_hex("9b01038001160000000000000000000000000036"),
+                VipMessage::new(
+                    MSG_AMP_STATUS_2,
+                    &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 22],
+                ),
                 11_000,
             ),
             11_000,
@@ -2283,7 +2288,10 @@ mod tests {
 
         let n2 = eng.on_bus_events(
             &link.handle_rx(
-                parse_vip_hex("9b01038001190000000000000000000000000039"),
+                VipMessage::new(
+                    MSG_AMP_STATUS_2,
+                    &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 25],
+                ),
                 11_060,
             ),
             11_060,
@@ -2303,7 +2311,10 @@ mod tests {
 
         let pe = eng.on_bus_events(
             &link.handle_rx(
-                parse_vip_hex("9b01048210000e00000000000000000000000040"),
+                VipMessage::new(
+                    MSG_AMP_STATUS_2,
+                    &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14],
+                ),
                 12_240,
             ),
             12_240,
@@ -3800,10 +3811,11 @@ mod tests {
         use std::sync::Arc;
 
         // 1. `0x0187` `[0xA0, 0x4D, state, 0x01]` TauNaviInterrupt:
-        //    `0x02 = InterruptOn` (WITH music ducking), `0x01 = InterruptOff` (NEVER `0x03`!).
+        //    `0x03 = InterruptDuckingOff` (switches Bose to `AMP_NAVI_VOL` without double-ducking
+        //    single-DAC `CMUMEDIA`), `0x01 = InterruptOff`.
         let nav_on = encode_hw_command(HwBusCommand::TauNaviInterrupt(true));
         assert_eq!(nav_on.msg_id, MSG_AM_VOLUME_MUTE);
-        assert_eq!(nav_on.payload_slice(), &[0xa0, 0x4d, 0x02, 0x01]);
+        assert_eq!(nav_on.payload_slice(), &[0xa0, 0x4d, 0x03, 0x01]);
         let nav_off = encode_hw_command(HwBusCommand::TauNaviInterrupt(false));
         assert_eq!(nav_off.msg_id, MSG_AM_VOLUME_MUTE);
         assert_eq!(nav_off.payload_slice(), &[0xa0, 0x4d, 0x01, 0x01]);
@@ -3931,47 +3943,63 @@ mod tests {
         let _ = eng.on_bus_events(&evs_run, 2_100);
         assert_eq!(eng.power.ignition, IgnitionState::Run);
 
-        // 6. `0x019B` AmpStatus2:
-        //    (a) Full 12-bit snapshot carrying non-zero BTHF(18)/Ringtone(20)/Navi(25) AND AMP Vol(14)
-        //        MUST attribute to `AudioStream::Media` (volume=14, sw_mute=false) — NEVER hijacked!
-        let full_snap_nonzero_streams = [
-            0xff, 0x1f, // bits 0..11 all set
-            0x00, // bit 0: event_mute
-            0x00, // bit 1: sw_mute = 0 (Off)
-            0x00, // bit 2: sys_mute
-            0x00, // bit 3: ta_vol
-            0x00, // bit 4: aux_vol
-            18,   // bit 5: bthf_vol
-            20,   // bit 6: ringtone_vol
-            25,   // bit 7: navi_vol
-            0x00, // bit 8: tv_vol
-            0x00, // bit 9: dvd_vol
+        // 6. `0x019B` AmpStatus2 (411/411 real-car Bose frames across Drives 7/8/9a & Wave 18A):
+        //    (a) Full 12-bit (`0x0FFF`, `ff 1f`) frames carry boolean active-group flags in bits
+        //        5 (`bthf_vol_active`), 6 (`ringtone_vol_active`), and 7 (`navi_vol_active`), plus
+        //        the shared `0..=63` volume in bit 11 (`AMP_VOL`).
+        let full_bose_nav = [
+            0xff, 0x1f, // mask = 0x0FFF (bits 0..=11)
+            0x00, // bit 0: event_mute = 0
+            0x00, // bit 1: sw_mute = 0
+            0x00, // bit 2: sys_mute = 0
+            0x00, // bit 3: bthf_att
+            0x00, // bit 4: ringtone_att
+            0x00, // bit 5: bthf_vol_active = 0
+            0x00, // bit 6: ringtone_vol_active = 0
+            0x01, // bit 7: navi_vol_active = 1 (Nav active!)
+            0x00, // bit 8
+            0x00, // bit 9
             0x00, // bit 10
-            14,   // bit 11: amp_vol (Media!)
+            30,   // bit 11: amp_vol = 30 (Nav volume!)
         ];
-        let st_full = AmpStatus2::decode(&full_snap_nonzero_streams).expect("valid 12-bit 0x019b");
-        assert_eq!(st_full.sw_mute, Some(false));
-        assert_eq!(st_full.bthf_vol, Some(18));
-        assert_eq!(st_full.ringtone_vol, Some(20));
-        assert_eq!(st_full.navi_vol, Some(25));
-        assert_eq!(st_full.volume, Some(14));
+        let st_nav = AmpStatus2::decode(&full_bose_nav).expect("valid 12-bit Nav 0x019b");
+        assert_eq!(st_nav.sw_mute, Some(false));
+        assert_eq!(st_nav.bthf_vol_active, Some(false));
+        assert_eq!(st_nav.ringtone_vol_active, Some(false));
+        assert_eq!(st_nav.navi_vol_active, Some(true));
+        assert_eq!(st_nav.volume, Some(30));
+        assert_eq!(st_nav.resolve_stream(), AudioStream::Nav);
         assert_eq!(
-            st_full.resolve_volume_event(),
-            Some((AudioStream::Media, Some(14), Some(false)))
-        );
-        assert_eq!(
-            link.handle_rx(
-                VipMessage::new(MSG_AMP_STATUS_2, &full_snap_nonzero_streams),
-                3_000
-            ),
-            vec![HwBusEvent::AmpVolumeStatus {
-                stream: AudioStream::Media,
-                volume: Some(14),
+            link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &full_bose_nav), 3_000),
+            vec![HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
+                event_mute: Some(false),
                 sw_mute: Some(false),
-            }]
+                system_mute: Some(false),
+                bthf_vol_active: Some(false),
+                ringtone_vol_active: Some(false),
+                navi_vol_active: Some(true),
+                volume: Some(30),
+            })]
         );
 
-        //    (b) `sw_mute` accepts strictly `0 = false`, `1 = true`; SNA (`0xFF` / `0x02`) -> `None`!
+        let full_bose_siri = [
+            0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 16,
+        ];
+        let st_siri = AmpStatus2::decode(&full_bose_siri).expect("valid 12-bit Siri 0x019b");
+        assert_eq!(st_siri.ringtone_vol_active, Some(true));
+        assert_eq!(st_siri.resolve_stream(), AudioStream::Voice);
+        assert_eq!(st_siri.volume, Some(16));
+
+        let full_bose_call = [
+            0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 22,
+        ];
+        let st_call = AmpStatus2::decode(&full_bose_call).expect("valid 12-bit Call 0x019b");
+        assert_eq!(st_call.bthf_vol_active, Some(true));
+        assert_eq!(st_call.resolve_stream(), AudioStream::Call);
+        assert_eq!(st_call.volume, Some(22));
+
+        //    (b) Boolean flags (`sw_mute`, `bthf/ringtone/navi_vol_active`) accept strictly
+        //        `0 = false`, `1 = true`; SNA (`0xFF` / `0x02`) -> `None`!
         let sw_mute_sna = [0x82, 0x10, 0xff, 19]; // bit 1 = 0xFF (SNA), bit 11 = 19
         let st_sna = AmpStatus2::decode(&sw_mute_sna).expect("valid sna 0x019b");
         assert_eq!(st_sna.sw_mute, None);
@@ -3981,52 +4009,24 @@ mod tests {
             .handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &sw_mute_only_sna), 3_100)
             .is_empty());
 
-        //    (c) Sparse non-Media delta frames (bit 5/6/7 alone or paired with bit 1 sw_mute,
-        //        without bit 11 amp_vol) route cleanly, and mute-only bit 1 frames route to Media.
-        assert_eq!(
-            link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &[0x20, 22]), 3_200),
-            vec![HwBusEvent::AmpVolumeStatus {
-                stream: AudioStream::Call,
-                volume: Some(22),
-                sw_mute: None,
-            }]
-        );
-        assert_eq!(
-            link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &[0x40, 24]), 3_300),
-            vec![HwBusEvent::AmpVolumeStatus {
-                stream: AudioStream::Voice,
-                volume: Some(24),
-                sw_mute: None,
-            }]
-        );
-        assert_eq!(
-            link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x01, 28]), 3_400),
-            vec![HwBusEvent::AmpVolumeStatus {
-                stream: AudioStream::Nav,
-                volume: Some(28),
-                sw_mute: None,
-            }]
-        );
-        // P2-1: sparse bit 1 (sw_mute=0) + bit 7 (navi_vol=29) without bit 11 -> Nav(29), not dropped!
-        assert_eq!(
-            link.handle_rx(
-                VipMessage::new(MSG_AMP_STATUS_2, &[0x82, 0x01, 0x00, 29]),
-                3_450
-            ),
-            vec![HwBusEvent::AmpVolumeStatus {
-                stream: AudioStream::Nav,
-                volume: Some(29),
-                sw_mute: None,
-            }]
-        );
-        // Mute-only bit 1 frame (no bit 11, no prompt vols) -> Media sw_mute update!
+        //    (c) Sparse delta frames pass all decoded fields upward into `AudioController` SSOT!
         assert_eq!(
             link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &[0x02, 0x01]), 3_480),
-            vec![HwBusEvent::AmpVolumeStatus {
-                stream: AudioStream::Media,
-                volume: None,
+            vec![HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
                 sw_mute: Some(true),
-            }]
+                ..AmpStatus2Snapshot::default()
+            })]
+        );
+        assert_eq!(
+            link.handle_rx(
+                VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x11, 0x01, 29]),
+                3_490
+            ),
+            vec![HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
+                navi_vol_active: Some(true),
+                volume: Some(29),
+                ..AmpStatus2Snapshot::default()
+            })]
         );
 
         // 7. P1-1 end-to-end regression: lagging 1 Hz CAN `0x0118[9] = 5 -> 4 -> 2` (and `0x00E2 = 1`)
@@ -4152,5 +4152,211 @@ mod tests {
             log.contains("vip_sw 0x009c key=None pressed=false"),
             "{log}"
         );
+    }
+
+    #[test]
+    fn wave19a_boot002_full_wire_replay_019b_and_0187_no_duck() {
+        use mzd_protocol::{HalCommand, HalEvent, VolumeEventOrigin};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bose_amp: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // Route CMUMEDIA cleanly via VBS Ready + LastMode
+        let _ = eng.on_bus_events(
+            &link.handle_rx(VipMessage::new(MSG_VBS_READY, &[1]), 877),
+            877,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                VipMessage::new(MSG_LAST_MODE_STATUS, &[0x00, 0x23, 0x03, 0x03, 0x00]),
+                879,
+            ),
+            879,
+        );
+        let _ = eng.tick(879);
+
+        let bose_019b = |nav: u8, bthf: u8, ring: u8, sw_mute: u8, vol: u8| {
+            VipMessage::new(
+                MSG_AMP_STATUS_2,
+                &[
+                    0xff, 0x1f, 0, sw_mute, 0, 0, 0, bthf, ring, nav, 0, 0, 0, vol,
+                ],
+            )
+        };
+
+        // 1. Boot Media vol=8 -> silent
+        let b0 = eng.on_bus_events(&link.handle_rx(bose_019b(0, 0, 0, 0, 8), 980), 980);
+        let b0_ui = b0
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!b0_ui.user_initiated);
+        assert_eq!(eng.audio.media_volume(), 8);
+
+        // 2. Media down to 6
+        let _ = eng.on_bus_events(&link.handle_rx(bose_019b(0, 0, 0, 0, 6), 31_073), 31_073);
+        assert_eq!(eng.audio.media_volume(), 6);
+
+        // 3. Nav prompt starts -> MUST emit 0x0187 [0xA0, 0x4D, 0x03, 0x01] (InterruptDuckingOff)
+        let (_, nav_on) = eng.handle_command(
+            HalCommand::SetAudioFocus {
+                stream: AudioStream::Nav,
+                active: true,
+            },
+            47_546,
+        );
+        assert_eq!(nav_on.bus_tx, vec![HwBusCommand::TauNaviInterrupt(true)]);
+        assert_eq!(
+            encode_hw_command(nav_on.bus_tx[0]).payload_slice(),
+            &[0xa0, 0x4d, 0x03, 0x01]
+        );
+
+        // Bose sends full 12-bit 0x019b sync echo (bit 7 = 1, vol = 30) -> Nav(30) silent, Media stays 6!
+        let n_sync = eng.on_bus_events(&link.handle_rx(bose_019b(1, 0, 0, 0, 30), 47_715), 47_715);
+        let n_sync_ui = n_sync
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!n_sync_ui.user_initiated);
+        assert_eq!(n_sync_ui.display_stream, AudioStream::Nav);
+        assert_eq!(eng.audio.nav_volume(), 30);
+        assert_eq!(eng.audio.media_volume(), 6);
+
+        // User turns Nav knob 30 -> 27 -> 17 -> classified as Nav, Media stays 6!
+        let n_knob = eng.on_bus_events(&link.handle_rx(bose_019b(1, 0, 0, 0, 17), 55_930), 55_930);
+        let n_knob_ui = n_knob
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(n_knob_ui.user_initiated);
+        assert_eq!(n_knob_ui.display_stream, AudioStream::Nav);
+        assert_eq!(n_knob_ui.level, 17);
+        assert_eq!(eng.audio.nav_volume(), 17);
+        assert_eq!(eng.audio.media_volume(), 6);
+
+        // Nav ends -> 0x0187 [0xA0, 0x4D, 0x01, 0x01], Bose returns Media vol=6 silently
+        let (_, nav_off) = eng.handle_command(
+            HalCommand::SetAudioFocus {
+                stream: AudioStream::Nav,
+                active: false,
+            },
+            58_400,
+        );
+        assert_eq!(
+            encode_hw_command(nav_off.bus_tx[0]).payload_slice(),
+            &[0xa0, 0x4d, 0x01, 0x01]
+        );
+        let m_back = eng.on_bus_events(&link.handle_rx(bose_019b(0, 0, 0, 0, 6), 58_508), 58_508);
+        let m_back_ui = m_back
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!m_back_ui.user_initiated);
+        assert_eq!(eng.audio.media_volume(), 6);
+
+        // Siri (`Voice`): Bose sends bit 6 = 1, vol = 16 -> Voice(16) silent, then user -> 14!
+        let _ = eng.handle_command(
+            HalCommand::SetAudioFocus {
+                stream: AudioStream::Voice,
+                active: true,
+            },
+            63_777,
+        );
+        let s_sync = eng.on_bus_events(&link.handle_rx(bose_019b(0, 0, 1, 0, 16), 63_889), 63_889);
+        let s_sync_ui = s_sync
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!s_sync_ui.user_initiated);
+        assert_eq!(eng.audio.call_volume(), 16);
+        assert_eq!(eng.audio.media_volume(), 6);
+
+        let s_knob = eng.on_bus_events(&link.handle_rx(bose_019b(0, 0, 1, 0, 14), 69_819), 69_819);
+        let s_knob_ui = s_knob
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(s_knob_ui.user_initiated);
+        assert_eq!(s_knob_ui.display_stream, AudioStream::Voice);
+        assert_eq!(s_knob_ui.level, 14);
+        assert_eq!(eng.audio.call_volume(), 14);
+        assert_eq!(eng.audio.media_volume(), 6);
+
+        // Flight recorder records exact flags (`flags=n1/b0/r0`, `flags=n0/b0/r1`)!
+        let (_, dump) = eng.handle_command(HalCommand::DumpFlightRecorder, 70_000);
+        let log: String = dump
+            .unicast_events
+            .iter()
+            .filter_map(|e| match e {
+                HalEvent::FlightRecorder { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            log.contains("amp_vol stream=Nav vol=30 sw_mute=Some(false) flags=n1/b0/r0 ui=0"),
+            "{log}"
+        );
+        assert!(
+            log.contains("amp_vol stream=Nav vol=17 sw_mute=Some(false) flags=n1/b0/r0 ui=1"),
+            "{log}"
+        );
+        assert!(
+            log.contains("amp_vol stream=Voice vol=16 sw_mute=Some(false) flags=n0/b0/r1 ui=0"),
+            "{log}"
+        );
+        assert!(
+            log.contains("amp_vol stream=Voice vol=14 sw_mute=Some(false) flags=n0/b0/r1 ui=1"),
+            "{log}"
+        );
+
+        // Hardware `sw_mute` flip via `0x019b` while Siri is active emits UserMute on Media
+        // while keeping `latched_stream == Voice`!
+        let s_mute = eng.on_bus_events(&link.handle_rx(bose_019b(0, 0, 1, 1, 14), 70_200), 70_200);
+        let s_mute_ui = s_mute
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(s_mute_ui.user_initiated);
+        assert_eq!(s_mute_ui.event_origin, VolumeEventOrigin::UserMute);
+        assert_eq!(s_mute_ui.display_stream, AudioStream::Media);
+        assert_eq!(s_mute_ui.latched_stream, AudioStream::Voice);
+        assert!(s_mute_ui.music_muted);
     }
 }

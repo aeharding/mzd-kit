@@ -88,6 +88,7 @@
 #include "cam_pipeline_mode.h"
 #include "cam_resync_policy.h"
 #include "cam_shm_rgb565.h"
+#include "cam_stream_gate.h"
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(CAM_V4L2_FIELD_NONE == V4L2_FIELD_NONE, "V4L2_FIELD_NONE ABI mismatch");
@@ -502,8 +503,72 @@ static int cam_qbuf_idx(int v4l2_fd, uint32_t idx) {
     return xioctl(v4l2_fd, VIDIOC_QBUF, &b);
 }
 
+/* Read-only /run/mzd/state.shm seqlock reader so mzd-cam wakes on MZD_FLAG_REVERSE_ACTIVE
+ * immediately even before CamDemandDriver updates /run/mzd/camera.shm (tracks inode across
+ * mzdd restarts and rejects symlinks via O_NOFOLLOW + lstat). */
+typedef struct {
+    const char *path;
+    const volatile CamStateShmPrefix *map;
+    size_t map_len;
+    dev_t dev;
+    ino_t ino;
+    uint64_t last_check_ms;
+} CamStateShmReader;
+
+static void cam_state_shm_init(CamStateShmReader *r, const char *path) {
+    memset(r, 0, sizeof(*r));
+    r->path = path;
+}
+
+static void cam_state_shm_close(CamStateShmReader *r) {
+    if (r->map != NULL) {
+        munmap((void *)(uintptr_t)r->map, r->map_len);
+        r->map = NULL;
+        r->map_len = 0u;
+        r->dev = 0;
+        r->ino = 0;
+    }
+}
+
+static int cam_state_shm_sync_and_read_reverse(CamStateShmReader *r, uint64_t now_ms) {
+    if (r->path == NULL || r->path[0] == '\0') {
+        return 0;
+    }
+    uint64_t check_interval = (r->map != NULL) ? 500u : 250u;
+    if (r->last_check_ms == 0u || now_ms < r->last_check_ms || (now_ms - r->last_check_ms) >= check_interval) {
+        r->last_check_ms = now_ms;
+        struct stat st;
+        if (lstat(r->path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)CAM_STATE_SHM_SIZE) {
+            if (r->map != NULL && (st.st_dev != r->dev || st.st_ino != r->ino)) {
+                cam_state_shm_close(r);
+            }
+            if (r->map == NULL) {
+                int sfd = open(r->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (sfd >= 0) {
+                    struct stat fst;
+                    if (fstat(sfd, &fst) == 0
+                        && S_ISREG(fst.st_mode)
+                        && fst.st_size >= (off_t)CAM_STATE_SHM_SIZE) {
+                        void *p = mmap(NULL, CAM_STATE_SHM_SIZE, PROT_READ, MAP_SHARED, sfd, 0);
+                        if (p != MAP_FAILED) {
+                            r->map = (const volatile CamStateShmPrefix *)p;
+                            r->map_len = CAM_STATE_SHM_SIZE;
+                            r->dev = fst.st_dev;
+                            r->ino = fst.st_ino;
+                        }
+                    }
+                    close(sfd);
+                }
+            }
+        } else if (r->map != NULL) {
+            cam_state_shm_close(r);
+        }
+    }
+    return cam_state_shm_read_reverse(r->map, r->map_len);
+}
+
 static void cam_ipc_disconnect(
-    int *ipc_fd, int v4l2_fd, CamDmabufRingState *ring, const char *reason)
+    int *ipc_fd, int v4l2_fd, int stream_active, CamDmabufRingState *ring, const char *reason)
 {
     if (*ipc_fd >= 0) {
         uint32_t stop_cmd = CAM_IPC_CMD_STOP;
@@ -517,13 +582,16 @@ static void cam_ipc_disconnect(
     }
     uint32_t reclaim[CAM_DMABUF_MAX_BUFS];
     uint32_t n = cam_dmabuf_ring_collect_reclaim(ring, reclaim, CAM_DMABUF_MAX_BUFS);
-    for (uint32_t i = 0u; i < n; i++) {
-        if (cam_qbuf_idx(v4l2_fd, reclaim[i]) < 0) {
-            cam_log("V4L2_CAM_WARN: reclaim VIDIOC_QBUF[%u] failed: %s\n",
-                    reclaim[i], strerror(errno));
+    if (stream_active) {
+        for (uint32_t i = 0u; i < n; i++) {
+            if (cam_qbuf_idx(v4l2_fd, reclaim[i]) < 0) {
+                cam_log("V4L2_CAM_WARN: reclaim VIDIOC_QBUF[%u] failed: %s\n",
+                        reclaim[i], strerror(errno));
+            }
         }
     }
-    cam_log("V4L2_CAM_DMABUF_IPC: disconnected reason=%s reclaimed=%u\n", reason, n);
+    cam_log("V4L2_CAM_DMABUF_IPC: disconnected reason=%s reclaimed=%u streaming=%d\n",
+            reason, n, stream_active ? 1 : 0);
 }
 
 /* Reset camera.sock RIGHT BEFORE restart_stream() (STREAMOFF -> QBUF 0..nbufs -> STREAMON):
@@ -761,7 +829,9 @@ static int cam_ipc_send_register_v2(
  * valid indices. Uses recvmsg(..., MSG_DONTWAIT | MSG_CMSG_CLOEXEC) so unexpected ancillary FDs
  * can never leak across exec. Returns 0 on normal drain, -1 on disconnect (already reclaimed),
  * -2 on fatal QBUF error. */
-static int cam_ipc_drain_releases(int *ipc_fd, int v4l2_fd, CamDmabufRingState *ring) {
+static int cam_ipc_drain_releases(
+    int *ipc_fd, int v4l2_fd, int stream_active, CamDmabufRingState *ring)
+{
     while (*ipc_fd >= 0) {
         CamReleaseMsg rel;
         struct iovec iov;
@@ -779,15 +849,15 @@ static int cam_ipc_drain_releases(int *ipc_fd, int v4l2_fd, CamDmabufRingState *
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 return 0;
             }
-            cam_ipc_disconnect(ipc_fd, v4l2_fd, ring, "recv_err");
+            cam_ipc_disconnect(ipc_fd, v4l2_fd, stream_active, ring, "recv_err");
             return -1;
         }
         if (r == 0) {
-            cam_ipc_disconnect(ipc_fd, v4l2_fd, ring, "peer_eof");
+            cam_ipc_disconnect(ipc_fd, v4l2_fd, stream_active, ring, "peer_eof");
             return -1;
         }
         if ((size_t)r >= sizeof(rel) && rel.cmd == CAM_IPC_CMD_RELEASE) {
-            if (cam_dmabuf_ring_on_release(ring, rel.buf_idx)) {
+            if (cam_dmabuf_ring_on_release(ring, rel.buf_idx) && stream_active) {
                 if (cam_qbuf_idx(v4l2_fd, rel.buf_idx) < 0) {
                     cam_log("V4L2_CAM_ERR: release VIDIOC_QBUF[%u] failed: %s\n",
                             rel.buf_idx, strerror(errno));
@@ -807,6 +877,7 @@ static int cam_ipc_accept_pending(
     int listen_fd,
     int *ipc_fd,
     int v4l2_fd,
+    int stream_active,
     CamDmabufRingState *ring,
     const char *sock_path,
     const int *dmabuf_fds,
@@ -833,13 +904,13 @@ static int cam_ipc_accept_pending(
         }
 
         if (*ipc_fd >= 0) {
-            int drain_rc = cam_ipc_drain_releases(ipc_fd, v4l2_fd, ring);
+            int drain_rc = cam_ipc_drain_releases(ipc_fd, v4l2_fd, stream_active, ring);
             if (drain_rc == -2) {
                 close(cfd);
                 return -2;
             }
             if (*ipc_fd >= 0 && cam_ipc_peer_is_dead(*ipc_fd)) {
-                cam_ipc_disconnect(ipc_fd, v4l2_fd, ring, "peer_dead_on_accept");
+                cam_ipc_disconnect(ipc_fd, v4l2_fd, stream_active, ring, "peer_dead_on_accept");
             }
         }
 
@@ -852,8 +923,8 @@ static int cam_ipc_accept_pending(
 
         if (cam_ipc_send_register_v2(cfd, dmabuf_fds, nbufs, width, height, stride, buf_size) == 0) {
             *ipc_fd = cfd;
-            cam_log("V4L2_CAM_DMABUF_IPC: accepted sock=%s bufs=%u %ux%u stride=%u fourcc=RG16\n",
-                    sock_path, nbufs, width, height, stride);
+            cam_log("V4L2_CAM_DMABUF_IPC: accepted sock=%s bufs=%u %ux%u stride=%u fourcc=RG16 streaming=%d\n",
+                    sock_path, nbufs, width, height, stride, stream_active ? 1 : 0);
         } else {
             close(cfd);
         }
@@ -865,6 +936,7 @@ static int cam_ipc_accept_pending(
 static int cam_ipc_send_present(
     int *ipc_fd,
     int v4l2_fd,
+    int stream_active,
     CamDmabufRingState *ring,
     uint32_t buf_idx,
     uint32_t seq,
@@ -891,7 +963,7 @@ static int cam_ipc_send_present(
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         return 0;
     }
-    cam_ipc_disconnect(ipc_fd, v4l2_fd, ring, "send_present_err");
+    cam_ipc_disconnect(ipc_fd, v4l2_fd, stream_active, ring, "send_present_err");
     return -1;
 }
 
@@ -969,6 +1041,14 @@ int main(int argc, char **argv) {
 
     const char *shm_env = getenv("MZD_CAM_SHM");
     const char *shm_path = (shm_env != NULL && shm_env[0] != '\0') ? shm_env : SHM_PATH;
+    const char *state_shm_env = getenv("MZD_STATE_SHM");
+    const char *state_shm_path = (state_shm_env != NULL && state_shm_env[0] != '\0')
+        ? state_shm_env
+        : CAM_STATE_SHM_PATH;
+    const char *always_on_env = getenv("MZD_CAM_ALWAYS_ON");
+    int cam_always_on = (always_on_env != NULL && strcmp(always_on_env, "1") == 0);
+    CamStateShmReader state_shm;
+    cam_state_shm_init(&state_shm, state_shm_path);
 
     cam_log("V4L2_CAM_START: dev=%s sock=%s shm=%s deint=%s bufs=%u target_fps_x10=%u fmt=rg16_dmabuf_or_rgb565_shm stride=%u\n",
             dev, cam_sock_path, shm_path, pipe_cfg.mode_name, pipe_cfg.num_mmap_bufs,
@@ -1340,13 +1420,6 @@ int main(int argc, char **argv) {
                 all_expbuf_ok = 0;
             }
         }
-        if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
-            cam_log("V4L2_CAM_ERR: initial VIDIOC_QBUF[%u] failed: %s\n", i, strerror(errno));
-            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
-                vdic_fallback_reason = "buf_setup_failed";
-            }
-            goto cleanup;
-        }
     }
     if (all_expbuf_ok) {
         dmabuf_ready = 1;
@@ -1359,23 +1432,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
-        cam_log("V4L2_CAM_ERR: VIDIOC_STREAMON failed: %s\n", strerror(errno));
-        if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
-            vdic_fallback_reason = "streamon_failed";
-        }
-        goto cleanup;
-    }
-    stream_active = 1;
-    uint64_t streamon_ms = mono_ms();
-    if (fim_enabled) {
-        (void)drain_fim_events(fd);
-    }
-    cam_log("V4L2_CAM_STREAMON: bufs=%u i2c=%s fim=%d rg16=%d expbuf=%d deint=%s\n",
-            nbufs, (i2c_fd >= 0) ? "ok" : "absent", fim_enabled, rg16_capture, dmabuf_ready,
-            pipe_cfg.mode_name);
-
     hdr->magic = CAM_SHM_MAGIC;
+    hdr->active = 0u;
     hdr->width = (uint32_t)shm_out_w;
     hdr->height = (uint32_t)src_h;
     hdr->fps_x10 = pipe_cfg.nominal_fps_x10;
@@ -1393,6 +1451,10 @@ int main(int argc, char **argv) {
         ipc_listen_fd = cam_ipc_bind_listener(cam_sock_path);
     }
 
+    CamStreamGate stream_gate;
+    cam_stream_gate_init(&stream_gate, CAM_STREAM_COOLDOWN_MS, cam_always_on);
+    uint64_t streamon_ms = 0u;
+
     uint32_t seq = 0u;
     uint32_t current_slot = 1u; /* First published frame lands in slot 0 */
     uint64_t dma_frames = 0u;
@@ -1409,6 +1471,10 @@ int main(int argc, char **argv) {
     uint64_t last_i2c_poll_ms = 0u;
     uint32_t last_published_sig = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
 
+    cam_log("V4L2_CAM_IDLE_STANDBY: bufs=%u i2c=%s fim=%d rg16=%d expbuf=%d deint=%s always_on=%d cooldown_ms=%u\n",
+            nbufs, (i2c_fd >= 0) ? "ok" : "absent", fim_enabled, rg16_capture, dmabuf_ready,
+            pipe_cfg.mode_name, cam_always_on, (unsigned)CAM_STREAM_COOLDOWN_MS);
+
     while (!g_stop) {
         /* Bind listener lazily if initial bind failed transiently (e.g. /run/mzd race) */
         if (dmabuf_ready && ipc_listen_fd < 0) {
@@ -1420,13 +1486,107 @@ int main(int argc, char **argv) {
         }
 
         volatile uint32_t *demand_ptr = &hdr->reserved[0];
+        uint64_t now_gate_ms = mono_ms();
+        int rev_state = cam_state_shm_sync_and_read_reverse(&state_shm, now_gate_ms);
+        int demand = cam_fuse_reverse_demand(*demand_ptr, rev_state);
+
+        CamStreamGateAction gate_act = cam_stream_gate_step(&stream_gate, demand, now_gate_ms);
+        if (gate_act == CAM_GATE_ACT_STREAMON) {
+            /* Probe ADV7182 hardware lock right BEFORE VIDIOC_STREAMON: if 6 V camera power
+             * already stabilized NTSC-M sync, this fresh STREAMON is already V-sync aligned
+             * (2-frame drop only, ZERO redundant second STREAMOFF/STREAMON!). */
+            uint8_t pre_s1 = 0u, pre_s3 = 0u;
+            int pre_lock = (i2c_fd >= 0) ? adv7182_poll_hw_lock(i2c_fd, &pre_s1, &pre_s3) : -1;
+            int qbuf_ok = 1;
+            for (unsigned i = 0; i < nbufs; i++) {
+                if (cam_qbuf_idx(fd, i) < 0) {
+                    cam_log("V4L2_CAM_ERR: reverse-gate VIDIOC_QBUF[%u] failed: %s\n",
+                            i, strerror(errno));
+                    qbuf_ok = 0;
+                    break;
+                }
+            }
+            if (!qbuf_ok) {
+                (void)xioctl(fd, VIDIOC_STREAMOFF, &type);
+                if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, dma_frames)) {
+                    vdic_fallback_reason = "buf_setup_failed";
+                }
+                break;
+            }
+            if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
+                cam_log("V4L2_CAM_ERR: VIDIOC_STREAMON failed: %s\n", strerror(errno));
+                if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, dma_frames)) {
+                    vdic_fallback_reason = "streamon_failed";
+                }
+                break;
+            }
+            stream_active = 1;
+            cam_stream_gate_commit_streamon(&stream_gate);
+            streamon_ms = mono_ms();
+            cam_dmabuf_ring_on_stream_restart(&dmabuf_ring);
+            cam_resync_init(&resync);
+            resync.prev_demand = demand;
+            if (pre_lock == 1) {
+                bg_hw_locked = 1;
+                last_s1 = pre_s1;
+                last_s3 = pre_s3;
+                cam_resync_record_bg_in_lock_snap(&resync, streamon_ms);
+            } else {
+                bg_hw_locked = (pre_lock == 0) ? 0 : -1;
+            }
+            last_i2c_poll_ms = 0u;
+            logged_locked = 0;
+            post_restart_drop = pipe_cfg.post_restart_drop_frames;
+            rate_window_ms = streamon_ms;
+            rate_window_dma = dma_frames;
+            if (fim_enabled) {
+                (void)drain_fim_events(fd);
+            }
+            cam_log("V4L2_CAM_STREAMON: bufs=%u i2c=%s pre_lock=%d fim=%d rg16=%d expbuf=%d deint=%s cycle=%u\n",
+                    nbufs, (i2c_fd >= 0) ? "ok" : "absent", pre_lock, fim_enabled, rg16_capture,
+                    dmabuf_ready, pipe_cfg.mode_name, stream_gate.streamon_count);
+        } else if (gate_act == CAM_GATE_ACT_STREAMOFF) {
+            /* Drain any final RELEASE packets without QBUFing, then drop to 0 MB/s DMA.
+             * In the normal Greenlight case held_count == 0 (all buffers released on Reverse
+             * exit), so ipc_fd stays open with all EGLImageKHR handles warm for <0.05 ms re-entry! */
+            if (ipc_fd >= 0) {
+                (void)cam_ipc_drain_releases(&ipc_fd, fd, 0, &dmabuf_ring);
+            }
+            if (ipc_fd >= 0 && dmabuf_ring.held_count > 0u) {
+                cam_ipc_reset_for_stream_restart(
+                    &ipc_fd, &dmabuf_ring, &last_ipc_try_ms, "idle_streamoff_reclaim");
+            }
+            if (xioctl(fd, VIDIOC_STREAMOFF, &type) < 0) {
+                cam_log("V4L2_CAM_ERR: idle VIDIOC_STREAMOFF failed: %s\n", strerror(errno));
+                break;
+            }
+            stream_active = 0;
+            cam_stream_gate_commit_streamoff(&stream_gate);
+            cam_dmabuf_ring_on_stream_restart(&dmabuf_ring);
+            cam_resync_init(&resync);
+            bg_hw_locked = -1;
+            logged_locked = 0;
+            hdr->active = 0u;
+            hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
+            last_published_sig = hdr->reserved[2];
+            __sync_synchronize();
+            cam_log("V4L2_CAM_IDLE_STREAMOFF: dma=%llu published_seq=%u ipc=%d deint=%s cycle=%u\n",
+                    (unsigned long long)dma_frames, seq, (ipc_fd >= 0) ? 1 : 0,
+                    pipe_cfg.mode_name, stream_gate.streamoff_count);
+        }
+
         struct pollfd pfds[3];
-        pfds[0].fd = fd;
-        pfds[0].events = POLLIN | (fim_enabled ? POLLPRI : 0);
-        pfds[0].revents = 0;
-        nfds_t nfds = 1;
+        nfds_t nfds = 0;
+        int v4l2_idx = -1;
         int listen_idx = -1;
         int ipc_idx = -1;
+        if (stream_active) {
+            v4l2_idx = (int)nfds;
+            pfds[nfds].fd = fd;
+            pfds[nfds].events = POLLIN | (fim_enabled ? POLLPRI : 0);
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
         if (ipc_listen_fd >= 0) {
             listen_idx = (int)nfds;
             pfds[nfds].fd = ipc_listen_fd;
@@ -1442,7 +1602,8 @@ int main(int argc, char **argv) {
             nfds++;
         }
 
-        int pr = poll(pfds, nfds, 200);
+        int poll_timeout_ms = cam_stream_gate_poll_timeout_ms(&stream_gate, mono_ms());
+        int pr = poll((nfds > 0) ? pfds : NULL, nfds, poll_timeout_ms);
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1451,25 +1612,30 @@ int main(int argc, char **argv) {
             break;
         }
 
-        /* Always drain consumer RELEASE(idx) -> VIDIOC_QBUF BEFORE accept/DQBUF so IDMAC never starves
-         * and dead consumer POLLHUP immediately frees the single-consumer slot for instant reconnect! */
+        /* Always drain consumer RELEASE(idx) -> VIDIOC_QBUF (only while streaming!) BEFORE accept/DQBUF
+         * so IDMAC never starves and dead consumer POLLHUP immediately frees the single-consumer slot. */
         if (ipc_idx >= 0 && (pfds[ipc_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            if (cam_ipc_drain_releases(&ipc_fd, fd, &dmabuf_ring) == -2) {
+            if (cam_ipc_drain_releases(&ipc_fd, fd, stream_active, &dmabuf_ring) == -2) {
                 break;
             }
         }
 
-        /* Accept new Guest connections immediately (<1 ms) and push REGISTER_BUFFERS_V2 */
+        /* Accept new Guest connections immediately (<1 ms) and push REGISTER_BUFFERS_V2 (even while IDLE!) */
         if (listen_idx >= 0 && (pfds[listen_idx].revents & POLLIN)) {
             if (cam_ipc_accept_pending(
-                    ipc_listen_fd, &ipc_fd, fd, &dmabuf_ring, cam_sock_path,
+                    ipc_listen_fd, &ipc_fd, fd, stream_active, &dmabuf_ring, cam_sock_path,
                     dmabuf_fds, nbufs, (uint32_t)src_w, (uint32_t)src_h,
                     (uint32_t)bpl, (uint32_t)blens[0]) == -2) {
                 break;
             }
         }
 
-        int demand = (*demand_ptr != 0u);
+        if (!stream_active) {
+            continue;
+        }
+
+        rev_state = cam_state_shm_sync_and_read_reverse(&state_shm, mono_ms());
+        demand = cam_fuse_reverse_demand(*demand_ptr, rev_state);
         if (cam_resync_on_demand_preserve_bg_lock(&resync, demand, bg_hw_locked)) {
             /* Park -> Reverse rising edge: discard any stale FIM events queued while idle. */
             if (fim_enabled) {
@@ -1490,10 +1656,14 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0
-            && (pfds[0].revents & POLLIN) == 0) {
+        if (v4l2_idx < 0) {
+            continue;
+        }
+
+        if ((pfds[v4l2_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0
+            && (pfds[v4l2_idx].revents & POLLIN) == 0) {
             cam_log("V4L2_CAM_ERR: v4l2 poll error revents=0x%x dma=%llu\n",
-                    (unsigned)pfds[0].revents, (unsigned long long)dma_frames);
+                    (unsigned)pfds[v4l2_idx].revents, (unsigned long long)dma_frames);
             if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, dma_frames)) {
                 vdic_fallback_reason = "poll_err_before_first_frame";
             }
@@ -1502,7 +1672,7 @@ int main(int argc, char **argv) {
 
         /* Drain i.MX6Q FIM rolling/vertical-sync events (bounded per Reverse engagement!) */
         int fim_err = 0;
-        if (pfds[0].revents & POLLPRI) {
+        if (pfds[v4l2_idx].revents & POLLPRI) {
             fim_err = drain_fim_events(fd);
         }
         if (fim_err && demand) {
@@ -1535,7 +1705,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (!(pfds[0].revents & POLLIN)) {
+        if (!(pfds[v4l2_idx].revents & POLLIN)) {
             continue;
         }
 
@@ -1560,7 +1730,8 @@ int main(int argc, char **argv) {
         (void)cam_dmabuf_ring_on_dqbuf(&dmabuf_ring, b.index);
         dma_frames++;
 
-        demand = (*demand_ptr != 0u);
+        rev_state = cam_state_shm_sync_and_read_reverse(&state_shm, mono_ms());
+        demand = cam_fuse_reverse_demand(*demand_ptr, rev_state);
         if (cam_resync_on_demand_preserve_bg_lock(&resync, demand, bg_hw_locked)) {
             if (fim_enabled) {
                 (void)drain_fim_events(fd);
@@ -1668,12 +1839,12 @@ int main(int argc, char **argv) {
         if (ipc_fd >= 0 && demand) {
             hdr->reserved[2] = sig_state;
             __sync_synchronize();
-            if (cam_ipc_drain_releases(&ipc_fd, fd, &dmabuf_ring) == -2) {
+            if (cam_ipc_drain_releases(&ipc_fd, fd, stream_active, &dmabuf_ring) == -2) {
                 break;
             }
             if (ipc_fd >= 0 && cam_dmabuf_ring_can_present(&dmabuf_ring)) {
                 int ps = cam_ipc_send_present(
-                    &ipc_fd, fd, &dmabuf_ring, b.index, seq + 1u, last_fps_x10, sig_state);
+                    &ipc_fd, fd, stream_active, &dmabuf_ring, b.index, seq + 1u, last_fps_x10, sig_state);
                 if (ps == 1) {
                     seq++;
                     (void)cam_dmabuf_ring_mark_presented(&dmabuf_ring, b.index);
@@ -1785,12 +1956,16 @@ int main(int argc, char **argv) {
         close(ipc_fd);
         ipc_fd = -1;
     }
-    xioctl(fd, VIDIOC_STREAMOFF, &type);
-    stream_active = 0;
-    cam_log("V4L2_CAM_STOP: published_seq=%u dma=%llu deint=%s\n",
-            seq, (unsigned long long)dma_frames, pipe_cfg.mode_name);
+    if (stream_active) {
+        xioctl(fd, VIDIOC_STREAMOFF, &type);
+        stream_active = 0;
+    }
+    cam_log("V4L2_CAM_STOP: published_seq=%u dma=%llu deint=%s cycles_on=%u cycles_off=%u\n",
+            seq, (unsigned long long)dma_frames, pipe_cfg.mode_name,
+            stream_gate.streamon_count, stream_gate.streamoff_count);
 
 cleanup:
+    cam_state_shm_close(&state_shm);
     if (stream_active && fd >= 0) {
         xioctl(fd, VIDIOC_STREAMOFF, &type);
         stream_active = 0;

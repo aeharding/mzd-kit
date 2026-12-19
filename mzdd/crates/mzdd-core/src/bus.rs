@@ -3,9 +3,49 @@
 //! and board-specific HAL adapters (such as `mzd-hal-mazda-gen1`).
 
 use mzd_protocol::{
-    AudioEqParam, AudioStream, CarKey, IgnitionState, MzdInputEvent, PowertrainTelemetry,
-    RadioBand, TimeObservation, VehicleGear,
+    AudioEqParam, CarKey, IgnitionState, MzdInputEvent, PowertrainTelemetry, RadioBand,
+    TimeObservation, VehicleGear,
 };
+
+/// Decoded external-amp status frame (`0x019b` `AMP_Status_2` on Mazda Gen-1 Bose).
+///
+/// Verified against 411/411 real-car Bose frames across Drives 7/8/9a & Wave 18A:
+/// bits 5/6/7 (`bthf_vol_active`, `ringtone_vol_active`, `navi_vol_active`) are 1-byte
+/// boolean active-group flags (`0 = inactive`, `1 = active`), while bit 11 (`volume`)
+/// carries the single shared `0..=63` volume of whichever group is active
+/// (`Nav > Call > Voice > Media`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AmpStatus2Snapshot {
+    pub event_mute: Option<bool>,
+    pub sw_mute: Option<bool>,
+    pub system_mute: Option<bool>,
+    pub bthf_vol_active: Option<bool>,
+    pub ringtone_vol_active: Option<bool>,
+    pub navi_vol_active: Option<bool>,
+    pub volume: Option<u8>,
+}
+
+impl AmpStatus2Snapshot {
+    /// Returns `true` if at least one recognized non-SNA field was decoded.
+    pub const fn has_any_field(&self) -> bool {
+        self.event_mute.is_some()
+            || self.sw_mute.is_some()
+            || self.system_mute.is_some()
+            || self.bthf_vol_active.is_some()
+            || self.ringtone_vol_active.is_some()
+            || self.navi_vol_active.is_some()
+            || self.volume.is_some()
+    }
+
+    /// Returns `true` if any volume, `sw_mute`, or active-group flag is present.
+    pub const fn has_audio_state(&self) -> bool {
+        self.sw_mute.is_some()
+            || self.bthf_vol_active.is_some()
+            || self.ringtone_vol_active.is_some()
+            || self.navi_vol_active.is_some()
+            || self.volume.is_some()
+    }
+}
 
 /// Normalized hardware event emitted upward by a board HAL into [`crate::engine::MzdCoreEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,11 +82,7 @@ pub enum HwBusEvent {
     Powertrain(PowertrainTelemetry),
     BatteryMv(u16),
     DoorUnlockWake,
-    AmpVolumeStatus {
-        stream: AudioStream,
-        volume: Option<u8>,
-        sw_mute: Option<bool>,
-    },
+    AmpStatus2(AmpStatus2Snapshot),
     AmpTrim {
         bose_amp: bool,
     },

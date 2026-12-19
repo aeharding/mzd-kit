@@ -8,9 +8,10 @@
 
 use super::{cstr_to_string, with_c_symbol, GlConfig};
 use crate::drm_common::{
-    compute_swap_telemetry, env_drm_device, select_kms_card, DrmCardProbe, FlipSubmission,
-    PageFlipTracker, SwapTelemetry, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, KMS_DISCOVERY_POLL,
-    KMS_DISCOVERY_TIMEOUT, MAX_DRM_CARD_SCAN,
+    compute_swap_telemetry, dedup_overlay_gem_handles, env_drm_device, select_kms_card,
+    validate_direct_overlay_slot, DirectOverlaySlotDesc, DrmCardProbe, FlipSubmission,
+    OverlayFlipState, PageFlipTracker, SwapTelemetry, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12,
+    DRM_FORMAT_XRGB8888, KMS_DISCOVERY_POLL, KMS_DISCOVERY_TIMEOUT, MAX_DRM_CARD_SCAN,
 };
 use crate::error::DisplayError;
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr};
@@ -26,14 +27,32 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Linux UAPI DRM master ioctls (verified against armhf & aarch64 <drm/drm.h>).
+// Linux UAPI DRM ioctls (compiler-verified against ARMv7 & x86_64 <drm/drm.h> & <drm/drm_mode.h>).
+const DRM_IOCTL_GEM_CLOSE: libc::c_ulong = 0x4008_6409;
+const DRM_IOCTL_SET_CLIENT_CAP: libc::c_ulong = 0x4010_640d;
 const DRM_IOCTL_SET_MASTER: libc::c_ulong = 0x0000_641e;
 const DRM_IOCTL_DROP_MASTER: libc::c_ulong = 0x0000_641f;
+const DRM_IOCTL_PRIME_FD_TO_HANDLE: libc::c_ulong = 0xc00c_642e;
+const DRM_IOCTL_MODE_GETPROPERTY: libc::c_ulong = 0xc040_64aa;
+const DRM_IOCTL_MODE_GETPLANERESOURCES: libc::c_ulong = 0xc010_64b5;
+const DRM_IOCTL_MODE_GETPLANE: libc::c_ulong = 0xc020_64b6;
+const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: libc::c_ulong = 0xc020_64b9;
+const DRM_IOCTL_MODE_ATOMIC: libc::c_ulong = 0xc038_64bc;
 
+const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+
+const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
 const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_MODE_CONNECTOR_LVDS: u32 = 7;
 const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
+const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
+const DRM_MODE_PROP_RANGE: u32 = 1 << 1;
+const DRM_MODE_PROP_IMMUTABLE: u32 = 1 << 2;
+const DRM_MODE_PROP_ENUM: u32 = 1 << 3;
+const DRM_PLANE_TYPE_OVERLAY: u64 = 0;
+const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
 const DRM_EVENT_CONTEXT_VERSION: c_int = 2;
 
 const GBM_FORMAT_XRGB8888: u32 = DRM_FORMAT_XRGB8888;
@@ -517,10 +536,482 @@ fn drm_ioctl_noarg(fd: RawFd, req: libc::c_ulong) -> io::Result<()> {
     }
 }
 
+fn drm_ioctl<T>(fd: RawFd, req: libc::c_ulong, arg: &mut T) -> io::Result<()> {
+    loop {
+        if unsafe { libc::ioctl(fd, req as _, arg as *mut T) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmGemClose {
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmSetClientCap {
+    capability: u64,
+    value: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmPrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeGetPlaneRes {
+    plane_id_ptr: u64,
+    count_planes: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeGetPlane {
+    plane_id: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    possible_crtcs: u32,
+    gamma_size: u32,
+    count_format_types: u32,
+    format_type_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeObjGetProperties {
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_props: u32,
+    obj_id: u32,
+    obj_type: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmModePropertyEnum {
+    value: u64,
+    name: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeGetProperty {
+    values_ptr: u64,
+    enum_blob_ptr: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [u8; 32],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeAtomic {
+    flags: u32,
+    count_objs: u32,
+    objs_ptr: u64,
+    count_props_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    reserved: u64,
+    user_data: u64,
+}
+
+// Compile-time UAPI size locks matching ARMv7 & x86_64 Linux <drm/drm.h> & <drm/drm_mode.h>.
+const _: () = assert!(core::mem::size_of::<DrmGemClose>() == 8);
+const _: () = assert!(core::mem::size_of::<DrmSetClientCap>() == 16);
+const _: () = assert!(core::mem::size_of::<DrmPrimeHandle>() == 12);
+const _: () = assert!(core::mem::size_of::<DrmModeGetPlaneRes>() == 16);
+const _: () = assert!(core::mem::size_of::<DrmModeGetPlane>() == 32);
+const _: () = assert!(core::mem::size_of::<DrmModeObjGetProperties>() == 32);
+const _: () = assert!(core::mem::size_of::<DrmModePropertyEnum>() == 40);
+const _: () = assert!(core::mem::size_of::<DrmModeGetProperty>() == 64);
+const _: () = assert!(core::mem::size_of::<DrmModeAtomic>() == 56);
+
+fn prop_name_str(raw: &[u8; 32]) -> &str {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    core::str::from_utf8(&raw[..end]).unwrap_or("")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlanePropIds {
+    plane_id: u32,
+    fb_id: u32,
+    crtc_id: u32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    crtc_x: u32,
+    crtc_y: u32,
+    crtc_w: u32,
+    crtc_h: u32,
+    /// Optional mutable `zpos` property ID and max range value (e.g. `2` on Mazda `DP-FG`).
+    zpos_max: Option<(u32, u64)>,
+    /// Optional mutable `COLOR_ENCODING` property ID and `BT.601` enum value (`0`).
+    color_encoding_bt601: Option<(u32, u64)>,
+    /// Optional mutable `COLOR_RANGE` property ID and `limited` enum value (`0`).
+    color_range_limited: Option<(u32, u64)>,
+}
+
+struct AtomicOverlayCaps {
+    primary: PlanePropIds,
+    overlay: PlanePropIds,
+    overlay_formats: Vec<u32>,
+}
+
+struct RegisteredOverlaySlot {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Zero-allocation stack builder for `DRM_IOCTL_MODE_ATOMIC` commits on the 60 Hz hot path.
+struct AtomicCommitBuilder {
+    objs: [u32; 2],
+    count_props: [u32; 2],
+    props: [u32; 28],
+    vals: [u64; 28],
+    n_objs: usize,
+    n_props: usize,
+}
+
+impl AtomicCommitBuilder {
+    const fn new() -> Self {
+        Self {
+            objs: [0; 2],
+            count_props: [0; 2],
+            props: [0; 28],
+            vals: [0; 28],
+            n_objs: 0,
+            n_props: 0,
+        }
+    }
+
+    #[inline]
+    fn push_prop(&mut self, obj_idx: usize, prop_id: u32, value: u64) {
+        self.props[self.n_props] = prop_id;
+        self.vals[self.n_props] = value;
+        self.n_props += 1;
+        self.count_props[obj_idx] += 1;
+    }
+
+    fn push_plane_enable(
+        &mut self,
+        p: &PlanePropIds,
+        crtc_id: u32,
+        fb_id: u32,
+        src_size: (u32, u32),
+        crtc_size: (u32, u32),
+        apply_overlay_extras: bool,
+    ) {
+        let (src_w, src_h) = src_size;
+        let (crtc_w, crtc_h) = crtc_size;
+        let obj_idx = self.n_objs;
+        self.objs[obj_idx] = p.plane_id;
+        self.count_props[obj_idx] = 0;
+        self.n_objs += 1;
+
+        self.push_prop(obj_idx, p.fb_id, u64::from(fb_id));
+        self.push_prop(obj_idx, p.crtc_id, u64::from(crtc_id));
+        self.push_prop(obj_idx, p.src_x, 0);
+        self.push_prop(obj_idx, p.src_y, 0);
+        self.push_prop(obj_idx, p.src_w, u64::from(src_w) << 16);
+        self.push_prop(obj_idx, p.src_h, u64::from(src_h) << 16);
+        self.push_prop(obj_idx, p.crtc_x, 0);
+        self.push_prop(obj_idx, p.crtc_y, 0);
+        self.push_prop(obj_idx, p.crtc_w, u64::from(crtc_w));
+        self.push_prop(obj_idx, p.crtc_h, u64::from(crtc_h));
+        if apply_overlay_extras {
+            if let Some((pid, zmax)) = p.zpos_max {
+                self.push_prop(obj_idx, pid, zmax);
+            }
+            if let Some((pid, enc)) = p.color_encoding_bt601 {
+                self.push_prop(obj_idx, pid, enc);
+            }
+            if let Some((pid, rng)) = p.color_range_limited {
+                self.push_prop(obj_idx, pid, rng);
+            }
+        }
+    }
+
+    fn push_plane_disable(&mut self, p: &PlanePropIds) {
+        let obj_idx = self.n_objs;
+        self.objs[obj_idx] = p.plane_id;
+        self.count_props[obj_idx] = 0;
+        self.n_objs += 1;
+
+        self.push_prop(obj_idx, p.fb_id, 0);
+        self.push_prop(obj_idx, p.crtc_id, 0);
+        self.push_prop(obj_idx, p.src_x, 0);
+        self.push_prop(obj_idx, p.src_y, 0);
+        self.push_prop(obj_idx, p.src_w, 0);
+        self.push_prop(obj_idx, p.src_h, 0);
+        self.push_prop(obj_idx, p.crtc_x, 0);
+        self.push_prop(obj_idx, p.crtc_y, 0);
+        self.push_prop(obj_idx, p.crtc_w, 0);
+        self.push_prop(obj_idx, p.crtc_h, 0);
+    }
+
+    fn commit(&self, fd: RawFd, flags: u32, user_data: u64) -> io::Result<()> {
+        let mut req = DrmModeAtomic {
+            flags,
+            count_objs: self.n_objs as u32,
+            objs_ptr: self.objs.as_ptr() as usize as u64,
+            count_props_ptr: self.count_props.as_ptr() as usize as u64,
+            props_ptr: self.props.as_ptr() as usize as u64,
+            prop_values_ptr: self.vals.as_ptr() as usize as u64,
+            reserved: 0,
+            user_data,
+        };
+        drm_ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &mut req)
+    }
+}
+
+fn discover_plane_props(fd: RawFd, plane_id: u32) -> Option<(u64, PlanePropIds)> {
+    let mut obj = DrmModeObjGetProperties {
+        obj_id: plane_id,
+        obj_type: DRM_MODE_OBJECT_PLANE,
+        ..DrmModeObjGetProperties::default()
+    };
+    drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut obj).ok()?;
+    let count = obj.count_props as usize;
+    if count == 0 || count > 128 {
+        return None;
+    }
+    let mut prop_ids = vec![0u32; count];
+    let mut prop_vals = vec![0u64; count];
+    obj.props_ptr = prop_ids.as_mut_ptr() as usize as u64;
+    obj.prop_values_ptr = prop_vals.as_mut_ptr() as usize as u64;
+    drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut obj).ok()?;
+
+    let mut plane_type: Option<u64> = None;
+    let mut fb_id = 0u32;
+    let mut crtc_id = 0u32;
+    let mut src_x = 0u32;
+    let mut src_y = 0u32;
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    let mut crtc_x = 0u32;
+    let mut crtc_y = 0u32;
+    let mut crtc_w = 0u32;
+    let mut crtc_h = 0u32;
+    let mut zpos_max: Option<(u32, u64)> = None;
+    let mut color_encoding_bt601: Option<(u32, u64)> = None;
+    let mut color_range_limited: Option<(u32, u64)> = None;
+
+    for (&pid, &val) in prop_ids.iter().zip(prop_vals.iter()) {
+        let mut gp = DrmModeGetProperty {
+            prop_id: pid,
+            ..DrmModeGetProperty::default()
+        };
+        if drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut gp).is_err() {
+            continue;
+        }
+        let name = prop_name_str(&gp.name);
+        let mutable = (gp.flags & DRM_MODE_PROP_IMMUTABLE) == 0;
+        match name {
+            "type" => plane_type = Some(val),
+            "FB_ID" => fb_id = pid,
+            "CRTC_ID" => crtc_id = pid,
+            "SRC_X" => src_x = pid,
+            "SRC_Y" => src_y = pid,
+            "SRC_W" => src_w = pid,
+            "SRC_H" => src_h = pid,
+            "CRTC_X" => crtc_x = pid,
+            "CRTC_Y" => crtc_y = pid,
+            "CRTC_W" => crtc_w = pid,
+            "CRTC_H" => crtc_h = pid,
+            "zpos" if mutable && (gp.flags & DRM_MODE_PROP_RANGE) != 0 && gp.count_values >= 2 => {
+                let cv = (gp.count_values as usize).min(16);
+                let mut vals = vec![0u64; cv];
+                gp.values_ptr = vals.as_mut_ptr() as usize as u64;
+                gp.count_values = cv as u32;
+                gp.count_enum_blobs = 0;
+                if drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut gp).is_ok() {
+                    zpos_max = Some((pid, vals[1]));
+                }
+            }
+            "COLOR_ENCODING"
+                if mutable && (gp.flags & DRM_MODE_PROP_ENUM) != 0 && gp.count_enum_blobs > 0 =>
+            {
+                let ce = (gp.count_enum_blobs as usize).min(16);
+                let mut enums = vec![DrmModePropertyEnum::default(); ce];
+                gp.enum_blob_ptr = enums.as_mut_ptr() as usize as u64;
+                gp.count_enum_blobs = ce as u32;
+                gp.count_values = 0;
+                if drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut gp).is_ok() {
+                    if let Some(e) = enums
+                        .iter()
+                        .find(|e| prop_name_str(&e.name).contains("601"))
+                    {
+                        color_encoding_bt601 = Some((pid, e.value));
+                    }
+                }
+            }
+            "COLOR_RANGE"
+                if mutable && (gp.flags & DRM_MODE_PROP_ENUM) != 0 && gp.count_enum_blobs > 0 =>
+            {
+                let ce = (gp.count_enum_blobs as usize).min(16);
+                let mut enums = vec![DrmModePropertyEnum::default(); ce];
+                gp.enum_blob_ptr = enums.as_mut_ptr() as usize as u64;
+                gp.count_enum_blobs = ce as u32;
+                gp.count_values = 0;
+                if drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut gp).is_ok() {
+                    if let Some(e) = enums.iter().find(|e| {
+                        prop_name_str(&e.name)
+                            .to_ascii_lowercase()
+                            .contains("limited")
+                    }) {
+                        color_range_limited = Some((pid, e.value));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let ptype = plane_type?;
+    if fb_id == 0
+        || crtc_id == 0
+        || src_x == 0
+        || src_y == 0
+        || src_w == 0
+        || src_h == 0
+        || crtc_x == 0
+        || crtc_y == 0
+        || crtc_w == 0
+        || crtc_h == 0
+    {
+        return None;
+    }
+
+    Some((
+        ptype,
+        PlanePropIds {
+            plane_id,
+            fb_id,
+            crtc_id,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            crtc_x,
+            crtc_y,
+            crtc_w,
+            crtc_h,
+            zpos_max,
+            color_encoding_bt601,
+            color_range_limited,
+        },
+    ))
+}
+
+fn discover_atomic_overlay(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayCaps> {
+    if crtc_idx >= 32 {
+        return None;
+    }
+    let crtc_bit = 1u32 << crtc_idx;
+
+    let mut cap_univ = DrmSetClientCap {
+        capability: DRM_CLIENT_CAP_UNIVERSAL_PLANES,
+        value: 1,
+    };
+    drm_ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &mut cap_univ).ok()?;
+
+    let mut cap_atomic = DrmSetClientCap {
+        capability: DRM_CLIENT_CAP_ATOMIC,
+        value: 1,
+    };
+    drm_ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &mut cap_atomic).ok()?;
+
+    let mut pres = DrmModeGetPlaneRes::default();
+    drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut pres).ok()?;
+    let n_planes = pres.count_planes as usize;
+    if n_planes == 0 || n_planes > 64 {
+        return None;
+    }
+    let mut plane_ids = vec![0u32; n_planes];
+    pres.plane_id_ptr = plane_ids.as_mut_ptr() as usize as u64;
+    drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut pres).ok()?;
+
+    let mut primary: Option<PlanePropIds> = None;
+    let mut overlay: Option<(PlanePropIds, Vec<u32>)> = None;
+
+    for &pid in &plane_ids {
+        let mut gp = DrmModeGetPlane {
+            plane_id: pid,
+            ..DrmModeGetPlane::default()
+        };
+        if drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &mut gp).is_err() {
+            continue;
+        }
+        if (gp.possible_crtcs & crtc_bit) == 0 {
+            continue;
+        }
+        let n_fmts = (gp.count_format_types as usize).min(128);
+        let mut fmts = vec![0u32; n_fmts];
+        if n_fmts > 0 {
+            gp.format_type_ptr = fmts.as_mut_ptr() as usize as u64;
+            gp.count_format_types = n_fmts as u32;
+            if drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &mut gp).is_err() {
+                continue;
+            }
+        }
+
+        let Some((ptype, props)) = discover_plane_props(fd, pid) else {
+            continue;
+        };
+        if ptype == DRM_PLANE_TYPE_PRIMARY && primary.is_none() {
+            primary = Some(props);
+        } else if ptype == DRM_PLANE_TYPE_OVERLAY
+            && fmts.contains(&DRM_FORMAT_NV12)
+            && overlay.is_none()
+        {
+            overlay = Some((props, fmts));
+        }
+        if primary.is_some() && overlay.is_some() {
+            break;
+        }
+    }
+
+    let (overlay_props, overlay_formats) = overlay?;
+    Some(AtomicOverlayCaps {
+        primary: primary?,
+        overlay: overlay_props,
+        overlay_formats,
+    })
+}
+
+fn drm_gem_close(fd: RawFd, handle: u32) {
+    if handle != 0 {
+        let mut arg = DrmGemClose { handle, pad: 0 };
+        let _ = drm_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &mut arg);
+    }
+}
+
 struct DiscoveredCard {
     file: File,
     conn_id: u32,
     crtc_id: u32,
+    crtc_idx: u32,
     mode: DrmModeModeInfo,
 }
 
@@ -538,6 +1029,10 @@ pub struct DrmEglDisplay {
     saved_crtc: *mut DrmModeCrtc,
     flip_state: Box<PageFlipState>,
     flip_tracker: PageFlipTracker<*mut GbmBo>,
+    atomic_overlay: Option<AtomicOverlayCaps>,
+    overlay_slots: Vec<RegisteredOverlaySlot>,
+    overlay_gem_handles: Vec<u32>,
+    overlay_flip: OverlayFlipState,
     pending_submit_instant: Option<Instant>,
     last_vsync_us: Option<u64>,
     last_swap_instant: Option<Instant>,
@@ -588,7 +1083,7 @@ impl DrmEglDisplay {
                     continue;
                 };
                 match Self::discover_mode(libs, file.as_raw_fd()) {
-                    Ok((is_lvds, conn_id, crtc_id, mode)) => {
+                    Ok((is_lvds, conn_id, crtc_id, crtc_idx, mode)) => {
                         probes.push(DrmCardProbe {
                             card_index: idx,
                             has_kms: true,
@@ -598,6 +1093,7 @@ impl DrmEglDisplay {
                             file,
                             conn_id,
                             crtc_id,
+                            crtc_idx,
                             mode,
                         });
                     }
@@ -649,7 +1145,8 @@ impl DrmEglDisplay {
             .custom_flags(libc::O_CLOEXEC)
             .open(card_path)
             .map_err(|e| DisplayError::Drm(format!("open {} failed: {e}", card_path.display())))?;
-        let (_is_lvds, conn_id, crtc_id, mode) = Self::discover_mode(libs, file.as_raw_fd())?;
+        let (_is_lvds, conn_id, crtc_id, crtc_idx, mode) =
+            Self::discover_mode(libs, file.as_raw_fd())?;
         Self::open_discovered(
             libs,
             card_path.to_path_buf(),
@@ -657,6 +1154,7 @@ impl DrmEglDisplay {
                 file,
                 conn_id,
                 crtc_id,
+                crtc_idx,
                 mode,
             },
             config,
@@ -735,6 +1233,8 @@ impl DrmEglDisplay {
             (libs.gles2.viewport)(0, 0, width as c_int, height as c_int);
         }
 
+        let atomic_overlay = discover_atomic_overlay(fd, card.crtc_idx);
+
         Ok(Self {
             libs,
             drm_file: card.file,
@@ -749,6 +1249,10 @@ impl DrmEglDisplay {
             saved_crtc,
             flip_state: Box::new(PageFlipState::default()),
             flip_tracker: PageFlipTracker::new(),
+            atomic_overlay,
+            overlay_slots: Vec::new(),
+            overlay_gem_handles: Vec::new(),
+            overlay_flip: OverlayFlipState::new(),
             pending_submit_instant: None,
             last_vsync_us: None,
             last_swap_instant: None,
@@ -764,7 +1268,7 @@ impl DrmEglDisplay {
     fn discover_mode(
         libs: &PlatformLibs,
         fd: RawFd,
-    ) -> Result<(bool, u32, u32, DrmModeModeInfo), DisplayError> {
+    ) -> Result<(bool, u32, u32, u32, DrmModeModeInfo), DisplayError> {
         unsafe {
             let res = (libs.drm.get_resources)(fd);
             if res.is_null() {
@@ -791,7 +1295,7 @@ impl DrmEglDisplay {
                 ));
             }
 
-            let mut best: Option<(bool, u32, u32, DrmModeModeInfo)> = None;
+            let mut best: Option<(bool, u32, u32, u32, DrmModeModeInfo)> = None;
             for &cid in &connectors {
                 let conn = (libs.drm.get_connector)(fd, cid);
                 if conn.is_null() {
@@ -865,7 +1369,8 @@ impl DrmEglDisplay {
                 let is_lvds = (*conn).connector_type == DRM_MODE_CONNECTOR_LVDS;
                 (libs.drm.free_connector)(conn);
 
-                let candidate = (is_lvds, cid, chosen_crtc, chosen_mode);
+                let crtc_idx = crtcs.iter().position(|&c| c == chosen_crtc).unwrap_or(0) as u32;
+                let candidate = (is_lvds, cid, chosen_crtc, crtc_idx, chosen_mode);
                 if is_lvds {
                     best = Some(candidate);
                     break;
@@ -1145,6 +1650,235 @@ impl DrmEglDisplay {
         self.gbm_device
     }
 
+    #[inline]
+    pub fn supports_direct_overlay(&self) -> bool {
+        self.atomic_overlay.is_some()
+    }
+
+    #[inline]
+    pub fn is_direct_overlay_active(&self) -> bool {
+        self.overlay_flip.is_overlay_active()
+    }
+
+    fn active_gbm_gem_handles(&self) -> [u32; 2] {
+        let (front_bo, pending_bo) = self.flip_tracker.active_handles();
+        let h0 = front_bo
+            .map(|bo| unsafe { (self.libs.gbm.bo_get_handle)(bo).u32_ })
+            .unwrap_or(0);
+        let h1 = pending_bo
+            .map(|bo| unsafe { (self.libs.gbm.bo_get_handle)(bo).u32_ })
+            .unwrap_or(0);
+        [h0, h1]
+    }
+
+    fn disable_direct_overlay_sync(&mut self) {
+        if !self.overlay_flip.is_overlay_active() {
+            return;
+        }
+        if self.master_held {
+            if let Some(ref caps) = self.atomic_overlay {
+                let mut builder = AtomicCommitBuilder::new();
+                builder.push_plane_disable(&caps.overlay);
+                let _ = builder.commit(self.drm_file.as_raw_fd(), 0, 0);
+            }
+        }
+        self.overlay_flip.on_overlay_disabled_sync();
+    }
+
+    pub fn clear_direct_overlay_pool(&mut self) {
+        if self.is_flip_pending() {
+            let _ = self.wait_flip(Duration::from_millis(100));
+        }
+        self.disable_direct_overlay_sync();
+
+        let fd = self.drm_file.as_raw_fd();
+        for slot in self.overlay_slots.drain(..) {
+            if slot.fb_id != 0 {
+                unsafe {
+                    let _ = (self.libs.drm.rm_fb)(fd, slot.fb_id);
+                }
+            }
+        }
+        let gbm_handles = self.active_gbm_gem_handles();
+        let raw_handles = core::mem::take(&mut self.overlay_gem_handles);
+        for h in dedup_overlay_gem_handles(&raw_handles, &gbm_handles) {
+            drm_gem_close(fd, h);
+        }
+    }
+
+    pub fn register_direct_overlay_pool(
+        &mut self,
+        slots: &[DirectOverlaySlotDesc],
+    ) -> Result<bool, DisplayError> {
+        self.clear_direct_overlay_pool();
+
+        if slots.is_empty() {
+            return Ok(false);
+        }
+        let Some(ref caps) = self.atomic_overlay else {
+            return Ok(false);
+        };
+        for desc in slots {
+            if !caps.overlay_formats.contains(&desc.fourcc) {
+                return Ok(false);
+            }
+        }
+
+        let fd = self.drm_file.as_raw_fd();
+        let mut created_slots: Vec<RegisteredOverlaySlot> = Vec::with_capacity(slots.len());
+        let mut created_handles: Vec<u32> = Vec::with_capacity(slots.len());
+
+        for desc in slots {
+            let (plane_count, pitches, offsets) = match validate_direct_overlay_slot(desc) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let gbm_handles = self.active_gbm_gem_handles();
+                    for s in created_slots {
+                        unsafe {
+                            let _ = (self.libs.drm.rm_fb)(fd, s.fb_id);
+                        }
+                    }
+                    for h in dedup_overlay_gem_handles(&created_handles, &gbm_handles) {
+                        drm_gem_close(fd, h);
+                    }
+                    return Err(DisplayError::InvalidInput(msg.to_string()));
+                }
+            };
+
+            let mut prime = DrmPrimeHandle {
+                handle: 0,
+                flags: 0,
+                fd: desc.dmabuf_fd,
+            };
+            if let Err(e) = drm_ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut prime) {
+                let gbm_handles = self.active_gbm_gem_handles();
+                for s in created_slots {
+                    unsafe {
+                        let _ = (self.libs.drm.rm_fb)(fd, s.fb_id);
+                    }
+                }
+                for h in dedup_overlay_gem_handles(&created_handles, &gbm_handles) {
+                    drm_gem_close(fd, h);
+                }
+                return Err(DisplayError::Drm(format!(
+                    "DRM_IOCTL_PRIME_FD_TO_HANDLE(fd={}) failed: {e}",
+                    desc.dmabuf_fd
+                )));
+            }
+            created_handles.push(prime.handle);
+
+            let handles = if plane_count == 2 {
+                [prime.handle, prime.handle, 0, 0]
+            } else {
+                [prime.handle, 0, 0, 0]
+            };
+            let mut fb_id: u32 = 0;
+            let rc = unsafe {
+                (self.libs.drm.add_fb2)(
+                    fd,
+                    desc.width,
+                    desc.height,
+                    desc.fourcc,
+                    handles.as_ptr(),
+                    pitches.as_ptr(),
+                    offsets.as_ptr(),
+                    &mut fb_id,
+                    0,
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                let gbm_handles = self.active_gbm_gem_handles();
+                for s in created_slots {
+                    unsafe {
+                        let _ = (self.libs.drm.rm_fb)(fd, s.fb_id);
+                    }
+                }
+                for h in dedup_overlay_gem_handles(&created_handles, &gbm_handles) {
+                    drm_gem_close(fd, h);
+                }
+                return Err(DisplayError::Drm(format!(
+                    "drmModeAddFB2(fourcc=0x{:08x} {}x{} strides={:?} offsets={:?}) failed: {err}",
+                    desc.fourcc, desc.width, desc.height, pitches, offsets
+                )));
+            }
+
+            created_slots.push(RegisteredOverlaySlot {
+                fb_id,
+                width: desc.width,
+                height: desc.height,
+            });
+        }
+
+        self.overlay_slots = created_slots;
+        self.overlay_gem_handles = created_handles;
+        Ok(true)
+    }
+
+    pub fn begin_direct_overlay_flip(
+        &mut self,
+        slot_index: usize,
+    ) -> Result<FlipSubmission, DisplayError> {
+        if !self.master_held {
+            return Err(DisplayError::MasterDropped);
+        }
+        if self.is_flip_pending() {
+            return Err(DisplayError::FlipPending);
+        }
+        if !self.modeset_done {
+            return Err(DisplayError::Drm(
+                "direct overlay requires completed initial modeset".to_string(),
+            ));
+        }
+        let Some(ref caps) = self.atomic_overlay else {
+            return Err(DisplayError::Drm(
+                "atomic overlay unsupported on active DRM card".to_string(),
+            ));
+        };
+        let Some(slot) = self.overlay_slots.get(slot_index) else {
+            return Err(DisplayError::InvalidInput(format!(
+                "direct overlay slot_index={slot_index} out of bounds (pool={})",
+                self.overlay_slots.len()
+            )));
+        };
+
+        let t_submit = Instant::now();
+        let fd = self.drm_file.as_raw_fd();
+        let mut builder = AtomicCommitBuilder::new();
+        builder.push_plane_enable(
+            &caps.overlay,
+            self.crtc_id,
+            slot.fb_id,
+            (slot.width, slot.height),
+            (self.width, self.height),
+            true,
+        );
+
+        self.flip_state.waiting.store(true, Ordering::Release);
+        self.flip_state.vsync_us.store(0, Ordering::Release);
+        self.pending_submit_instant = Some(t_submit);
+        let user_data = (&*self.flip_state) as *const PageFlipState as usize as u64;
+
+        match builder.commit(
+            fd,
+            DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
+            user_data,
+        ) {
+            Ok(()) => {
+                self.overlay_flip.on_overlay_flip_submitted();
+                Ok(FlipSubmission::Pending)
+            }
+            Err(e) => {
+                self.flip_state.waiting.store(false, Ordering::Release);
+                self.pending_submit_instant = None;
+                Err(DisplayError::Drm(format!(
+                    "atomic DP-FG overlay flip(plane={}, fb={}) failed: {e}",
+                    caps.overlay.plane_id, slot.fb_id
+                )))
+            }
+        }
+    }
+
     pub fn get_proc_address(&self, name: &str) -> *const c_void {
         with_c_symbol(name, |cname| unsafe {
             let p = (self.libs.egl.get_proc_address)(cname);
@@ -1210,6 +1944,7 @@ impl DrmEglDisplay {
 
         let fd = self.drm_file.as_raw_fd();
         if !self.modeset_done {
+            self.disable_direct_overlay_sync();
             let mut conn_id = self.connector_id;
             let rc = unsafe {
                 (self.libs.drm.set_crtc)(
@@ -1244,6 +1979,44 @@ impl DrmEglDisplay {
             return Ok(FlipSubmission::Completed(telem));
         }
 
+        // Atomic 0-seam exit from DP-FG overlay back to GLES Primary: in ONE single atomic commit,
+        // flip Primary to `fb_id` AND disable Overlay (`FB_ID=0, CRTC_ID=0`) -> zero blink/gap!
+        if self.overlay_flip.is_overlay_active() {
+            if let Some(ref caps) = self.atomic_overlay {
+                let mut builder = AtomicCommitBuilder::new();
+                builder.push_plane_enable(
+                    &caps.primary,
+                    self.crtc_id,
+                    fb_id,
+                    (self.width, self.height),
+                    (self.width, self.height),
+                    false,
+                );
+                builder.push_plane_disable(&caps.overlay);
+
+                self.flip_state.waiting.store(true, Ordering::Release);
+                self.flip_state.vsync_us.store(0, Ordering::Release);
+                self.pending_submit_instant = Some(t_submit);
+                let user_data = (&*self.flip_state) as *const PageFlipState as usize as u64;
+                if builder
+                    .commit(
+                        fd,
+                        DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
+                        user_data,
+                    )
+                    .is_ok()
+                {
+                    self.flip_tracker.on_flip_submitted(next_bo);
+                    self.overlay_flip.on_gles_exit_flip_submitted();
+                    return Ok(FlipSubmission::Pending);
+                }
+                self.flip_state.waiting.store(false, Ordering::Release);
+                self.pending_submit_instant = None;
+            }
+            // Fallback if atomic exit failed: synchronously disable DP-FG before SetCrtc/page_flip.
+            self.disable_direct_overlay_sync();
+        }
+
         self.flip_state.waiting.store(true, Ordering::Release);
         self.flip_state.vsync_us.store(0, Ordering::Release);
         self.pending_submit_instant = Some(t_submit);
@@ -1254,6 +2027,7 @@ impl DrmEglDisplay {
 
         if flip_rc == 0 {
             self.flip_tracker.on_flip_submitted(next_bo);
+            self.overlay_flip.on_gles_flip_submitted();
             return Ok(FlipSubmission::Pending);
         }
 
@@ -1437,13 +2211,14 @@ impl DrmEglDisplay {
         if !self.master_held {
             return Ok(());
         }
-        if self.is_flip_pending() {
-            let _ = self.wait_flip(Duration::from_millis(100));
-        }
+        // Synchronously disable any active DP-FG overlay and destroy cached overlay FBs/handles
+        // strictly BEFORE relinquishing DRM master so Reverse failover is never obscured.
+        self.clear_direct_overlay_pool();
         drm_ioctl_noarg(self.drm_file.as_raw_fd(), DRM_IOCTL_DROP_MASTER)
             .map_err(|e| DisplayError::Drm(format!("DRM_IOCTL_DROP_MASTER failed: {e}")))?;
         self.master_held = false;
         self.modeset_done = false;
+        self.overlay_flip.reset();
         self.last_vsync_us = None;
         self.last_swap_instant = None;
         Ok(())
@@ -1457,15 +2232,20 @@ impl DrmEglDisplay {
             .map_err(|e| DisplayError::Drm(format!("DRM_IOCTL_SET_MASTER failed: {e}")))?;
         self.master_held = true;
         self.modeset_done = false;
+        self.overlay_flip.reset();
         self.last_vsync_us = None;
         self.last_swap_instant = None;
         Ok(())
     }
 
     fn finish_completed_flip(&mut self) -> SwapTelemetry {
-        if let Some(old_front) = self.flip_tracker.on_flip_completed() {
-            unsafe {
-                (self.libs.gbm.surface_release_buffer)(self.gbm_surface, old_front);
+        // Pure DP-FG overlay flips leave Primary's `front_bo` pinned underneath; only release
+        // the superseded Primary BO when a GLES Primary (or atomic exit) flip completes!
+        if self.overlay_flip.on_flip_completed() {
+            if let Some(old_front) = self.flip_tracker.on_flip_completed() {
+                unsafe {
+                    (self.libs.gbm.surface_release_buffer)(self.gbm_surface, old_front);
+                }
             }
         }
         let now = Instant::now();
@@ -1508,6 +2288,9 @@ impl Drop for DrmEglDisplay {
         if self.is_flip_pending() {
             let _ = self.wait_flip(Duration::from_millis(250));
         }
+        // Disable DP-FG overlay and destroy cached overlay FBs + deduplicated GEM handles
+        // strictly BEFORE restoring saved CRTC or dropping GBM/DRM master.
+        self.clear_direct_overlay_pool();
         let fd = self.drm_file.as_raw_fd();
 
         unsafe {

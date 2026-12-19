@@ -1810,13 +1810,12 @@ write_camera_pipeline_mode() {
 }
 
 # Configure the ADV7182 -> IPU2 CSI1 -> /dev/video6 backup camera media-controller pipeline (#68).
-# Primary path: direct hardware VDIC 60p deinterlacer (CSI_DATA_DEST_IC preserved -> zero roll,
-#   zero motion combing, zero CPU/GPU cost, 59.94 fps progressive field:none):
+# Safe default (MZD_CAM_VDIC=0, Wave 19A): proven zero-roll CSI1 -> IC_PRP -> IC_PRPVF weave 30i
+#   (Drive #9a zero-roll pipeline; paired with Reverse-gated mzd-cam DMA = 0 MB/s DMA in Drive):
+#     adv7182/adv7180:0 -> ipu2_csi1_mux -> ipu2_csi1:1 -> ipu2_ic_prp:0 -> ipu2_ic_prpvf:0 -> /dev/video6
+# Opt-in VDIC 60p path (mzd.cam_vdic=1 / MZD_CAM_VDIC=1): direct hardware VDIC 60p deinterlacer:
 #     adv7182/adv7180:0 -> ipu2_csi1_mux -> ipu2_csi1:1 -> ipu2_vdic:0 -> ipu2_vdic:2
 #       -> ipu2_ic_prp:0 -> ipu2_ic_prp:2 -> ipu2_ic_prpvf:0 -> ipu2_ic_prpvf:1 -> /dev/video6
-# Fail-safe fallback (automatic on MZD_CAM_VDIC=0, absent ipu2_vdic, or ANY link/format/verify error):
-#   resets links (`media-ctl -r`) and wires the proven weave 30i pipeline:
-#     adv7182/adv7180:0 -> ipu2_csi1_mux -> ipu2_csi1:1 -> ipu2_ic_prp:0 -> ipu2_ic_prpvf:0 -> /dev/video6
 # Always keeps /dev/video7 (`ipu2_csi1`:2 -> `ipu2_csi1 capture`:0) explicitly disabled!
 # Usage: configure_camera_media_pipeline [auto|vdic|weave] [media_ctl_bin] [mode_out_file]
 configure_camera_media_pipeline() {
@@ -1843,7 +1842,7 @@ configure_camera_media_pipeline() {
     if [ "$cmp_req" = "weave" ]; then
         cmp_try_vdic=0
         cmp_fallback_reason="requested_weave"
-    elif [ "$cmp_req" = "auto" ] && [ "${MZD_CAM_VDIC:-1}" = "0" ]; then
+    elif [ "$cmp_req" = "auto" ] && [ "${MZD_CAM_VDIC:-0}" != "1" ]; then
         cmp_try_vdic=0
         cmp_fallback_reason="disabled_cmdline"
     elif [ "$cmp_has_vdic" -ne 1 ]; then

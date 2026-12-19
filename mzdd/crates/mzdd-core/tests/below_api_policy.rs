@@ -16,7 +16,7 @@ use mzdd_core::audio::{
     PROMPT_MIN_VOLUME, STICKY_LATCH_MS,
 };
 use mzdd_core::backlight::{REVERSE_MIN_DAY_PWM, REVERSE_MIN_NIGHT_PWM};
-use mzdd_core::bus::{HwBusCommand, HwBusEvent};
+use mzdd_core::bus::{AmpStatus2Snapshot, HwBusCommand, HwBusEvent};
 use mzdd_core::engine::{EngineConfig, EngineStepOutput, MzdCoreEngine};
 use mzdd_core::power::{
     PowerPhase, ACC_OFF_DEBOUNCE_MS, BATTERY_MAX_AGE_MS, CRITICAL_BATTERY_MV,
@@ -241,11 +241,14 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
 
     // 2. Bose 0x019b double boot burst (< 500 ms) updates media volume silently (ZERO overlay!).
     b.send_bus(
-        &[HwBusEvent::AmpVolumeStatus {
-            stream: AudioStream::Media,
-            volume: Some(18),
+        &[HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
             sw_mute: Some(false),
-        }],
+            bthf_vol_active: Some(false),
+            ringtone_vol_active: Some(false),
+            navi_vol_active: Some(false),
+            volume: Some(18),
+            ..AmpStatus2Snapshot::default()
+        })],
         100,
     );
     let ui1 = find_volume_ui(&b.drain_hal_events()).expect("boot burst 1 VolumeUi");
@@ -254,11 +257,14 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     assert_eq!(ui1.level, 18);
 
     b.send_bus(
-        &[HwBusEvent::AmpVolumeStatus {
-            stream: AudioStream::Media,
-            volume: Some(20),
+        &[HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
             sw_mute: Some(false),
-        }],
+            bthf_vol_active: Some(false),
+            ringtone_vol_active: Some(false),
+            navi_vol_active: Some(false),
+            volume: Some(20),
+            ..AmpStatus2Snapshot::default()
+        })],
         240,
     );
     let ui2 = find_volume_ui(&b.drain_hal_events()).expect("boot burst 2 VolumeUi");
@@ -352,15 +358,21 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     assert_eq!(ui_mute.latched_stream, AudioStream::Nav);
     assert!(ui_mute.music_muted);
 
-    // Release HUD hold -> immediately releases Bose TauNaviInterrupt(false)!
+    // Release HUD hold -> immediately releases Bose TauNaviInterrupt(false) AND flushes pending
+    // Bose soft-mute (`TauMute(true, SOFT)`) that was deferred while HUD hold pinned Nav!
     let (ack_hold_off, hold_off_step) =
         b.send_cmd(HalCommand::SetVolumeHudHold { active: false }, 3_100);
     assert_eq!(ack_hold_off.status, AckStatus::Ok);
-    assert!(
-        hold_off_step
-            .bus_tx
-            .contains(&HwBusCommand::TauNaviInterrupt(false)),
-        "releasing volume_hud_hold must re-sync tau_router and exit Nav interrupt"
+    assert_eq!(
+        hold_off_step.bus_tx,
+        vec![
+            HwBusCommand::TauNaviInterrupt(false),
+            HwBusCommand::TauMute {
+                muted: true,
+                mute_type: MUTE_TYPE_SOFT,
+            },
+        ],
+        "releasing volume_hud_hold must exit Nav interrupt and flush deferred Bose soft mute"
     );
 
     // Still inside refreshed 2,500 ms sticky window after SwcMute at t=3000 -> adjusts Nav, Media stays muted!
@@ -408,11 +420,14 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     // 7. Hardware 0x019b reporting Media vol=0 with sw_mute=true preserves remembered_media_vol (21),
     //    so SwcMute unmute restores 21 instead of stranding driver at 0!
     b.send_bus(
-        &[HwBusEvent::AmpVolumeStatus {
-            stream: AudioStream::Media,
-            volume: Some(0),
+        &[HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
             sw_mute: Some(true),
-        }],
+            bthf_vol_active: Some(false),
+            ringtone_vol_active: Some(false),
+            navi_vol_active: Some(false),
+            volume: Some(0),
+            ..AmpStatus2Snapshot::default()
+        })],
         t_media + 200,
     );
     let _ = b.drain_hal_events();

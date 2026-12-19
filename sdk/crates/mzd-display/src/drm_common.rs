@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared DRM/KMS discovery, VSync telemetry, and double-buffer page-flip ownership state.
 
+use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
@@ -16,6 +17,158 @@ pub const PIXEL_COUNT: usize = mzd_protocol::DISPLAY_SHM_PIXEL_COUNT;
 pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 /// FourCC code `'AR24'` (`DRM_FORMAT_ARGB8888` / `GBM_FORMAT_ARGB8888`).
 pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+/// FourCC code `'NV12'` (`DRM_FORMAT_NV12`, semi-planar YUV 4:2:0 linear).
+pub const DRM_FORMAT_NV12: u32 = 0x3231_564e;
+
+/// Single-plane or multi-plane DMABUF slot descriptor for zero-GPU KMS overlay scanout
+/// (e.g. i.MX6Q IPU1 `DP-FG` atomic `NV12` overlay for settled fullscreen video).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectOverlaySlotDesc {
+    /// Borrowed DMABUF file descriptor (read strictly during registration).
+    pub dmabuf_fd: RawFd,
+    /// Active frame width in pixels (e.g. `800`).
+    pub width: u32,
+    /// Active frame height in pixels (e.g. `480`).
+    pub height: u32,
+    /// DRM FourCC code (e.g. [`DRM_FORMAT_NV12`]).
+    pub fourcc: u32,
+    /// Plane 0 (luma / packed RGB) stride in bytes (e.g. `800`).
+    pub y_stride: u32,
+    /// Plane 1 (interleaved UV chroma) byte offset (`0` for single-plane formats, `384_000` for `800×480` NV12).
+    pub u_offset: u32,
+    /// Plane 1 (chroma) stride in bytes (`0` for single-plane formats, `800` for `800×480` NV12).
+    pub uv_stride: u32,
+}
+
+/// Validate a [`DirectOverlaySlotDesc`] and construct the 4-plane `(handles_mask, pitches, offsets)`
+/// layout for `drmModeAddFB2`.
+///
+/// For `DRM_FORMAT_NV12`, verifies 8-byte alignment required by i.MX6Q IPUv3 IDMAC (`y_stride`,
+/// `uv_stride`, and `u_offset`) and non-zero chroma layout.
+pub fn validate_direct_overlay_slot(
+    desc: &DirectOverlaySlotDesc,
+) -> Result<(usize, [u32; 4], [u32; 4]), &'static str> {
+    if desc.dmabuf_fd < 0 {
+        return Err("invalid negative dmabuf_fd");
+    }
+    if desc.width == 0 || desc.height == 0 {
+        return Err("zero overlay slot dimensions");
+    }
+    if desc.y_stride == 0 {
+        return Err("zero y_stride");
+    }
+    if desc.fourcc == DRM_FORMAT_NV12 {
+        if desc.uv_stride == 0 || desc.u_offset == 0 {
+            return Err("NV12 slot requires non-zero u_offset and uv_stride");
+        }
+        if (desc.u_offset & 7) != 0 || (desc.y_stride & 7) != 0 || (desc.uv_stride & 7) != 0 {
+            return Err("NV12 slot strides and u_offset must be 8-byte aligned for IPUv3 IDMAC");
+        }
+        if desc.y_stride < desc.width || desc.uv_stride < desc.width {
+            return Err("NV12 stride smaller than frame width");
+        }
+        Ok((
+            2,
+            [desc.y_stride, desc.uv_stride, 0, 0],
+            [0, desc.u_offset, 0, 0],
+        ))
+    } else {
+        Ok((1, [desc.y_stride, 0, 0, 0], [0, 0, 0, 0]))
+    }
+}
+
+/// Deduplicate GEM handles imported for a direct overlay pool and exclude any handles currently
+/// owned by the GBM swapchain so `DRM_IOCTL_GEM_CLOSE` never double-closes or tears down a live
+/// primary scanout buffer.
+pub fn dedup_overlay_gem_handles(handles: &[u32], gbm_handles: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(handles.len());
+    for &h in handles {
+        if h == 0 || gbm_handles.contains(&h) || out.contains(&h) {
+            continue;
+        }
+        out.push(h);
+    }
+    out
+}
+
+/// Pending asynchronous KMS flip kind governing `PageFlipTracker` GBM BO release & `DP-FG` state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PendingFlipKind {
+    #[default]
+    None,
+    /// Normal GLES primary-plane page flip (`overlay_active == false`).
+    GlesPrimary,
+    /// Zero-GPU `DP-FG` overlay-only atomic flip (Primary `front_bo` stays pinned!).
+    OverlayOnly,
+    /// Single atomic commit flipping Primary to a new GLES FB AND disabling `DP-FG` (`FB_ID=0`).
+    GlesWithOverlayDisable,
+}
+
+/// Pure-Rust state machine coordinating `DP-FG` atomic overlay activity with Primary GBM BO flips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlayFlipState {
+    overlay_active: bool,
+    pending: PendingFlipKind,
+}
+
+impl OverlayFlipState {
+    pub const fn new() -> Self {
+        Self {
+            overlay_active: false,
+            pending: PendingFlipKind::None,
+        }
+    }
+
+    pub const fn is_overlay_active(&self) -> bool {
+        self.overlay_active
+    }
+
+    pub const fn pending_kind(&self) -> PendingFlipKind {
+        self.pending
+    }
+
+    pub fn on_gles_flip_submitted(&mut self) {
+        self.pending = PendingFlipKind::GlesPrimary;
+    }
+
+    pub fn on_overlay_flip_submitted(&mut self) {
+        self.overlay_active = true;
+        self.pending = PendingFlipKind::OverlayOnly;
+    }
+
+    pub fn on_gles_exit_flip_submitted(&mut self) {
+        self.pending = PendingFlipKind::GlesWithOverlayDisable;
+    }
+
+    /// Complete the in-flight flip at kernel VSync.
+    /// Returns `true` iff a Primary-plane GBM BO flip completed and `PageFlipTracker::on_flip_completed()`
+    /// should release the superseded Primary `front_bo` (`false` for pure `DP-FG` overlay flips!).
+    pub fn on_flip_completed(&mut self) -> bool {
+        match core::mem::take(&mut self.pending) {
+            PendingFlipKind::GlesPrimary => true,
+            PendingFlipKind::OverlayOnly => false,
+            PendingFlipKind::GlesWithOverlayDisable => {
+                self.overlay_active = false;
+                true
+            }
+            PendingFlipKind::None => false,
+        }
+    }
+
+    pub fn on_overlay_disabled_sync(&mut self) {
+        self.overlay_active = false;
+        if self.pending == PendingFlipKind::OverlayOnly
+            || self.pending == PendingFlipKind::GlesWithOverlayDisable
+        {
+            self.pending = PendingFlipKind::None;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.overlay_active = false;
+        self.pending = PendingFlipKind::None;
+    }
+}
 
 /// VSync miss threshold in microseconds (Mazda 7" LVDS runs at `60.011 Hz` = `16,664 us` nominal).
 pub const VSYNC_MISS_THRESHOLD_US: u64 = 17_500;
@@ -152,6 +305,11 @@ impl<B: Copy> PageFlipTracker<B> {
     /// Returns any superseded `front_bo` to release.
     pub fn on_set_crtc_recovery(&mut self, next_bo: B) -> Option<B> {
         self.front_bo.replace(next_bo)
+    }
+
+    /// Peek active `(front_bo, pending_bo)` handles without transferring ownership.
+    pub const fn active_handles(&self) -> (Option<B>, Option<B>) {
+        (self.front_bo, self.pending_bo)
     }
 
     /// Take both BOs during surface teardown so each locked GBM BO is released cleanly.

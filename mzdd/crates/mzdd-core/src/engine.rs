@@ -1902,33 +1902,40 @@ impl MzdCoreEngine {
                     out.hal_events.push(HalEvent::DoorUnlockWake);
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                 }
-                HwBusEvent::AmpVolumeStatus {
-                    stream,
-                    volume,
-                    sw_mute,
-                } => {
+                HwBusEvent::AmpStatus2(st) => {
                     let first_amp = !self.audio.has_seen_amp_status();
                     let prev_hw = self.audio.hw_target();
-                    let prev_vol = self.audio.stream_volume(*stream);
                     let prev_mute = self.audio.is_music_muted();
-                    let ui = self
-                        .audio
-                        .on_amp_volume_status(*stream, *volume, *sw_mute, now_ms);
-                    let new_hw = self.audio.hw_target();
-                    let cur_vol = self.audio.stream_volume(*stream);
-                    let cur_mute = self.audio.is_music_muted();
-                    if new_hw != prev_hw || cur_mute != prev_mute {
-                        out.audio_hw = Some(new_hw);
+                    if let Some(outcome) = self.audio.on_amp_status2(*st, now_ms) {
+                        let new_hw = self.audio.hw_target();
+                        let cur_mute = self.audio.is_music_muted();
+                        if new_hw != prev_hw || cur_mute != prev_mute {
+                            out.audio_hw = Some(new_hw);
+                        }
+                        if first_amp
+                            || outcome.vol_changed
+                            || outcome.mute_changed
+                            || outcome.stream_switched
+                        {
+                            let (nav_f, bthf_f, ring_f) = self.audio.amp_flags();
+                            self.flight.record(
+                                now_ms,
+                                "audio",
+                                &format!(
+                                    "amp_vol stream={:?} vol={} sw_mute={:?} flags=n{}/b{}/r{} ui={}",
+                                    outcome.resolved_stream,
+                                    outcome.resolved_volume,
+                                    st.sw_mute,
+                                    u8::from(nav_f),
+                                    u8::from(bthf_f),
+                                    u8::from(ring_f),
+                                    u8::from(outcome.ui_event.user_initiated),
+                                ),
+                            );
+                        }
+                        out.hal_events.push(self.audio.to_hal_event(now_ms));
+                        out.hal_events.push(HalEvent::VolumeUi(outcome.ui_event));
                     }
-                    if first_amp || cur_vol != prev_vol || cur_mute != prev_mute {
-                        self.flight.record(
-                            now_ms,
-                            "audio",
-                            &format!("amp_vol stream={stream:?} vol={cur_vol} sw_mute={sw_mute:?}"),
-                        );
-                    }
-                    out.hal_events.push(self.audio.to_hal_event(now_ms));
-                    out.hal_events.push(HalEvent::VolumeUi(ui));
                 }
                 HwBusEvent::AmpTrim { bose_amp } => {
                     let prev_bose = self.audio.is_bose();
@@ -2487,7 +2494,7 @@ impl MzdCoreEngine {
                 ok_ack("focus updated", false)
             }
             HalCommand::SetVolumeHudHold { active } => {
-                let hold_tx = self.audio.set_volume_hud_hold(active);
+                let hold_tx = self.audio.set_volume_hud_hold(active, now_ms);
                 self.record_tau_stream_tx(now_ms, &hold_tx);
                 out.bus_tx.extend(hold_tx);
                 ok_ack("volume hud hold updated", false)

@@ -2071,10 +2071,12 @@ else
     fail "Drive #9: Patch 0014 or build-cmu-image.sh fail-closed gate missing!"
 fi
 
-if grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
-    && ! grep -Fq 'beacon_int=20' "${INIT_DIR}/init" \
-    && grep -Fq 'uapsd_advertisement_enabled=0' "${INIT_DIR}/init" \
-    && ! grep -Fq 'uapsd_advertisement_enabled=1' "${INIT_DIR}/init" \
+if grep -Fq 'beacon_int=20' "${INIT_DIR}/init" \
+    && ! grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
+    && grep -Fq 'uapsd_advertisement_enabled=1' "${INIT_DIR}/init" \
+    && ! grep -Fq 'uapsd_advertisement_enabled=0' "${INIT_DIR}/init" \
+    && ! grep -Fq 'interworking=1' "${INIT_DIR}/init" \
+    && ! grep -Fq 'internet=0' "${INIT_DIR}/init" \
     && grep -Fq 'wpa_group_rekey=86400' "${INIT_DIR}/init" \
     && grep -Fq 'tx_queue_data0_aifs=1' "${INIT_DIR}/init" \
     && grep -Fq 'tx_queue_data1_aifs=1' "${INIT_DIR}/init" \
@@ -2082,27 +2084,23 @@ if grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
     && grep -Fq 'wmm_enabled=1' "${INIT_DIR}/init" \
     && grep -Fq 'ieee80211n=1' "${INIT_DIR}/init" \
     && grep -Fq 'dtim_period=1' "${INIT_DIR}/init" \
-    && grep -Fq 'interworking=1' "${INIT_DIR}/init" \
-    && grep -Fq 'internet=0' "${INIT_DIR}/init" \
-    && grep -Fq 'asra=0' "${INIT_DIR}/init" \
-    && grep -Fq 'esr=0' "${INIT_DIR}/init" \
-    && grep -Fq 'uesa=0' "${INIT_DIR}/init" \
-    && grep -Fq 'venue_group=10' "${INIT_DIR}/init" \
-    && grep -Fq 'venue_type=1' "${INIT_DIR}/init" \
-    && grep -Fq 'access_network_type=4' "${INIT_DIR}/init" \
     && grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
+    && grep -Fq 'tcp_low_latency 1' "${INIT_DIR}/init" \
     && grep -Fq 'tcp_rmem "4096 262144 1048576"' "${INIT_DIR}/init" \
     && grep -Fq 'tcp_wmem "4096 65536 770048"' "${INIT_DIR}/init"; then
-    pass "Drive #7/#9 + Walk-Up #3: /init enforces 802.11u IW1 + beacon_int=40, uapsd=0, AP EDCA tx_queue_data*, wpa_group_rekey=86400, bounded tcp_rmem/wmem"
+    pass "Wave 19A: /init enforces beacon_int=20, uapsd=1, zero 802.11u interworking, AP EDCA tx_queue_data*, wpa_group_rekey=86400, tcp_low_latency=1, and bounded tcp_rmem/wmem"
 else
-    fail "Drive #7/#9 + Walk-Up #3: /init hostapd/sysctl template failed 802.11u IW1 + Open Connect parity check!"
+    fail "Wave 19A: /init hostapd/sysctl template failed Wi-Fi latency tuning check!"
 fi
 
-if grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
-    && ! grep -Fq 'beacon_int=20' "${INIT_DIR}/init"; then
-    pass "Drive #9: /init Wi-Fi AP beacon_int stays locked at 40 TU (never regressed to 20)"
+if awk '
+    /iw dev wlan0 set power_save off/ && !seen_hostapd { pre_ps = 1 }
+    /\/usr\/sbin\/hostapd -B/ { seen_hostapd = 1 }
+    END { exit (pre_ps && seen_hostapd) ? 0 : 1 }
+' "${INIT_DIR}/init"; then
+    pass "Wave 19A: /init disables cfg80211 wlan0 power_save BEFORE hostapd switches interface to AP mode"
 else
-    fail "Drive #9: /init Wi-Fi AP beacon_int regressed from 40 TU!"
+    fail "Wave 19A: /init missing pre-hostapd iw dev wlan0 set power_save off!"
 fi
 
 # 20: Drive #8 Track 4 — On-Demand FAT32 Live-USB Persistence & Shared Lock Helpers
@@ -2225,15 +2223,15 @@ echo "[19/19] #68 IPU2 VDIC 60p hardware deinterlacer, topology verifier, fallba
 VDIC_TMP="${TMP_ROOT}/vdic-60p"
 mkdir -p "$VDIC_TMP"
 
-# 21a: parse_cmdline MZD_CAM_VDIC default=1 and A/B mzd.cam_vdic=0 / greenlight.cam_vdic=0 override
+# 21a: parse_cmdline MZD_CAM_VDIC default=0 (safe weave_30i) and opt-in mzd.cam_vdic=1 / greenlight.cam_vdic=1 override
 printf 'console=ttymxc1,115200 quiet\n' > "${VDIC_TMP}/cmd-def"
-printf 'console=ttymxc1,115200 greenlight.cam_vdic=0 quiet\n' > "${VDIC_TMP}/cmd-off"
+printf 'console=ttymxc1,115200 greenlight.cam_vdic=1 mzd.cam_vdic=0 quiet\n' > "${VDIC_TMP}/cmd-off"
 printf 'console=ttymxc1,115200 mzd.cam_vdic=0 mzd.cam_vdic=1\n' > "${VDIC_TMP}/cmd-on"
 VDIC_DEF="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${VDIC_TMP}/cmd-def'; echo \"\$MZD_CAM_VDIC\"")"
 VDIC_OFF="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${VDIC_TMP}/cmd-off'; echo \"\$MZD_CAM_VDIC\"")"
 VDIC_ON="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${VDIC_TMP}/cmd-on'; echo \"\$MZD_CAM_VDIC\"")"
-if [ "$VDIC_DEF" = "1" ] && [ "$VDIC_OFF" = "0" ] && [ "$VDIC_ON" = "1" ]; then
-    pass "#68: parse_cmdline defaults MZD_CAM_VDIC=1 and honors mzd.cam_vdic/greenlight.cam_vdic=0/1 A/B toggle"
+if [ "$VDIC_DEF" = "0" ] && [ "$VDIC_OFF" = "0" ] && [ "$VDIC_ON" = "1" ]; then
+    pass "#68: parse_cmdline defaults MZD_CAM_VDIC=0 (weave_30i) and honors mzd.cam_vdic/greenlight.cam_vdic=0/1 toggle"
 else
     fail "#68: parse_cmdline MZD_CAM_VDIC mismatch (def=${VDIC_DEF}, off=${VDIC_OFF}, on=${VDIC_ON})"
 fi
@@ -2357,11 +2355,11 @@ exit 0
 EOF
 chmod +x "${VDIC_TMP}/mock-media-ctl.sh"
 
-# Scenario 1: Happy VDIC 60p path
+# Scenario 1: Opt-in VDIC 60p path (MZD_CAM_VDIC=1)
 : > "${VDIC_TMP}/calls-ok.log"
 rm -f "${VDIC_TMP}/mode-ok"
 V_OUT1="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-ok.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" \
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-ok'")"
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_CAM_VDIC=1; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-ok'")"
 if [ "$(cat "${VDIC_TMP}/mode-ok" 2>/dev/null)" = "vdic_60p" ] \
     && printf '%s\n' "$V_OUT1" | grep -Fq 'CAMERA_PIPELINE_MODE: mode=vdic_60p field=none fps=59.94' \
     && grep -Fq "'ipu2_csi1':1->'ipu2_vdic':0[1]" "${VDIC_TMP}/calls-ok.log" \
@@ -2371,16 +2369,16 @@ if [ "$(cat "${VDIC_TMP}/mode-ok" 2>/dev/null)" = "vdic_60p" ] \
     && grep -Fq "'ipu2_vdic':2[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" "${VDIC_TMP}/calls-ok.log" \
     && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" "${VDIC_TMP}/calls-ok.log" \
     && ! grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${VDIC_TMP}/calls-ok.log"; then
-    pass "#68: configure_camera_media_pipeline wires VDIC 60p primary path & records vdic_60p"
+    pass "#68: configure_camera_media_pipeline wires opt-in VDIC 60p path & records vdic_60p"
 else
-    fail "#68: configure_camera_media_pipeline VDIC 60p primary mismatch (out=${V_OUT1})"
+    fail "#68: configure_camera_media_pipeline VDIC 60p opt-in mismatch (out=${V_OUT1})"
 fi
 
-# Scenario 2: Automatic fail-safe fallback when VDIC link/format fails
+# Scenario 2: Automatic fail-safe fallback when opt-in VDIC link/format fails
 : > "${VDIC_TMP}/calls-fail.log"
 rm -f "${VDIC_TMP}/mode-fail"
 V_OUT2="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-fail.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" MOCK_MCTL_FAIL_VDIC=1 \
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-fail'")"
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_CAM_VDIC=1; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-fail'")"
 R_COUNT2="$(grep -c '^CALL: -r$' "${VDIC_TMP}/calls-fail.log" 2>/dev/null || echo 0)"
 if [ "$(cat "${VDIC_TMP}/mode-fail" 2>/dev/null)" = "weave_30i" ] \
     && [ "$R_COUNT2" -eq 2 ] \
@@ -2397,7 +2395,7 @@ fi
 rm -f "${VDIC_TMP}/mode-vfail"
 V_OUT3="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-vfail.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" \
     MOCK_MCTL_BAD_VERIFY=1 MOCK_MCTL_BAD_TOPO="${VDIC_TMP}/topo-bad-field.txt" \
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-vfail'")"
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_CAM_VDIC=1; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-vfail'")"
 if [ "$(cat "${VDIC_TMP}/mode-vfail" 2>/dev/null)" = "weave_30i" ] \
     && printf '%s\n' "$V_OUT3" | grep -Fq 'reason=vdic_verify_failed' \
     && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${VDIC_TMP}/calls-vfail.log"; then
@@ -2406,11 +2404,11 @@ else
     fail "#68: configure_camera_media_pipeline verify fallback failed (out=${V_OUT3})"
 fi
 
-# Scenario 4: Absent ipu2_vdic entity -> clean weave_30i fallback without touching VDIC
+# Scenario 4: Absent ipu2_vdic entity (with MZD_CAM_VDIC=1) -> clean weave_30i fallback without touching VDIC
 : > "${VDIC_TMP}/calls-novdic.log"
 rm -f "${VDIC_TMP}/mode-novdic"
 V_OUT4="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-novdic.log" MOCK_MCTL_HAS_VDIC=0 \
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-novdic'")"
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_CAM_VDIC=1; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-novdic'")"
 if [ "$(cat "${VDIC_TMP}/mode-novdic" 2>/dev/null)" = "weave_30i" ] \
     && printf '%s\n' "$V_OUT4" | grep -Fq 'reason=no_vdic_entity' \
     && ! grep -Fq "ipu2_vdic" "${VDIC_TMP}/calls-novdic.log"; then
@@ -2419,24 +2417,24 @@ else
     fail "#68: configure_camera_media_pipeline absent-VDIC fallback failed (out=${V_OUT4})"
 fi
 
-# Scenario 5: Explicit cmdline A/B toggle (MZD_CAM_VDIC=0) and runtime fallback (`weave`)
+# Scenario 5: Default production mode (MZD_CAM_VDIC=0) cleanly bypasses VDIC and wires weave_30i
 : > "${VDIC_TMP}/calls-ab.log"
 rm -f "${VDIC_TMP}/mode-ab"
 V_OUT5="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-ab.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" \
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_CAM_VDIC=0; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-ab'")"
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-ab'")"
 if [ "$(cat "${VDIC_TMP}/mode-ab" 2>/dev/null)" = "weave_30i" ] \
     && printf '%s\n' "$V_OUT5" | grep -Fq 'reason=disabled_cmdline' \
     && ! grep -Fq "ipu2_vdic" "${VDIC_TMP}/calls-ab.log"; then
-    pass "#68: MZD_CAM_VDIC=0 cleanly bypasses VDIC and wires weave_30i for bench A/B comparison"
+    pass "#68: default MZD_CAM_VDIC=0 cleanly bypasses VDIC and wires weave_30i"
 else
-    fail "#68: MZD_CAM_VDIC=0 A/B toggle failed (out=${V_OUT5})"
+    fail "#68: default MZD_CAM_VDIC=0 weave_30i selection failed (out=${V_OUT5})"
 fi
 
-# 21d: Compile & execute all 4 host C11 unit test suites for greenlight-v4l2-cam
+# 21d: Compile & execute all 5 host C11 unit test suites for mzd-cam (incl. Wave 19A cam_stream_gate)
 if command -v cc >/dev/null 2>&1; then
     CAM_TEST_OK=1
-    for ctest in test_cam_pipeline_mode test_cam_dmabuf_ipc test_cam_resync_policy test_cam_shm_rgb565; do
-        if cc -std=c11 -O2 -Wall -Wextra -Werror \
+    for ctest in test_cam_pipeline_mode test_cam_dmabuf_ipc test_cam_resync_policy test_cam_shm_rgb565 test_cam_stream_gate; do
+        if cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
             -I"${REPO_DIR}/bsp/daemons/mzd-cam" \
             "${REPO_DIR}/bsp/daemons/mzd-cam/${ctest}.c" \
             -o "${VDIC_TMP}/${ctest}" 2>"${VDIC_TMP}/${ctest}.err" \
@@ -2448,9 +2446,9 @@ if command -v cc >/dev/null 2>&1; then
         fi
     done
     if [ "$CAM_TEST_OK" -eq 1 ]; then
-        pass "#68: all 4 C11 host unit tests (pipeline_mode, dmabuf_ipc, resync_policy, shm_rgb565) pass with -Wall -Wextra -Werror"
+        pass "#68: all 5 C11 host unit tests (pipeline_mode, dmabuf_ipc, resync_policy, shm_rgb565, stream_gate) pass with -Wall -Wextra -Werror -pedantic"
     else
-        fail "#68: one or more greenlight-v4l2-cam C11 host unit tests failed"
+        fail "#68: one or more mzd-cam C11 host unit tests failed"
     fi
 fi
 

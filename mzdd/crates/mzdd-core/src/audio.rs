@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Board-agnostic Audio Normalizer (Bose/External TAU + Standard Line DSP, EQ, & Auto Mic Bias).
 
-use crate::bus::HwBusCommand;
+use crate::bus::{AmpStatus2Snapshot, HwBusCommand};
 use crate::prefs::HwPrefs;
 use mzd_protocol::{
     AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, HalEvent, VolumeEventOrigin,
@@ -283,6 +283,17 @@ pub struct AudioHwTarget {
     pub bose_amp: bool,
 }
 
+/// Normalized result of ingesting a hardware external-amp `0x019b` (`AmpStatus2`) frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmpStatus2Outcome {
+    pub resolved_stream: AudioStream,
+    pub resolved_volume: u8,
+    pub vol_changed: bool,
+    pub mute_changed: bool,
+    pub stream_switched: bool,
+    pub ui_event: VolumeUiEvent,
+}
+
 /// Unified Bose + non-Bose audio & EQ controller.
 #[derive(Debug, Clone)]
 pub struct AudioController {
@@ -305,6 +316,12 @@ pub struct AudioController {
     first_amp_rx_ms: Option<u64>,
     last_external_amp_stream: Option<AudioStream>,
     last_focus_switch_ms: Option<u64>,
+    amp_event_mute: bool,
+    amp_sys_mute: bool,
+    amp_bthf_vol_active: bool,
+    amp_ringtone_vol_active: bool,
+    amp_navi_vol_active: bool,
+    bose_soft_mute_pending: bool,
     pub tau_gate: TauRouteGate,
     pub tau_router: TauAudioStreamRouter,
 }
@@ -345,8 +362,35 @@ impl AudioController {
             first_amp_rx_ms: None,
             last_external_amp_stream: None,
             last_focus_switch_ms: None,
+            amp_event_mute: false,
+            amp_sys_mute: false,
+            amp_bthf_vol_active: false,
+            amp_ringtone_vol_active: false,
+            amp_navi_vol_active: false,
+            bose_soft_mute_pending: false,
             tau_gate: TauRouteGate::default(),
             tau_router: TauAudioStreamRouter::default(),
+        }
+    }
+
+    /// Current sticky external-amp active group flags `(navi, bthf, ringtone)` from `0x019b`.
+    pub const fn amp_flags(&self) -> (bool, bool, bool) {
+        (
+            self.amp_navi_vol_active,
+            self.amp_bthf_vol_active,
+            self.amp_ringtone_vol_active,
+        )
+    }
+
+    const fn resolve_amp_stream(&self) -> AudioStream {
+        if self.amp_navi_vol_active {
+            AudioStream::Nav
+        } else if self.amp_bthf_vol_active {
+            AudioStream::Call
+        } else if self.amp_ringtone_vol_active {
+            AudioStream::Voice
+        } else {
+            AudioStream::Media
         }
     }
 
@@ -451,14 +495,31 @@ impl AudioController {
         self.stealth_muted = muted;
     }
 
-    pub fn set_volume_hud_hold(&mut self, active: bool) -> Vec<HwBusCommand> {
-        self.volume_hud_hold = active;
-        if self.bose_amp && !self.stealth_muted {
-            self.tau_router
-                .sync(self.tau_gate.routed, self.active_stream(), active)
-        } else {
-            Vec::new()
+    fn sync_tau_router_and_flush_mute(&mut self, now_ms: u64) -> Vec<HwBusCommand> {
+        if !self.bose_amp || self.stealth_muted {
+            return Vec::new();
         }
+        let mut tx = self.tau_router.sync(
+            self.tau_gate.routed,
+            self.active_stream(),
+            self.volume_hud_hold,
+        );
+        if !tx.is_empty() {
+            self.last_focus_switch_ms = Some(now_ms);
+            if self.bose_soft_mute_pending && self.tau_router.matches_stream(AudioStream::Media) {
+                self.bose_soft_mute_pending = false;
+                tx.push(HwBusCommand::TauMute {
+                    muted: self.music_muted,
+                    mute_type: MUTE_TYPE_SOFT,
+                });
+            }
+        }
+        tx
+    }
+
+    pub fn set_volume_hud_hold(&mut self, active: bool, now_ms: u64) -> Vec<HwBusCommand> {
+        self.volume_hud_hold = active;
+        self.sync_tau_router_and_flush_mute(now_ms)
     }
 
     /// Extend an already-active sticky prompt latch window (e.g. when `SwcMute` toggles Media mute
@@ -514,6 +575,15 @@ impl AudioController {
             PROMPT_MIN_VOLUME
         };
         let clamped = level.clamp(min, max);
+        self.set_stream_vol_raw(stream, clamped)
+    }
+
+    fn set_stream_vol_from_hw(&mut self, stream: AudioStream, level: u8) -> u8 {
+        let clamped = level.min(self.max_volume());
+        self.set_stream_vol_raw(stream, clamped)
+    }
+
+    fn set_stream_vol_raw(&mut self, stream: AudioStream, clamped: u8) -> u8 {
         match stream {
             AudioStream::Media => {
                 self.media_vol = clamped;
@@ -558,20 +628,25 @@ impl AudioController {
         };
         self.last_external_amp_stream = Some(target);
         self.last_focus_switch_ms = None;
-        let target_on_bus = if self.volume_hud_hold && self.tau_gate.routed {
+        let target_on_bus = if self.tau_gate.routed {
             self.tau_router.matches_stream(target)
         } else {
             target == self.active_stream()
         };
         let mut tx = Vec::new();
-        if self.bose_amp && !self.stealth_muted && target_on_bus {
-            if unmuted_media && self.active_stream() == AudioStream::Media {
-                tx.push(HwBusCommand::TauMute {
-                    muted: false,
-                    mute_type: MUTE_TYPE_SOFT,
-                });
+        if self.bose_amp && !self.stealth_muted {
+            if target_on_bus {
+                if unmuted_media && target == AudioStream::Media {
+                    self.bose_soft_mute_pending = false;
+                    tx.push(HwBusCommand::TauMute {
+                        muted: false,
+                        mute_type: MUTE_TYPE_SOFT,
+                    });
+                }
+                tx.push(HwBusCommand::TauVolume(applied));
+            } else if unmuted_media && target == AudioStream::Media {
+                self.bose_soft_mute_pending = true;
             }
-            tx.push(HwBusCommand::TauVolume(applied));
         }
         tx
     }
@@ -595,6 +670,8 @@ impl AudioController {
 
     /// Music-only mute invariant: never mutes active Nav/Voice/Call prompts.
     /// Restores `remembered_media_vol` when unmuting if hardware reported `0` while muted.
+    /// If Bose TAU is currently switched to (or HUD-held on) Nav/Voice/Call, defers
+    /// `TauMute(SOFT)` via `bose_soft_mute_pending` until `tau_router` returns to `Media`.
     pub fn set_mute(&mut self, muted: bool) -> Vec<HwBusCommand> {
         self.music_muted = muted;
         let mut restored_vol = None;
@@ -605,13 +682,20 @@ impl AudioController {
             self.remembered_media_vol = self.media_vol;
         }
         let mut tx = Vec::new();
-        if self.bose_amp && !self.stealth_muted && self.active_stream() == AudioStream::Media {
-            tx.push(HwBusCommand::TauMute {
-                muted,
-                mute_type: MUTE_TYPE_SOFT,
-            });
-            if let Some(v) = restored_vol {
-                tx.push(HwBusCommand::TauVolume(v));
+        if self.bose_amp && !self.stealth_muted {
+            let on_media_bus = self.active_stream() == AudioStream::Media
+                && (!self.tau_gate.routed || self.tau_router.matches_stream(AudioStream::Media));
+            if on_media_bus {
+                self.bose_soft_mute_pending = false;
+                tx.push(HwBusCommand::TauMute {
+                    muted,
+                    mute_type: MUTE_TYPE_SOFT,
+                });
+                if let Some(v) = restored_vol {
+                    tx.push(HwBusCommand::TauVolume(v));
+                }
+            } else {
+                self.bose_soft_mute_pending = true;
             }
         }
         tx
@@ -645,69 +729,119 @@ impl AudioController {
             self.mic_enabled = want_mic;
             tx.push(HwBusCommand::MicPower(want_mic));
         }
-        if self.bose_amp && !self.stealth_muted {
-            tx.extend(
-                self.tau_router
-                    .sync(self.tau_gate.routed, next, self.volume_hud_hold),
-            );
-        }
+        tx.extend(self.sync_tau_router_and_flush_mute(now_ms));
         tx
     }
 
-    /// Ingest a hardware TAU/Bose `0x019b` (`AmpStatus2`) status frame and return a normalized
-    /// [`VolumeUiEvent`]:
+    /// Ingest a full decoded hardware TAU/Bose `0x019b` (`AmpStatus2`) frame as single source
+    /// of truth:
+    /// - Updates sticky boolean active-group flags (`navi > bthf > ringtone > media`) across
+    ///   full (`0x0FFF`) and partial-mask frames so Nav/Voice/Call volumes NEVER overwrite `Media`.
     /// - Swallows the initial `500 ms` double-`0x019b` boot burst (`user_initiated = false`).
-    /// - Silently syncs stream-switch echoes (`last_external_amp_stream != Some(stream)`) and
-    ///   unchanged echo frames (`user_initiated = false`) with zero timer blind spot!
-    pub fn on_amp_volume_status(
+    /// - Silently hydrates post-switch stream echoes (`stream_switched` / `FOCUS_SWITCH_AMP_GRACE_MS`)
+    ///   with `user_initiated = false` (`HardwareSync`).
+    /// - Handles pure `sw_mute` toggles on ANY active stream as `VolumeEventOrigin::UserMute`
+    ///   on `display_stream = Media` while preserving `latched_stream` (matching `0x01aa` order-independently).
+    pub fn on_amp_status2(
         &mut self,
-        stream: AudioStream,
-        volume: Option<u8>,
-        sw_mute: Option<bool>,
+        st: AmpStatus2Snapshot,
         now_ms: u64,
-    ) -> VolumeUiEvent {
+    ) -> Option<AmpStatus2Outcome> {
+        if let Some(m) = st.event_mute {
+            self.amp_event_mute = m;
+        }
+        if let Some(m) = st.system_mute {
+            self.amp_sys_mute = m;
+        }
+        if let Some(a) = st.bthf_vol_active {
+            self.amp_bthf_vol_active = a;
+        }
+        if let Some(a) = st.ringtone_vol_active {
+            self.amp_ringtone_vol_active = a;
+        }
+        if let Some(a) = st.navi_vol_active {
+            self.amp_navi_vol_active = a;
+        }
+        if !st.has_audio_state() {
+            return None;
+        }
+
         let first_rx = *self.first_amp_rx_ms.get_or_insert(now_ms);
         let in_boot_burst = now_ms.saturating_sub(first_rx) < AMP_BOOT_SETTLE_MS;
+        let stream = self.resolve_amp_stream();
         let stream_switched = self.last_external_amp_stream != Some(stream);
         let prev_vol = self.stream_volume(stream);
         let prev_mute = self.music_muted;
 
-        if let Some(m) = sw_mute {
+        // Apply `sw_mute` BEFORE `volume` so hardware reporting `Media vol=0, sw_mute=true`
+        // preserves `remembered_media_vol` for clean unmute restoration!
+        if let Some(m) = st.sw_mute {
+            self.music_muted = m;
             if stream == AudioStream::Media {
-                self.music_muted = m;
+                self.bose_soft_mute_pending = false;
             }
         }
-        if let Some(v) = volume {
-            self.set_stream_vol_clamped(stream, v);
+        if let Some(v) = st.volume {
+            self.set_stream_vol_from_hw(stream, v);
         }
+        let cur_vol = self.stream_volume(stream);
+        let vol_changed = cur_vol != prev_vol;
+        let mute_changed = self.music_muted != prev_mute;
+
         if stream != AudioStream::Media {
             self.sticky_stream = Some((stream, now_ms.saturating_add(STICKY_LATCH_MS)));
         }
         self.last_external_amp_stream = Some(stream);
 
-        let changed = self.stream_volume(stream) != prev_vol
-            || (stream == AudioStream::Media && self.music_muted != prev_mute);
         let in_focus_switch_grace = self
             .last_focus_switch_ms
             .is_some_and(|t0| now_ms.saturating_sub(t0) <= FOCUS_SWITCH_AMP_GRACE_MS);
-        let user_initiated =
-            !in_boot_burst && !stream_switched && !in_focus_switch_grace && changed;
-        // Drive #9a deglitching: a silent prompt-end Media frame arriving while Nav/Voice/Call is
-        // still latched updates Media state in the background without mutating the still-open
-        // Nav/Voice/Call slider (`display_stream` stays pinned to `latched`).
-        let latched = self.latched_stream(now_ms);
-        let display_stream =
-            if !user_initiated && stream == AudioStream::Media && latched != AudioStream::Media {
+
+        let (display_stream, user_initiated, origin) = if mute_changed && !vol_changed {
+            // Pure entertainment `sw_mute` flip (on Media OR while Nav/Voice/Call is active):
+            // mirrors `on_entertainment_mute` so `0x019b` and `0x01aa` never double-pop and
+            // toggling mute while a prompt slider is open preserves `latched_stream`.
+            let ui_pop = !in_boot_burst && !stream_switched;
+            if ui_pop {
+                self.touch_sticky_latch(now_ms);
+                (AudioStream::Media, true, VolumeEventOrigin::UserMute)
+            } else {
+                let latched = self.latched_stream(now_ms);
+                let disp = if latched != AudioStream::Media {
+                    latched
+                } else {
+                    AudioStream::Media
+                };
+                (disp, false, VolumeEventOrigin::HardwareSync)
+            }
+        } else {
+            let changed = vol_changed || mute_changed;
+            let ui_pop = !in_boot_burst && !stream_switched && !in_focus_switch_grace && changed;
+            if ui_pop && stream == AudioStream::Media && vol_changed {
+                // Physical Bose knob turned after Bose already exited a prompt -> drop stale latch.
+                self.sticky_stream = None;
+            }
+            let latched = self.latched_stream(now_ms);
+            // Drive #9a deglitching: a silent prompt-end Media frame arriving while Nav/Voice/Call is
+            // still latched updates Media state in the background without mutating the still-open
+            // Nav/Voice/Call slider (`display_stream` stays pinned to `latched`).
+            let disp = if !ui_pop && stream == AudioStream::Media && latched != AudioStream::Media {
                 latched
             } else {
                 stream
             };
-        self.volume_ui_event(
-            display_stream,
-            now_ms,
-            user_initiated,
-            VolumeEventOrigin::HardwareSync,
-        )
+            (disp, ui_pop, VolumeEventOrigin::HardwareSync)
+        };
+
+        let ui_event = self.volume_ui_event(display_stream, now_ms, user_initiated, origin);
+        Some(AmpStatus2Outcome {
+            resolved_stream: stream,
+            resolved_volume: cur_vol,
+            vol_changed,
+            mute_changed,
+            stream_switched,
+            ui_event,
+        })
     }
 
     /// Ingest a hardware Bose TAU `0x01aa` (`EntertainmentMuteStatus`) update and return
@@ -717,7 +851,15 @@ impl AudioController {
     /// - During initial boot settle or unchanged status echoes, stays silent (`HardwareSync`).
     pub fn on_entertainment_mute(&mut self, muted: bool, now_ms: u64) -> (bool, VolumeUiEvent) {
         let prev_muted = self.music_muted;
-        let _ = self.set_mute(muted);
+        self.music_muted = muted;
+        if !muted && self.media_vol == 0 && self.remembered_media_vol > 0 {
+            self.media_vol = self.remembered_media_vol;
+        } else if self.media_vol > 0 {
+            self.remembered_media_vol = self.media_vol;
+        }
+        if !self.tau_gate.routed || self.tau_router.matches_stream(AudioStream::Media) {
+            self.bose_soft_mute_pending = false;
+        }
         let changed = prev_muted != muted;
         let in_boot_settle = self
             .first_amp_rx_ms
@@ -943,29 +1085,71 @@ mod tests {
     #[test]
     fn siri_focus_switch_amp_status_suppresses_volume_hud_and_ent_mute_emits_user_mute() {
         let mut audio = AudioController::new(true, false);
+        let media_snap = |vol, sw_mute| AmpStatus2Snapshot {
+            event_mute: Some(false),
+            sw_mute: Some(sw_mute),
+            system_mute: Some(false),
+            bthf_vol_active: Some(false),
+            ringtone_vol_active: Some(false),
+            navi_vol_active: Some(false),
+            volume: Some(vol),
+        };
+        let voice_snap = |vol| AmpStatus2Snapshot {
+            event_mute: Some(false),
+            sw_mute: Some(false),
+            system_mute: Some(false),
+            bthf_vol_active: Some(false),
+            ringtone_vol_active: Some(true),
+            navi_vol_active: Some(false),
+            volume: Some(vol),
+        };
         // Settle initial boot burst at t=1_000 ms
-        let boot_ui = audio.on_amp_volume_status(AudioStream::Media, Some(18), Some(false), 1_000);
+        let boot_ui = audio
+            .on_amp_status2(media_snap(18, false), 1_000)
+            .expect("boot outcome")
+            .ui_event;
         assert!(!boot_ui.user_initiated);
 
         // Start Siri (`Voice` focus) at t=5_000 ms -> TAU responds with 0x019b at t=5_150 & t=5_300:
         // even a 2nd frame on the same `Voice` stream with changed vol within 600 ms MUST stay silent!
         let _ = audio.set_focus(AudioStream::Voice, true, 5_000);
-        let ui1 = audio.on_amp_volume_status(AudioStream::Voice, Some(15), None, 5_150);
+        let ui1 = audio
+            .on_amp_status2(voice_snap(15), 5_150)
+            .expect("siri sync 1")
+            .ui_event;
         assert!(!ui1.user_initiated);
         assert_eq!(ui1.event_origin, VolumeEventOrigin::HardwareSync);
-        let ui2 = audio.on_amp_volume_status(AudioStream::Voice, Some(16), None, 5_300);
+        assert_eq!(
+            audio.media_volume(),
+            18,
+            "Voice sync must NEVER corrupt Media"
+        );
+        let ui2 = audio
+            .on_amp_status2(voice_snap(16), 5_300)
+            .expect("siri sync 2")
+            .ui_event;
         assert!(!ui2.user_initiated);
         assert_eq!(ui2.event_origin, VolumeEventOrigin::HardwareSync);
 
         // After 600 ms grace expires (t=5_700), genuine external volume change emits user_initiated=true!
-        let ui3 = audio.on_amp_volume_status(AudioStream::Voice, Some(17), None, 5_700);
+        let ui3 = audio
+            .on_amp_status2(voice_snap(17), 5_700)
+            .expect("siri knob")
+            .ui_event;
         assert!(ui3.user_initiated);
+        assert_eq!(ui3.display_stream, AudioStream::Voice);
+        assert_eq!(ui3.level, 17);
         assert_eq!(ui3.event_origin, VolumeEventOrigin::HardwareSync);
+        assert_eq!(audio.media_volume(), 18);
 
         // Ending Siri at t=8_000 ms also suppresses the return-to-Media 0x019b echo within 600 ms.
         let _ = audio.set_focus(AudioStream::Voice, false, 8_000);
-        let ui4 = audio.on_amp_volume_status(AudioStream::Media, Some(19), None, 8_200);
+        let ui4 = audio
+            .on_amp_status2(media_snap(19, false), 8_200)
+            .expect("return to media")
+            .ui_event;
         assert!(!ui4.user_initiated);
+        assert_eq!(audio.media_volume(), 19);
 
         // Bose center-console Mute (`0x01aa`) after boot settle emits UserMute when flipped,
         // and stays HardwareSync when unchanged!
@@ -974,6 +1158,13 @@ mod tests {
         assert!(mute_on.user_initiated);
         assert_eq!(mute_on.event_origin, VolumeEventOrigin::UserMute);
         assert!(mute_on.music_muted);
+
+        // Trailing 0x019b confirming `sw_mute=true` with unchanged volume must NOT double-pop!
+        let trailing_mute = audio
+            .on_amp_status2(media_snap(19, true), 10_020)
+            .expect("trailing 0x019b mute")
+            .ui_event;
+        assert!(!trailing_mute.user_initiated);
 
         let (ch_dup, mute_dup) = audio.on_entertainment_mute(true, 10_100);
         assert!(!ch_dup);
@@ -985,5 +1176,241 @@ mod tests {
         assert!(mute_off.user_initiated);
         assert_eq!(mute_off.event_origin, VolumeEventOrigin::UserMute);
         assert!(!mute_off.music_muted);
+    }
+
+    #[test]
+    fn wave18a_boot002_exact_bose_nav_and_siri_sequence_never_corrupts_media() {
+        let mut audio = AudioController::new(true, false);
+        audio.tau_gate.on_vbs_ready(877);
+        audio.tau_gate.on_last_mode(CachedLastMode {
+            ent_muted: false,
+            active_src: 0x23,
+            prev_src: 0x03,
+            broadcast_src: 0x03,
+            current_src: 0x00,
+        });
+        let _ = audio.tau_gate.poll_route(879, true);
+
+        let frame = |nav, bthf, ring, sw_mute, vol| AmpStatus2Snapshot {
+            event_mute: Some(false),
+            sw_mute: Some(sw_mute),
+            system_mute: Some(false),
+            bthf_vol_active: Some(bthf),
+            ringtone_vol_active: Some(ring),
+            navi_vol_active: Some(nav),
+            volume: Some(vol),
+        };
+
+        // 1. Boot vol=8 -> silent
+        let b0 = audio
+            .on_amp_status2(frame(false, false, false, false, 8), 980)
+            .unwrap();
+        assert!(!b0.ui_event.user_initiated);
+        assert_eq!(audio.media_volume(), 8);
+
+        // 2. Media down/up -> 6
+        let m1 = audio
+            .on_amp_status2(frame(false, false, false, false, 6), 31_073)
+            .unwrap();
+        assert!(m1.ui_event.user_initiated);
+        assert_eq!(m1.resolved_stream, AudioStream::Media);
+        assert_eq!(audio.media_volume(), 6);
+
+        // 3. Nav prompt starts (`t=47_546 ms`): Bose sends sync vol=30 (`navi_vol_active=1`) at `47_715 ms`
+        let nav_tx = audio.set_focus(AudioStream::Nav, true, 47_546);
+        assert_eq!(nav_tx, vec![HwBusCommand::TauNaviInterrupt(true)]);
+        let n_sync = audio
+            .on_amp_status2(frame(true, false, false, false, 30), 47_715)
+            .unwrap();
+        assert_eq!(n_sync.resolved_stream, AudioStream::Nav);
+        assert!(!n_sync.ui_event.user_initiated);
+        assert_eq!(audio.nav_volume(), 30);
+        assert_eq!(
+            audio.media_volume(),
+            6,
+            "Nav sync echo must NEVER overwrite Media vol"
+        );
+
+        // 4. User turns Nav knob 30 -> 27 -> 25 -> ... -> 17 (`t=53_573..55_930 ms`)
+        for (ts, vol) in [
+            (53_573u64, 27u8),
+            (53_709, 25),
+            (54_870, 23),
+            (55_448, 21),
+            (55_613, 19),
+            (55_829, 18),
+            (55_930, 17),
+        ] {
+            let out = audio
+                .on_amp_status2(frame(true, false, false, false, vol), ts)
+                .unwrap();
+            assert_eq!(out.resolved_stream, AudioStream::Nav);
+            assert!(out.ui_event.user_initiated);
+            assert_eq!(out.ui_event.display_stream, AudioStream::Nav);
+            assert_eq!(out.ui_event.latched_stream, AudioStream::Nav);
+            assert_eq!(out.ui_event.level, vol);
+            assert_eq!(audio.media_volume(), 6);
+        }
+        assert_eq!(audio.nav_volume(), 17);
+
+        // 5. Nav prompt ends (`t=58_400 ms`) -> Bose returns to Media vol=6 at `58_508 ms` (silent!)
+        let nav_end = audio.set_focus(AudioStream::Nav, false, 58_400);
+        assert_eq!(nav_end, vec![HwBusCommand::TauNaviInterrupt(false)]);
+        let m_ret = audio
+            .on_amp_status2(frame(false, false, false, false, 6), 58_508)
+            .unwrap();
+        assert_eq!(m_ret.resolved_stream, AudioStream::Media);
+        assert!(!m_ret.ui_event.user_initiated);
+        assert_eq!(audio.media_volume(), 6);
+
+        // 6. Media turned to 7 (`t=62_798 ms`), then Siri (`t=63_777 ms`) -> sync vol=16 (`63_889 ms`) -> user turns to 14 (`69_819 ms`)
+        let m7 = audio
+            .on_amp_status2(frame(false, false, false, false, 7), 62_798)
+            .unwrap();
+        assert!(m7.ui_event.user_initiated);
+        assert_eq!(audio.media_volume(), 7);
+
+        let siri_on = audio.set_focus(AudioStream::Voice, true, 63_777);
+        assert!(siri_on.contains(&HwBusCommand::MicPower(true)));
+        assert!(siri_on.contains(&HwBusCommand::TauSourceSelect {
+            new_src: AUDIO_SRC_RINGTONE_PROMPT,
+            old_src: AUDIO_SRC_CMUMEDIA,
+        }));
+        let s_sync = audio
+            .on_amp_status2(frame(false, false, true, false, 16), 63_889)
+            .unwrap();
+        assert_eq!(s_sync.resolved_stream, AudioStream::Voice);
+        assert!(!s_sync.ui_event.user_initiated);
+        assert_eq!(audio.call_volume(), 16);
+        assert_eq!(
+            audio.media_volume(),
+            7,
+            "Siri sync must NEVER overwrite Media vol"
+        );
+
+        let s_turn = audio
+            .on_amp_status2(frame(false, false, true, false, 14), 69_819)
+            .unwrap();
+        assert_eq!(s_turn.resolved_stream, AudioStream::Voice);
+        assert!(s_turn.ui_event.user_initiated);
+        assert_eq!(s_turn.ui_event.display_stream, AudioStream::Voice);
+        assert_eq!(s_turn.ui_event.level, 14);
+        assert_eq!(audio.call_volume(), 14);
+        assert_eq!(audio.media_volume(), 7);
+
+        // 7. Siri ends (`72_241 ms`) -> Bose returns to Media vol=7 (`72_352 ms`, silent!)
+        let _ = audio.set_focus(AudioStream::Voice, false, 72_241);
+        let m_ret2 = audio
+            .on_amp_status2(frame(false, false, false, false, 7), 72_352)
+            .unwrap();
+        assert_eq!(m_ret2.resolved_stream, AudioStream::Media);
+        assert!(!m_ret2.ui_event.user_initiated);
+        assert_eq!(audio.media_volume(), 7);
+    }
+
+    #[test]
+    fn partial_mask_sticky_flags_and_sw_mute_during_nav_preserve_latch_and_flush_pending_mute() {
+        let mut audio = AudioController::new(true, false);
+        audio.tau_gate.on_vbs_ready(100);
+        audio.tau_gate.on_last_mode(CachedLastMode {
+            ent_muted: false,
+            active_src: 0x23,
+            prev_src: 0x03,
+            broadcast_src: 0x03,
+            current_src: 0x00,
+        });
+        let _ = audio.tau_gate.poll_route(110, true);
+
+        // Boot settle on Media vol=12
+        let _ = audio.on_amp_status2(
+            AmpStatus2Snapshot {
+                sw_mute: Some(false),
+                bthf_vol_active: Some(false),
+                ringtone_vol_active: Some(false),
+                navi_vol_active: Some(false),
+                volume: Some(12),
+                ..AmpStatus2Snapshot::default()
+            },
+            200,
+        );
+
+        // 1. Enter Nav + receive full-mask Nav sync (vol=24)
+        let _ = audio.set_focus(AudioStream::Nav, true, 2_000);
+        let sync_nav = audio
+            .on_amp_status2(
+                AmpStatus2Snapshot {
+                    navi_vol_active: Some(true),
+                    bthf_vol_active: Some(false),
+                    ringtone_vol_active: Some(false),
+                    sw_mute: Some(false),
+                    volume: Some(24),
+                    ..AmpStatus2Snapshot::default()
+                },
+                2_150,
+            )
+            .unwrap();
+        assert_eq!(sync_nav.resolved_stream, AudioStream::Nav);
+        assert!(!sync_nav.ui_event.user_initiated);
+
+        // 2. Partial-mask delta containing ONLY `bit 11` (`volume=22`, no group bits):
+        //    sticky `amp_navi_vol_active` keeps it attributed to `Nav` (Media stays 12!).
+        let partial = audio
+            .on_amp_status2(
+                AmpStatus2Snapshot {
+                    volume: Some(22),
+                    ..AmpStatus2Snapshot::default()
+                },
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(partial.resolved_stream, AudioStream::Nav);
+        assert!(partial.ui_event.user_initiated);
+        assert_eq!(partial.ui_event.display_stream, AudioStream::Nav);
+        assert_eq!(audio.nav_volume(), 22);
+        assert_eq!(audio.media_volume(), 12);
+
+        // 3. Hardware `sw_mute=true` arrives via `0x019b` while Nav is active (vol unchanged at 22):
+        //    emits UserMute on display_stream=Media while preserving latched_stream=Nav!
+        let mute_ev = audio
+            .on_amp_status2(
+                AmpStatus2Snapshot {
+                    sw_mute: Some(true),
+                    volume: Some(22),
+                    ..AmpStatus2Snapshot::default()
+                },
+                3_200,
+            )
+            .unwrap();
+        assert!(mute_ev.mute_changed);
+        assert!(!mute_ev.vol_changed);
+        assert!(mute_ev.ui_event.user_initiated);
+        assert_eq!(mute_ev.ui_event.event_origin, VolumeEventOrigin::UserMute);
+        assert_eq!(mute_ev.ui_event.display_stream, AudioStream::Media);
+        assert_eq!(mute_ev.ui_event.latched_stream, AudioStream::Nav);
+        assert!(mute_ev.ui_event.music_muted);
+
+        // 4. `set_mute(false)` called while still on Nav (or HUD-held on Nav) defers `TauMute(SOFT)`
+        //    until `tau_router` returns to `Media`!
+        let hold_tx = audio.set_volume_hud_hold(true, 3_250);
+        assert!(hold_tx.is_empty());
+        let defer_tx = audio.set_mute(false);
+        assert!(
+            defer_tx.is_empty(),
+            "must not emit TauMute while Nav is active"
+        );
+        let end_focus_tx = audio.set_focus(AudioStream::Nav, false, 3_300);
+        assert!(end_focus_tx.is_empty(), "HUD hold keeps Nav active");
+        let release_tx = audio.set_volume_hud_hold(false, 4_000);
+        assert_eq!(
+            release_tx,
+            vec![
+                HwBusCommand::TauNaviInterrupt(false),
+                HwBusCommand::TauMute {
+                    muted: false,
+                    mute_type: MUTE_TYPE_SOFT,
+                },
+            ],
+            "returning to Media must flush pending Bose soft-mute transition"
+        );
     }
 }
