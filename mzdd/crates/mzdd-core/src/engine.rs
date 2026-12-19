@@ -242,6 +242,10 @@ pub struct EngineConfig {
     /// Set `true` when `/run/mzd-boot/menu-ran` exists at startup so `mzdd` never double-runs
     /// `mzd-boot menu`.
     pub boot_menu_already_ran: bool,
+    /// Optional board-HAL single-source wire-hex formatter for outbound [`HwBusCommand`]s
+    /// (e.g. `0187:a04d0201`), recorded in the flight recorder without leaking board wire bytes
+    /// into board-neutral `mzdd-core`.
+    pub bus_tx_wire_fmt: Option<fn(HwBusCommand) -> String>,
 }
 
 impl Default for EngineConfig {
@@ -265,6 +269,7 @@ impl Default for EngineConfig {
             can_reboot_stock: false,
             live_usb: false,
             boot_menu_already_ran: false,
+            bus_tx_wire_fmt: None,
         }
     }
 }
@@ -444,18 +449,36 @@ impl MzdCoreEngine {
         }
     }
 
+    fn format_bus_tx_suffix(&self, cmd: HwBusCommand) -> String {
+        match self.cfg.bus_tx_wire_fmt {
+            Some(fmt_fn) => format!(" tx={}", fmt_fn(cmd)),
+            None => String::new(),
+        }
+    }
+
     fn record_tau_stream_tx(&mut self, now_ms: u64, cmds: &[HwBusCommand]) {
-        for cmd in cmds {
-            match *cmd {
+        for &cmd in cmds {
+            let tx_suffix = self.format_bus_tx_suffix(cmd);
+            match cmd {
                 HwBusCommand::TauNaviInterrupt(active) => {
-                    self.flight
-                        .record(now_ms, "audio", &format!("tau_stream nav_int={active}"));
+                    self.flight.record(
+                        now_ms,
+                        "audio",
+                        &format!("tau_stream nav_int={active}{tx_suffix}"),
+                    );
                 }
                 HwBusCommand::TauSourceSelect { new_src, old_src } => {
                     self.flight.record(
                         now_ms,
                         "audio",
-                        &format!("tau_stream src=0x{new_src:02x}<-0x{old_src:02x}"),
+                        &format!("tau_stream src=0x{new_src:02x}<-0x{old_src:02x}{tx_suffix}"),
+                    );
+                }
+                HwBusCommand::TauMute { muted, mute_type } => {
+                    self.flight.record(
+                        now_ms,
+                        "audio",
+                        &format!("tau_stream mute={muted} type=0x{mute_type:02x}{tx_suffix}"),
                     );
                 }
                 _ => {}
@@ -1918,11 +1941,16 @@ impl MzdCoreEngine {
                             || outcome.stream_switched
                         {
                             let (nav_f, bthf_f, ring_f) = self.audio.amp_flags();
+                            let raw_suffix = if st.raw_len > 0 {
+                                format!(" raw={}", crate::bus::format_hex_bytes(st.raw_slice()))
+                            } else {
+                                String::new()
+                            };
                             self.flight.record(
                                 now_ms,
                                 "audio",
                                 &format!(
-                                    "amp_vol stream={:?} vol={} sw_mute={:?} flags=n{}/b{}/r{} ui={}",
+                                    "amp_vol stream={:?} vol={} sw_mute={:?} flags=n{}/b{}/r{} ui={}{raw_suffix}",
                                     outcome.resolved_stream,
                                     outcome.resolved_volume,
                                     st.sw_mute,
@@ -2192,11 +2220,22 @@ impl MzdCoreEngine {
                     }
                 )
             });
+            let tx_suffix = match self.cfg.bus_tx_wire_fmt {
+                Some(fmt_fn) if !route_cmds.is_empty() => {
+                    let joined = route_cmds
+                        .iter()
+                        .map(|&c| fmt_fn(c))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(" tx={joined}")
+                }
+                _ => String::new(),
+            };
             self.flight.record(
                 now_ms,
                 "audio",
                 &format!(
-                    "tau_routed cmumedia off_src=0x{off_src:02x} timeout={} soft_unmute={soft_unmute}",
+                    "tau_routed cmumedia off_src=0x{off_src:02x} timeout={} soft_unmute={soft_unmute}{tx_suffix}",
                     !had_last_mode
                 ),
             );

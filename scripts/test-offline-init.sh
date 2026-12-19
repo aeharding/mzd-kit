@@ -1124,15 +1124,19 @@ chmod +x "${TMP_ROOT}/mock-i2cdump.sh"
 
 DIAG_STAGE="${TMP_ROOT}/diag-stage"
 DIAG_ADV="${TMP_ROOT}/diag-adv.log"
+DIAG_G43="${TMP_ROOT}/mock-gpio43"
+printf '0\n' > "$DIAG_G43"
 MZD_CMUBOOT_LOCK_DIR="$DIAG_LOCK" \
 MZD_DIAG_STAGE_DIR="$DIAG_STAGE" \
 MZD_DIAG_ADV_LOG="$DIAG_ADV" \
 MZD_DIAG_REVERSE_FILE="${TMP_ROOT}/no-rev-file" \
-MZD_DIAG_GPIO43_FILE="${TMP_ROOT}/no-gpio43-file" \
+MZD_DIAG_GPIO43_FILE="$DIAG_G43" \
 MZD_DIAG_SHM_CAM="$DIAG_SHM" \
 MZD_DIAG_LOG_SRC_DIR="$DIAG_LOGS" \
 MZD_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+MZD_DIAG_STARTUP_HEAVY_MIN_UPTIME_S=0 \
 MZD_DIAG_POLL_US=50000 \
+MZD_DIAG_REV_EXIT_DELAY_TICKS=2 \
 MZD_DIAG_FLUSH_TICKS=200 \
     sh "${INIT_DIR}/drive-diag.sh" --dir "$DIAG_USB_OK" >/dev/null 2>&1 &
 DIAG_PID=$!
@@ -1142,18 +1146,20 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     [ -f "${DIAG_USB_OK}/mzd-drive-logs/latest/adv7180-regs.txt" ] && break
     sleep 0.1
 done
-# Flip SHM ProjectionHeader.reserved[0] (camera demand) 0 -> 1 (Reverse enter!)
-python3 -c 'import struct,sys; open(sys.argv[1],"wb").write(struct.pack("<8I8I", 0x474c5052, 1, 8, 800, 480, 300, 3, 1, 0,0,0,0,0,0,0,0))' "$DIAG_SHM"
+# Reverse Cycle #1 via zero-fork GPIO43 (0 -> 1 -> 0): MUST NOT hammer I2C2 on Reverse edges,
+# and MUST fire deferred 1-shot heavy_probe reason=reverse_exit after calm delay!
+printf '1\n' > "$DIAG_G43"
+sleep 0.2
+printf '0\n' > "$DIAG_G43"
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
-    grep -Fq '[reverse_settled]' "${DIAG_USB_OK}/mzd-drive-logs/latest/adv7180-regs.txt" 2>/dev/null && break
+    grep -Fq 'heavy_probe reason=reverse_exit' "${DIAG_USB_OK}/mzd-drive-logs/latest/camera-pipe.txt" 2>/dev/null && break
     sleep 0.1
 done
-# Flip SHM demand 1 -> 0 (Reverse exit!)
-python3 -c 'import struct,sys; open(sys.argv[1],"wb").write(struct.pack("<8I8I", 0x474c5052, 1, 9, 800, 480, 300, 3, 0, 0,0,0,0,0,0,0,0))' "$DIAG_SHM"
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
-    grep -Fq '[reverse_exit]' "${DIAG_USB_OK}/mzd-drive-logs/latest/adv7180-regs.txt" 2>/dev/null && break
-    sleep 0.1
-done
+# Reverse Cycle #2 (0 -> 1 -> 0): MUST NOT re-fire heavy_probe or adv7180 i2cdump!
+printf '1\n' > "$DIAG_G43"
+sleep 0.15
+printf '0\n' > "$DIAG_G43"
+sleep 0.25
 kill -TERM "$DIAG_PID" 2>/dev/null || true
 wait "$DIAG_PID" || true
 
@@ -1169,14 +1175,17 @@ else
     fail "Drive #2: drive-diag.sh missing expected snapshot output files in ${DIAG_OUT}"
 fi
 
-if grep -Fq '[startup]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
-    && grep -Fq '[reverse_enter]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
-    && grep -Fq '[reverse_settled]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
-    && grep -Fq '[reverse_exit]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
-    && grep -Fq '00: 00 c8 04 0c 57' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null; then
-    pass "Drive #2: drive-diag.sh captures startup, reverse_enter, reverse_settled & reverse_exit ADV7180 dumps via SHM demand edge (fast SIGTERM skips shutdown i2cdump)"
+DIAG_ADV_CNT="$(grep -Fc '=== ADV7180 [' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null || echo 0)"
+if [ "$DIAG_ADV_CNT" -eq 1 ] \
+    && grep -Fq '[startup]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && ! grep -Fq '[reverse_enter]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && ! grep -Fq '[reverse_settled]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && ! grep -Fq '[reverse_exit]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '00: 00 c8 04 0c 57' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq 'heavy_probe reason=reverse_exit' "${DIAG_OUT}/camera-pipe.txt" 2>/dev/null; then
+    pass "Wave 20A / Drive #2: drive-diag.sh keeps 1-shot startup ADV7180 dump (0 Reverse-edge I2C2 races), uses zero-fork GPIO43 polling, & defers 1x-per-boot reverse_exit heavy probe"
 else
-    fail "Drive #2: drive-diag.sh missed ADV7180 Reverse transition snapshots: $(cat "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null || true)"
+    fail "Wave 20A / Drive #2: unexpected ADV7180 count (${DIAG_ADV_CNT}) or missing deferred reverse_exit heavy probe: $(cat "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null || true)"
 fi
 
 if [ ! -e "${DIAG_OUT}/logs/hostapd.conf" ] \
@@ -2071,12 +2080,17 @@ else
     fail "Drive #9: Patch 0014 or build-cmu-image.sh fail-closed gate missing!"
 fi
 
-if grep -Fq 'beacon_int=20' "${INIT_DIR}/init" \
-    && ! grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
-    && grep -Fq 'uapsd_advertisement_enabled=1' "${INIT_DIR}/init" \
-    && ! grep -Fq 'uapsd_advertisement_enabled=0' "${INIT_DIR}/init" \
+if grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
+    && ! grep -Fq 'beacon_int=20' "${INIT_DIR}/init" \
+    && grep -Fq 'uapsd_advertisement_enabled=0' "${INIT_DIR}/init" \
+    && ! grep -Fq 'uapsd_advertisement_enabled=1' "${INIT_DIR}/init" \
     && ! grep -Fq 'interworking=1' "${INIT_DIR}/init" \
     && ! grep -Fq 'internet=0' "${INIT_DIR}/init" \
+    && awk '
+        /iw dev wlan0 set power_save off/ && !seen_hostapd { pre_ps = 1 }
+        /\/usr\/sbin\/hostapd -B/ { seen_hostapd = 1 }
+        END { exit (!pre_ps && seen_hostapd) ? 0 : 1 }
+    ' "${INIT_DIR}/init" \
     && grep -Fq 'wpa_group_rekey=86400' "${INIT_DIR}/init" \
     && grep -Fq 'tx_queue_data0_aifs=1' "${INIT_DIR}/init" \
     && grep -Fq 'tx_queue_data1_aifs=1' "${INIT_DIR}/init" \
@@ -2088,19 +2102,18 @@ if grep -Fq 'beacon_int=20' "${INIT_DIR}/init" \
     && grep -Fq 'tcp_low_latency 1' "${INIT_DIR}/init" \
     && grep -Fq 'tcp_rmem "4096 262144 1048576"' "${INIT_DIR}/init" \
     && grep -Fq 'tcp_wmem "4096 65536 770048"' "${INIT_DIR}/init"; then
-    pass "Wave 19A: /init enforces beacon_int=20, uapsd=1, zero 802.11u interworking, AP EDCA tx_queue_data*, wpa_group_rekey=86400, tcp_low_latency=1, and bounded tcp_rmem/wmem"
+    pass "Wave 20A: /init enforces beacon_int=40, uapsd=0, zero 802.11u interworking, zero pre-hostapd iw power_save off, AP EDCA tx_queue_data*, wpa_group_rekey=86400, tcp_low_latency=1, and bounded tcp_rmem/wmem"
 else
-    fail "Wave 19A: /init hostapd/sysctl template failed Wi-Fi latency tuning check!"
+    fail "Wave 20A: /init hostapd/sysctl template failed Wi-Fi latency tuning check!"
 fi
 
-if awk '
-    /iw dev wlan0 set power_save off/ && !seen_hostapd { pre_ps = 1 }
-    /\/usr\/sbin\/hostapd -B/ { seen_hostapd = 1 }
-    END { exit (pre_ps && seen_hostapd) ? 0 : 1 }
-' "${INIT_DIR}/init"; then
-    pass "Wave 19A: /init disables cfg80211 wlan0 power_save BEFORE hostapd switches interface to AP mode"
+if ! grep -Fq 'cur_rev=$(read_reverse_state)' "${INIT_DIR}/drive-diag.sh" \
+    && grep -Fq 'is_reverse_fast_active' "${INIT_DIR}/drive-diag.sh" \
+    && grep -Fq 'rev_exit_heavy_done' "${INIT_DIR}/drive-diag.sh" \
+    && grep -Fq 'POLL_INTERVAL_US="${MZD_DIAG_POLL_US:-500000}"' "${INIT_DIR}/drive-diag.sh"; then
+    pass "Wave 20A: drive-diag.sh uses zero-fork steady-state Reverse poll, 500 ms interruptible cadence, & 1x-per-boot deferred reverse_exit heavy snapshot"
 else
-    fail "Wave 19A: /init missing pre-hostapd iw dev wlan0 set power_save off!"
+    fail "Wave 20A: drive-diag.sh fork-storm / deferred reverse_exit guard missing!"
 fi
 
 # 20: Drive #8 Track 4 — On-Demand FAT32 Live-USB Persistence & Shared Lock Helpers
@@ -2779,8 +2792,8 @@ for kp in "${REPO_DIR}"/bsp/mazda-gen1/patches/*.patch; do
         KPATCH_MISSING="${KPATCH_MISSING} ${kp_base}"
     fi
 done
-if [ "$KPATCH_COUNT" -eq 23 ] && [ -z "$KPATCH_MISSING" ]; then
-    pass "Reproducible kernel patch series: all 23 patches (0001..0006, 0008..0024) wired into build-base-image.sh preflight, apply loop & PATCH_GATE_VIOLATION"
+if [ "$KPATCH_COUNT" -eq 24 ] && [ -z "$KPATCH_MISSING" ]; then
+    pass "Reproducible kernel patch series: all 24 patches (0001..0006, 0008..0025) wired into build-base-image.sh preflight, apply loop & PATCH_GATE_VIOLATION"
 else
     fail "Reproducible kernel patch series mismatch (count=${KPATCH_COUNT}, unwired=${KPATCH_MISSING:-none})"
 fi
@@ -5974,7 +5987,7 @@ wait "$W17_DIAG_PID" 2>/dev/null || true
 W17_HAS_SHUTDOWN_HEAVY=0
 grep -Fq 'heavy_probe reason=shutdown' "${W17_DIAG}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null && W17_HAS_SHUTDOWN_HEAVY=1
 
-if grep -Fq 'flush_ticks=20 active_flush_ticks=20' "$W17_DIAG_OUT" \
+if grep -Fq 'telem_ticks=20 flush_ticks=10 active_flush_ticks=10' "$W17_DIAG_OUT" \
     && [ "$W17_PID_VAL" = "$W17_DIAG_PID" ] \
     && [ "$W17_USR1_OK" -eq 1 ] \
     && [ "$W17_ALIVE_AFTER_USR1" -eq 1 ] \
@@ -6268,6 +6281,20 @@ if printf '%s\n' "$W18_OUT_A" | grep -Fq 'MCLK_CLKO2_OK: m0=8 m1=8 recovered=0' 
     pass "Wave 18A codec MCLK CLKO2_DIV lockup fix (21o-1): kernel 0024 + /init live SION check & gated /1->/2 recovery preserving CLKO1 verified"
 else
     fail "Wave 18A codec MCLK CLKO2_DIV lockup fix (21o-1): failed (outA='${W18_OUT_A}' outB='${W18_OUT_B}' outC='${W18_OUT_C}' muxB='$(cat "${W18_MCLK_DIR}/sB.mux")')"
+fi
+
+P0025="${REPO_DIR}/bsp/mazda-gen1/patches/0025-media-imx-csi-adv7180-fast-bt656-streamon.patch"
+p25_hits="$(grep -Fc '0025-media-imx-csi-adv7180-fast-bt656-streamon.patch' "${REPO_DIR}/bsp/scripts/build-base-image.sh" || true)"
+if [ -f "$P0025" ] \
+    && [ "$p25_hits" -ge 3 ] \
+    && grep -Fq 'v4l2_subdev_call(remote_sd, sensor, g_skip_frames,' "$P0025" \
+    && grep -Fq 'adv7180_keep_warm_bt656(state)' "$P0025" \
+    && grep -Fq 'PATCH_GATE_VIOLATION: 0025' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq 'ioctl_ms=%u' "${REPO_DIR}/bsp/daemons/mzd-cam/mzd_cam.c" \
+    && grep -Fq '#define CAM_IDLE_POLL_MS              10' "${REPO_DIR}/bsp/daemons/mzd-cam/cam_stream_gate.h"; then
+    pass "Wave 20A fast BT.656 VIDIOC_STREAMON (21p-1): kernel 0025 registered in build-base-image.sh + mzd-cam ioctl_ms telemetry & 10 ms idle poll verified"
+else
+    fail "Wave 20A fast BT.656 VIDIOC_STREAMON (21p-1): patch 0025 (${p25_hits} refs) or mzd-cam markers missing!"
 fi
 
 echo ""

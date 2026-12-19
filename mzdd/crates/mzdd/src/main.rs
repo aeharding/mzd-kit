@@ -27,7 +27,9 @@ use drm_failover::{CamDemandDriver, DrmFailoverController};
 #[cfg(target_os = "linux")]
 use inbox::push_hw_event;
 use inbox::{should_log_drop, HwEvent, PriorityHwInbox, VIP_TX_QUEUE_CAP};
-use mzd_hal_mazda_gen1::vip::{encode_hw_command, VipLinkState, VipMessage};
+use mzd_hal_mazda_gen1::vip::{
+    encode_hw_command, format_hw_command_wire_hex, VipLinkState, VipMessage,
+};
 use mzd_hal_mazda_gen1::vip_capture::{
     VipCaptureConfig, VipUnthrottledFilter, DEFAULT_VIP_CAPTURE_MAX_BYTES,
     DEFAULT_VIP_CAPTURE_THROTTLE_MS,
@@ -811,6 +813,7 @@ fn main() {
         can_reboot_stock,
         live_usb,
         boot_menu_already_ran: menu_already_ran,
+        bus_tx_wire_fmt: Some(format_hw_command_wire_hex),
     };
 
     // Export canonical BT alias BEFORE binding state.shm/hal.sock so `/etc/mzd/init` readiness

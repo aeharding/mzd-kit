@@ -23,9 +23,27 @@ pub struct AmpStatus2Snapshot {
     pub ringtone_vol_active: Option<bool>,
     pub navi_vol_active: Option<bool>,
     pub volume: Option<u8>,
+    /// Raw wire payload byte length (`0..=16`) captured for flight-recorder observability.
+    pub raw_len: u8,
+    /// Raw wire payload bytes (`raw_payload[..raw_len]`) from the board HAL frame.
+    pub raw_payload: [u8; 16],
 }
 
 impl AmpStatus2Snapshot {
+    /// Attach up to 16 bytes of raw wire payload for flight-recorder hex telemetry.
+    pub fn with_raw(mut self, raw: &[u8]) -> Self {
+        let n = raw.len().min(self.raw_payload.len());
+        self.raw_len = n as u8;
+        self.raw_payload[..n].copy_from_slice(&raw[..n]);
+        self
+    }
+
+    /// Borrow the valid raw wire payload slice (empty when constructed synthetically).
+    pub fn raw_slice(&self) -> &[u8] {
+        let n = usize::from(self.raw_len).min(self.raw_payload.len());
+        &self.raw_payload[..n]
+    }
+
     /// Returns `true` if at least one recognized non-SNA field was decoded.
     pub const fn has_any_field(&self) -> bool {
         self.event_mute.is_some()
@@ -45,6 +63,17 @@ impl AmpStatus2Snapshot {
             || self.navi_vol_active.is_some()
             || self.volume.is_some()
     }
+}
+
+/// Format raw wire bytes as compact lowercase hex (e.g. `a04d0201`) for flight-recorder logs.
+pub fn format_hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
 }
 
 /// Normalized hardware event emitted upward by a board HAL into [`crate::engine::MzdCoreEngine`].

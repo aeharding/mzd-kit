@@ -517,14 +517,31 @@ impl AudioController {
         tx
     }
 
+    /// Clear any expired `sticky_stream` latch when no prompt is active and no HUD hold
+    /// is actively keeping it open. Prevents opening a later Media Volume HUD (e.g. Music
+    /// Mute/Unmute seconds after Nav ended) from resurrecting an already-expired Nav/Voice/Call latch.
+    fn prune_expired_sticky(&mut self, now_ms: u64) {
+        if !self.volume_hud_hold
+            && self.active_stream() == AudioStream::Media
+            && self.sticky_stream.is_some_and(|(_, until)| now_ms >= until)
+        {
+            self.sticky_stream = None;
+        }
+    }
+
     pub fn set_volume_hud_hold(&mut self, active: bool, now_ms: u64) -> Vec<HwBusCommand> {
+        self.prune_expired_sticky(now_ms);
         self.volume_hud_hold = active;
+        if !active {
+            self.prune_expired_sticky(now_ms);
+        }
         self.sync_tau_router_and_flush_mute(now_ms)
     }
 
     /// Extend an already-active sticky prompt latch window (e.g. when `SwcMute` toggles Media mute
     /// while Nav/Voice/Call is latched, keeping the continuous prompt latch alive).
     pub fn touch_sticky_latch(&mut self, now_ms: u64) {
+        self.prune_expired_sticky(now_ms);
         if let Some((s, until)) = self.sticky_stream {
             if now_ms < until || self.volume_hud_hold {
                 self.sticky_stream = Some((s, now_ms.saturating_add(STICKY_LATCH_MS)));
@@ -1093,6 +1110,7 @@ mod tests {
             ringtone_vol_active: Some(false),
             navi_vol_active: Some(false),
             volume: Some(vol),
+            ..AmpStatus2Snapshot::default()
         };
         let voice_snap = |vol| AmpStatus2Snapshot {
             event_mute: Some(false),
@@ -1102,6 +1120,7 @@ mod tests {
             ringtone_vol_active: Some(true),
             navi_vol_active: Some(false),
             volume: Some(vol),
+            ..AmpStatus2Snapshot::default()
         };
         // Settle initial boot burst at t=1_000 ms
         let boot_ui = audio
@@ -1199,6 +1218,7 @@ mod tests {
             ringtone_vol_active: Some(ring),
             navi_vol_active: Some(nav),
             volume: Some(vol),
+            ..AmpStatus2Snapshot::default()
         };
 
         // 1. Boot vol=8 -> silent
@@ -1411,6 +1431,128 @@ mod tests {
                 },
             ],
             "returning to Media must flush pending Bose soft-mute transition"
+        );
+    }
+
+    #[test]
+    fn first_nav_knob_click_after_sync_pops_nav_hud_cleanly_without_touching_media() {
+        let mut audio = AudioController::new(true, false);
+        audio.tau_gate.on_vbs_ready(100);
+        audio.tau_gate.on_last_mode(CachedLastMode {
+            ent_muted: false,
+            active_src: 0x23,
+            prev_src: 0x03,
+            broadcast_src: 0x03,
+            current_src: 0x00,
+        });
+        let _ = audio.tau_gate.poll_route(110, true);
+
+        let full = |nav, sw_mute, vol| AmpStatus2Snapshot {
+            event_mute: Some(false),
+            sw_mute: Some(sw_mute),
+            system_mute: Some(false),
+            bthf_vol_active: Some(false),
+            ringtone_vol_active: Some(false),
+            navi_vol_active: Some(nav),
+            volume: Some(vol),
+            ..AmpStatus2Snapshot::default()
+        };
+
+        // Boot hydrate Media vol=7
+        let _ = audio.on_amp_status2(full(false, false, 7), 200).unwrap();
+        assert_eq!(audio.media_volume(), 7);
+
+        // Nav starts (`t=121_655 ms`) -> Bose echoes initial `n1 vol=17` at `+162 ms` (silent!).
+        let nav_tx = audio.set_focus(AudioStream::Nav, true, 121_655);
+        assert_eq!(nav_tx, vec![HwBusCommand::TauNaviInterrupt(true)]);
+        let sync = audio
+            .on_amp_status2(full(true, false, 17), 121_817)
+            .unwrap();
+        assert_eq!(sync.resolved_stream, AudioStream::Nav);
+        assert!(!sync.ui_event.user_initiated);
+        assert_eq!(audio.nav_volume(), 17);
+        assert_eq!(audio.media_volume(), 7);
+
+        // Duplicate identical `n1 vol=17` echo stays silent (`ui=0`).
+        let dup = audio
+            .on_amp_status2(full(true, false, 17), 122_400)
+            .unwrap();
+        assert!(!dup.ui_event.user_initiated);
+
+        // Very first physical knob click (`17 -> 16`, after 600 ms settle grace)
+        // MUST immediately pop up the Nav volume HUD (`display=Nav, latched=Nav, user_initiated=true`)!
+        let click1 = audio
+            .on_amp_status2(full(true, false, 16), 122_450)
+            .unwrap();
+        assert_eq!(click1.resolved_stream, AudioStream::Nav);
+        assert!(click1.ui_event.user_initiated);
+        assert_eq!(click1.ui_event.display_stream, AudioStream::Nav);
+        assert_eq!(click1.ui_event.latched_stream, AudioStream::Nav);
+        assert_eq!(click1.ui_event.level, 16);
+        assert_eq!(audio.nav_volume(), 16);
+        assert_eq!(audio.media_volume(), 7);
+    }
+
+    #[test]
+    fn expired_sticky_nav_latch_never_resurrects_on_later_music_mute_hud_hold() {
+        let mut audio = AudioController::new(true, false);
+        audio.tau_gate.on_vbs_ready(100);
+        audio.tau_gate.on_last_mode(CachedLastMode {
+            ent_muted: false,
+            active_src: 0x23,
+            prev_src: 0x03,
+            broadcast_src: 0x03,
+            current_src: 0x00,
+        });
+        let _ = audio.tau_gate.poll_route(110, true);
+
+        let _ = audio.on_amp_status2(
+            AmpStatus2Snapshot {
+                sw_mute: Some(false),
+                bthf_vol_active: Some(false),
+                ringtone_vol_active: Some(false),
+                navi_vol_active: Some(false),
+                volume: Some(9),
+                ..AmpStatus2Snapshot::default()
+            },
+            200,
+        );
+
+        // 1. Nav prompt starts & ends at `t = 130_000 ms` -> sticky Nav latch expires at `132_500 ms`.
+        let _ = audio.set_focus(AudioStream::Nav, true, 121_655);
+        let _ = audio.set_focus(AudioStream::Nav, false, 130_000);
+        assert_eq!(audio.latched_stream(131_000), AudioStream::Nav);
+        assert_eq!(audio.latched_stream(132_500), AudioStream::Media);
+
+        // 2. 9 s later (`t = 139_000 ms`), driver presses Music Mute/Unmute and Guest opens
+        //    the Music Volume HUD (`set_volume_hud_hold(true)`): MUST stay `Media` (NEVER Nav!).
+        let (changed, mute_ui) = audio.on_entertainment_mute(true, 138_933);
+        assert!(changed);
+        assert_eq!(mute_ui.display_stream, AudioStream::Media);
+        assert_eq!(mute_ui.latched_stream, AudioStream::Media);
+
+        let hold_tx = audio.set_volume_hud_hold(true, 139_000);
+        assert!(hold_tx.is_empty());
+        assert_eq!(
+            audio.latched_stream(139_500),
+            AudioStream::Media,
+            "expired Nav sticky_stream must NEVER resurrect when Music HUD hold opens"
+        );
+        audio.touch_sticky_latch(139_500);
+        assert_eq!(audio.latched_stream(139_600), AudioStream::Media);
+
+        // 3. Conversely, an UNEXPIRED Nav latch held open past its deadline stays Nav until
+        //    the HUD closes, then expires cleanly on HUD release!
+        let _ = audio.set_volume_hud_hold(false, 140_000);
+        let _ = audio.set_focus(AudioStream::Nav, true, 150_000);
+        let _ = audio.set_focus(AudioStream::Nav, false, 155_000);
+        let _ = audio.set_volume_hud_hold(true, 156_000); // before 157_500 expiry
+        assert_eq!(audio.latched_stream(160_000), AudioStream::Nav);
+        let _ = audio.set_volume_hud_hold(false, 160_000);
+        assert_eq!(
+            audio.latched_stream(160_001),
+            AudioStream::Media,
+            "held-past-deadline Nav latch must prune immediately when HUD closes"
         );
     }
 }

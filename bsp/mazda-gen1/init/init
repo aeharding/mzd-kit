@@ -479,8 +479,8 @@ max_num_sta=7
 ap_max_inactivity=30
 disassoc_low_ack=1
 dtim_period=1
-beacon_int=20
-uapsd_advertisement_enabled=1
+beacon_int=40
+uapsd_advertisement_enabled=0
 rts_threshold=2347
 fragm_threshold=2346
 supported_rates=60 90 120 180 240 360 480 540
@@ -532,9 +532,6 @@ HEOF
                 for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
                     [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
                 done
-                # Disable cfg80211 station power_save BEFORE hostapd switches wlan0 to AP mode
-                # (nl80211 rejects SET_POWER_SAVE on IFTYPE_AP with -EOPNOTSUPP, leaving wdev->ps=on!).
-                [ -x /usr/bin/iw ] && /usr/bin/iw dev wlan0 set power_save off 2>/dev/null || true
                 # Re-assert wlan0 IPv6 nodad (`dad_transmits=0`) strictly before hostapd raises wlan0 IFF_UP!
                 configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
                 # Launch hostapd (`nice +5` during early parallel boot -> promoted to `nice 0` at `guest_warmed`,

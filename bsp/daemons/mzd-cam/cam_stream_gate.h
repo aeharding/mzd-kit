@@ -7,7 +7,7 @@
  *   1. Zero idle DMA overhead: when Reverse is FALSE (normal forward driving), `mzd-cam` stays
  *      in `CAM_GATE_IDLE` (`VIDIOC_STREAMOFF`, 0 MB/s LPDDR2 DMA, 0 IPU2 EOF IRQs) while keeping
  *      `/dev/video6`, its exported CMA DMABUFs, and `/run/mzd/camera.sock` warm and registered.
- *   2. Instant FMVSS 111 wake: polls Reverse demand every `CAM_IDLE_POLL_MS` (20 ms) from BOTH
+ *   2. Instant FMVSS 111 wake: polls Reverse demand every `CAM_IDLE_POLL_MS` (10 ms) from BOTH
  *      `/run/mzd/camera.shm` (`CamShmHeader.demand`) AND `/run/mzd/state.shm` (`MZD_FLAG_REVERSE_ACTIVE`)
  *      so Reverse engagement immediately triggers `VIDIOC_STREAMON` well under 200 ms.
  *   3. Rapid R -> D -> R parking continuity: holds `VIDIOC_STREAMON` warm for `CAM_STREAM_COOLDOWN_MS`
@@ -23,7 +23,7 @@
 #include <stdint.h>
 
 #define CAM_STREAM_COOLDOWN_MS        3000u
-#define CAM_IDLE_POLL_MS              20
+#define CAM_IDLE_POLL_MS              10
 #define CAM_ACTIVE_POLL_MS            200
 
 /* Mirrors sdk/include/mzd.h (`struct mzd_state_shm` offsets 0..16) for standalone C11 builds. */
@@ -126,7 +126,7 @@ static inline void cam_stream_gate_commit_streamoff(CamStreamGate *g) {
 }
 
 /* Compute bounded poll() timeout in ms:
- * - IDLE: 20 ms for fast FMVSS 111 Reverse wake with ~0% CPU.
+ * - IDLE: 10 ms for fast FMVSS 111 Reverse wake with ~0% CPU.
  * - COOLDOWN: min(remaining, CAM_ACTIVE_POLL_MS) (>= 1 ms) so STREAMOFF fires promptly even if
  *   no V4L2 frames are arriving (e.g. bench CMU with no camera plugged in).
  * - STREAMING: CAM_ACTIVE_POLL_MS (200 ms). */

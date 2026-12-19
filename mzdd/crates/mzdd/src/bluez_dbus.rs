@@ -1121,7 +1121,20 @@ impl<T: DbusTransport> BluezDbusClient<T> {
         Ok(())
     }
 
-    /// Bootstrap BlueZ `hci0`: enumerate managed objects (deferring snapshot emission until after
+    fn bluez_name_has_owner(&mut self) -> Result<bool, DbusError> {
+        let reply = self.call_sync(
+            DBUS_SERVICE,
+            DBUS_PATH,
+            DBUS_SERVICE,
+            "NameHasOwner",
+            vec![DbusValue::String(BLUEZ_SERVICE.into())],
+        )?;
+        Ok(reply.first().and_then(DbusValue::as_bool).unwrap_or(false))
+    }
+
+    /// Bootstrap BlueZ `hci0`: verify `org.bluez` already has an owner on the system bus (so
+    /// booting before `bluetoothd` starts never triggers spurious D-Bus service activation errors
+    /// in `dbus.log`), enumerate managed objects (deferring snapshot emission until after
     /// `Alias` override to avoid a pre-override `"BlueZ 5.66"` flicker), register headless
     /// `NoInputNoOutput` Agent1, power adapter on (retrying transient `org.bluez.Error.Busy` while
     /// `bluetoothd` AutoEnable completes), set `Adapter1.Alias` to `adapter_alias`, and explicitly
@@ -1136,6 +1149,9 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                 t
             }
         };
+        if !self.bluez_name_has_owner()? {
+            return Ok(false);
+        }
         self.refresh_managed_objects_internal(false)?;
         let Some(p) = self.adapter.as_ref().map(|a| a.path.clone()) else {
             return Ok(false);
@@ -2271,6 +2287,8 @@ mod tests {
         default_agent: Option<String>,
         devices: BTreeMap<String, BluezDeviceInfo>,
         no_adapter: bool,
+        bluez_absent: bool,
+        get_managed_objects_calls: u32,
         fail_powered_busy_times: u32,
         fail_pairable_times: u32,
         fail_discoverable_times: u32,
@@ -2299,6 +2317,8 @@ mod tests {
                 default_agent: None,
                 devices: initial.into_iter().map(|d| (d.path.clone(), d)).collect(),
                 no_adapter: false,
+                bluez_absent: false,
+                get_managed_objects_calls: 0,
                 fail_powered_busy_times: 0,
                 fail_pairable_times: 0,
                 fail_discoverable_times: 0,
@@ -2409,7 +2429,13 @@ mod tests {
                         self.reply(msg.serial, None, vec![DbusValue::String(":1.42".into())]);
                     }
                     (DBUS_SERVICE, "AddMatch") => self.reply(msg.serial, None, vec![]),
+                    (DBUS_SERVICE, "NameHasOwner") => {
+                        let name = msg.body.first().and_then(DbusValue::as_str).unwrap_or("");
+                        let owned = name == BLUEZ_SERVICE && !self.bluez_absent;
+                        self.reply(msg.serial, None, vec![DbusValue::Bool(owned)]);
+                    }
                     (DBUS_IFACE_OBJMGR, "GetManagedObjects") => {
+                        self.get_managed_objects_calls += 1;
                         let o = self.managed_objects();
                         self.reply(msg.serial, None, vec![o]);
                     }
@@ -3805,5 +3831,24 @@ mod tests {
                 .any(|e| matches!(e, BluezDbusEvent::DiscoverableFailed(_))),
             "idle Powered=false after expiry must not emit spurious DiscoverableFailed: {idle_off_evs:?}"
         );
+    }
+
+    #[test]
+    fn dbus_bootstrap_skips_get_managed_objects_when_bluez_has_no_owner() {
+        let mut mock = MockDbusTransport::new(vec![]);
+        mock.bluez_absent = true;
+        let mut client = BluezDbusClient::from_transport(mock, 0).unwrap();
+
+        // While `bluetoothd` has not claimed `org.bluez`, `bootstrap_bluez()` MUST return `Ok(false)`
+        // without calling `GetManagedObjects` (preventing dbus-daemon activation errors in dbus.log!).
+        assert!(!client.bootstrap_bluez("Mazda Greenlight").unwrap());
+        assert_eq!(client.transport_mut().get_managed_objects_calls, 0);
+        assert!(!client.agent_registered());
+
+        // Once `bluetoothd` claims `org.bluez`, bootstrap completes cleanly on the next call.
+        client.transport_mut().bluez_absent = false;
+        assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap());
+        assert_eq!(client.transport_mut().get_managed_objects_calls, 1);
+        assert!(client.agent_registered());
     }
 }

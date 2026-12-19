@@ -25,13 +25,15 @@
 #     (32 MiB cap; 16 MiB telemetry.jsonl trimmed to 12 MiB) and SHA-256 unchanged-file skip for
 #     snapshots so 5 s flushes across 2.5+ hour road trips write only ~1-5 KiB deltas (< 30 ms)!
 #   - Runs heavy hardware probes (bluetoothctl, TLV320 i2cdump, media-ctl, amixer, aplay,
-#     clk_summary) ONLY at startup, once on first CarPlay audio active, on Reverse exit,
-#     and on shutdown — NEVER hammering I2C-0 or BT every 10 seconds!
+#     clk_summary) ONLY at startup, once on first CarPlay audio active, and at most ONCE
+#     on Reverse exit (deferred ~2 s so it NEVER contends with Reverse -> CarPlay animation!),
+#     and keeps ADV7180 I2C2 dump strictly 1-shot at startup/attach (NEVER racing mzd-cam on
+#     Reverse edges!).
 #   - Appends one lightweight zero-secret JSONL flight-recorder row every 10 s (and before
 #     every periodic flush) to `/tmp/telemetry.jsonl` (pure /proc, /sys, iw station dump,
 #     clock-guarded SSI1 regs) and flushes to USB every 5 s (deferred while Reverse is active)
-#     + immediately on Reverse edge, first audio / cprxd audio open/error, crash archive, or
-#     fast `SIGTERM` shutdown flush (skipping slow `i2cdump`/`bluetoothctl`).
+#     + immediately on first audio / cprxd audio open/error, crash archive, or fast
+#     `SIGUSR1`/`SIGTERM` shutdown flush (skipping slow `i2cdump`/`bluetoothctl`).
 #   - Strictly excludes all secrets (NEVER copies hostapd.conf, wifi-psk, homekit.bin,
 #     or BlueZ LinkKey files).
 #
@@ -163,26 +165,30 @@ else
     OFFSETS_DIR="${MZD_DIAG_OFFSETS_DIR:-${RUN_DIR}/diag-offsets}"
 fi
 
-POLL_INTERVAL_US="${MZD_DIAG_POLL_US:-250000}"
+POLL_INTERVAL_US="${MZD_DIAG_POLL_US:-500000}"
 DORMANT_SLEEP_S="${MZD_DIAG_DORMANT_SLEEP_S:-5}"
 DORMANT_POLL_US="${MZD_DIAG_DORMANT_POLL_US:-}"
-TELEM_TICKS="${MZD_DIAG_TELEM_TICKS:-40}"   # 40 * 250ms = 10s
+TELEM_TICKS="${MZD_DIAG_TELEM_TICKS:-20}"   # 20 * 500ms = 10s
 if [ -n "${MZD_DIAG_FLUSH_TICKS:-}" ]; then
     FLUSH_TICKS="$MZD_DIAG_FLUSH_TICKS"
     ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-$FLUSH_TICKS}"
 else
-    FLUSH_TICKS=20                                            # 20 * 250ms = 5s (idle)
-    ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-20}"   # 20 * 250ms = 5s (active audio)
+    FLUSH_TICKS=10                                            # 10 * 500ms = 5s (idle)
+    ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-10}"   # 10 * 500ms = 5s (active audio)
 fi
+REV_EXIT_HEAVY_DELAY_TICKS="${MZD_DIAG_REV_EXIT_DELAY_TICKS:-4}"  # 4 * 500ms = 2s post-Reverse calm
+case "$POLL_INTERVAL_US" in ''|*[!0-9]*) POLL_INTERVAL_US=500000 ;; esac
 case "$DORMANT_SLEEP_S" in ''|*[!0-9]*) DORMANT_SLEEP_S=5 ;; esac
 case "$DORMANT_POLL_US" in ''|*[!0-9]*) DORMANT_POLL_US="" ;; esac
-case "$TELEM_TICKS" in ''|*[!0-9]*) TELEM_TICKS=40 ;; esac
-case "$FLUSH_TICKS" in ''|*[!0-9]*) FLUSH_TICKS=20 ;; esac
+case "$TELEM_TICKS" in ''|*[!0-9]*) TELEM_TICKS=20 ;; esac
+case "$FLUSH_TICKS" in ''|*[!0-9]*) FLUSH_TICKS=10 ;; esac
 case "$ACTIVE_FLUSH_TICKS" in ''|*[!0-9]*) ACTIVE_FLUSH_TICKS="$FLUSH_TICKS" ;; esac
+case "$REV_EXIT_HEAVY_DELAY_TICKS" in ''|*[!0-9]*) REV_EXIT_HEAVY_DELAY_TICKS=4 ;; esac
 [ "$DORMANT_SLEEP_S" -lt 1 ] && DORMANT_SLEEP_S=1
 [ "$TELEM_TICKS" -lt 1 ] && TELEM_TICKS=1
 [ "$FLUSH_TICKS" -lt 1 ] && FLUSH_TICKS=1
 [ "$ACTIVE_FLUSH_TICKS" -lt 1 ] && ACTIVE_FLUSH_TICKS=1
+[ "$REV_EXIT_HEAVY_DELAY_TICKS" -lt 1 ] && REV_EXIT_HEAVY_DELAY_TICKS=1
 CR=$(printf '\r')
 
 MAX_BOOT_DIRS="${MZD_DIAG_MAX_BOOTS:-50}"
@@ -363,6 +369,23 @@ trap on_term TERM INT HUP
 trap on_usr1 USR1
 trap cleanup_mount EXIT
 
+active_sleep() {
+    [ "$STOP_REQ" -eq 0 ] && [ "$FLUSH_REQ" -eq 0 ] || return 0
+    if command -v usleep >/dev/null 2>&1; then
+        usleep "$POLL_INTERVAL_US" &
+    elif [ "$POLL_INTERVAL_US" -le 100000 ] 2>/dev/null; then
+        sleep 0.05 2>/dev/null &
+    else
+        sleep 0.5 2>/dev/null &
+    fi
+    SLEEP_PID=$!
+    if [ "$STOP_REQ" -ne 0 ] || [ "$FLUSH_REQ" -ne 0 ]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+    wait "$SLEEP_PID" 2>/dev/null || true
+    SLEEP_PID=""
+}
+
 dormant_sleep() {
     [ "$STOP_REQ" -eq 0 ] && [ "$FLUSH_REQ" -eq 0 ] || return 0
     if [ -n "$DORMANT_POLL_US" ] && [ "$DORMANT_POLL_US" -gt 0 ] 2>/dev/null; then
@@ -416,22 +439,27 @@ startup_heavy_ready() {
 }
 
 # Pure-shell zero-fork Reverse check (flag file + GPIO43 only; NEVER runs `dd|od|awk`)
-# used in dormant mode to avoid probing newly inserted USB sticks during active Reverse.
+# used in both dormant mode and the steady-state active loop so polling NEVER creates fork storms.
+CUR_REV=0
 is_reverse_fast_active() {
+    CUR_REV=0
     if [ -f "$REV_FILE" ] && [ ! -L "$REV_FILE" ] && [ -r "$REV_FILE" ]; then
         _rf_v=""
         read -r _rf_v < "$REV_FILE" 2>/dev/null || _rf_v=""
         _rf_v="${_rf_v%"$CR"}"
         case "$_rf_v" in
-            1|true|TRUE|on|ON) return 0 ;;
-            *) return 1 ;;
+            1|true|TRUE|on|ON) CUR_REV=1; return 0 ;;
+            *) CUR_REV=0; return 1 ;;
         esac
     fi
     if [ -f "$GPIO43_FILE" ] && [ ! -L "$GPIO43_FILE" ] && [ -r "$GPIO43_FILE" ]; then
         _rf_v=""
         read -r _rf_v < "$GPIO43_FILE" 2>/dev/null || _rf_v=""
         _rf_v="${_rf_v%"$CR"}"
-        [ "$_rf_v" = "1" ] && return 0
+        if [ "$_rf_v" = "1" ]; then
+            CUR_REV=1
+            return 0
+        fi
     fi
     return 1
 }
@@ -1808,6 +1836,8 @@ fi
 #      plugged in at boot OR mid-drive!
 prev_rev="0"
 audio_heavy_done=0
+rev_exit_heavy_done=0
+rev_exit_heavy_countdown=0
 last_crash_cnt=0
 last_cprxd_audio_cnt=0
 
@@ -1846,13 +1876,19 @@ write_pid_file_atomic
 startup_heavy_pending=0
 startup_heavy_reason="startup"
 if [ "$DIAG_ATTACHED" -eq 1 ]; then
-    prev_rev=$(read_reverse_state)
+    is_reverse_fast_active || true
+    prev_rev="$CUR_REV"
     audio_heavy_done=0
+    rev_exit_heavy_done=0
+    rev_exit_heavy_countdown=0
     _count_crash_files
     last_crash_cnt="$CUR_CRASH_CNT"
     _count_cprxd_audio_events
     last_cprxd_audio_cnt="$CUR_CPRXD_AUDIO_CNT"
-    capture_adv7180 "startup"
+    # 1-shot startup ADV7180 I2C2 dump only when NOT actively in Reverse (zero I2C2 race with mzd-cam!)
+    if [ "$prev_rev" -eq 0 ]; then
+        capture_adv7180 "startup"
+    fi
     if startup_heavy_ready; then
         capture_heavy_snapshot "startup"
     else
@@ -1872,10 +1908,11 @@ fi
 #    - Dormant mode (AUTO_SCAN=1 & DIAG_ATTACHED=0): pure-shell `sleep 5` watch (0.2 Hz;
 #      zero `dd|od|awk`, zero `iw`/`wlcore`, zero `bluetoothctl`/`i2cdump`) until `MZD_DRIVE_DIAG`
 #      attaches mid-drive, then arms immediately with an `attach` snapshot & flush!
-#    - Active armed mode (DIAG_ATTACHED=1): 250 ms Reverse-edge + crash + first-audio watcher,
-#      10 s RAM telemetry, 5 s USB flush (deferred while Reverse active), non-exiting `SIGUSR1`
-#      fast flush (survives cancelled ACC-OFF / starter crank-sag!), final `SIGTERM` flush, and
-#      clean detach back to dormant mode on unplug!
+#    - Active armed mode (DIAG_ATTACHED=1): 500 ms interruptible zero-fork Reverse watcher
+#      (flag file + GPIO43 only; zero `dd|od|awk` in steady state!), 10 s RAM telemetry, 5 s USB
+#      flush (deferred while Reverse active), 1-shot deferred (~2 s) post-Reverse heavy snapshot
+#      (ZERO `i2cdump` on Reverse edges!), non-exiting `SIGUSR1` fast flush (survives cancelled
+#      ACC-OFF / starter crank-sag!), final `SIGTERM` flush, and clean detach on unplug!
 telem_ticks=0
 flush_ticks=0
 cprxd_ticks=0
@@ -1896,13 +1933,18 @@ while [ "$STOP_REQ" -eq 0 ]; do
         if ! is_reverse_fast_active && try_attach_diag_target; then
             DIAG_ATTACHED=1
             echo "DRIVE_DIAG_HOTPLUG_ARMED: target=${USB_DIR:-$BOOT_DEV}"
-            prev_rev=$(read_reverse_state)
+            is_reverse_fast_active || true
+            prev_rev="$CUR_REV"
             audio_heavy_done=0
+            rev_exit_heavy_done=0
+            rev_exit_heavy_countdown=0
             _count_crash_files
             last_crash_cnt="$CUR_CRASH_CNT"
             _count_cprxd_audio_events
             last_cprxd_audio_cnt="$CUR_CPRXD_AUDIO_CNT"
-            capture_adv7180 "attach"
+            if [ "$prev_rev" -eq 0 ]; then
+                capture_adv7180 "attach"
+            fi
             if startup_heavy_ready; then
                 capture_heavy_snapshot "attach"
                 startup_heavy_pending=0
@@ -1919,7 +1961,7 @@ while [ "$STOP_REQ" -eq 0 ]; do
         continue
     fi
 
-    usleep "$POLL_INTERVAL_US" 2>/dev/null || sleep 0.25 2>/dev/null || sleep 1
+    active_sleep
     [ "$STOP_REQ" -eq 0 ] || break
     if [ "$FLUSH_REQ" -eq 1 ]; then
         handle_usr1_flush
@@ -1932,6 +1974,8 @@ while [ "$STOP_REQ" -eq 0 ]; do
     if [ "$AUTO_SCAN" -eq 1 ] && ! is_diag_target_present; then
         detach_diag_target "unplugged"
         startup_heavy_pending=0
+        rev_exit_heavy_done=0
+        rev_exit_heavy_countdown=0
         telem_ticks=0
         flush_ticks=0
         cprxd_ticks=0
@@ -1940,7 +1984,8 @@ while [ "$STOP_REQ" -eq 0 ]; do
 
     force_flush=0
 
-    cur_rev=$(read_reverse_state)
+    is_reverse_fast_active || true
+    cur_rev="$CUR_REV"
     if [ "$startup_heavy_pending" -eq 1 ] && [ "$cur_rev" -eq 0 ] && startup_heavy_ready; then
         startup_heavy_pending=0
         capture_heavy_snapshot "$startup_heavy_reason"
@@ -1948,15 +1993,24 @@ while [ "$STOP_REQ" -eq 0 ]; do
     fi
     if [ "$cur_rev" != "$prev_rev" ]; then
         if [ "$cur_rev" = "1" ]; then
-            capture_adv7180 "reverse_enter"
-            usleep 250000 2>/dev/null || true
-            capture_adv7180 "reverse_settled"
+            # Never hammer I2C2 (`i2cdump`) or force a USB flush while Reverse is active!
+            rev_exit_heavy_countdown=0
         else
-            capture_adv7180 "reverse_exit"
-            capture_heavy_snapshot "reverse_exit"
+            # Defer 1-shot post-Reverse heavy snapshot by ~2 s so it never contends with
+            # Reverse -> CarPlay exit animation, and cap strictly to ONCE per boot!
+            if [ "$rev_exit_heavy_done" -eq 0 ]; then
+                rev_exit_heavy_countdown="$REV_EXIT_HEAVY_DELAY_TICKS"
+            fi
         fi
         prev_rev="$cur_rev"
-        force_flush=1
+    fi
+    if [ "$cur_rev" -eq 0 ] && [ "$rev_exit_heavy_countdown" -gt 0 ]; then
+        rev_exit_heavy_countdown=$((rev_exit_heavy_countdown - 1))
+        if [ "$rev_exit_heavy_countdown" -eq 0 ] && [ "$rev_exit_heavy_done" -eq 0 ]; then
+            rev_exit_heavy_done=1
+            capture_heavy_snapshot "reverse_exit"
+            force_flush=1
+        fi
     fi
 
     # Capture heavy hardware state ONCE when CarPlay/ALSA audio first transitions to RUNNING

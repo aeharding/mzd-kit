@@ -1507,12 +1507,12 @@ int main(int argc, char **argv) {
                 }
             }
             if (!qbuf_ok) {
-                (void)xioctl(fd, VIDIOC_STREAMOFF, &type);
                 if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, dma_frames)) {
                     vdic_fallback_reason = "buf_setup_failed";
                 }
                 break;
             }
+            uint64_t streamon_t0_ms = mono_ms();
             if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
                 cam_log("V4L2_CAM_ERR: VIDIOC_STREAMON failed: %s\n", strerror(errno));
                 if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, dma_frames)) {
@@ -1523,6 +1523,8 @@ int main(int argc, char **argv) {
             stream_active = 1;
             cam_stream_gate_commit_streamon(&stream_gate);
             streamon_ms = mono_ms();
+            unsigned streamon_ioctl_ms =
+                (streamon_ms >= streamon_t0_ms) ? (unsigned)(streamon_ms - streamon_t0_ms) : 0u;
             cam_dmabuf_ring_on_stream_restart(&dmabuf_ring);
             cam_resync_init(&resync);
             resync.prev_demand = demand;
@@ -1542,9 +1544,9 @@ int main(int argc, char **argv) {
             if (fim_enabled) {
                 (void)drain_fim_events(fd);
             }
-            cam_log("V4L2_CAM_STREAMON: bufs=%u i2c=%s pre_lock=%d fim=%d rg16=%d expbuf=%d deint=%s cycle=%u\n",
-                    nbufs, (i2c_fd >= 0) ? "ok" : "absent", pre_lock, fim_enabled, rg16_capture,
-                    dmabuf_ready, pipe_cfg.mode_name, stream_gate.streamon_count);
+            cam_log("V4L2_CAM_STREAMON: bufs=%u i2c=%s pre_lock=%d ioctl_ms=%u fim=%d rg16=%d expbuf=%d deint=%s cycle=%u\n",
+                    nbufs, (i2c_fd >= 0) ? "ok" : "absent", pre_lock, streamon_ioctl_ms, fim_enabled,
+                    rg16_capture, dmabuf_ready, pipe_cfg.mode_name, stream_gate.streamon_count);
         } else if (gate_act == CAM_GATE_ACT_STREAMOFF) {
             /* Drain any final RELEASE packets without QBUFing, then drop to 0 MB/s DMA.
              * In the normal Greenlight case held_count == 0 (all buffers released on Reverse

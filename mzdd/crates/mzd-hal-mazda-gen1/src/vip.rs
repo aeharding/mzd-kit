@@ -126,6 +126,16 @@ impl VipMessage {
         &self.payload[..usize::from(self.len).min(16)]
     }
 
+    /// Format this VIP frame as compact `<msgid_hex>:<payload_hex>` (e.g. `0187:a04d0201`)
+    /// for flight-recorder wire telemetry.
+    pub fn format_wire_hex(&self) -> String {
+        format!(
+            "{:04x}:{}",
+            self.msg_id,
+            mzdd_core::bus::format_hex_bytes(self.payload_slice())
+        )
+    }
+
     pub fn encode(&self) -> [u8; VIP_FRAME_LEN] {
         let mut frame = [0u8; VIP_FRAME_LEN];
         let id_bytes = self.msg_id.to_le_bytes();
@@ -197,12 +207,15 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
         ),
         HwBusCommand::TauNaviInterrupt(active) => VipMessage::new(
             MSG_AM_VOLUME_MUTE,
-            // Stock `libjcimod_am.so` `VBS_AM_SourceSelect_svc` (`0x6070..0x618c`) + single-DAC
-            // Mazda Gen-1 `CMUMEDIA` (`hw:0,0` stereo TLV320AIC3106) architecture:
-            // `0x01 = InterruptOff`, `0x02 = InterruptOn` (Bose hardware ducks non-CMU tuner/CD),
-            // `0x03 = InterruptDuckingOff` (`NAVI_INTERRUPT_ON_NO_DUCK`: switches Bose volume bank
-            // to `AMP_NAVI_VOL` WITHOUT double-ducking the already software-mixed `CMUMEDIA` stream!).
-            &[VBS_CMD_PREFIX, 0x4d, if active { 0x03 } else { 0x01 }, 0x01],
+            // Real-car Wave 18A vs Wave 19 Bose hardware proof (`realcar-wave19-logs/boot-001`
+            // `mzdd-flight-recorder.txt:55-70`):
+            // - `0x01 = InterruptOff`
+            // - `0x02 = InterruptOn` (Bose locks physical volume knob strictly to `AMP_NAVI_VOL`
+            //   while leaving `Media` untouched, and applies Bose's single hardware duck on Ch 1
+            //   Right while Ch 0 Left carries Nav via `SetNavSplit` 20 ms pre-split!).
+            // - `0x03 = InterruptDuckingOff` caused Bose to drop `n1 -> n0` on physical knob turn
+            //   and adjust `Media` instead of `Nav`.
+            &[VBS_CMD_PREFIX, 0x4d, if active { 0x02 } else { 0x01 }, 0x01],
         ),
         HwBusCommand::TauSetLastMode {
             active,
@@ -250,6 +263,13 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
             &[VBS_CMD_PREFIX, 0x03, if up { 0x01 } else { 0x02 }],
         ),
     }
+}
+
+/// Single-source wire-hex formatter for outbound [`HwBusCommand`]s (`0187:a04d0201`, `01b4:...`),
+/// wired into [`mzdd_core::engine::EngineConfig::bus_tx_wire_fmt`] so flight-recorder logs
+/// can never drift from [`encode_hw_command`].
+pub fn format_hw_command_wire_hex(cmd: HwBusCommand) -> String {
+    encode_hw_command(cmd).format_wire_hex()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,6 +378,8 @@ impl AmpStatus2 {
             ringtone_vol_active: self.ringtone_vol_active,
             navi_vol_active: self.navi_vol_active,
             volume: self.volume,
+            raw_len: 0,
+            raw_payload: [0u8; 16],
         }
     }
 
@@ -1335,7 +1357,7 @@ impl VipLinkState {
             }
             MSG_AMP_STATUS_2 => {
                 if let Some(st) = AmpStatus2::decode(p) {
-                    let snap = st.to_snapshot();
+                    let snap = st.to_snapshot().with_raw(p);
                     if snap.has_any_field() {
                         out.push(HwBusEvent::AmpStatus2(snap));
                     }
@@ -3811,14 +3833,22 @@ mod tests {
         use std::sync::Arc;
 
         // 1. `0x0187` `[0xA0, 0x4D, state, 0x01]` TauNaviInterrupt:
-        //    `0x03 = InterruptDuckingOff` (switches Bose to `AMP_NAVI_VOL` without double-ducking
-        //    single-DAC `CMUMEDIA`), `0x01 = InterruptOff`.
+        //    `0x02 = InterruptOn` (locks Bose physical knob strictly to `AMP_NAVI_VOL` with
+        //    hardware ducking paired with `SetNavSplit` L/R split), `0x01 = InterruptOff`.
         let nav_on = encode_hw_command(HwBusCommand::TauNaviInterrupt(true));
         assert_eq!(nav_on.msg_id, MSG_AM_VOLUME_MUTE);
-        assert_eq!(nav_on.payload_slice(), &[0xa0, 0x4d, 0x03, 0x01]);
+        assert_eq!(nav_on.payload_slice(), &[0xa0, 0x4d, 0x02, 0x01]);
+        assert_eq!(
+            format_hw_command_wire_hex(HwBusCommand::TauNaviInterrupt(true)),
+            "0187:a04d0201"
+        );
         let nav_off = encode_hw_command(HwBusCommand::TauNaviInterrupt(false));
         assert_eq!(nav_off.msg_id, MSG_AM_VOLUME_MUTE);
         assert_eq!(nav_off.payload_slice(), &[0xa0, 0x4d, 0x01, 0x01]);
+        assert_eq!(
+            format_hw_command_wire_hex(HwBusCommand::TauNaviInterrupt(false)),
+            "0187:a04d0101"
+        );
 
         // 2. `0x0189` TauEq: signed two's-complement `i8` centered at 0 for Bass/Treble/Fade/Balance,
         //    unsigned `0..=7` for ASL (`0x34`), and `1 = Off` / `2 = On` for Centerpoint & AudioPilot!
@@ -3971,15 +4001,19 @@ mod tests {
         assert_eq!(st_nav.resolve_stream(), AudioStream::Nav);
         assert_eq!(
             link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &full_bose_nav), 3_000),
-            vec![HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
-                event_mute: Some(false),
-                sw_mute: Some(false),
-                system_mute: Some(false),
-                bthf_vol_active: Some(false),
-                ringtone_vol_active: Some(false),
-                navi_vol_active: Some(true),
-                volume: Some(30),
-            })]
+            vec![HwBusEvent::AmpStatus2(
+                AmpStatus2Snapshot {
+                    event_mute: Some(false),
+                    sw_mute: Some(false),
+                    system_mute: Some(false),
+                    bthf_vol_active: Some(false),
+                    ringtone_vol_active: Some(false),
+                    navi_vol_active: Some(true),
+                    volume: Some(30),
+                    ..AmpStatus2Snapshot::default()
+                }
+                .with_raw(&full_bose_nav)
+            )]
         );
 
         let full_bose_siri = [
@@ -4012,21 +4046,27 @@ mod tests {
         //    (c) Sparse delta frames pass all decoded fields upward into `AudioController` SSOT!
         assert_eq!(
             link.handle_rx(VipMessage::new(MSG_AMP_STATUS_2, &[0x02, 0x01]), 3_480),
-            vec![HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
-                sw_mute: Some(true),
-                ..AmpStatus2Snapshot::default()
-            })]
+            vec![HwBusEvent::AmpStatus2(
+                AmpStatus2Snapshot {
+                    sw_mute: Some(true),
+                    ..AmpStatus2Snapshot::default()
+                }
+                .with_raw(&[0x02, 0x01])
+            )]
         );
         assert_eq!(
             link.handle_rx(
                 VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x11, 0x01, 29]),
                 3_490
             ),
-            vec![HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
-                navi_vol_active: Some(true),
-                volume: Some(29),
-                ..AmpStatus2Snapshot::default()
-            })]
+            vec![HwBusEvent::AmpStatus2(
+                AmpStatus2Snapshot {
+                    navi_vol_active: Some(true),
+                    volume: Some(29),
+                    ..AmpStatus2Snapshot::default()
+                }
+                .with_raw(&[0x80, 0x11, 0x01, 29])
+            )]
         );
 
         // 7. P1-1 end-to-end regression: lagging 1 Hz CAN `0x0118[9] = 5 -> 4 -> 2` (and `0x00E2 = 1`)
@@ -4165,6 +4205,7 @@ mod tests {
         let mut eng = MzdCoreEngine::new(
             EngineConfig {
                 bose_amp: true,
+                bus_tx_wire_fmt: Some(format_hw_command_wire_hex),
                 ..EngineConfig::default()
             },
             Arc::new(DualSourceReverse::new()),
@@ -4210,7 +4251,7 @@ mod tests {
         let _ = eng.on_bus_events(&link.handle_rx(bose_019b(0, 0, 0, 0, 6), 31_073), 31_073);
         assert_eq!(eng.audio.media_volume(), 6);
 
-        // 3. Nav prompt starts -> MUST emit 0x0187 [0xA0, 0x4D, 0x03, 0x01] (InterruptDuckingOff)
+        // 3. Nav prompt starts -> MUST emit 0x0187 [0xA0, 0x4D, 0x02, 0x01] (InterruptOn)
         let (_, nav_on) = eng.handle_command(
             HalCommand::SetAudioFocus {
                 stream: AudioStream::Nav,
@@ -4221,7 +4262,7 @@ mod tests {
         assert_eq!(nav_on.bus_tx, vec![HwBusCommand::TauNaviInterrupt(true)]);
         assert_eq!(
             encode_hw_command(nav_on.bus_tx[0]).payload_slice(),
-            &[0xa0, 0x4d, 0x03, 0x01]
+            &[0xa0, 0x4d, 0x02, 0x01]
         );
 
         // Bose sends full 12-bit 0x019b sync echo (bit 7 = 1, vol = 30) -> Nav(30) silent, Media stays 6!
@@ -4315,7 +4356,8 @@ mod tests {
         assert_eq!(eng.audio.call_volume(), 14);
         assert_eq!(eng.audio.media_volume(), 6);
 
-        // Flight recorder records exact flags (`flags=n1/b0/r0`, `flags=n0/b0/r1`)!
+        // Flight recorder records exact TX wire hex (`tx=0187:a04d0201`, `tx=0187:a04d0101`,
+        // `tx=01b4:a0681810`) AND raw 0x019b payload hex (`raw=ff1f...`) + flags!
         let (_, dump) = eng.handle_command(HalCommand::DumpFlightRecorder, 70_000);
         let log: String = dump
             .unicast_events
@@ -4326,19 +4368,39 @@ mod tests {
             })
             .collect();
         assert!(
-            log.contains("amp_vol stream=Nav vol=30 sw_mute=Some(false) flags=n1/b0/r0 ui=0"),
+            log.contains("tau_stream nav_int=true tx=0187:a04d0201"),
             "{log}"
         );
         assert!(
-            log.contains("amp_vol stream=Nav vol=17 sw_mute=Some(false) flags=n1/b0/r0 ui=1"),
+            log.contains("tau_stream nav_int=false tx=0187:a04d0101"),
             "{log}"
         );
         assert!(
-            log.contains("amp_vol stream=Voice vol=16 sw_mute=Some(false) flags=n0/b0/r1 ui=0"),
+            log.contains("tau_stream src=0x18<-0x10 tx=01b4:a0681810"),
             "{log}"
         );
         assert!(
-            log.contains("amp_vol stream=Voice vol=14 sw_mute=Some(false) flags=n0/b0/r1 ui=1"),
+            log.contains(
+                "amp_vol stream=Nav vol=30 sw_mute=Some(false) flags=n1/b0/r0 ui=0 raw=ff1f00000000000000010000001e"
+            ),
+            "{log}"
+        );
+        assert!(
+            log.contains(
+                "amp_vol stream=Nav vol=17 sw_mute=Some(false) flags=n1/b0/r0 ui=1 raw=ff1f000000000000000100000011"
+            ),
+            "{log}"
+        );
+        assert!(
+            log.contains(
+                "amp_vol stream=Voice vol=16 sw_mute=Some(false) flags=n0/b0/r1 ui=0 raw=ff1f000000000000010000000010"
+            ),
+            "{log}"
+        );
+        assert!(
+            log.contains(
+                "amp_vol stream=Voice vol=14 sw_mute=Some(false) flags=n0/b0/r1 ui=1 raw=ff1f00000000000001000000000e"
+            ),
             "{log}"
         );
 

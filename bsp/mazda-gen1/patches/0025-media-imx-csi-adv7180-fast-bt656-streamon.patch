@@ -1,0 +1,274 @@
+From: mzd-kit <dev@mzd-kit.org>
+Subject: [PATCH] media: imx-media-csi/adv7180: honor g_skip_frames and keep BT.656-4 ADV7182 warm across STREAMOFF/STREAMON
+
+On i.MX6Q Mazda Gen-1 backup camera (`adv7182` -> `ipu2_csi1_mux` -> `ipu2_csi1`
+-> `ipu2_ic_prp` -> `ipu2_ic_prpvf` `/dev/video6`), Reverse-gated V4L2 DMA keeps
+IPU2 CSI/IC in `VIDIOC_STREAMOFF` (`0 MB/s` DMA, `0 IRQs/s`) during forward
+driving. However, every cold `VIDIOC_STREAMON` on first Reverse incurred a
+`~680 ms` stall (measured `41.527 s -> 42.226 s` on Wave 19 real-car silicon):
+
+1. `drivers/staging/media/imx/imx-media-csi.c` (`csi_start()`): unconditionally
+   slept `bad_frames = 20` NTSC frames (`667.334 ms` via `usleep_range()`) for
+   every `V4L2_MBUS_BT656` source before enabling IPU CSI, completely ignoring
+   the upstream subdev's `sensor->g_skip_frames` callback.
+2. `drivers/media/i2c/adv7180.c` (`adv7180_s_stream()`): unconditionally wrote
+   `ADV7180_PWR_MAN_OFF (0x24)` -> `init_device()` -> `ADV7180_PWR_MAN_ON (0x04)`
+   on every `s_stream(1)` and powered down the decoder on `s_stream(0)`, forcing
+   a cold ADC/PLL/AGC re-lock even when the decoder was already locked on NTSC.
+
+Fix both cleanly:
+- Keep parallel `adi,force-bt656-4` ADV7182 powered ON (`0x0F = 0x04`) from
+  probe and across `s_stream(0)`/`s_stream(1)` while IPU CSI/IC stay idle
+  (`0 MB/s` DMA), skipping the redundant power-cycle when `powered_on` and
+  `curr_norm == programmed_norm` (falling back to full cold power-cycle +
+  `ADV7180_NUM_OF_SKIP_FRAMES = 2` on suspend/resume, `querystd()`, or standard
+  changes), and returning to Main Map page 0 after `V4L2_CID_ADV_FAST_SWITCH`.
+- Query the upstream subdev's `g_skip_frames` in `imx-media-csi.c::csi_start()`
+  (reusing a shared `csi_get_upstream_sd()` helper), honoring `0` skip frames
+  on warm locked ADV7182 while preserving the `20`-frame fallback for any
+  BT.656 source that does not implement `g_skip_frames`.
+---
+--- a/drivers/staging/media/imx/imx-media-csi.c
++++ b/drivers/staging/media/imx/imx-media-csi.c
+@@ -156,17 +156,16 @@
+ }
+ 
+ /*
+- * Queries the media bus config of the upstream entity that provides data to
+- * the CSI. This will either be the entity directly upstream from the CSI-2
+- * receiver, directly upstream from a video mux, or directly upstream from
+- * the CSI itself.
++ * Finds the upstream subdev entity that provides data to the CSI. This will
++ * either be the entity directly upstream from the CSI-2 receiver, directly
++ * upstream from a video mux, or directly upstream from the CSI itself.
+  */
+-static int csi_get_upstream_mbus_config(struct csi_priv *priv,
+-					struct v4l2_mbus_config *mbus_cfg)
++static int csi_get_upstream_sd(struct csi_priv *priv,
++			       struct v4l2_subdev **remote_sd_out,
++			       unsigned int *remote_pad_out)
+ {
+-	struct v4l2_subdev *sd, *remote_sd;
++	struct v4l2_subdev *sd;
+ 	struct media_pad *remote_pad;
+-	int ret;
+ 
+ 	if (!priv->src_sd)
+ 		return -EPIPE;
+@@ -203,14 +202,34 @@
+ 	if (IS_ERR(remote_pad))
+ 		return PTR_ERR(remote_pad);
+ 
+-	remote_sd = media_entity_to_v4l2_subdev(remote_pad->entity);
++	*remote_sd_out = media_entity_to_v4l2_subdev(remote_pad->entity);
++	if (remote_pad_out)
++		*remote_pad_out = remote_pad->index;
+ 
++	return 0;
++}
++
++/*
++ * Queries the media bus config of the upstream entity that provides data to
++ * the CSI.
++ */
++static int csi_get_upstream_mbus_config(struct csi_priv *priv,
++					struct v4l2_mbus_config *mbus_cfg)
++{
++	struct v4l2_subdev *remote_sd;
++	unsigned int remote_pad_idx;
++	int ret;
++
++	ret = csi_get_upstream_sd(priv, &remote_sd, &remote_pad_idx);
++	if (ret)
++		return ret;
++
+ 	ret = v4l2_subdev_call(remote_sd, pad, get_mbus_config,
+-			       remote_pad->index, mbus_cfg);
++			       remote_pad_idx, mbus_cfg);
+ 	if (ret == -ENOIOCTLCMD)
+ 		v4l2_err(&priv->sd,
+ 			 "entity %s does not implement get_mbus_config()\n",
+-			 remote_pad->entity->name);
++			 remote_sd->entity.name);
+ 
+ 	return ret;
+ }
+@@ -790,15 +809,27 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Skip first few frames from a BT.656 source */
++	/* Skip first few frames from a BT.656 source (honor upstream g_skip_frames) */
+ 	if (mbus_cfg.type == V4L2_MBUS_BT656) {
+ 		u32 delay_usec, bad_frames = 20;
++		struct v4l2_subdev *remote_sd = NULL;
+ 
+-		delay_usec = DIV_ROUND_UP_ULL((u64)USEC_PER_SEC *
+-			input_fi->numerator * bad_frames,
+-			input_fi->denominator);
++		if (csi_get_upstream_sd(priv, &remote_sd, NULL) == 0 &&
++		    remote_sd) {
++			u32 skip = 0;
+ 
+-		usleep_range(delay_usec, delay_usec + 1000);
++			if (v4l2_subdev_call(remote_sd, sensor, g_skip_frames,
++					     &skip) == 0)
++				bad_frames = skip;
++		}
++
++		if (bad_frames > 0) {
++			delay_usec = DIV_ROUND_UP_ULL((u64)USEC_PER_SEC *
++				input_fi->numerator * bad_frames,
++				input_fi->denominator);
++
++			usleep_range(delay_usec, delay_usec + 1000);
++		}
+ 	}
+ 
+ 	if (priv->dest == IPU_CSI_DEST_IDMAC) {
+--- a/drivers/media/i2c/adv7180.c
++++ b/drivers/media/i2c/adv7180.c
+@@ -229,7 +229,16 @@
+ 	const struct adv7180_chip_info *chip_info;
+ 	enum v4l2_field		field;
+ 	bool			force_bt656_4;
++	bool			powered_on;
++	bool			fast_streamon_warm;
++	v4l2_std_id		programmed_norm;
+ };
++
++static inline bool adv7180_keep_warm_bt656(const struct adv7180_state *state)
++{
++	return state->force_bt656_4 &&
++	       !(state->chip_info->flags & ADV7180_FLAG_MIPI_CSI2);
++}
+ #define to_adv7180_sd(_ctrl) (&container_of(_ctrl->handler,		\
+ 					    struct adv7180_state,	\
+ 					    ctrl_hdl)->sd)
+@@ -292,6 +301,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	state->powered_on = on;
++	if (!on)
++		state->fast_streamon_warm = false;
++
+ 	if (state->chip_info->flags & ADV7180_FLAG_MIPI_CSI2) {
+ 		if (on) {
+ 			adv7180_csi_write(state, 0xDE, 0x02);
+@@ -405,6 +418,7 @@
+ 		return -EBUSY;
+ 
+ 	/* Set the standard to autodetect PAL B/G/H/I/D, NTSC J or SECAM */
++	state->programmed_norm = 0;
+ 	ret = adv7180_set_video_standard(state,
+ 					 ADV7180_STD_AD_PAL_BG_NTSC_J_SECAM);
+ 	if (ret)
+@@ -462,6 +476,7 @@
+ 	ret = adv7180_set_video_standard(state, ret);
+ 	if (ret < 0)
+ 		return ret;
++	state->programmed_norm = state->curr_norm;
+ 	return 0;
+ }
+ 
+@@ -624,6 +639,7 @@
+ 			adv7180_write(state, 0x80d9, 0xc4);
+ 			adv7180_write(state, ADV7180_REG_FLCONTROL, 0x00);
+ 		}
++		adv7180_select_page(state, 0);
+ 		break;
+ 	case V4L2_CID_TEST_PATTERN:
+ 		ret = adv7180_test_pattern(state, val);
+@@ -842,8 +858,15 @@
+ 
+ static int adv7180_get_skip_frames(struct v4l2_subdev *sd, u32 *frames)
+ {
+-	*frames = ADV7180_NUM_OF_SKIP_FRAMES;
++	struct adv7180_state *state = to_state(sd);
+ 
++	guard(mutex)(&state->mutex);
++
++	if (adv7180_keep_warm_bt656(state) && state->fast_streamon_warm)
++		*frames = 0;
++	else
++		*frames = ADV7180_NUM_OF_SKIP_FRAMES;
++
+ 	return 0;
+ }
+ 
+@@ -881,6 +904,9 @@
+ 
+ 	adv7180_write(state, ADV7180_REG_PWR_MAN, ADV7180_PWR_MAN_RES);
+ 	usleep_range(5000, 10000);
++	state->powered_on = false;
++	state->fast_streamon_warm = false;
++	state->programmed_norm = 0;
+ 
+ 	/*
+ 	 * If the devices decoder is power on after reset, power off so the
+@@ -935,9 +961,17 @@
+ 	 * If the devices decoder is power on after reset, restore the power
+ 	 * after configuration. This is to preserve the behavior of the driver,
+ 	 * not doing this result in the first 35+ frames captured being garbage.
++	 * On parallel BT.656-4 ADV7182 (`adi,force-bt656-4`), also bring the
++	 * decoder out of PWRDWN once at probe so NTSC sync/AGC stay locked
++	 * while CSI/IC are idle (0 MB/s DMA) for instant Reverse wake.
+ 	 */
+-	if (state->chip_info->flags & ADV7180_FLAG_RESET_POWERED)
+-		adv7180_set_power(state, true);
++	if ((state->chip_info->flags & ADV7180_FLAG_RESET_POWERED) ||
++	    adv7180_keep_warm_bt656(state)) {
++		ret = adv7180_set_power(state, true);
++		if (ret)
++			return ret;
++	}
++	adv7180_select_page(state, 0);
+ 
+ 	return 0;
+ }
+@@ -950,6 +984,35 @@
+ 	/* Must wait until querystd released the lock */
+ 	guard(mutex)(&state->mutex);
+ 
++	if (adv7180_keep_warm_bt656(state)) {
++		if (enable) {
++			bool cold = !state->powered_on ||
++				    state->curr_norm != state->programmed_norm;
++
++			if (cold) {
++				ret = adv7180_set_power(state, false);
++				if (ret)
++					return ret;
++
++				ret = init_device(state);
++				if (ret)
++					return ret;
++
++				ret = adv7180_set_power(state, true);
++				if (ret)
++					return ret;
++
++				adv7180_select_page(state, 0);
++			}
++			state->fast_streamon_warm = !cold;
++		} else {
++			state->fast_streamon_warm = false;
++		}
++
++		state->streaming = enable;
++		return 0;
++	}
++
+ 	/*
+ 	 * Always power off the decoder even if streaming is to be enabled, the
+ 	 * decoder needs to be off for the device to be configured.
+@@ -1656,7 +1719,7 @@
+ 		return ret;
+ 
+ 	/* If we were streaming when suspending, start decoder. */
+-	if (state->streaming) {
++	if (state->streaming && !state->powered_on) {
+ 		ret = adv7180_set_power(state, true);
+ 		if (ret)
+ 			return ret;
