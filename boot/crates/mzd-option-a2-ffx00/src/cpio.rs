@@ -180,12 +180,16 @@ pub struct ParsedCpioEntry<'a> {
     pub data: &'a [u8],
 }
 
-/// Parse an uncompressed SVR4 `newc` (`070701`) or `crc` (`070702`) CPIO archive and return
-/// parsed entries up to `TRAILER!!!`.
-pub fn parse_newc_entries(archive: &[u8]) -> Result<Vec<ParsedCpioEntry<'_>>, OptionA2Error> {
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-    while pos + CPIO_NEWC_HDR_LEN <= archive.len() {
+fn parse_one_newc_archive<'a>(
+    archive: &'a [u8],
+    start: usize,
+    out: &mut Vec<ParsedCpioEntry<'a>>,
+) -> Result<usize, OptionA2Error> {
+    let mut pos = start;
+    while let Some(hdr_end) = pos.checked_add(CPIO_NEWC_HDR_LEN) {
+        if hdr_end > archive.len() {
+            break;
+        }
         let magic = &archive[pos..pos + 6];
         if magic != CPIO_NEWC_MAGIC && magic != CPIO_CRC_MAGIC {
             return Err(OptionA2Error::InvalidInput(format!(
@@ -207,7 +211,7 @@ pub fn parse_newc_entries(archive: &[u8]) -> Result<Vec<ParsedCpioEntry<'_>>, Op
                 "CPIO entry has zero namesize".to_string(),
             ));
         }
-        let name_start = pos + CPIO_NEWC_HDR_LEN;
+        let name_start = hdr_end;
         let name_end = name_start
             .checked_add(namesize)
             .ok_or_else(|| OptionA2Error::InvalidInput("CPIO namesize overflow".to_string()))?;
@@ -232,7 +236,7 @@ pub fn parse_newc_entries(archive: &[u8]) -> Result<Vec<ParsedCpioEntry<'_>>, Op
             )));
         }
         if name == CPIO_TRAILER_NAME {
-            return Ok(out);
+            return Ok(align4(data_end));
         }
         out.push(ParsedCpioEntry {
             name,
@@ -244,6 +248,33 @@ pub fn parse_newc_entries(archive: &[u8]) -> Result<Vec<ParsedCpioEntry<'_>>, Op
     Err(OptionA2Error::InvalidInput(
         "CPIO archive missing TRAILER!!!".to_string(),
     ))
+}
+
+/// Parse an uncompressed SVR4 `newc` (`070701`) or `crc` (`070702`) CPIO archive and return
+/// parsed entries up to the first `TRAILER!!!`.
+pub fn parse_newc_entries(archive: &[u8]) -> Result<Vec<ParsedCpioEntry<'_>>, OptionA2Error> {
+    let mut out = Vec::new();
+    parse_one_newc_archive(archive, 0, &mut out)?;
+    Ok(out)
+}
+
+/// Parse an entire uncompressed SVR4 `newc`/`crc` CPIO stream including any NUL-padded
+/// concatenated CPIO archives (matching Linux `init/initramfs.c` `unpack_to_rootfs`), failing
+/// closed on non-zero trailing garbage after `TRAILER!!!`.
+fn parse_all_newc_stream_entries(
+    archive: &[u8],
+) -> Result<Vec<ParsedCpioEntry<'_>>, OptionA2Error> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        pos = parse_one_newc_archive(archive, pos, &mut out)?;
+        while pos < archive.len() && archive[pos] == 0 {
+            pos += 1;
+        }
+        if pos >= archive.len() {
+            return Ok(out);
+        }
+    }
 }
 
 /// Validate that `initramfs` begins with a recognized Linux initramfs stream magic
@@ -296,10 +327,35 @@ fn normalize_cpio_member_name(raw: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+fn canonicalize_cpio_archive_entry_name(raw: &str) -> Result<Option<String>, OptionA2Error> {
+    if raw.contains('\0') || raw.contains('\\') {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "stage2-overlay contains forbidden control/backslash entry `{raw}`"
+        )));
+    }
+    let mut segs = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(OptionA2Error::InvalidInput(format!(
+                "stage2-overlay contains forbidden parent-traversal entry `{raw}`"
+            )));
+        }
+        segs.push(seg);
+    }
+    if segs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(segs.join("/")))
+}
+
 /// Extract a single regular-file member (`wanted_rel`, e.g. `"mzd-boot"`) from a verified Stage 2
 /// overlay archive (`stage2-overlay.cpio.gz` or uncompressed `stage2-overlay.cpio`), enforcing a
-/// hard uncompressed byte cap (`max_uncompressed_bytes`) and rejecting symlinks, directories, or
-/// special nodes fail-closed.
+/// hard uncompressed byte cap (`max_uncompressed_bytes`), scanning the full CPIO stream (including
+/// any concatenated archives) to reject duplicate entries normalizing to `wanted_rel`, and
+/// rejecting symlinks, directories, traversal paths, or special nodes fail-closed.
 pub fn extract_stage2_overlay_member(
     overlay_bytes: &[u8],
     wanted_rel: &str,
@@ -329,24 +385,33 @@ pub fn extract_stage2_overlay_member(
         ));
     };
 
-    let entries = parse_newc_entries(cpio_slice)?;
+    let entries = parse_all_newc_stream_entries(cpio_slice)?;
+    let mut found: Option<&[u8]> = None;
     for entry in entries {
-        let Some(norm) = normalize_cpio_member_name(&entry.name) else {
+        let Some(norm) = canonicalize_cpio_archive_entry_name(&entry.name)? else {
             continue;
         };
         if norm == wanted_norm {
+            if found.is_some() {
+                return Err(OptionA2Error::InvalidInput(format!(
+                    "stage2-overlay contains duplicate entries normalizing to `{wanted_norm}` (duplicate `{}`)",
+                    entry.name
+                )));
+            }
             if (entry.mode & S_IFMT) != S_IFREG {
                 return Err(OptionA2Error::InvalidInput(format!(
                     "stage2-overlay member `{}` is not a regular file (mode=0o{:o})",
                     entry.name, entry.mode
                 )));
             }
-            return Ok(entry.data.to_vec());
+            found = Some(entry.data);
         }
     }
-    Err(OptionA2Error::InvalidInput(format!(
-        "stage2-overlay does not contain regular member `{wanted_norm}`"
-    )))
+    found.map(<[u8]>::to_vec).ok_or_else(|| {
+        OptionA2Error::InvalidInput(format!(
+            "stage2-overlay does not contain regular member `{wanted_norm}`"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -412,5 +477,160 @@ mod tests {
             // Bound enforcement fails closed.
             assert!(extract_stage2_overlay_member(&out.stdout, "mzd-boot", 32).is_err());
         }
+    }
+
+    /// Raw SVR4 `newc` entry writer bypassing `validate_cpio_rel_path` so tests can synthesize
+    /// adversarial archives with `./mzd-boot`, `/mzd-boot`, or `..` traversal paths.
+    fn append_raw_newc_entry_unchecked(
+        out: &mut Vec<u8>,
+        ino: u32,
+        mode: u32,
+        name: &str,
+        data: &[u8],
+    ) {
+        let name_bytes = name.as_bytes();
+        let namesize = name_bytes.len() + 1;
+        let hdr = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            ino,
+            mode,
+            0u32,
+            0u32,
+            1u32,
+            0u32,
+            data.len() as u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            namesize as u32,
+            0u32,
+        );
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(name_bytes);
+        out.push(0);
+        let hdr_pad = align4(CPIO_NEWC_HDR_LEN + namesize) - (CPIO_NEWC_HDR_LEN + namesize);
+        push_zeros(out, hdr_pad);
+        out.extend_from_slice(data);
+        let data_pad = align4(data.len()) - data.len();
+        push_zeros(out, data_pad);
+    }
+
+    #[test]
+    fn extract_stage2_overlay_member_fails_closed_on_duplicate_or_concatenated_entries() {
+        // 1. Exact duplicate `"mzd-boot"` entries in one archive MUST fail closed.
+        let mut dup_same = Vec::new();
+        append_newc_entry(
+            &mut dup_same,
+            1,
+            CPIO_MODE_REG_EXEC,
+            1,
+            "mzd-boot",
+            b"first",
+        )
+        .unwrap();
+        append_newc_entry(
+            &mut dup_same,
+            2,
+            CPIO_MODE_REG_EXEC,
+            1,
+            "mzd-boot",
+            b"second",
+        )
+        .unwrap();
+        append_newc_entry(&mut dup_same, 0, 0, 1, CPIO_TRAILER_NAME, &[]).unwrap();
+        assert!(matches!(
+            extract_stage2_overlay_member(&dup_same, "mzd-boot", 1024 * 1024),
+            Err(OptionA2Error::InvalidInput(msg)) if msg.contains("duplicate")
+        ));
+
+        // 2. Alias duplicate (`"mzd-boot"` + `"./mzd-boot"` or `"/mzd-boot"`) MUST fail closed.
+        let mut dup_alias = Vec::new();
+        append_raw_newc_entry_unchecked(&mut dup_alias, 1, CPIO_MODE_REG_EXEC, "mzd-boot", b"one");
+        append_raw_newc_entry_unchecked(
+            &mut dup_alias,
+            2,
+            CPIO_MODE_REG_EXEC,
+            "./mzd-boot",
+            b"two",
+        );
+        append_raw_newc_entry_unchecked(&mut dup_alias, 0, 0, CPIO_TRAILER_NAME, &[]);
+        assert!(matches!(
+            extract_stage2_overlay_member(&dup_alias, "mzd-boot", 1024 * 1024),
+            Err(OptionA2Error::InvalidInput(msg)) if msg.contains("duplicate")
+        ));
+
+        // 3. Regular `"mzd-boot"` followed by symlink `"mzd-boot"` MUST fail closed.
+        let mut reg_then_sym = Vec::new();
+        append_newc_entry(
+            &mut reg_then_sym,
+            1,
+            CPIO_MODE_REG_EXEC,
+            1,
+            "mzd-boot",
+            b"bin",
+        )
+        .unwrap();
+        append_newc_entry(&mut reg_then_sym, 2, 0o120_777, 1, "mzd-boot", b"/evil").unwrap();
+        append_newc_entry(&mut reg_then_sym, 0, 0, 1, CPIO_TRAILER_NAME, &[]).unwrap();
+        assert!(matches!(
+            extract_stage2_overlay_member(&reg_then_sym, "mzd-boot", 1024 * 1024),
+            Err(OptionA2Error::InvalidInput(msg)) if msg.contains("duplicate")
+        ));
+
+        // 4. Concatenated CPIO archives (Linux unpack_to_rootfs shadow-overwrite attack) with
+        //    `"mzd-boot"` in archive 1 and `"mzd-boot"` in archive 2 MUST fail closed.
+        let mut concat_dup = build_newc_archive(&[CpioEntry {
+            name: "mzd-boot",
+            mode: CPIO_MODE_REG_EXEC,
+            data: b"archive1",
+        }])
+        .unwrap();
+        concat_dup.extend_from_slice(&[0u8; 16]); // NUL padding between concatenated archives
+        concat_dup.extend_from_slice(
+            &build_newc_archive(&[CpioEntry {
+                name: "mzd-boot",
+                mode: CPIO_MODE_REG_EXEC,
+                data: b"archive2",
+            }])
+            .unwrap(),
+        );
+        assert!(matches!(
+            extract_stage2_overlay_member(&concat_dup, "mzd-boot", 1024 * 1024),
+            Err(OptionA2Error::InvalidInput(msg)) if msg.contains("duplicate")
+        ));
+
+        // 5. GNU-cpio 512-byte NUL trailer padding after a single unique `"mzd-boot"` MUST succeed,
+        //    while non-zero trailing garbage MUST fail closed.
+        let mut nul_padded = build_newc_archive(&[CpioEntry {
+            name: "mzd-boot",
+            mode: CPIO_MODE_REG_EXEC,
+            data: b"clean-bin",
+        }])
+        .unwrap();
+        nul_padded.resize(512, 0);
+        assert_eq!(
+            extract_stage2_overlay_member(&nul_padded, "mzd-boot", 1024 * 1024).unwrap(),
+            b"clean-bin"
+        );
+        let mut bad_tail = nul_padded;
+        bad_tail.extend_from_slice(b"GARBAGE");
+        assert!(extract_stage2_overlay_member(&bad_tail, "mzd-boot", 1024 * 1024).is_err());
+
+        // 6. Parent traversal entry `"foo/../mzd-boot"` MUST fail closed.
+        let mut traversal = Vec::new();
+        append_raw_newc_entry_unchecked(&mut traversal, 1, CPIO_MODE_REG_EXEC, "mzd-boot", b"ok");
+        append_raw_newc_entry_unchecked(
+            &mut traversal,
+            2,
+            CPIO_MODE_REG_EXEC,
+            "foo/../mzd-boot",
+            b"smuggled",
+        );
+        append_raw_newc_entry_unchecked(&mut traversal, 0, 0, CPIO_TRAILER_NAME, &[]);
+        assert!(matches!(
+            extract_stage2_overlay_member(&traversal, "mzd-boot", 1024 * 1024),
+            Err(OptionA2Error::InvalidInput(msg)) if msg.contains("parent-traversal")
+        ));
     }
 }

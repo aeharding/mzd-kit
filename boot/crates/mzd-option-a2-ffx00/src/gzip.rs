@@ -73,6 +73,19 @@ fn bit_reverse(mut v: u32, bits: usize) -> usize {
     out as usize
 }
 
+fn checked_slice<'a>(
+    src: &'a [u8],
+    pos: usize,
+    len: usize,
+    err_msg: &str,
+) -> Result<(&'a [u8], usize), OptionA2Error> {
+    let end = pos
+        .checked_add(len)
+        .filter(|&end| end <= src.len())
+        .ok_or_else(|| OptionA2Error::IntegrityMismatch(err_msg.to_string()))?;
+    Ok((&src[pos..end], end))
+}
+
 struct BitReader<'a> {
     src: &'a [u8],
     pos: usize,
@@ -128,27 +141,24 @@ impl<'a> BitReader<'a> {
 
     fn read_u16_le_aligned(&mut self) -> Result<u16, OptionA2Error> {
         debug_assert_eq!(self.bit_cnt, 0);
-        if self.pos + 2 > self.src.len() {
-            return Err(OptionA2Error::IntegrityMismatch(
-                "truncated DEFLATE stored block header".to_string(),
-            ));
-        }
-        let v = u16::from_le_bytes([self.src[self.pos], self.src[self.pos + 1]]);
-        self.pos += 2;
-        Ok(v)
+        let (hdr, end) = checked_slice(
+            self.src,
+            self.pos,
+            2,
+            "truncated DEFLATE stored block header",
+        )?;
+        self.pos = end;
+        Ok(u16::from_le_bytes([hdr[0], hdr[1]]))
     }
 
     fn read_slice_aligned(&mut self, len: usize) -> Result<&'a [u8], OptionA2Error> {
         debug_assert_eq!(self.bit_cnt, 0);
-        let end = self.pos.checked_add(len).ok_or_else(|| {
-            OptionA2Error::IntegrityMismatch("DEFLATE stored block length overflow".to_string())
-        })?;
-        if end > self.src.len() {
-            return Err(OptionA2Error::IntegrityMismatch(
-                "truncated DEFLATE stored block payload".to_string(),
-            ));
-        }
-        let s = &self.src[self.pos..end];
+        let (s, end) = checked_slice(
+            self.src,
+            self.pos,
+            len,
+            "truncated DEFLATE stored block payload",
+        )?;
         self.pos = end;
         Ok(s)
     }
@@ -452,30 +462,43 @@ fn inflate_member(
                                 ));
                             };
                             let rep = (br.read_bits(2)? as usize) + 3;
-                            if all_lens.len() + rep > total_codes {
-                                return Err(OptionA2Error::IntegrityMismatch(
-                                    "DEFLATE code-length repeat (16) overflows header".to_string(),
-                                ));
-                            }
-                            all_lens.resize(all_lens.len() + rep, prev);
+                            let next_len = all_lens
+                                .len()
+                                .checked_add(rep)
+                                .filter(|&n| n <= total_codes)
+                                .ok_or_else(|| {
+                                    OptionA2Error::IntegrityMismatch(
+                                        "DEFLATE code-length repeat (16) overflows header"
+                                            .to_string(),
+                                    )
+                                })?;
+                            all_lens.resize(next_len, prev);
                         }
                         17 => {
                             let rep = (br.read_bits(3)? as usize) + 3;
-                            if all_lens.len() + rep > total_codes {
-                                return Err(OptionA2Error::IntegrityMismatch(
-                                    "DEFLATE zero-repeat (17) overflows header".to_string(),
-                                ));
-                            }
-                            all_lens.resize(all_lens.len() + rep, 0);
+                            let next_len = all_lens
+                                .len()
+                                .checked_add(rep)
+                                .filter(|&n| n <= total_codes)
+                                .ok_or_else(|| {
+                                    OptionA2Error::IntegrityMismatch(
+                                        "DEFLATE zero-repeat (17) overflows header".to_string(),
+                                    )
+                                })?;
+                            all_lens.resize(next_len, 0);
                         }
                         18 => {
                             let rep = (br.read_bits(7)? as usize) + 11;
-                            if all_lens.len() + rep > total_codes {
-                                return Err(OptionA2Error::IntegrityMismatch(
-                                    "DEFLATE zero-repeat (18) overflows header".to_string(),
-                                ));
-                            }
-                            all_lens.resize(all_lens.len() + rep, 0);
+                            let next_len = all_lens
+                                .len()
+                                .checked_add(rep)
+                                .filter(|&n| n <= total_codes)
+                                .ok_or_else(|| {
+                                    OptionA2Error::IntegrityMismatch(
+                                        "DEFLATE zero-repeat (18) overflows header".to_string(),
+                                    )
+                                })?;
+                            all_lens.resize(next_len, 0);
                         }
                         other => {
                             return Err(OptionA2Error::IntegrityMismatch(format!(
@@ -546,46 +569,34 @@ pub fn decompress_gzip_bounded(
 
     while pos < input.len() {
         let member_start = pos;
-        if pos + 10 > input.len() {
-            return Err(OptionA2Error::IntegrityMismatch(
-                "truncated gzip member header".to_string(),
-            ));
-        }
-        if input[pos] != GZIP_ID1 || input[pos + 1] != GZIP_ID2 {
+        let (hdr, after_hdr) = checked_slice(input, pos, 10, "truncated gzip member header")?;
+        if hdr[0] != GZIP_ID1 || hdr[1] != GZIP_ID2 {
             return Err(OptionA2Error::InvalidInput(format!(
                 "invalid gzip magic at offset {pos}: {:02x} {:02x}",
-                input[pos],
-                input[pos + 1]
+                hdr[0], hdr[1]
             )));
         }
-        if input[pos + 2] != GZIP_CM_DEFLATE {
+        if hdr[2] != GZIP_CM_DEFLATE {
             return Err(OptionA2Error::InvalidInput(format!(
                 "unsupported gzip compression method {} (expected 8/DEFLATE)",
-                input[pos + 2]
+                hdr[2]
             )));
         }
-        let flg = input[pos + 3];
+        let flg = hdr[3];
         if (flg & F_RESERVED) != 0 {
             return Err(OptionA2Error::InvalidInput(format!(
                 "invalid gzip reserved flag bits {flg:#04x}"
             )));
         }
-        pos += 10;
+        pos = after_hdr;
 
         if (flg & F_EXTRA) != 0 {
-            if pos + 2 > input.len() {
-                return Err(OptionA2Error::IntegrityMismatch(
-                    "truncated gzip FEXTRA length".to_string(),
-                ));
-            }
-            let xlen = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
-            pos += 2;
-            if pos + xlen > input.len() {
-                return Err(OptionA2Error::IntegrityMismatch(
-                    "truncated gzip FEXTRA payload".to_string(),
-                ));
-            }
-            pos += xlen;
+            let (xlen_bytes, after_xlen) =
+                checked_slice(input, pos, 2, "truncated gzip FEXTRA length")?;
+            let xlen = u16::from_le_bytes([xlen_bytes[0], xlen_bytes[1]]) as usize;
+            let (_, after_extra) =
+                checked_slice(input, after_xlen, xlen, "truncated gzip FEXTRA payload")?;
+            pos = after_extra;
         }
         if (flg & F_NAME) != 0 {
             skip_nul_terminated(input, &mut pos, "FNAME")?;
@@ -594,38 +605,25 @@ pub fn decompress_gzip_bounded(
             skip_nul_terminated(input, &mut pos, "FCOMMENT")?;
         }
         if (flg & F_HCRC) != 0 {
-            if pos + 2 > input.len() {
-                return Err(OptionA2Error::IntegrityMismatch(
-                    "truncated gzip FHCRC".to_string(),
-                ));
-            }
-            let expected_hcrc = u16::from_le_bytes([input[pos], input[pos + 1]]);
+            let (hcrc_bytes, after_hcrc) = checked_slice(input, pos, 2, "truncated gzip FHCRC")?;
+            let expected_hcrc = u16::from_le_bytes([hcrc_bytes[0], hcrc_bytes[1]]);
             let actual_hcrc = (crc32_ieee(&input[member_start..pos]) & 0xffff) as u16;
             if actual_hcrc != expected_hcrc {
                 return Err(OptionA2Error::IntegrityMismatch(format!(
                     "gzip FHCRC mismatch (expected {expected_hcrc:#06x}, got {actual_hcrc:#06x})"
                 )));
             }
-            pos += 2;
+            pos = after_hcrc;
         }
 
         let member_out_start = out.len();
         pos = inflate_member(input, pos, &mut out, max_output_bytes)?;
 
-        if pos + 8 > input.len() {
-            return Err(OptionA2Error::IntegrityMismatch(
-                "truncated gzip CRC32/ISIZE trailer".to_string(),
-            ));
-        }
-        let expected_crc =
-            u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
-        let expected_isize = u32::from_le_bytes([
-            input[pos + 4],
-            input[pos + 5],
-            input[pos + 6],
-            input[pos + 7],
-        ]);
-        pos += 8;
+        let (trailer, after_trailer) =
+            checked_slice(input, pos, 8, "truncated gzip CRC32/ISIZE trailer")?;
+        let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let expected_isize = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+        pos = after_trailer;
 
         let member_bytes = &out[member_out_start..];
         let actual_crc = crc32_ieee(member_bytes);
@@ -780,6 +778,43 @@ mod tests {
         assert!(matches!(
             decompress_gzip_bounded(&bad_hcrc, 64),
             Err(OptionA2Error::IntegrityMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn checked_slice_and_fextra_bounds_fail_closed_without_overflow() {
+        // Direct checked_add overflow guard: pos + len wraps usize::MAX -> IntegrityMismatch.
+        assert!(matches!(
+            checked_slice(&[0u8; 32], usize::MAX - 1, 4, "overflow"),
+            Err(OptionA2Error::IntegrityMismatch(msg)) if msg == "overflow"
+        ));
+
+        // Truncated FEXTRA with huge u16::MAX xlen MUST fail closed cleanly.
+        let mut trunc_fextra = vec![
+            GZIP_ID1,
+            GZIP_ID2,
+            GZIP_CM_DEFLATE,
+            F_EXTRA,
+            0,
+            0,
+            0,
+            0,
+            0,
+            3,
+        ];
+        trunc_fextra.extend_from_slice(&u16::MAX.to_le_bytes());
+        trunc_fextra.extend_from_slice(&[0u8; 16]);
+        assert!(matches!(
+            decompress_gzip_bounded(&trunc_fextra, 1024),
+            Err(OptionA2Error::IntegrityMismatch(msg)) if msg.contains("FEXTRA payload")
+        ));
+
+        // Truncated second member header (< 10 bytes after valid first member) MUST fail closed.
+        let mut trunc_member2 = wrap_gzip_stored(b"ok", false);
+        trunc_member2.extend_from_slice(&[GZIP_ID1, GZIP_ID2, GZIP_CM_DEFLATE]);
+        assert!(matches!(
+            decompress_gzip_bounded(&trunc_member2, 1024),
+            Err(OptionA2Error::IntegrityMismatch(msg)) if msg.contains("member header")
         ));
     }
 }

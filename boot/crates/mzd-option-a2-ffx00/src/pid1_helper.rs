@@ -511,12 +511,19 @@ pub fn validate_stage2_arm32_static_elf(bytes: &[u8]) -> Result<(), OptionA2Erro
             "USB mzd-boot ELF program header table truncated".to_string(),
         ));
     }
+    const PT_LOAD: u32 = 1;
+    const PT_INTERP: u32 = 3;
     let mut has_load = false;
     for idx in 0..e_phnum {
         let off = e_phoff + idx * e_phentsize;
         let p_type =
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-        if p_type == 1 {
+        if p_type == PT_INTERP {
+            return Err(OptionA2Error::InvalidInput(format!(
+                "refusing USB mzd-boot ELF with PT_INTERP program header (phdr[{idx}]); static ARMv7 musl required for PID 1"
+            )));
+        }
+        if p_type == PT_LOAD {
             let p_offset = u32::from_le_bytes([
                 bytes[off + 4],
                 bytes[off + 5],
@@ -546,11 +553,6 @@ pub fn validate_stage2_arm32_static_elf(bytes: &[u8]) -> Result<(), OptionA2Erro
         return Err(OptionA2Error::InvalidInput(
             "USB mzd-boot ELF contains no non-empty PT_LOAD segment".to_string(),
         ));
-    }
-    if let Some(interp) = parse_elf_pt_interp(bytes) {
-        return Err(OptionA2Error::InvalidInput(format!(
-            "refusing dynamically linked USB mzd-boot (PT_INTERP={interp}); static ARMv7 musl required for PID 1"
-        )));
     }
     Ok(())
 }
@@ -4935,5 +4937,61 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_stage2_arm32_static_elf_unconditionally_rejects_any_pt_interp_phdr() {
+        // Baseline valid static ARM32 ELF passes.
+        let valid = make_synthetic_static_arm32_elf(0x55);
+        assert!(validate_stage2_arm32_static_elf(&valid).is_ok());
+
+        // 1. Standard PT_INTERP ("/lib/ld-linux-armhf.so.3") fails closed.
+        let std_dyn = make_synthetic_dynamic_arm32_elf();
+        assert!(parse_elf_pt_interp(&std_dyn).is_some());
+        let err = validate_stage2_arm32_static_elf(&std_dyn).unwrap_err();
+        assert!(matches!(err, OptionA2Error::InvalidInput(_)));
+        assert!(err.to_string().contains("PT_INTERP"));
+
+        // 2. Malformed PT_INTERP with p_filesz = 0 (invisible to parse_elf_pt_interp string
+        //    heuristics) MUST still fail closed unconditionally.
+        let mut zero_len_interp = make_synthetic_static_arm32_elf(0x66);
+        zero_len_interp[44..46].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+        let ph1 = 52 + 32;
+        zero_len_interp[ph1..ph1 + 4].copy_from_slice(&3u32.to_le_bytes()); // p_type = PT_INTERP
+        zero_len_interp[ph1 + 4..ph1 + 8].copy_from_slice(&512u32.to_le_bytes()); // p_offset
+        zero_len_interp[ph1 + 16..ph1 + 20].copy_from_slice(&0u32.to_le_bytes()); // p_filesz = 0
+        assert_eq!(parse_elf_pt_interp(&zero_len_interp), None);
+        assert!(matches!(
+            validate_stage2_arm32_static_elf(&zero_len_interp),
+            Err(OptionA2Error::InvalidInput(msg)) if msg.contains("PT_INTERP")
+        ));
+
+        // 3. Malformed PT_INTERP with non-'/' relative interpreter string (also invisible to
+        //    parse_elf_pt_interp) MUST still fail closed unconditionally.
+        let mut rel_interp = make_synthetic_static_arm32_elf(0x77);
+        rel_interp[44..46].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+        let bad_path = b"relative/ld-linux.so.3\0";
+        rel_interp[512..512 + bad_path.len()].copy_from_slice(bad_path);
+        rel_interp[ph1..ph1 + 4].copy_from_slice(&3u32.to_le_bytes()); // p_type = PT_INTERP
+        rel_interp[ph1 + 4..ph1 + 8].copy_from_slice(&512u32.to_le_bytes()); // p_offset
+        rel_interp[ph1 + 16..ph1 + 20].copy_from_slice(&(bad_path.len() as u32).to_le_bytes());
+        assert_eq!(parse_elf_pt_interp(&rel_interp), None);
+        assert!(matches!(
+            validate_stage2_arm32_static_elf(&rel_interp),
+            Err(OptionA2Error::InvalidInput(msg)) if msg.contains("PT_INTERP")
+        ));
+
+        // 4. Malformed PT_INTERP pointing past EOF (also invisible to parse_elf_pt_interp) MUST
+        //    still fail closed unconditionally.
+        let mut oob_interp = make_synthetic_static_arm32_elf(0x88);
+        oob_interp[44..46].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+        oob_interp[ph1..ph1 + 4].copy_from_slice(&3u32.to_le_bytes()); // p_type = PT_INTERP
+        oob_interp[ph1 + 4..ph1 + 8].copy_from_slice(&999_999u32.to_le_bytes()); // p_offset > len
+        oob_interp[ph1 + 16..ph1 + 20].copy_from_slice(&32u32.to_le_bytes());
+        assert_eq!(parse_elf_pt_interp(&oob_interp), None);
+        assert!(matches!(
+            validate_stage2_arm32_static_elf(&oob_interp),
+            Err(OptionA2Error::InvalidInput(msg)) if msg.contains("PT_INTERP")
+        ));
     }
 }
