@@ -3,8 +3,11 @@
 //! and IPU2 IC (`mzd-cam`).
 //!
 //! Guarantees preserved from production Mazda i.MX6Q silicon testing:
-//! - **Latest-frame-wins (depth 1):** if a newer decoded frame arrives before the previous
-//!   unpresented frame was bound, the superseded index is returned immediately for `RELEASE`.
+//! - **Configurable bounded pending FIFO (`1..=MAX_PENDING_DMABUFS`):** defaults to depth 1
+//!   (latest-frame-wins, zero added latency for `mzd-cam` FMVSS 111 Reverse camera). Depth 2
+//!   (`with_max_pending(2)`) absorbs 2-frame Wi-Fi `clump4` decode bursts with zero drops while
+//!   strictly capping added buffering to at most 1 VSync (`16.7 ms`) and returning the oldest
+//!   overflow slot immediately for `RELEASE`.
 //! - **VSYNC scanout pinning:** `displayed_idx` stays pinned across the entire GPU render +
 //!   `drmModePageFlip` VSYNC wait so CODA960 / IPU2 NEVER overwrite a buffer while GC2000 is
 //!   sampling it!
@@ -21,6 +24,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 /// Fixed capacity of the zero-alloc post-VSYNC DMABUF retirement queue.
 pub const MAX_RETIRING_DMABUFS: usize = MAX_DMABUF_FDS;
+/// Maximum bounded FIFO depth for queued unpresented DMABUF frames (caps buffering to <= 1 VSync).
+pub const MAX_PENDING_DMABUFS: usize = 2;
 
 /// Per-frame metadata carried alongside each `PRESENT` notification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -63,23 +68,61 @@ pub struct PendingSlot {
     pub meta: PresentMeta,
 }
 
-/// Pure-Rust VSYNC-paced DMABUF slot ring with strict `OwnedFd` & generation tracking.
-#[derive(Debug, Default)]
+/// Pure-Rust VSYNC-paced DMABUF slot ring with strict `OwnedFd`, generation tracking, and
+/// configurable bounded FIFO depth (`1..=MAX_PENDING_DMABUFS`).
+#[derive(Debug)]
 pub struct DmabufSlotRing {
     generation: u64,
     geometry: Option<DmabufGeometry>,
     fds: Vec<OwnedFd>,
     displayed_idx: Option<u32>,
     displayed_meta: Option<PresentMeta>,
-    pending_idx: Option<u32>,
-    pending_meta: Option<PresentMeta>,
+    pending: [(u32, PresentMeta); MAX_PENDING_DMABUFS],
+    pending_len: usize,
+    max_pending: usize,
     retiring: [u32; MAX_RETIRING_DMABUFS],
     retiring_len: usize,
 }
 
+impl Default for DmabufSlotRing {
+    fn default() -> Self {
+        Self::with_max_pending(1)
+    }
+}
+
 impl DmabufSlotRing {
+    /// Create a depth-1 latest-frame-wins ring (`max_pending = 1`, zero added latency;
+    /// default for `mzd-cam` FMVSS 111 Reverse camera and legacy callers).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a ring with bounded FIFO pending capacity clamped to `1..=MAX_PENDING_DMABUFS`.
+    pub fn with_max_pending(max_pending: usize) -> Self {
+        Self {
+            generation: 0,
+            geometry: None,
+            fds: Vec::new(),
+            displayed_idx: None,
+            displayed_meta: None,
+            pending: [(0, PresentMeta::default()); MAX_PENDING_DMABUFS],
+            pending_len: 0,
+            max_pending: max_pending.clamp(1, MAX_PENDING_DMABUFS),
+            retiring: [0; MAX_RETIRING_DMABUFS],
+            retiring_len: 0,
+        }
+    }
+
+    /// Configured pending FIFO depth (`1..=MAX_PENDING_DMABUFS`), preserved across `register()`/`clear()`.
+    #[inline]
+    pub fn max_pending(&self) -> usize {
+        self.max_pending
+    }
+
+    /// Number of unpresented frames currently queued (`0..=self.max_pending()`).
+    #[inline]
+    pub fn pending_len(&self) -> usize {
+        self.pending_len
     }
 
     /// Monotonic pool generation incremented on every [`Self::register`].
@@ -122,7 +165,19 @@ impl DmabufSlotRing {
     /// True if any buffer index is currently held (`pending`, `displayed`, or `retiring`).
     #[inline]
     pub fn has_any_tracked(&self) -> bool {
-        self.pending_idx.is_some() || self.displayed_idx.is_some() || self.retiring_len > 0
+        self.pending_len > 0 || self.displayed_idx.is_some() || self.retiring_len > 0
+    }
+
+    fn remove_pending_at(&mut self, pos: usize) -> (u32, PresentMeta) {
+        debug_assert!(pos < self.pending_len);
+        let removed = self.pending[pos];
+        let last = self.pending_len - 1;
+        for i in pos..last {
+            self.pending[i] = self.pending[i + 1];
+        }
+        self.pending[last] = (0, PresentMeta::default());
+        self.pending_len = last;
+        removed
     }
 
     fn push_retiring(&mut self, idx: u32) {
@@ -136,11 +191,15 @@ impl DmabufSlotRing {
     }
 
     fn drain_all_tracked(&mut self) -> Vec<u32> {
-        let mut released = Vec::with_capacity(self.retiring_len + 2);
-        if let Some(idx) = self.pending_idx.take() {
-            released.push(idx);
+        let mut released = Vec::with_capacity(self.pending_len + self.retiring_len + 1);
+        for i in 0..self.pending_len {
+            let idx = self.pending[i].0;
+            if !released.contains(&idx) {
+                released.push(idx);
+            }
+            self.pending[i] = (0, PresentMeta::default());
         }
-        self.pending_meta = None;
+        self.pending_len = 0;
         if let Some(idx) = self.displayed_idx.take() {
             if !released.contains(&idx) {
                 released.push(idx);
@@ -156,7 +215,7 @@ impl DmabufSlotRing {
         released
     }
 
-    /// Replace the registered DMABUF pool and bump `generation`.
+    /// Replace the registered DMABUF pool and bump `generation` (preserving `max_pending`).
     ///
     /// Destroy cached `EGLImageKHR` handles for `transition.old_generation` BEFORE dropping
     /// `transition.old_fds`, and send `DMABUF_CMD_RELEASE` for `transition.release_indices`.
@@ -178,7 +237,7 @@ impl DmabufSlotRing {
         }
     }
 
-    /// Clear the active pool on `Stopped` or disconnect.
+    /// Clear the active pool on `Stopped` or disconnect (preserving `max_pending`).
     pub fn clear(&mut self) -> RingTransition {
         let old_generation = self.generation;
         let release_indices = self.drain_all_tracked();
@@ -197,28 +256,48 @@ impl DmabufSlotRing {
         self.drain_all_tracked()
     }
 
-    /// Enqueue a newly arrived `PRESENT` frame (latest-frame-wins, depth 1).
-    /// Returns `Some(dropped_idx)` if an out-of-range or superseded unpresented slot must be
-    /// released immediately.
+    /// Enqueue a newly arrived `PRESENT` frame into the bounded FIFO (`1..=max_pending`).
+    ///
+    /// - Out-of-range `buf_idx` returns `Some(buf_idx)` immediately for `RELEASE`.
+    /// - If `buf_idx` is already queued in `pending`, updates its metadata in place and returns `None`.
+    /// - If the FIFO is full (`pending_len == max_pending`), drops the oldest pending slot (`pending[0]`),
+    ///   appends the new frame at the tail, and returns `Some(dropped_idx)` (unless currently pinned
+    ///   as `displayed_idx`).
     pub fn enqueue_present(&mut self, present: DmabufPresent) -> Option<u32> {
         let idx = present.buf_idx;
         if (idx as usize) >= self.fds.len() {
             return Some(idx);
         }
         let meta = PresentMeta::from(present);
-        if self.pending_idx == Some(idx) {
-            self.pending_meta = Some(meta);
+        for entry in &mut self.pending[..self.pending_len] {
+            if entry.0 == idx {
+                entry.1 = meta;
+                return None;
+            }
+        }
+        if self.pending_len < self.max_pending {
+            self.pending[self.pending_len] = (idx, meta);
+            self.pending_len += 1;
             return None;
         }
-        self.pending_meta = Some(meta);
-        self.pending_idx.replace(idx)
+        let (dropped_idx, _) = self.remove_pending_at(0);
+        self.pending[self.pending_len] = (idx, meta);
+        self.pending_len += 1;
+        if self.displayed_idx == Some(dropped_idx) {
+            None
+        } else {
+            Some(dropped_idx)
+        }
     }
 
-    /// Inspect the latest pending slot WITHOUT mutating ring ownership.
+    /// Inspect the oldest pending slot (FIFO front `pending[0]`) WITHOUT mutating ring ownership.
     /// Follow with [`Self::commit_bound`] on `Ok(())` or [`Self::reject_pending`] on `Err(_)`.
     pub fn peek_pending(&self) -> Option<PendingSlot> {
         let geometry = self.geometry?;
-        let slot_index = self.pending_idx?;
+        if self.pending_len == 0 {
+            return None;
+        }
+        let (slot_index, meta) = self.pending[0];
         let fd = self.fds.get(slot_index as usize)?;
         Some(PendingSlot {
             generation: self.generation,
@@ -227,15 +306,18 @@ impl DmabufSlotRing {
                 dmabuf_fd: fd.as_raw_fd(),
                 geometry,
             },
-            meta: self.pending_meta.unwrap_or_default(),
+            meta,
         })
     }
 
     /// Commit a successfully bound slot, queueing the prior `displayed_idx` for post-VSYNC release.
     pub fn commit_bound(&mut self, slot_index: u32) {
-        if self.pending_idx == Some(slot_index) {
-            self.pending_idx = None;
-            self.displayed_meta = self.pending_meta.take();
+        if let Some(pos) = self.pending[..self.pending_len]
+            .iter()
+            .position(|(idx, _)| *idx == slot_index)
+        {
+            let (_, meta) = self.remove_pending_at(pos);
+            self.displayed_meta = Some(meta);
         }
         if let Some(prev) = self.displayed_idx.replace(slot_index) {
             if prev != slot_index {
@@ -244,12 +326,15 @@ impl DmabufSlotRing {
         }
     }
 
-    /// Reject a pending slot whose EGLImage bind failed: leaves `displayed_idx` untouched and
-    /// returns `Some(slot_index)` for immediate `RELEASE` (unless already `displayed_idx`).
+    /// Reject a pending slot whose EGLImage bind failed: removes it from the pending FIFO, leaves
+    /// `displayed_idx` untouched, and returns `Some(slot_index)` for immediate `RELEASE` (unless
+    /// already `displayed_idx`).
     pub fn reject_pending(&mut self, slot_index: u32) -> Option<u32> {
-        if self.pending_idx == Some(slot_index) {
-            self.pending_idx = None;
-            self.pending_meta = None;
+        if let Some(pos) = self.pending[..self.pending_len]
+            .iter()
+            .position(|(idx, _)| *idx == slot_index)
+        {
+            let _ = self.remove_pending_at(pos);
         }
         if self.displayed_idx == Some(slot_index) {
             None
@@ -276,9 +361,11 @@ impl DmabufSlotRing {
             return None;
         }
         let mut found = false;
-        if self.pending_idx == Some(slot_index) {
-            self.pending_idx = None;
-            self.pending_meta = None;
+        if let Some(pos) = self.pending[..self.pending_len]
+            .iter()
+            .position(|(idx, _)| *idx == slot_index)
+        {
+            let _ = self.remove_pending_at(pos);
             found = true;
         }
         if self.displayed_idx == Some(slot_index) {

@@ -110,22 +110,38 @@ init_log() {
     fi
 }
 
-# Dual-core IRQ affinity:
-# - CPU1 (mask 2): entire CarPlay fast path (`mmc1` + `wl12xx` + `imx_drm` VSync + CODA960 VPU + VDOA + GPU)
-#   to keep Wi-Fi RX -> VPU decode -> GPU/IPU scanout cache-local and cut cross-CPU IPIs.
-# - CPU0 (mask 1): control/HAL/I/O (`2020000.serial` LVDS UART1 + `200c000.spi` VIP SPI + USB/eMMC/BT).
-# Pure /proc/interrupts pass (zero per-IRQ `ls` subprocess forks at T=0!).
+# Dual-core IRQ affinity (Wave 23D empirically proven Trial D2 golden split):
+# - CPU1 (mask 2): media/decode/display fast path (CODA960 VPU + VDOA + GPU + `imx_drm` VSync).
+# - CPU0 (mask 1): Wi-Fi SDIO (`mmc1` IRQ 285 co-located with chained `gpio-mxc` `wl12xx` IRQ 156
+#   to cut cross-CPU IPI2 -91% / IPI3 -70% / clump4 -56%) + HAL/LVDS/VIP (`2020000.serial`, `200c000.spi`).
+# Also elevates `wl12xx*` / `*wl12xx_wq*` kernel workqueues (`renice -n -20`) via a zero-fork
+# `/proc/[0-9]*/comm` scan (no `ps`/`awk` subprocesses).
+# Usage: apply_irq_affinity [proc_root]
 apply_irq_affinity() {
-    if [ -r /proc/interrupts ]; then
+    _irq_proc="${1:-/proc}"
+    if [ -r "${_irq_proc}/interrupts" ]; then
         while read -r irq_col rest; do
             irq_num="${irq_col%:}"
             case "$irq_num" in [0-9]*)
                 case "$rest" in
-                    *coda*|*vdoa*|*2040000*|*etnaviv*|*gpu*|*wl12*|*mmc1*|*imx_drm*) echo 2 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
-                    *2020000*|*200c000*) echo 1 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
+                    *coda*|*vdoa*|*2040000*|*etnaviv*|*gpu*|*imx_drm*) echo 2 > "${_irq_proc}/irq/${irq_num}/smp_affinity" 2>/dev/null || true ;;
+                    *mmc1*|*2020000*|*200c000*) echo 1 > "${_irq_proc}/irq/${irq_num}/smp_affinity" 2>/dev/null || true ;;
                 esac
             ;; esac
-        done < /proc/interrupts
+        done < "${_irq_proc}/interrupts"
+    fi
+    if command -v renice >/dev/null 2>&1; then
+        for _comm_path in "${_irq_proc}"/[0-9]*/comm; do
+            [ -f "$_comm_path" ] && [ ! -L "$_comm_path" ] && [ -r "$_comm_path" ] || continue
+            IFS= read -r _comm < "$_comm_path" 2>/dev/null || continue
+            case "$_comm" in
+                wl12xx*|*wl12xx_wq*)
+                    _pid="${_comm_path#${_irq_proc}/}"
+                    _pid="${_pid%/comm}"
+                    renice -n -20 "$_pid" >/dev/null 2>&1 || true
+                    ;;
+            esac
+        done
     fi
 }
 
@@ -333,9 +349,9 @@ promote_early_radio_nice0() {
         $(pidof hostapd udhcpd cprxd 2>/dev/null || true)
 }
 
-# Idempotent Wi-Fi AP + udhcpd bring-up (default persisted/Ch 11 single WL1285Q firmware upload,
-# opt-in quiet-channel scan via `mzd.wifi_auto_channel=1`, IPv6 nodad before UP/hostapd, static_lease
-# + notify_file lease-sync hook, and 30 s inactivity eviction to prevent idle dual-STA PS stutters).
+# Idempotent Wi-Fi AP + udhcpd bring-up (default persisted/Ch 6 Apple 2.4 GHz AWDL social channel
+# single WL1285Q firmware upload, opt-in quiet-channel scan via `mzd.wifi_auto_channel=1`, IPv6 nodad
+# before UP/hostapd, static_lease + notify_file lease-sync hook, and 30 s inactivity eviction).
 # Optional arg `$1`: nice level (`0` normal, `5` early parallel).
 start_wifi_ap_stack() {
     _wap_nice="${1:-0}"
@@ -352,14 +368,14 @@ start_wifi_ap_stack() {
         # non-tentative in <1 ms (instant IPv6 mDNS at t+0 ms!).
         configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
 
-        WIFI_CH="11"
-        case "${MZD_WIFI_CHANNEL:-11}" in
+        WIFI_CH="6"
+        case "${MZD_WIFI_CHANNEL:-6}" in
             1|6|11) WIFI_CH="$MZD_WIFI_CHANNEL" ;;
         esac
         WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=${WIFI_CH} mode=${MZD_WIFI_CHANNEL_MODE:-fixed_default} elapsed_ms=0"
         if [ "$MZD_WIFI_AUTO_CHANNEL" = "1" ]; then
             ensure_full_runtime_lib
-            # Opt-in 2.4 GHz pre-hostapd quiet-channel scan (overlaps persist-ready wait, prefers 11 -> 1 -> 6).
+            # Opt-in 2.4 GHz pre-hostapd quiet-channel scan (overlaps persist-ready wait, prefers 6 -> 11 -> 1).
             scan_t0=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0)
             if [ -x /usr/bin/iw ]; then
                 /usr/bin/iw dev wlan0 set type managed 2>/dev/null || true
@@ -390,17 +406,17 @@ start_wifi_ap_stack() {
                     cand_ch=$(printf '%s\n' "$sel_summary" | awk '{ for (k = 1; k <= NF; k++) if ($k ~ /^selected=/) { sub(/^selected=/, "", $k); print $k; exit } }')
                     case "$cand_ch" in
                         1|6|11) WIFI_CH="$cand_ch" ;;
-                        *) WIFI_CH="11" ;;
+                        *) WIFI_CH="6" ;;
                     esac
                     WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: ${sel_summary} elapsed_ms=${scan_ms}"
                 else
-                    WIFI_CH="11"
-                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=11 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=${scan_ms} fallback=scan_rc_${scan_rc}"
+                    WIFI_CH="6"
+                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=6 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=${scan_ms} fallback=scan_rc_${scan_rc}"
                 fi
                 rm -f "$scan_out" 2>/dev/null || true
             else
-                WIFI_CH="11"
-                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=11 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=0 fallback=no_iw"
+                WIFI_CH="6"
+                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=6 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=0 fallback=no_iw"
             fi
         fi
         printf '%s\n' "$WIFI_CH" > /run/mzd-init/wifi-channel.tmp 2>/dev/null \
@@ -479,6 +495,14 @@ max_num_sta=7
 ap_max_inactivity=30
 disassoc_low_ack=1
 dtim_period=1
+interworking=1
+internet=0
+asra=0
+esr=0
+uesa=0
+venue_group=10
+venue_type=1
+access_network_type=4
 beacon_int=40
 uapsd_advertisement_enabled=0
 rts_threshold=2347
@@ -591,7 +615,7 @@ boot_stage "init_start"
 parse_cmdline /proc/cmdline
 
 # Default fast-connect Wi-Fi channel (`MZD_WIFI_AUTO_CHANNEL=0`): publish fixed/persisted
-# channel immediately at T=0 (default Ch 11 off Apple 2.4 GHz AWDL social Ch 6, updated from
+# channel immediately at T=0 (default Ch 6 Apple 2.4 GHz AWDL social channel, updated from
 # RO `p4:/mzd-boot/persist/init/wifi-channel` once persistence adopts) so cold boot performs ONE
 # single WL1285Q firmware upload (~750 ms vs ~3.2 s double-boot scan). Opt-in quiet-channel scan
 # remains available via `mzd.wifi_auto_channel=1`.
@@ -601,7 +625,7 @@ else
     MZD_WIFI_CHANNEL_MODE="fixed_default"
 fi
 if [ "$MZD_WIFI_AUTO_CHANNEL" != "1" ]; then
-    WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-11}"
+    WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-6}"
     printf '%s\n' "$WIFI_INIT_CH" > /run/mzd-init/wifi-channel.tmp 2>/dev/null \
         && mv -f /run/mzd-init/wifi-channel.tmp /run/mzd-init/wifi-channel 2>/dev/null || true
     printf 'WIFI_AUTO_CHANNEL: selected=%s mode=%s elapsed_ms=0\n' "$WIFI_INIT_CH" "$MZD_WIFI_CHANNEL_MODE" \

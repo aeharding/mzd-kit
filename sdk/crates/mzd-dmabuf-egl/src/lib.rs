@@ -33,7 +33,10 @@ pub use ipc::{
     resolve_camera_sock_path, resolve_video_sock_path, DmabufIpcClient, DmabufIpcEvent,
     ENV_CAM_SOCK, ENV_VPU_VIDEO_SOCK,
 };
-pub use ring::{DmabufSlotRing, PendingSlot, PresentMeta, RingTransition, MAX_RETIRING_DMABUFS};
+pub use ring::{
+    DmabufSlotRing, PendingSlot, PresentMeta, RingTransition, MAX_PENDING_DMABUFS,
+    MAX_RETIRING_DMABUFS,
+};
 pub use stream::{BoundTextureFrame, DmabufTextureStream, StreamError};
 
 #[cfg(test)]
@@ -242,6 +245,129 @@ mod tests {
         assert_eq!(tr2.old_fds.len(), 4);
         assert_eq!(tr2.release_indices, vec![3]);
         assert_eq!(ring.release_slot(1, 0), None);
+    }
+
+    #[test]
+    fn slot_ring_depth2_elastic_fifo_absorbs_burst_caps_overflow_and_cleans_up() {
+        let mk_present = |idx: u32, seq: u32, luma: u8| DmabufPresent {
+            cmd: DMABUF_CMD_PRESENT,
+            buf_idx: idx,
+            seq,
+            fps_x10: 600,
+            meta_word: DmabufPresent::encode_right_edge_luma(luma),
+        };
+
+        // 1. Default / new() stays strictly depth-1 legacy parity; with_max_pending clamps 1..=2.
+        let def = DmabufSlotRing::new();
+        assert_eq!(def.max_pending(), 1);
+        assert_eq!(def.pending_len(), 0);
+        assert_eq!(DmabufSlotRing::default().max_pending(), 1);
+        assert_eq!(DmabufSlotRing::with_max_pending(0).max_pending(), 1);
+        assert_eq!(
+            DmabufSlotRing::with_max_pending(99).max_pending(),
+            MAX_PENDING_DMABUFS
+        );
+        assert_eq!(MAX_PENDING_DMABUFS, 2);
+
+        // 2. Depth-2 ring accepts a 2-frame burst [0, 1] with ZERO drops and delivers FIFO!
+        let mut ring = DmabufSlotRing::with_max_pending(2);
+        assert_eq!(ring.max_pending(), 2);
+        let tr1 = ring.register(
+            DmabufGeometry::nv12(800, 480, 800, 384_000, 800),
+            make_dummy_fds(6),
+        );
+        assert_eq!(tr1.new_generation, 1);
+        assert_eq!(
+            ring.max_pending(),
+            2,
+            "register() must preserve max_pending"
+        );
+
+        // Out-of-range index still returns Some(idx) immediately without mutating queue.
+        assert_eq!(ring.enqueue_present(mk_present(9, 1, 10)), Some(9));
+        assert_eq!(ring.pending_len(), 0);
+
+        assert_eq!(ring.enqueue_present(mk_present(0, 10, 100)), None);
+        assert_eq!(ring.pending_len(), 1);
+        assert_eq!(ring.enqueue_present(mk_present(1, 11, 110)), None);
+        assert_eq!(ring.pending_len(), 2);
+
+        // Duplicate slot index already queued updates metadata in place with None returned (no double-release).
+        assert_eq!(ring.enqueue_present(mk_present(1, 12, 120)), None);
+        assert_eq!(ring.pending_len(), 2);
+
+        // FIFO delivery: peek -> commit delivers slot 0 first, then slot 1 (with updated seq=12/luma=120).
+        let p0 = ring.peek_pending().expect("slot 0 first");
+        assert_eq!(p0.slot_index, 0);
+        assert_eq!(p0.meta.seq, 10);
+        assert_eq!(p0.meta.right_edge_luma, Some(100));
+        ring.commit_bound(0);
+        assert_eq!(ring.pending_len(), 1);
+        assert_eq!(ring.displayed().map(|(i, m)| (i, m.seq)), Some((0, 10)));
+
+        let p1 = ring.peek_pending().expect("slot 1 second");
+        assert_eq!(p1.slot_index, 1);
+        assert_eq!(p1.meta.seq, 12);
+        assert_eq!(p1.meta.right_edge_luma, Some(120));
+        ring.commit_bound(1);
+        assert_eq!(ring.pending_len(), 0);
+        assert_eq!(ring.displayed().map(|(i, m)| (i, m.seq)), Some((1, 12)));
+        let (ret, n) = ring.on_post_vsync_swap();
+        assert_eq!(&ret[..n], &[0]);
+
+        // 3. Depth-2 3-frame overflow [2, 3, 4]: 3rd arrival drops oldest (2), leaving FIFO [3, 4].
+        assert_eq!(ring.enqueue_present(mk_present(2, 20, 20)), None);
+        assert_eq!(ring.enqueue_present(mk_present(3, 21, 30)), None);
+        assert_eq!(ring.enqueue_present(mk_present(4, 22, 40)), Some(2));
+        assert_eq!(ring.pending_len(), 2);
+        assert_eq!(ring.peek_pending().map(|p| p.slot_index), Some(3));
+
+        // 4. reject_pending removes failed slot 3 while leaving displayed=1 untouched & promoting slot 4!
+        assert_eq!(ring.reject_pending(3), Some(3));
+        assert_eq!(ring.displayed().map(|(i, _)| i), Some(1));
+        assert_eq!(ring.pending_len(), 1);
+        assert_eq!(ring.peek_pending().map(|p| p.slot_index), Some(4));
+
+        // 5. release_slot removes queued slot 4 while preserving remaining order & ignoring stale gen.
+        assert_eq!(ring.enqueue_present(mk_present(5, 23, 50)), None);
+        assert_eq!(ring.pending_len(), 2);
+        assert_eq!(ring.release_slot(99, 4), None);
+        assert_eq!(ring.release_slot(1, 4), Some(4));
+        assert_eq!(ring.pending_len(), 1);
+        assert_eq!(ring.peek_pending().map(|p| p.slot_index), Some(5));
+
+        // 6. release_active_buffers, register, and clear cleanly drain & dedup all tracked slots
+        //    while preserving max_pending == 2!
+        assert_eq!(ring.enqueue_present(mk_present(2, 24, 60)), None);
+        // Currently tracked: pending=[5, 2], displayed=1 -> commit 5 puts 1 in retiring, pending=[2], displayed=5!
+        ring.commit_bound(5);
+        let active = ring.release_active_buffers();
+        assert_eq!(active, vec![2, 5, 1]);
+        assert!(!ring.has_any_tracked());
+        assert_eq!(ring.pending_len(), 0);
+        assert_eq!(ring.max_pending(), 2);
+
+        // Re-populate pending=[0, 1], displayed=2 -> register() drains all 3 & preserves max_pending == 2.
+        assert_eq!(ring.enqueue_present(mk_present(2, 30, 1)), None);
+        ring.commit_bound(2);
+        assert_eq!(ring.enqueue_present(mk_present(0, 31, 2)), None);
+        assert_eq!(ring.enqueue_present(mk_present(1, 32, 3)), None);
+        let tr2 = ring.register(
+            DmabufGeometry::nv12(800, 480, 800, 384_000, 800),
+            make_dummy_fds(4),
+        );
+        assert_eq!(tr2.release_indices, vec![0, 1, 2]);
+        assert_eq!(ring.max_pending(), 2);
+        assert_eq!(ring.pending_len(), 0);
+
+        // Populate pending=[0, 1] -> clear() drains both & preserves max_pending == 2.
+        assert_eq!(ring.enqueue_present(mk_present(0, 40, 4)), None);
+        assert_eq!(ring.enqueue_present(mk_present(1, 41, 5)), None);
+        let tr3 = ring.clear();
+        assert_eq!(tr3.release_indices, vec![0, 1]);
+        assert_eq!(ring.max_pending(), 2);
+        assert_eq!(ring.pending_len(), 0);
+        assert!(!ring.has_any_tracked());
     }
 
     // ── 3. Mock EGL/GLES2 Importer Tests ─────────────────────────────────────

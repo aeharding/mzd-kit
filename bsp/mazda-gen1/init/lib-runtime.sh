@@ -1720,15 +1720,15 @@ select_quiet_wifi_channel() {
         }
         END {
             flush_bss()
-            best = 11
-            best_score = score[11]
+            best = 6
+            best_score = score[6]
+            if (score[11] < best_score) {
+                best = 11
+                best_score = score[11]
+            }
             if (score[1] < best_score) {
                 best = 1
                 best_score = score[1]
-            }
-            if (score[6] < best_score) {
-                best = 6
-                best_score = score[6]
             }
             s1  = cnt[1]  "/" (has_max[1]  ? sprintf("%.0f", max_dbm[1])  : "none")
             s6  = cnt[6]  "/" (has_max[6]  ? sprintf("%.0f", max_dbm[6])  : "none")
@@ -1738,12 +1738,12 @@ select_quiet_wifi_channel() {
     '
     if [ -n "$sq_src" ]; then
         if [ -f "$sq_src" ] && [ -r "$sq_src" ]; then
-            awk "$sq_awk" "$sq_src" 2>/dev/null || echo "selected=11 ch1=0/none ch6=0/none ch11=0/none"
+            awk "$sq_awk" "$sq_src" 2>/dev/null || echo "selected=6 ch1=0/none ch6=0/none ch11=0/none"
         else
-            echo "selected=11 ch1=0/none ch6=0/none ch11=0/none"
+            echo "selected=6 ch1=0/none ch6=0/none ch11=0/none"
         fi
     else
-        awk "$sq_awk" 2>/dev/null || echo "selected=11 ch1=0/none ch6=0/none ch11=0/none"
+        awk "$sq_awk" 2>/dev/null || echo "selected=6 ch1=0/none ch6=0/none ch11=0/none"
     fi
 }
 

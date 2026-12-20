@@ -1644,7 +1644,7 @@ else
     fail "Drive #7: Patch 0013 or build-cmu-image.sh fail-closed gate missing!"
 fi
 
-# 18b: select_quiet_wifi_channel() ±20 MHz overlap scoring + tie-break 11 -> 1 -> 6 (avoids Apple AWDL Ch 6)
+# 18b: select_quiet_wifi_channel() ±20 MHz overlap scoring + tie-break 6 -> 11 -> 1 (Wave 23D Golden RF: Apple 2.4 GHz AWDL social Ch 6)
 # shellcheck source=../bsp/mazda-gen1/init/lib-runtime.sh
 . "${INIT_DIR}/lib-runtime.sh"
 D7_GARAGE=$(printf 'BSS 02:00:5e:00:53:a1(on wlan0)\n\tfreq: 2422\n\tsignal: -55.00 dBm\n\tSSID: Home1\nBSS 02:00:5e:00:53:a2(on wlan0)\n\tfreq: 2422\n\tsignal: -56.00 dBm\n\tSSID: Home2\n' | select_quiet_wifi_channel)
@@ -1652,16 +1652,16 @@ assert_eq "$D7_GARAGE" "selected=11 ch1=2/-55 ch6=2/-55 ch11=0/none" \
     "Drive #7: Ch 3 (2422 MHz @ -55 dBm) overlaps Ch 1 & Ch 6 (±20 MHz) and selects clean Ch 11"
 
 D7_EMPTY=$(printf '' | select_quiet_wifi_channel)
-assert_eq "$D7_EMPTY" "selected=11 ch1=0/none ch6=0/none ch11=0/none" \
-    "Walk-Up #3 fix: empty Wi-Fi scan tie-breaks deterministically 11 -> 1 -> 6 to Ch 11 (off AWDL Ch 6)"
+assert_eq "$D7_EMPTY" "selected=6 ch1=0/none ch6=0/none ch11=0/none" \
+    "Wave 23D Golden RF: empty Wi-Fi scan tie-breaks deterministically 6 -> 11 -> 1 to Ch 6"
 
 D7_TIE16=$(printf 'BSS aa:11:22:33:44:55(on wlan0)\n\tfreq: 2462\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
-assert_eq "$D7_TIE16" "selected=1 ch1=0/none ch6=0/none ch11=1/-50" \
-    "Walk-Up #3 fix: Ch 11 congested with Ch 1 & Ch 6 empty tie-breaks 11 -> 1 -> 6 to Ch 1 (avoids AWDL Ch 6)"
+assert_eq "$D7_TIE16" "selected=6 ch1=0/none ch6=0/none ch11=1/-50" \
+    "Wave 23D Golden RF: Ch 11 congested with Ch 1 & Ch 6 empty tie-breaks 6 -> 11 -> 1 to Ch 6"
 
 D9_TIE111=$(printf 'BSS aa:11:22:33:44:66(on wlan0)\n\tfreq: 2437\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
 assert_eq "$D9_TIE111" "selected=11 ch1=0/none ch6=1/-50 ch11=0/none" \
-    "Walk-Up #3 fix: Ch 6 congested with Ch 1 & Ch 11 empty tie-breaks 11 -> 1 -> 6 to Ch 11"
+    "Wave 23D Golden RF: Ch 6 congested with Ch 1 & Ch 11 empty tie-breaks 6 -> 11 -> 1 to Ch 11"
 
 D9_ONLY1=$(printf 'BSS aa:11:22:33:44:66(on wlan0)\n\tfreq: 2437\n\tsignal: -50.00 dBm\nBSS aa:11:22:33:44:77(on wlan0)\n\tfreq: 2462\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
 assert_eq "$D9_ONLY1" "selected=1 ch1=0/none ch6=1/-50 ch11=1/-50" \
@@ -1671,7 +1671,7 @@ D7_PICK6=$(printf 'BSS aa:01:02:03:04:05(on wlan0)\n\tfreq: 2462\n\tsignal: -52.
 assert_eq "$D7_PICK6" "selected=6 ch1=1/-58 ch6=1/-85 ch11=1/-52" \
     "Drive #7: Ch 11 & Ch 1 strong vs Ch 6 weak selects Ch 6"
 
-# 18c: /init quiet-channel auto-scan default (fallback Ch 11), zero-DAD wlan0, LAA BMAC & static_lease udhcpd wiring
+# 18c: /init quiet-channel auto-scan default (fallback Ch 6), zero-DAD wlan0, LAA BMAC & static_lease udhcpd wiring
 SCAN_LINE=$(grep -n 'iw dev wlan0 scan' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 PERSIST_WAIT_LINE=$(grep -n '\[ -f /run/mzd-init/persist-ready \]' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 NODAD_LINE=$(grep -n 'configure_wlan0_ipv6_nodad' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
@@ -1681,8 +1681,8 @@ if grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
     && grep -Fq '/run/mzd-init/wifi-channel' "${INIT_DIR}/init" \
     && grep -Fq '/run/mzd-init/wifi-auto-channel' "${INIT_DIR}/init" \
     && grep -Fq 'WIFI_AUTO_CHANNEL:' "${INIT_DIR}/init" \
-    && grep -Fq 'WIFI_CH="11"' "${INIT_DIR}/init" \
-    && grep -Fq 'WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-11}"' "${INIT_DIR}/init" \
+    && grep -Fq 'WIFI_CH="6"' "${INIT_DIR}/init" \
+    && grep -Fq 'WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-6}"' "${INIT_DIR}/init" \
     && grep -Fq 'if [ "$MZD_WIFI_AUTO_CHANNEL" = "1" ]; then' "${INIT_DIR}/init" \
     && grep -Fq 'BT_FIRST=$(printf "%02x" $(( (0x$FIRST_HEX | 0x02) & 0xfe ))' "${INIT_DIR}/init" \
     && grep -Fq 'generate_udhcpd_conf /tmp/udhcpd.conf' "${INIT_DIR}/init" \
@@ -1690,39 +1690,39 @@ if grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
     && [ -n "$SCAN_LINE" ] && [ -n "$PERSIST_WAIT_LINE" ] && [ "$SCAN_LINE" -lt "$PERSIST_WAIT_LINE" ] \
     && [ -n "$NODAD_LINE" ] && [ -n "$WLAN_UP_LINE" ] && [ "$NODAD_LINE" -lt "$WLAN_UP_LINE" ] \
     && [ -n "$HOSTAPD_LINE" ] && [ "$NODAD_LINE" -lt "$HOSTAPD_LINE" ]; then
-    pass "Walk-Up #3 Wi-Fi Fix: /init defaults to Ch 11 fallback + quiet-channel scan before persist-ready, sets LAA BMAC, wlan0 IPv6 nodad before UP/hostapd & static_lease udhcpd.conf"
+    pass "Wave 23D Wi-Fi Fix: /init defaults to Ch 6 fallback + quiet-channel scan before persist-ready, sets LAA BMAC, wlan0 IPv6 nodad before UP/hostapd & static_lease udhcpd.conf"
 else
-    fail "Walk-Up #3 Wi-Fi Fix: /init missing Ch 11 default, scan guard, LAA BMAC, nodad ordering, or static_lease udhcpd wiring (scan=${SCAN_LINE}, persist=${PERSIST_WAIT_LINE}, nodad=${NODAD_LINE}, up=${WLAN_UP_LINE}, hostapd=${HOSTAPD_LINE})"
+    fail "Wave 23D Wi-Fi Fix: /init missing Ch 6 default, scan guard, LAA BMAC, nodad ordering, or static_lease udhcpd wiring (scan=${SCAN_LINE}, persist=${PERSIST_WAIT_LINE}, nodad=${NODAD_LINE}, up=${WLAN_UP_LINE}, hostapd=${HOSTAPD_LINE})"
 fi
 
-# 18c-2: parse_cmdline defaults fast single-fw boot (MZD_WIFI_AUTO_CHANNEL=0) + Ch 11 off AWDL Ch 6,
-#        supports opt-in mzd.wifi_auto_channel=1, tracks explicit channel override, and fails closed
+# 18c-2: parse_cmdline defaults fast single-fw boot (MZD_WIFI_AUTO_CHANNEL=0) + Ch 6 (Apple AWDL social channel),
+#        supports opt-in mzd.wifi_auto_channel=1, tracks explicit channel override, and fails closed to Ch 6
 W2_CMD_DEF="${TMP_ROOT}/w2-cmdline-default"
 printf 'console=ttymxc1,115200 root=/dev/ram0\n' > "$W2_CMD_DEF"
 parse_cmdline "$W2_CMD_DEF"
-assert_eq "$MZD_WIFI_CHANNEL" "11" "Wave 12 Wi-Fi Fix: default MZD_WIFI_CHANNEL is 11 (off AWDL Ch 6)"
-assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "0" "Wave 12 Wi-Fi Fix: default MZD_WIFI_CHANNEL_EXPLICIT is 0"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Wave 12 Wi-Fi Fix: default MZD_WIFI_AUTO_CHANNEL is 0 (no cold-boot double fw scan)"
+assert_eq "$MZD_WIFI_CHANNEL" "6" "Wave 23D Wi-Fi Fix: default MZD_WIFI_CHANNEL is 6 (Apple 2.4 GHz AWDL social channel)"
+assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "0" "Wave 23D Wi-Fi Fix: default MZD_WIFI_CHANNEL_EXPLICIT is 0"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Wave 23D Wi-Fi Fix: default MZD_WIFI_AUTO_CHANNEL is 0 (no cold-boot double fw scan)"
 
 W2_CMD_OPT="${TMP_ROOT}/w2-cmdline-opt"
-printf 'console=ttymxc1 greenlight.wifi_channel=6 greenlight.wifi_auto_channel=1\n' > "$W2_CMD_OPT"
+printf 'console=ttymxc1 greenlight.wifi_channel=11 greenlight.wifi_auto_channel=1\n' > "$W2_CMD_OPT"
 parse_cmdline "$W2_CMD_OPT"
-assert_eq "$MZD_WIFI_CHANNEL" "6" "Wave 12 Wi-Fi Fix: greenlight.wifi_channel=6 compat override accepted"
-assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "1" "Wave 12 Wi-Fi Fix: explicit wifi_channel marks MZD_WIFI_CHANNEL_EXPLICIT=1"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Wave 12 Wi-Fi Fix: greenlight.wifi_auto_channel=1 opt-in scan accepted"
+assert_eq "$MZD_WIFI_CHANNEL" "11" "Wave 23D Wi-Fi Fix: greenlight.wifi_channel=11 compat override accepted"
+assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "1" "Wave 23D Wi-Fi Fix: explicit wifi_channel marks MZD_WIFI_CHANNEL_EXPLICIT=1"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Wave 23D Wi-Fi Fix: greenlight.wifi_auto_channel=1 opt-in scan accepted"
 
 W2_CMD_ENV="${TMP_ROOT}/w2-cmdline-env"
 printf 'MZD_WIFI_CHANNEL=1 MZD_WIFI_AUTO_CHANNEL=1\n' > "$W2_CMD_ENV"
 parse_cmdline "$W2_CMD_ENV"
-assert_eq "$MZD_WIFI_CHANNEL" "1" "Wave 12 Wi-Fi Fix: MZD_WIFI_CHANNEL=1 token accepted"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Wave 12 Wi-Fi Fix: MZD_WIFI_AUTO_CHANNEL=1 opt-in accepted"
+assert_eq "$MZD_WIFI_CHANNEL" "1" "Wave 23D Wi-Fi Fix: MZD_WIFI_CHANNEL=1 token accepted"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Wave 23D Wi-Fi Fix: MZD_WIFI_AUTO_CHANNEL=1 opt-in accepted"
 
 W2_CMD_BAD="${TMP_ROOT}/w2-cmdline-bad"
 printf 'mzd.wifi_channel=3 mzd.wifi_auto_channel=yes\n' > "$W2_CMD_BAD"
 parse_cmdline "$W2_CMD_BAD"
-assert_eq "$MZD_WIFI_CHANNEL" "11" "Wave 12 Wi-Fi Fix: invalid non-1/6/11 channel fails closed to Ch 11"
-assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "0" "Wave 12 Wi-Fi Fix: invalid wifi_channel leaves MZD_WIFI_CHANNEL_EXPLICIT=0"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Wave 12 Wi-Fi Fix: non-0/1 wifi_auto_channel fails closed to default 0"
+assert_eq "$MZD_WIFI_CHANNEL" "6" "Wave 23D Wi-Fi Fix: invalid non-1/6/11 channel fails closed to Ch 6"
+assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "0" "Wave 23D Wi-Fi Fix: invalid wifi_channel leaves MZD_WIFI_CHANNEL_EXPLICIT=0"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Wave 23D Wi-Fi Fix: non-0/1 wifi_auto_channel fails closed to default 0"
 
 # 18c-3: configure_wlan0_ipv6_nodad writes 0 strictly to all 5 wlan0 IPv6 DAD knobs
 W2_IPV6_DIR="${TMP_ROOT}/w2-ipv6-wlan0"
@@ -2080,12 +2080,24 @@ else
     fail "Drive #9: Patch 0014 or build-cmu-image.sh fail-closed gate missing!"
 fi
 
-if grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
+# ===========================================================================
+# GOLDEN RF/AP & IRQ INVARIANT GATE (Wave 23D — Empirically Proven Bench A/B)
+# WARNING: NEVER alter ANY hostapd RF/AP, 802.11u interworking, default
+# channel, sysctl, or IRQ affinity parameter locked below without a
+# single-variable live Mazda i.MX6Q + WL1285Q silicon A/B proof receipt!
+# ===========================================================================
+if grep -Fq 'interworking=1' "${INIT_DIR}/init" \
+    && grep -Fq 'internet=0' "${INIT_DIR}/init" \
+    && grep -Fq 'asra=0' "${INIT_DIR}/init" \
+    && grep -Fq 'esr=0' "${INIT_DIR}/init" \
+    && grep -Fq 'uesa=0' "${INIT_DIR}/init" \
+    && grep -Fq 'venue_group=10' "${INIT_DIR}/init" \
+    && grep -Fq 'venue_type=1' "${INIT_DIR}/init" \
+    && grep -Fq 'access_network_type=4' "${INIT_DIR}/init" \
+    && grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
     && ! grep -Fq 'beacon_int=20' "${INIT_DIR}/init" \
     && grep -Fq 'uapsd_advertisement_enabled=0' "${INIT_DIR}/init" \
     && ! grep -Fq 'uapsd_advertisement_enabled=1' "${INIT_DIR}/init" \
-    && ! grep -Fq 'interworking=1' "${INIT_DIR}/init" \
-    && ! grep -Fq 'internet=0' "${INIT_DIR}/init" \
     && awk '
         /iw dev wlan0 set power_save off/ && !seen_hostapd { pre_ps = 1 }
         /\/usr\/sbin\/hostapd -B/ { seen_hostapd = 1 }
@@ -2099,12 +2111,14 @@ if grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
     && grep -Fq 'ieee80211n=1' "${INIT_DIR}/init" \
     && grep -Fq 'dtim_period=1' "${INIT_DIR}/init" \
     && grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
+    && grep -Fq 'WIFI_CH="6"' "${INIT_DIR}/init" \
+    && grep -Fq 'MZD_WIFI_CHANNEL="6"' "${INIT_DIR}/lib-boot-fast.sh" \
     && grep -Fq 'tcp_low_latency 1' "${INIT_DIR}/init" \
     && grep -Fq 'tcp_rmem "4096 262144 1048576"' "${INIT_DIR}/init" \
     && grep -Fq 'tcp_wmem "4096 65536 770048"' "${INIT_DIR}/init"; then
-    pass "Wave 20A: /init enforces beacon_int=40, uapsd=0, zero 802.11u interworking, zero pre-hostapd iw power_save off, AP EDCA tx_queue_data*, wpa_group_rekey=86400, tcp_low_latency=1, and bounded tcp_rmem/wmem"
+    pass "Wave 23D Golden RF/AP Invariant: /init enforces 802.11u interworking=1 (internet=0/asra=0/esr=0/uesa=0/venue=10:1/ant=4), default Ch 6, beacon_int=40, uapsd=0, zero pre-hostapd iw power_save off, AP EDCA tx_queue_data*, wpa_group_rekey=86400, tcp_low_latency=1, and bounded tcp_rmem/wmem"
 else
-    fail "Wave 20A: /init hostapd/sysctl template failed Wi-Fi latency tuning check!"
+    fail "Wave 23D Golden RF/AP Invariant: /init hostapd/sysctl/channel template violated golden RF/AP gate!"
 fi
 
 if ! grep -Fq 'cur_rev=$(read_reverse_state)' "${INIT_DIR}/drive-diag.sh" \
@@ -2766,16 +2780,17 @@ else
 fi
 
 # 20i: Zero legacy /dev/shm/greenlight-h264-ring in mzd-vpu, opt-in MZD_ENABLE_H264_RING,
-#      CPU1 CarPlay fast-path IRQ affinity isolation, & MZD_GUEST_LOG_DIR exported in /init
+#      Wave 23D Golden IRQ affinity split (media/decode/GPU on CPU1, mmc1/LVDS/VIP on CPU0),
+#      & MZD_GUEST_LOG_DIR exported in /init
 if ! grep -Fq '/dev/shm/greenlight-h264-ring' "${REPO_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp" \
     && grep -Fq '/dev/shm/mzd-vpu-h264.ring' "${REPO_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp" \
     && grep -Fq 'MZD_ENABLE_H264_RING' "${REPO_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp" \
-    && grep -Fq '*coda*|*vdoa*|*2040000*|*etnaviv*|*gpu*|*wl12*|*mmc1*|*imx_drm*) echo 2' "${INIT_DIR}/init" \
-    && grep -Fq '*2020000*|*200c000*) echo 1' "${INIT_DIR}/init" \
+    && grep -Fq '*coda*|*vdoa*|*2040000*|*etnaviv*|*gpu*|*imx_drm*) echo 2' "${INIT_DIR}/init" \
+    && grep -Fq '*mmc1*|*2020000*|*200c000*) echo 1' "${INIT_DIR}/init" \
     && grep -Fq 'export MZD_GUEST_LOG_DIR=/tmp/mzd-guest-logs' "${INIT_DIR}/init"; then
-    pass "Flight Recorder, opt-in H.264 ring & CPU1 CarPlay IRQ affinity verified in mzd-vpu and /init"
+    pass "Flight Recorder, opt-in H.264 ring & Wave 23D Golden IRQ affinity verified in mzd-vpu and /init"
 else
-    fail "Flight Recorder, opt-in H.264 ring, or CPU1 CarPlay IRQ affinity check failed"
+    fail "Flight Recorder, opt-in H.264 ring, or Wave 23D Golden IRQ affinity check failed"
 fi
 
 # 20j: Reproducible Linux 7.3.7 kernel patch series completeness (0001..0006, 0008..0024, zero silent orphans)
@@ -6496,6 +6511,82 @@ if [ "$W21_REV_OUT" = "1:0 0:1 0:1 | 2:0 1:0 0:1 | 0:0" ] \
     pass "Wave 21A rev_exit_heavy_countdown off-by-1 fix (21q-3): DELAY=1/2 waits full ticks after exit, cancels on Reverse re-entry, and stays 1-shot"
 else
     fail "Wave 21A rev_exit_heavy_countdown off-by-1 fix (21q-3): unexpected sequence '${W21_REV_OUT}'"
+fi
+
+# ---------------------------------------------------------------------------
+# 21r (Wave 23D): Golden IRQ Affinity (`mmc1` co-located with `wl12xx` on CPU0,
+#                 `coda`/`vdoa`/`gpu`/`imx_drm` on CPU1) + Zero-Fork `wl12xx`
+#                 kworker `renice -n -20` Behavioral & Static Invariant Gate
+# WARNING: NEVER alter IRQ affinity or Wi-Fi kworker scheduling without a
+# single-variable live Mazda i.MX6Q + WL1285Q silicon A/B proof receipt!
+# ---------------------------------------------------------------------------
+W23_DIR="${TMP_ROOT}/w23d-irq"
+W23_PROC="${W23_DIR}/proc"
+mkdir -p "${W23_DIR}/bin" \
+    "${W23_PROC}/irq/156" "${W23_PROC}/irq/281" "${W23_PROC}/irq/282" \
+    "${W23_PROC}/irq/283" "${W23_PROC}/irq/285" "${W23_PROC}/irq/291" \
+    "${W23_PROC}/irq/300" "${W23_PROC}/irq/301" \
+    "${W23_PROC}/42" "${W23_PROC}/77" "${W23_PROC}/88" "${W23_PROC}/156" "${W23_PROC}/999"
+
+cat > "${W23_PROC}/interrupts" << 'W23_IRQ_EOF'
+           CPU0       CPU1
+156:       4608          0  gpio-mxc   1 Level     wl12xx
+281:          0       1988  GIC-0  44 Level     coda-video
+282:          0       1988  GIC-0  50 Level     vdoa
+283:          0       3581  GIC-0  41 Level     130000.gpu
+285:      95000          0  GIC-0  55 Level     mmc1
+291:       4196          0  GIC-0  38 Level     imx_drm
+300:        910          0  GIC-0  58 Level     2020000.serial
+301:       2200          0  GIC-0  63 Level     200c000.spi
+W23_IRQ_EOF
+for _n in 156 281 282 283 285 291 300 301; do
+    printf '0\n' > "${W23_PROC}/irq/${_n}/smp_affinity"
+done
+printf 'kworker/R-wl12xx_wq\n' > "${W23_PROC}/42/comm"
+printf 'wl12xx_helper\n' > "${W23_PROC}/77/comm"
+printf 'mzd-guest\n' > "${W23_PROC}/88/comm"
+printf 'irq/156-wl12xx\n' > "${W23_PROC}/156/comm"
+printf 'wl12xx_symlink_decoy\n' > "${W23_DIR}/decoy-comm"
+ln -s "${W23_DIR}/decoy-comm" "${W23_PROC}/999/comm"
+
+cat > "${W23_DIR}/bin/renice" << 'W23_RENICE_EOF'
+#!/bin/sh
+printf 'RENICE %s\n' "$*" >> "$W23_RENICE_LOG"
+exit 0
+W23_RENICE_EOF
+chmod +x "${W23_DIR}/bin/renice"
+
+W23_IRQ_FN="${W23_DIR}/apply_irq_affinity.sh"
+awk '/^apply_irq_affinity\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init" > "$W23_IRQ_FN"
+
+W23_RENICE_LOG="${W23_DIR}/renice.log"
+: > "$W23_RENICE_LOG"
+PATH="${W23_DIR}/bin:${PATH}" W23_RENICE_LOG="$W23_RENICE_LOG" \
+    sh -c ". '${W23_IRQ_FN}'; apply_irq_affinity '${W23_PROC}'"
+
+W23_CPU1_LINE=$(grep 'echo 2 >' "$W23_IRQ_FN" | head -n 1 || true)
+W23_CPU0_LINE=$(grep 'echo 1 >' "$W23_IRQ_FN" | head -n 1 || true)
+
+if printf '%s\n' "$W23_CPU1_LINE" | grep -Fq '*coda*|*vdoa*|*2040000*|*etnaviv*|*gpu*|*imx_drm*' \
+    && ! printf '%s\n' "$W23_CPU1_LINE" | grep -Eq '\*mmc1\*|\*wl12\*' \
+    && printf '%s\n' "$W23_CPU0_LINE" | grep -Fq '*mmc1*|*2020000*|*200c000*' \
+    && [ "$(cat "${W23_PROC}/irq/156/smp_affinity")" = "0" ] \
+    && [ "$(cat "${W23_PROC}/irq/285/smp_affinity")" = "1" ] \
+    && [ "$(cat "${W23_PROC}/irq/300/smp_affinity")" = "1" ] \
+    && [ "$(cat "${W23_PROC}/irq/301/smp_affinity")" = "1" ] \
+    && [ "$(cat "${W23_PROC}/irq/281/smp_affinity")" = "2" ] \
+    && [ "$(cat "${W23_PROC}/irq/282/smp_affinity")" = "2" ] \
+    && [ "$(cat "${W23_PROC}/irq/283/smp_affinity")" = "2" ] \
+    && [ "$(cat "${W23_PROC}/irq/291/smp_affinity")" = "2" ] \
+    && grep -Fqx 'RENICE -n -20 42' "$W23_RENICE_LOG" \
+    && grep -Fqx 'RENICE -n -20 77' "$W23_RENICE_LOG" \
+    && ! grep -Fq '88' "$W23_RENICE_LOG" \
+    && ! grep -Fq '156' "$W23_RENICE_LOG" \
+    && ! grep -Fq '999' "$W23_RENICE_LOG" \
+    && ! grep -Eq '\bps\b|\bawk\b' "$W23_IRQ_FN"; then
+    pass "Wave 23D Golden IRQ Invariant (21r): mmc1 co-located on CPU0 (echo 1) with 2020000/200c000 (never CPU1), coda/vdoa/gpu/imx_drm on CPU1 (echo 2), and zero-fork wl12xx*/wl12xx_wq renice -n -20 verified"
+else
+    fail "Wave 23D Golden IRQ Invariant (21r): failed (irq156=$(cat "${W23_PROC}/irq/156/smp_affinity") irq285=$(cat "${W23_PROC}/irq/285/smp_affinity") irq281=$(cat "${W23_PROC}/irq/281/smp_affinity") renice='$(tr '\n' ';' < "$W23_RENICE_LOG")')"
 fi
 
 echo ""
