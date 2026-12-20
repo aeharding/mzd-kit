@@ -24,8 +24,9 @@ use mzd_protocol::CAM_SHM_SLOT_STRIDE_BYTES;
 #[cfg(any(target_os = "linux", test))]
 use mzd_protocol::CAM_SHM_TOTAL_BYTES;
 use mzd_protocol::{
-    default_camera_shm_path, CamShmHeader, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE,
-    CAM_SHM_MAGIC, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
+    default_camera_shm_path, CamShmHeader, CameraSignalState, CAM_PIXFMT_RGB565_PINGPONG,
+    CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_WARMING,
+    CAM_SHM_SLOT0_OFFSET,
 };
 use mzdd_core::engine::DrmFailoverMode;
 use std::fs::{self, File, OpenOptions};
@@ -45,6 +46,7 @@ const SCREEN_W: usize = 800;
 const SCREEN_H: usize = 480;
 const CAM_SHM_MAGIC_BYTE_OFFSET: usize = offset_of!(CamShmHeader, magic);
 const CAM_SHM_DEMAND_BYTE_OFFSET: usize = offset_of!(CamShmHeader, demand);
+const CAM_SHM_SIGNAL_STATE_BYTE_OFFSET: usize = offset_of!(CamShmHeader, camera_signal_state);
 
 struct CamDemandMap {
     _file: File,
@@ -117,6 +119,26 @@ impl CamDemandMap {
         demand.store(u32::from(on), Ordering::Release);
         true
     }
+
+    fn read_signal_state(&self) -> Option<CameraSignalState> {
+        // SAFETY: `self.ptr` is a page-aligned RW mmap >= CAM_SHM_HEADER_SIZE; magic(0) and
+        // camera_signal_state(36) are 4-byte aligned.
+        let magic = unsafe { &*(self.ptr.add(CAM_SHM_MAGIC_BYTE_OFFSET) as *const AtomicU32) }
+            .load(Ordering::Acquire);
+        if magic != CAM_SHM_MAGIC {
+            return None;
+        }
+        let raw = unsafe { &*(self.ptr.add(CAM_SHM_SIGNAL_STATE_BYTE_OFFSET) as *const AtomicU32) }
+            .load(Ordering::Acquire);
+        // Map locked (2) -> Locked and idle/warming/legacy (0|1) -> Unknown so IDLE_STREAMOFF
+        // warming state in camera.shm never poisons Frame-0 Reverse signal state in Guests while
+        // still propagating real ADV7182 hardware locks to MzdCoreEngine (Wave 25).
+        Some(if raw == CAM_SHM_SIGNAL_LOCKED {
+            CameraSignalState::Locked
+        } else {
+            CameraSignalState::Unknown
+        })
+    }
 }
 
 impl Drop for CamDemandMap {
@@ -137,6 +159,7 @@ pub struct CamDemandDriver {
     path: PathBuf,
     map: Option<CamDemandMap>,
     last_written: Option<bool>,
+    last_signal: Option<CameraSignalState>,
 }
 
 impl CamDemandDriver {
@@ -145,6 +168,20 @@ impl CamDemandDriver {
             path,
             map: None,
             last_written: None,
+            last_signal: None,
+        }
+    }
+
+    /// Poll `CamShmHeader::camera_signal_state` from the currently mapped `/run/mzd/camera.shm`,
+    /// returning `Some(signal)` strictly on state transitions (`Locked` <-> `Unknown`) so `mzdd`
+    /// can latch `camera_ever_detected` and broadcast live camera lock state with zero syscalls.
+    pub fn poll_signal_state(&mut self) -> Option<CameraSignalState> {
+        let sig = self.map.as_ref()?.read_signal_state()?;
+        if self.last_signal != Some(sig) {
+            self.last_signal = Some(sig);
+            Some(sig)
+        } else {
+            None
         }
     }
 
@@ -1356,7 +1393,26 @@ mod tests {
         assert!(drv.sync(rev.is_effective_reverse()));
         assert_eq!(read_demand(&shm_path), 0);
 
-        // 3. Re-assert demand = 1 and verify Drop clears it back to 0 cleanly!
+        // 3. Live `camera_signal_state` readback from `camera.shm` (Wave 25):
+        //    warming(1) -> Unknown, locked(2) -> Locked, idle warming(1) -> Unknown (deduplicated).
+        let write_sig = |p: &Path, sig: u32| {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = OpenOptions::new().write(true).open(p).unwrap();
+            f.seek(SeekFrom::Start(CAM_SHM_SIGNAL_STATE_BYTE_OFFSET as u64))
+                .unwrap();
+            f.write_all(&sig.to_le_bytes()).unwrap();
+        };
+        write_sig(&shm_path, CAM_SHM_SIGNAL_WARMING);
+        assert!(drv.sync(false));
+        assert_eq!(drv.poll_signal_state(), Some(CameraSignalState::Unknown));
+        assert_eq!(drv.poll_signal_state(), None);
+        write_sig(&shm_path, CAM_SHM_SIGNAL_LOCKED);
+        assert_eq!(drv.poll_signal_state(), Some(CameraSignalState::Locked));
+        assert_eq!(drv.poll_signal_state(), None);
+        write_sig(&shm_path, CAM_SHM_SIGNAL_WARMING);
+        assert_eq!(drv.poll_signal_state(), Some(CameraSignalState::Unknown));
+
+        // 4. Re-assert demand = 1 and verify Drop clears it back to 0 cleanly!
         assert!(drv.sync(true));
         assert_eq!(read_demand(&shm_path), 1);
         drop(drv);

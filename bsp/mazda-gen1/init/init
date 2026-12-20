@@ -250,8 +250,8 @@ ensure_codec_mclk_oscillating() {
     return 0
 }
 
-# Idempotent ALSA unmute + backup camera pipeline (runs async, NEVER blocks Wi-Fi/BT!).
-launch_alsa_and_camera() {
+# Idempotent ALSA codec MCLK verify + mixer unmute (runs async post-warmed, NEVER blocks camera/Wi-Fi/BT!).
+launch_alsa() {
     if [ -e /dev/snd/controlC0 ] && [ -x /usr/bin/amixer ] && mkdir /run/mzd-init/alsa.lock 2>/dev/null; then
         ensure_codec_mclk_oscillating
         /usr/bin/amixer -D hw:0 sset "PCM" 127 >/dev/null 2>&1 || true
@@ -268,34 +268,32 @@ launch_alsa_and_camera() {
         /usr/bin/amixer -D hw:0 cset "name='Left PGA Mixer Line1L Switch'" on >/dev/null 2>&1 || true
         /usr/bin/amixer -D hw:0 cset "name='Right PGA Mixer Line1R Switch'" on >/dev/null 2>&1 || true
     fi
+}
 
+# Idempotent FMVSS 111 backup camera pipeline + mzd-cam daemon (Wave 25: spawned early in Step 1a
+# in parallel with mzdd & mzd-vpu, NEVER blocked behind guest_warmed or ALSA/amixer, and ZERO
+# critical-path media-ctl -p / i2cdump calls; drive-diag.sh captures adv7180-regs & camera-pipe async).
+launch_camera() {
     if [ -x /usr/bin/media-ctl ] && [ -x /usr/bin/mzd-cam ] && [ ! -L /usr/bin/mzd-cam ] && [ -c /dev/video6 ] \
         && mkdir /run/mzd-init/cam.lock 2>/dev/null; then
+        ensure_full_runtime_lib
         # Configure IPU2 VDIC 60p hardware deinterlacer (CSI1 -> VDIC -> IC_PRP -> IC_PRPVF -> /dev/video6)
         # with 100% automatic fail-safe fallback to proven zero-roll CSI1 -> IC_PRP -> IC_PRPVF weave 30i
         # if MZD_CAM_VDIC=0, ipu2_vdic is absent, or any link/format/verification step fails.
         cam_mode_out=/run/mzd-init/camera-pipeline-mode
         cam_pipe_line=$(configure_camera_media_pipeline auto /usr/bin/media-ctl "$cam_mode_out" 2>&1 || true)
-        [ -n "$cam_pipe_line" ] && echo "$cam_pipe_line"
+        if [ -n "$cam_pipe_line" ]; then
+            echo "$cam_pipe_line"
+            printf '%s\n' "$cam_pipe_line" >> /tmp/v4l2_cam.log 2>&1
+        fi
         # ADV7182 diff-CVBS (0x00=0x0E, 0x52..0x60=0xB0), exact Stock Mazda BT.656-4 (0x04=0xD5, 0x31=0x02, 0xE5=0x25, 0xE6=0x4F),
         # pure black free-run (0x0C=0x02, 0x0D=0x88), and 0xF4=0x00 are owned exclusively by the
         # kernel adv7180 driver (patch 0012 + DTS adi,force-bt656-4 & adi,default-input=<0x0e>);
-        # ZERO raw userspace i2cset writes so state->register_page and BT.656 sync never race.
-        {
-            [ -n "$cam_pipe_line" ] && echo "$cam_pipe_line"
-            echo "=== CAMERA_INIT_PRE: media-ctl -p ==="
-            /usr/bin/media-ctl -p 2>&1 || true
-            echo "=== CAMERA_INIT_PRE: i2cdump -y -f 1 0x20 b ==="
-            i2cdump -y -f 1 0x20 b 2>&1 || true
-        } >> /tmp/v4l2_cam.log 2>&1
+        # ZERO raw userspace i2cset writes and ZERO competing i2cdump / media-ctl -p calls during lock.
         # Keep FMVSS 111 safety-critical Reverse camera daemon at normal scheduling priority (nice 0).
         MZD_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
             /usr/bin/mzd-cam --camera-sock /run/mzd/camera.sock /dev/video6 &
-        usleep 1000000
-        {
-            echo "=== CAMERA_INIT_POST: i2cdump -y -f 1 0x20 b ==="
-            i2cdump -y -f 1 0x20 b 2>&1 || true
-        } >> /tmp/v4l2_cam.log 2>&1
+        boot_stage "mzd_cam_spawned"
     fi
 }
 
@@ -493,8 +491,8 @@ rsn_pairwise=CCMP
 wpa_pairwise=CCMP
 wpa_group_rekey=86400
 max_num_sta=7
-ap_max_inactivity=30
-disassoc_low_ack=1
+ap_max_inactivity=120
+disassoc_low_ack=0
 dtim_period=1
 interworking=1
 internet=0
@@ -783,6 +781,7 @@ ip link set lo up 2>/dev/null || true
 write_sysctl /proc/sys/kernel/printk "2 4 1 3"
 write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1
 launch_vpu
+launch_camera &
 if [ "$MZD_EARLY_RADIO" -eq 1 ]; then
     mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
     boot_stage "early_radio_spawned"
@@ -1007,9 +1006,9 @@ if [ "$MZD_LIVE_USB_BOOT" != "1" ] && { is_path_a_p3_booted /run/mzd-boot || [ -
     fi
 fi
 
-# 4g. Parallel IRQ affinity, ALSA & backup camera (post-warmed; VPU already prewarmed in Step 1a!)
+# 4g. Parallel IRQ affinity & ALSA mixer setup (post-warmed; VPU & camera already launched in Step 1a!)
 apply_irq_affinity &
-launch_alsa_and_camera &
+launch_alsa &
 
 # 5. Background Live-USB Storage, Persistent Data, Settle, Auto-Diag & Opt-In Bench
 (
@@ -1223,7 +1222,8 @@ launch_alsa_and_camera &
     # 5g. Start secondary/fallback services not already started at T=0 (idempotent locks;
     #     mzd-cam & declarative sidecars stay normal priority, launch_vpu applies run_low_prio)
     launch_vpu
-    launch_alsa_and_camera &
+    launch_camera &
+    launch_alsa &
     launch_mzd_services
 
     # 5h. Re-apply dual-core IRQ affinity AFTER wl12xx/mmc1/coda/vdoa/cam IRQs are allocated

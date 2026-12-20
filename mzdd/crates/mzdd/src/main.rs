@@ -1059,9 +1059,16 @@ fn main() {
 
         // Drive `/run/mzd/camera.shm` `demand` directly from fused `REVERSE_ACTIVE`, independent
         // of `drm_failover` mode, so `CAP_REVERSE_RENDER=1` Guests receive zero-copy DMABUF frames
-        // immediately while `mzd-cam` stays at 0% idle outside Reverse.
+        // immediately while `mzd-cam` stays at 0% idle outside Reverse. Also feed live ADV7182 lock
+        // transitions back into `MzdCoreEngine` so `camera_ever_detected` latches & persists!
         let eff_reverse = server.engine.dual_rev.is_effective_reverse();
         let _ = cam_demand.sync(eff_reverse);
+        if let Some(cam_sig) = cam_demand.poll_signal_state() {
+            merge_step(
+                &mut agg,
+                server.engine.on_camera_signal_state(cam_sig, now_ms),
+            );
+        }
 
         // One-shot `/init` cold-boot Reverse early gate release marker (`FMVSS 111`);
         // `guest-ready` is stamped synchronously inside `MzdRuntimeServer` strictly before `healthy`.

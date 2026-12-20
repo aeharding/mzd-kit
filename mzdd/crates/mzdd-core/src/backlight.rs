@@ -49,6 +49,9 @@ pub const STOCK_NIGHT_CAMERA_CURVE: [u16; 11] =
 pub const DIM_FADE_MS: u64 = 800;
 /// Fast wake-from-off ramp duration (`25 ms`).
 pub const WAKE_RAMP_MS: u64 = 25;
+/// Smooth PWM ramp duration (`250 ms`) when Day/Night illumination flips while a transient
+/// BootVeil scale (`< 100%`) is active (outside Reverse), eliminating Night->Day PWM spikes.
+pub const ILLUMINATION_VEIL_RAMP_MS: u64 = 250;
 
 /// Map normalized `0..=100` brightness onto a Stock `74.00.324A` 11-step curve with smooth
 /// piecewise-linear interpolation (`0` -> `0` LED off, `50` -> Stock `DP0`/`NP0`, `100` -> `DP5`/`NP5`).
@@ -548,20 +551,66 @@ impl BacklightController {
         }
     }
 
+    fn apply_effective_night_transition(&mut self, prev_pwm: u16, now_ms: u64) {
+        if !self.reverse_active
+            && !self.stealth_dark
+            && !self.screen_off
+            && self.deferred_cold_scale.is_none()
+            && (self.scale_cur_x1000 < BACKLIGHT_SCALE_UNIT
+                || self.scale_target_x1000 < BACKLIGHT_SCALE_UNIT)
+        {
+            let new_base = self.base_awake_pwm();
+            if new_base > 0 {
+                // Re-anchor transient scale onto the new Day/Night base PWM so physical brightness
+                // stays continuous at t=0 (zero instant Night->Day spike!), then ramp smoothly
+                // over ILLUMINATION_VEIL_RAMP_MS toward the active scale target.
+                let mut equiv_scale = ((u64::from(prev_pwm) * u64::from(BACKLIGHT_SCALE_UNIT)
+                    + u64::from(new_base) / 2)
+                    / u64::from(new_base))
+                .min(u64::from(BACKLIGHT_SCALE_UNIT)) as u32;
+                if prev_pwm > 0 && equiv_scale == 0 {
+                    equiv_scale = 1;
+                }
+                self.scale_cur_x1000 = equiv_scale;
+                if equiv_scale != self.scale_target_x1000 {
+                    self.scale_ramp = Some(ScaleRamp {
+                        start_ms: now_ms,
+                        duration_ms: ILLUMINATION_VEIL_RAMP_MS,
+                        start_scale_x1000: equiv_scale,
+                        target_scale_x1000: self.scale_target_x1000,
+                    });
+                } else {
+                    self.scale_ramp = None;
+                }
+            }
+        }
+        self.snap_awake();
+    }
+
     pub fn set_night_policy(&mut self, policy: NightModePolicy, now_ms: u64) {
+        self.advance_scale_ramp(now_ms);
+        self.refresh_awake_pwm_if_idle();
         let was_night = self.effective_night_mode();
+        let prev_pwm = self.current_pwm;
         self.policy = policy;
         let is_night = self.effective_night_mode();
         if was_night && !is_night && self.screen_off && !self.stealth_dark {
             self.wake("daylight", now_ms);
         } else if !self.screen_off && (!self.stealth_dark || self.reverse_active) {
-            self.snap_awake();
+            if was_night != is_night {
+                self.apply_effective_night_transition(prev_pwm, now_ms);
+            } else {
+                self.snap_awake();
+            }
         }
     }
 
     pub fn on_can_illumination(&mut self, night_mode: bool, dimmer_level: u8, now_ms: u64) -> bool {
+        self.advance_scale_ramp(now_ms);
+        self.refresh_awake_pwm_if_idle();
         let old_night = self.effective_night_mode();
         let old_dimmer = self.dimmer_level;
+        let prev_pwm = self.current_pwm;
         self.can_night_mode = night_mode;
         self.dimmer_level = dimmer_level;
         let new_night = self.effective_night_mode();
@@ -571,7 +620,11 @@ impl BacklightController {
         }
         if old_night != new_night || old_dimmer != dimmer_level {
             if !self.screen_off && (!self.stealth_dark || self.reverse_active) {
-                self.snap_awake();
+                if old_night != new_night {
+                    self.apply_effective_night_transition(prev_pwm, now_ms);
+                } else {
+                    self.refresh_awake_pwm_if_idle();
+                }
             }
             return true;
         }
@@ -945,5 +998,93 @@ mod tests {
         assert!(bl.reset_transient_scale());
         assert_eq!(bl.hardware_pwm(), 5_000);
         assert!(!bl.has_active_ramp());
+    }
+
+    #[test]
+    fn boot_veil_night_to_day_illumination_flip_ramps_smoothly_without_pwm_spike() {
+        // Exact Wave 24B boot-002 reproduction:
+        // Boot in Night (trim -2 => base=50), BootVeil at scale=65% => 33 PWM.
+        // At t=2128ms CAN flips night=true -> false (Day base=5000):
+        //   - MUST NOT snap instantaneously to 3250 PWM!
+        //   - Stays at 33 PWM at t=2128ms and ramps smoothly over 250ms.
+        // At t=2145ms (+17ms) Guest sends scale=28% ramp=250ms (target 1400 PWM):
+        //   - Continues smoothly from mid-ramp (~646 PWM) to 1400 PWM with ZERO overshoot!
+        let mut bl = BacklightController::new(false);
+        assert!(bl.on_can_illumination(true, 0, 814));
+        bl.set_night_trim_step(-2, 1_368);
+        bl.set_transient_scale(65, 250, 1_374, true);
+        let _ = bl.tick_detailed(1_641);
+        assert_eq!(bl.hardware_pwm(), 33);
+        assert!(!bl.has_active_ramp());
+
+        // CAN flips Night -> Day at 2128 ms while BootVeil scale=65% is active.
+        assert!(bl.on_can_illumination(false, 100, 2_128));
+        assert!(!bl.effective_night_mode());
+        assert_eq!(
+            bl.hardware_pwm(),
+            33,
+            "Night->Day flip during BootVeil must keep 33 PWM at t=0 (no 3250 PWM flash!)"
+        );
+        assert!(bl.has_active_ramp());
+
+        // +10 ms tick rises gently without ever approaching 3250 PWM.
+        let t10 = bl.tick_detailed(2_138);
+        assert!(t10.pwm_changed);
+        assert!(!t10.display_event_changed);
+        let pwm_2138 = bl.hardware_pwm();
+        assert!(
+            pwm_2138 > 33 && pwm_2138 < 1_000,
+            "expected gentle rise at +10ms, got {pwm_2138}"
+        );
+
+        // +17 ms (2145 ms): Guest reacts to Day mode and requests scale=28% @ 250ms (target=1400).
+        bl.set_transient_scale(28, 250, 2_145, true);
+        let pwm_2145 = bl.hardware_pwm();
+        assert!(
+            pwm_2145 >= pwm_2138 && pwm_2145 < 1_400,
+            "re-targeting to Day 28% must not spike to 3250 (got {pwm_2145})"
+        );
+        let mut prev = pwm_2145;
+        for dt in (10..=250).step_by(10) {
+            let _ = bl.tick_detailed(2_145 + dt);
+            let cur = bl.hardware_pwm();
+            assert!(
+                cur >= prev && cur <= 1_400,
+                "Day 28% veil transition must climb monotonically without overshoot at +{dt}ms (prev={prev}, cur={cur})"
+            );
+            prev = cur;
+        }
+        assert_eq!(bl.hardware_pwm(), 1_400);
+        assert!(!bl.has_active_ramp());
+
+        // If Guest never updates scale after Night->Day, ramp still finishes cleanly at 65% (3250) in 250ms.
+        let mut bl2 = BacklightController::new(false);
+        assert!(bl2.on_can_illumination(true, 0, 100));
+        bl2.set_night_trim_step(-2, 100);
+        bl2.set_transient_scale(65, 0, 200, true);
+        assert_eq!(bl2.hardware_pwm(), 33);
+        assert!(bl2.on_can_illumination(false, 100, 1_000));
+        assert_eq!(bl2.hardware_pwm(), 33);
+        assert!(bl2.has_active_ramp());
+        let _ = bl2.tick_detailed(1_000 + ILLUMINATION_VEIL_RAMP_MS);
+        assert_eq!(bl2.hardware_pwm(), 3_250);
+        assert!(!bl2.has_active_ramp());
+
+        // FMVSS 111: Reverse ALWAYS snaps instantaneously (0 ms) even during active BootVeil scale!
+        let mut bl_rev = BacklightController::new(false);
+        assert!(bl_rev.on_can_illumination(true, 0, 100));
+        bl_rev.set_transient_scale(65, 0, 200, true);
+        assert!(bl_rev.set_reverse(true, 300));
+        assert!(bl_rev.on_can_illumination(false, 100, 400));
+        assert_eq!(bl_rev.hardware_pwm(), 5_000);
+        assert!(!bl_rev.has_active_ramp());
+
+        // Normal driving (scale == 100%): Night->Day snaps immediately with zero extra ramp.
+        let mut bl_full = BacklightController::new(false);
+        assert!(bl_full.on_can_illumination(true, 0, 100));
+        assert_eq!(bl_full.hardware_pwm(), 150);
+        assert!(bl_full.on_can_illumination(false, 100, 200));
+        assert_eq!(bl_full.hardware_pwm(), 5_000);
+        assert!(!bl_full.has_active_ramp());
     }
 }

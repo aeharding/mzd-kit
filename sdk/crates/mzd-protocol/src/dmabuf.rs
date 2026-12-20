@@ -84,12 +84,22 @@ pub const FOURCC_YU12: u32 = 0x3231_5559; // 'YU12' DRM_FORMAT_YUV420
 pub const PRESENT_FLAG_RIGHT_EDGE_LUMA: u32 = 0x100;
 pub const PRESENT_FLAG_CAM_SIGNAL: u32 = 0x200;
 
+/// Camera video signal lock state carried on `/run/mzd/camera.sock` (`DmabufPresent::meta_word`),
+/// `/run/mzd/camera.shm` (`CamShmHeader::camera_signal_state`), and `/run/mzd/state.shm`
+/// (`camera_sig_state`).
+///
+/// Wire values (`0`/`1`/`2`) match `mzd-cam` verbatim:
+/// - `Unknown = 0`: `CAM_SIGNAL_LEGACY` / unprobed (no I2C lock telemetry or daemon idle).
+/// - `NoSignal = 1`: `mzd-cam` `CAM_SIGNAL_WARMING` / unlocked (ADV7182 unlocked or no camera).
+/// - `Locked = 2`: `mzd-cam` `CAM_SIGNAL_LOCKED` (ADV7182 `IN_LOCK=1 && FREE_RUN_ACT=0`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CameraSignalState {
     #[default]
     Unknown = 0,
+    /// `mzd-cam` `CAM_SIGNAL_WARMING` / unlocked (wire value `1`).
     NoSignal = 1,
+    /// `mzd-cam` `CAM_SIGNAL_LOCKED` (wire value `2`).
     Locked = 2,
 }
 

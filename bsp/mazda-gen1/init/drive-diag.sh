@@ -173,10 +173,16 @@ case "$DORMANT_POLL_US" in ''|*[!0-9]*) DORMANT_POLL_US="" ;; esac
 
 # Single wall-clock timebase (ms): derive all loop tick counts from POLL_INTERVAL_US
 # so tuning poll cadence never silently drifts intervals (while preserving explicit
-# MZD_DIAG_*_TICKS test overrides).
+# MZD_DIAG_FLUSH_MS and MZD_DIAG_*_TICKS test overrides).
 TELEM_INTERVAL_MS=10000          # 10 s telemetry JSONL sample
-FLUSH_INTERVAL_MS=5000           # 5 s periodic USB flush (idle)
-ACTIVE_FLUSH_INTERVAL_MS=5000    # 5 s periodic USB flush (active audio)
+FLUSH_INTERVAL_MS="${MZD_DIAG_FLUSH_MS:-30000}"  # 30 s periodic USB flush (idle; avoids ~7.5 s FAT32 remount churn)
+case "$FLUSH_INTERVAL_MS" in ''|*[!0-9]*) FLUSH_INTERVAL_MS=30000 ;; esac
+[ "$FLUSH_INTERVAL_MS" -lt 1000 ] && FLUSH_INTERVAL_MS=1000
+[ "$FLUSH_INTERVAL_MS" -gt 600000 ] && FLUSH_INTERVAL_MS=600000
+ACTIVE_FLUSH_INTERVAL_MS="${MZD_DIAG_ACTIVE_FLUSH_MS:-$FLUSH_INTERVAL_MS}"  # 30 s periodic USB flush (active audio)
+case "$ACTIVE_FLUSH_INTERVAL_MS" in ''|*[!0-9]*) ACTIVE_FLUSH_INTERVAL_MS="$FLUSH_INTERVAL_MS" ;; esac
+[ "$ACTIVE_FLUSH_INTERVAL_MS" -lt 1000 ] && ACTIVE_FLUSH_INTERVAL_MS=1000
+[ "$ACTIVE_FLUSH_INTERVAL_MS" -gt 600000 ] && ACTIVE_FLUSH_INTERVAL_MS=600000
 CPRXD_CHECK_INTERVAL_MS=1000     # 1 s cprxd audio open/error check
 REV_EXIT_DELAY_MS=2000           # 2 s post-Reverse calm before 1-shot heavy snapshot
 

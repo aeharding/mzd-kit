@@ -1777,12 +1777,25 @@ int main(int argc, char **argv) {
                     last_s3 = s3;
                     bg_hw_locked = sampled;
                     if (cam_resync_on_bg_lock_sample(&resync, bg_hw_locked)) {
-                        /* First hardware lock since power-on -> 1-shot V-sync snap RIGHT NOW! */
+                        /* First hardware lock since power-on -> 1-shot V-sync snap RIGHT NOW!
+                         * Drain any pending consumer RELEASE packets without QBUFing, then run
+                         * restart_stream IN-PLACE whenever held_count == 0 (the normal pre_lock=0
+                         * warmup path) so /run/mzd/camera.sock and all consumer EGLImageKHR handles
+                         * stay hot with zero reconnect penalty. Fall back to full IPC reset ONLY if
+                         * the consumer still holds >= 1 buffer. */
                         hdr->reserved[2] = CAM_SIGNAL_WARMING;
                         last_published_sig = CAM_SIGNAL_WARMING;
                         __sync_synchronize();
-                        cam_ipc_reset_for_stream_restart(
-                            &ipc_fd, &dmabuf_ring, &last_ipc_try_ms, "adv7182_in_lock");
+                        if (ipc_fd >= 0) {
+                            (void)cam_ipc_drain_releases(&ipc_fd, fd, 0, &dmabuf_ring);
+                        }
+                        if (ipc_fd >= 0 && !cam_dmabuf_ring_can_restart_inplace(&dmabuf_ring)) {
+                            cam_ipc_reset_for_stream_restart(
+                                &ipc_fd, &dmabuf_ring, &last_ipc_try_ms, "adv7182_in_lock");
+                        } else if (ipc_fd >= 0) {
+                            cam_log("V4L2_CAM_DMABUF_IPC: restart_inplace reason=adv7182_in_lock held=%u\n",
+                                    dmabuf_ring.held_count);
+                        }
                         if (restart_stream(fd, nbufs, "adv7182_in_lock") < 0) {
                             break;
                         }
@@ -1837,8 +1850,14 @@ int main(int argc, char **argv) {
 
         int presented_zero_copy = 0;
 
-        /* Path A: True 0% CPU zero-copy RG16 DMABUF PRESENT over /run/mzd/camera.sock */
-        if (ipc_fd >= 0 && demand) {
+        /* Path A: True 0% CPU zero-copy RG16 DMABUF PRESENT over /run/mzd/camera.sock.
+         * Suppress unlocked CAM_SIGNAL_WARMING PRESENT frames during CAM_WARMUP_GRACE_MS after
+         * STREAMON so cold camera lock keeps held_count == 0 (in-place adv7182_in_lock restart)
+         * and never flashes "No Signal", while cameraless/faulted units still report sig=1 once
+         * the grace window expires. */
+        int suppress_warming_present = cam_dmabuf_should_suppress_warming_present(
+            sig_state, CAM_SIGNAL_WARMING, mono_ms(), streamon_ms, (uint64_t)CAM_WARMUP_GRACE_MS);
+        if (ipc_fd >= 0 && demand && !suppress_warming_present) {
             hdr->reserved[2] = sig_state;
             __sync_synchronize();
             if (cam_ipc_drain_releases(&ipc_fd, fd, stream_active, &dmabuf_ring) == -2) {

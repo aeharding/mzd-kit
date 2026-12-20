@@ -35,6 +35,10 @@ pub struct HwPrefs {
     pub nav_vol: u8,
     pub call_vol: u8,
     pub music_muted: bool,
+    /// Latched once a real OEM backup camera (`CameraSignalState::Locked`) has ever been observed
+    /// on this vehicle so `CameraPowerPolicy` keeps the 6 V rear camera rail warm below 15 km/h
+    /// even across `IDLE_STREAMOFF` and on forward-pullout drives (stays `false` on cameraless/bench CMUs).
+    pub camera_ever_detected: bool,
     pub eq: BTreeMap<AudioEqParam, i8>,
 }
 
@@ -63,6 +67,7 @@ impl Default for HwPrefs {
             nav_vol: 28,
             call_vol: 30,
             music_muted: false,
+            camera_ever_detected: false,
             eq,
         }
     }
@@ -107,6 +112,11 @@ impl HwPrefs {
         let _ = writeln!(out, "nav_vol={}", self.nav_vol);
         let _ = writeln!(out, "call_vol={}", self.call_vol);
         let _ = writeln!(out, "music_muted={}", u8::from(self.music_muted));
+        let _ = writeln!(
+            out,
+            "camera_ever_detected={}",
+            u8::from(self.camera_ever_detected)
+        );
         for (&param, &val) in &self.eq {
             let name = match param {
                 AudioEqParam::Bass => "eq_bass",
@@ -183,6 +193,9 @@ impl HwPrefs {
                 }
                 "music_muted" => {
                     prefs.music_muted = matches!(val, "1" | "true");
+                }
+                "camera_ever_detected" => {
+                    prefs.camera_ever_detected = matches!(val, "1" | "true");
                 }
                 "eq_bass" => parse_eq(&mut prefs.eq, AudioEqParam::Bass, val),
                 "eq_treble" => parse_eq(&mut prefs.eq, AudioEqParam::Treble, val),
@@ -433,6 +446,7 @@ mod tests {
             nav_vol: 25,
             call_vol: 40,
             music_muted: true,
+            camera_ever_detected: true,
             ..HwPrefs::default()
         };
         prefs.eq.insert(AudioEqParam::Bass, -3);
@@ -444,6 +458,12 @@ mod tests {
 
         let loaded = HwPrefs::load_file(&path, 63).expect("load");
         assert_eq!(loaded, prefs);
+        assert!(loaded.camera_ever_detected);
+
+        // Legacy hw-prefs.cfg without `camera_ever_detected` defaults cleanly to false.
+        let legacy = HwPrefs::decode("version=1\nday_pct=70\n", 63);
+        assert!(!legacy.camera_ever_detected);
+        assert_eq!(legacy.day_pct, 70);
 
         // Corrupt out-of-range values clamp safely, while any representable u16 screen-off timeout is preserved!
         let corrupt = HwPrefs::decode(

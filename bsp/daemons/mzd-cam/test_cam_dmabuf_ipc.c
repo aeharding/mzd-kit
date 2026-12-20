@@ -204,6 +204,38 @@ static void test_six_buffer_vdic_60p_vsync_headroom(void) {
     assert(cam_dmabuf_ring_in_v4l2_count(&st) == 3u);
 }
 
+static void test_inplace_restart_and_warmup_grace(void) {
+    CamDmabufRingState st;
+    cam_dmabuf_ring_init(&st, 4u);
+
+    /* Fresh ring (held == 0) can restart V4L2 in-place without tearing down camera.sock! */
+    assert(cam_dmabuf_ring_can_restart_inplace(&st) == 1);
+
+    /* Even with a locally dequeued frame (not presented to consumer), held == 0 -> in-place OK! */
+    assert(cam_dmabuf_ring_on_dqbuf(&st, 0u) == 1);
+    assert(cam_dmabuf_ring_can_restart_inplace(&st) == 1);
+
+    /* Once consumer holds >= 1 buffer, in-place restart MUST return 0 (fallback to IPC reset). */
+    assert(cam_dmabuf_ring_mark_presented(&st, 0u) == 1);
+    assert(cam_dmabuf_ring_can_restart_inplace(&st) == 0);
+
+    /* After consumer releases all held buffers, in-place restart is allowed again! */
+    assert(cam_dmabuf_ring_on_release(&st, 0u) == 1);
+    assert(cam_dmabuf_ring_can_restart_inplace(&st) == 1);
+
+    /* Cold warmup grace window suppresses CAM_SIGNAL_WARMING (1) only for < CAM_WARMUP_GRACE_MS. */
+    assert(cam_dmabuf_should_suppress_warming_present(1u, 1u, 1000u, 1000u, CAM_WARMUP_GRACE_MS) == 1);
+    assert(cam_dmabuf_should_suppress_warming_present(1u, 1u, 1357u, 1000u, CAM_WARMUP_GRACE_MS) == 1);
+    assert(cam_dmabuf_should_suppress_warming_present(1u, 1u, 1599u, 1000u, CAM_WARMUP_GRACE_MS) == 1);
+    assert(cam_dmabuf_should_suppress_warming_present(1u, 1u, 1600u, 1000u, CAM_WARMUP_GRACE_MS) == 0);
+    /* Locked (2) and Legacy (0) frames are NEVER suppressed! */
+    assert(cam_dmabuf_should_suppress_warming_present(2u, 1u, 1050u, 1000u, CAM_WARMUP_GRACE_MS) == 0);
+    assert(cam_dmabuf_should_suppress_warming_present(0u, 1u, 1050u, 1000u, CAM_WARMUP_GRACE_MS) == 0);
+    /* Monotonic underflow / zero grace fail closed (never suppress). */
+    assert(cam_dmabuf_should_suppress_warming_present(1u, 1u, 900u, 1000u, CAM_WARMUP_GRACE_MS) == 0);
+    assert(cam_dmabuf_should_suppress_warming_present(1u, 1u, 1050u, 1000u, 0u) == 0);
+}
+
 int main(void) {
     test_wire_contract();
     test_ring_starvation_guard_and_normal_cycle();
@@ -212,6 +244,7 @@ int main(void) {
     test_stream_restart_ignores_late_release();
     test_two_buffer_ring_never_starves_idmac();
     test_rgb565_800_to_720_shm_fallback_downsample();
+    test_inplace_restart_and_warmup_grace();
     printf("test_cam_dmabuf_ipc: ALL TESTS PASSED\n");
     return 0;
 }

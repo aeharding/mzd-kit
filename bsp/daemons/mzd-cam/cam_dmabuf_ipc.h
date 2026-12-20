@@ -48,6 +48,11 @@
 #define CAM_DMABUF_MAX_BUFS            8u
 #define CAM_DMABUF_MIN_V4L2_QUEUED     2u
 #define CAM_IPC_RECONNECT_INTERVAL_MS  250u
+/* Cold 6 V camera warmup grace window (ms) after VIDIOC_STREAMON during which unlocked
+ * CAM_SIGNAL_WARMING DMABUF PRESENT frames are suppressed so:
+ *   1. Guests keep showing a clean warming veil (no false "No Camera Signal" flash), and
+ *   2. held_count stays 0 so adv7182_in_lock restarts V4L2 in-place with zero camera.sock teardown. */
+#define CAM_WARMUP_GRACE_MS            600u
 
 typedef struct {
     uint32_t cmd;
@@ -208,6 +213,39 @@ static inline void cam_dmabuf_ring_on_stream_restart(CamDmabufRingState *st) {
     for (uint32_t i = 0u; i < st->nbufs; i++) {
         st->state[i] = (uint8_t)CAM_BUF_IN_V4L2;
     }
+}
+
+/* Returns 1 iff the consumer currently holds ZERO buffers (`held_count == 0` and no buffer
+ * slot is in `CAM_BUF_HELD_BY_DAEMON`), proving `restart_stream` (STREAMOFF -> QBUF all ->
+ * STREAMON on the same already-exported CMA DMABUFs) can run cleanly IN-PLACE without closing
+ * `/run/mzd/camera.sock` or sending `CAM_IPC_CMD_STOP` (Wave 25). */
+static inline int cam_dmabuf_ring_can_restart_inplace(const CamDmabufRingState *st) {
+    if (st->held_count != 0u) {
+        return 0;
+    }
+    for (uint32_t i = 0u; i < st->nbufs; i++) {
+        if (st->state[i] == (uint8_t)CAM_BUF_HELD_BY_DAEMON) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Returns 1 while a fresh STREAMON is still inside the cold camera lock warmup grace window
+ * and ADV7182 has not locked yet (`sig_state == warming_sig`). Suppressing unlocked DMABUF
+ * PRESENT frames during this brief window prevents a false "No Signal" flash AND keeps
+ * `held_count == 0` so `adv7182_in_lock` executes in-place without tearing down `camera.sock`. */
+static inline int cam_dmabuf_should_suppress_warming_present(
+    uint32_t sig_state,
+    uint32_t warming_sig,
+    uint64_t now_ms,
+    uint64_t streamon_ms,
+    uint64_t grace_ms)
+{
+    if (sig_state != warming_sig || grace_ms == 0u || now_ms < streamon_ms) {
+        return 0;
+    }
+    return ((now_ms - streamon_ms) < grace_ms) ? 1 : 0;
 }
 
 /* Pure restart-isolation transition executed right before STREAMOFF -> QBUF all -> STREAMON:

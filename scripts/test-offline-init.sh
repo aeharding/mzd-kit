@@ -106,7 +106,7 @@ else
     fail "Drive #7: /init must run full 'iw dev wlan0 scan' (not freq-filtered) and bring wlan0 down before set type __ap"
 fi
 
-if grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'nice -n'; then
+if printf '%s\n' "$INIT_NONCOMMENT" | grep -Eq '(^|[[:space:]])nice -n'; then
     fail "/init must NOT wrap greenlight-recorder in BusyBox 'nice -n' (missing applet crash-loop)"
 else
     pass "#41: /init invokes greenlight-recorder directly without BusyBox nice"
@@ -934,15 +934,17 @@ else
 fi
 
 if ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/init" \
-    && grep -Fq 'CAMERA_INIT_PRE' "${INIT_DIR}/init" \
-    && grep -Fq 'CAMERA_INIT_POST' "${INIT_DIR}/init" \
+    && ! grep -Fq 'CAMERA_INIT_PRE' "${INIT_DIR}/init" \
+    && ! grep -Fq 'CAMERA_INIT_POST' "${INIT_DIR}/init" \
+    && ! grep -Fq 'i2cdump -y -f 1 0x20' "${INIT_DIR}/init" \
+    && ! grep -Fq '/usr/bin/media-ctl -p' "${INIT_DIR}/init" \
     && grep -Fq 'EXP_BMAC=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address' "${INIT_DIR}/init" \
     && grep -Fq 'ensure_atomic_wifi_psk /run/mzd-init/wifi-psk' "${INIT_DIR}/init" \
     && grep -Fq 'drive-diag.sh' "${INIT_DIR}/init" \
     && ! grep -Fq '/usr/bin/v4l2-ctl' "${INIT_DIR}/init"; then
-    pass "Drive #2/#5: /init uses driver-owned ADV7182 config (zero racing i2cset, read-only pre/post dump), LAA BT MAC, atomic PSK, drive-diag.sh & drops v4l2-ctl"
+    pass "Drive #2/#5 + Wave 25: /init uses driver-owned ADV7182 config (zero i2cset, zero blocking pre/post i2cdump or media-ctl -p), LAA BT MAC, atomic PSK, drive-diag.sh & drops v4l2-ctl"
 else
-    fail "Drive #2/#5: /init still runs racing i2cset, lacks pre/post dump/BT/PSK/diag wiring, or still calls v4l2-ctl"
+    fail "Drive #2/#5 + Wave 25: /init still runs racing i2cset/blocking i2cdump/media-ctl -p, lacks BT/PSK/diag wiring, or still calls v4l2-ctl"
 fi
 
 BUILD_SH="${REPO_DIR}/bsp/scripts/build-base-image.sh"
@@ -2104,6 +2106,9 @@ if grep -Fq 'interworking=1' "${INIT_DIR}/init" \
         /\/usr\/sbin\/hostapd -B/ { seen_hostapd = 1 }
         END { exit (!pre_ps && seen_hostapd) ? 0 : 1 }
     ' "${INIT_DIR}/init" \
+    && grep -Fq 'ap_max_inactivity=120' "${INIT_DIR}/init" \
+    && grep -Fq 'disassoc_low_ack=0' "${INIT_DIR}/init" \
+    && ! grep -Fq 'disassoc_low_ack=1' "${INIT_DIR}/init" \
     && grep -Fq 'wpa_group_rekey=86400' "${INIT_DIR}/init" \
     && grep -Fq 'tx_queue_data0_aifs=1' "${INIT_DIR}/init" \
     && grep -Fq 'tx_queue_data1_aifs=1' "${INIT_DIR}/init" \
@@ -5691,29 +5696,33 @@ else
     fail "Wave 13A lease flush trigger (21l-5): failed (log='$(cat "$W13_TRIG_LOG" 2>/dev/null || true)')"
 fi
 
-# 21m-1 (Wave 14A): Pre-reveal `launch_vpu` + `-450 ms` `early_radio_spawned` ordering,
-#        `hostapd.conf` `ap_max_inactivity=30` + `disassoc_low_ack=1` + `max_num_sta=7`,
+# 21m-1 (Wave 14A/25): Pre-reveal `launch_vpu` + T=0 `launch_camera` + `-450 ms` `early_radio_spawned` ordering,
+#        `hostapd.conf` `ap_max_inactivity=120` + `disassoc_low_ack=0` + `max_num_sta=7`,
 #        and BlueZ `main.conf` `Class = 0x200408` + `FastConnectable = true`!
 W14_LO_LN=$(grep -n '^ip link set lo up' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W14_REORDER_LN=$(grep -n '^write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W25_CAM_LN=$(grep -n '^launch_camera &$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W14_EARLY_RAD_LN=$(grep -n 'boot_stage "early_radio_spawned"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W14_DBGFS_EARLY_LN=$(awk -v s="${W14_LO_LN:-0}" -v e="${W14_EARLY_RAD_LN:-0}" 'NR > s && NR < e && /mount -t debugfs/ { print NR; exit }' "${INIT_DIR}/init")
-if [ -n "$W14_LO_LN" ] && [ -n "$W14_REORDER_LN" ] && [ -n "$INIT_VPU_LN" ] \
+if [ -n "$W14_LO_LN" ] && [ -n "$W14_REORDER_LN" ] && [ -n "$INIT_VPU_LN" ] && [ -n "$W25_CAM_LN" ] \
     && [ -n "$W14_DBGFS_EARLY_LN" ] && [ -n "$W14_EARLY_RAD_LN" ] \
     && [ "$W14_LO_LN" -gt "$W12_MZDD_LN" ] \
     && [ "$W14_REORDER_LN" -lt "$INIT_VPU_LN" ] \
-    && [ "$INIT_VPU_LN" -lt "$W14_EARLY_RAD_LN" ] \
+    && [ "$INIT_VPU_LN" -lt "$W25_CAM_LN" ] \
+    && [ "$W25_CAM_LN" -lt "$W14_EARLY_RAD_LN" ] \
     && [ "$W14_EARLY_RAD_LN" -lt "$W12_MESA_LN" ] \
     && [ "$W12_MESA_LN" -lt "$W12_GUEST_LN" ] \
+    && ! grep -Fq 'launch_alsa_and_camera' "${INIT_DIR}/init" \
     && grep -Fq 'max_num_sta=7' "${INIT_DIR}/init" \
-    && grep -Fq 'ap_max_inactivity=30' "${INIT_DIR}/init" \
-    && grep -Fq 'disassoc_low_ack=1' "${INIT_DIR}/init" \
+    && grep -Fq 'ap_max_inactivity=120' "${INIT_DIR}/init" \
+    && grep -Fq 'disassoc_low_ack=0' "${INIT_DIR}/init" \
+    && ! grep -Fq 'disassoc_low_ack=1' "${INIT_DIR}/init" \
     && grep -Fq 'ctrl_interface=/var/run/hostapd' "${INIT_DIR}/init" \
     && grep -Fq 'Class = 0x200408' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && grep -Fq 'FastConnectable = true' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
-    pass "Wave 14A boot & radio ordering (21m-1): disable_reorder -> pre-reveal launch_vpu -> early_radio_spawned before stage_mesa, hostapd ap_max_inactivity=30 + disassoc_low_ack=1, and BlueZ Class=0x200408 verified"
+    pass "Wave 14A/25 boot & radio ordering (21m-1): disable_reorder -> pre-reveal launch_vpu -> T=0 launch_camera -> early_radio_spawned before stage_mesa, hostapd ap_max_inactivity=120 + disassoc_low_ack=0, and BlueZ Class=0x200408 verified"
 else
-    fail "Wave 14A boot & radio ordering (21m-1): failed (mzdd=${W12_MZDD_LN} lo=${W14_LO_LN} reorder=${W14_REORDER_LN} vpu=${INIT_VPU_LN} dbgfs=${W14_DBGFS_EARLY_LN} er=${W14_EARLY_RAD_LN} mesa=${W12_MESA_LN} guest=${W12_GUEST_LN})"
+    fail "Wave 14A/25 boot & radio ordering (21m-1): failed (mzdd=${W12_MZDD_LN} lo=${W14_LO_LN} reorder=${W14_REORDER_LN} vpu=${INIT_VPU_LN} cam=${W25_CAM_LN} dbgfs=${W14_DBGFS_EARLY_LN} er=${W14_EARLY_RAD_LN} mesa=${W12_MESA_LN} guest=${W12_GUEST_LN})"
 fi
 
 # 21m-2 (Wave 14A): `cprxd.sh` bounded <= 200 ms poll for `/run/mzd-init/bt-name` catches
@@ -6007,7 +6016,7 @@ wait "$W17_DIAG_PID" 2>/dev/null || true
 W17_HAS_SHUTDOWN_HEAVY=0
 grep -Fq 'heavy_probe reason=shutdown' "${W17_DIAG}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null && W17_HAS_SHUTDOWN_HEAVY=1
 
-if grep -Fq 'telem_ticks=334 flush_ticks=167 active_flush_ticks=167' "$W17_DIAG_OUT" \
+if grep -Fq 'telem_ticks=334 flush_ticks=1000 active_flush_ticks=1000' "$W17_DIAG_OUT" \
     && [ "$W17_PID_VAL" = "$W17_DIAG_PID" ] \
     && [ "$W17_USR1_OK" -eq 1 ] \
     && [ "$W17_ALIVE_AFTER_USR1" -eq 1 ] \
@@ -6020,9 +6029,9 @@ if grep -Fq 'telem_ticks=334 flush_ticks=167 active_flush_ticks=167' "$W17_DIAG_
     && grep -Fq 'FINAL_PRE_REBOOT_LINE' "${W17_DIAG}/usb/mzd-drive-logs/latest/logs/init.log" \
     && [ "$W17_CPRX_FLUSHED" -eq 1 ] \
     && [ "$W17_HAS_SHUTDOWN_HEAVY" -eq 0 ]; then
-    pass "Wave 17C drive-diag.sh (21n-2): 5s flush defaults, drive-diag.pid + cleanup, cmdline/interrupts/init.log, cprxd audio trigger, non-exiting SIGUSR1 flush, & fast SIGTERM flush verified"
+    pass "Wave 17C/25 drive-diag.sh (21n-2): 30s flush defaults, drive-diag.pid + cleanup, cmdline/interrupts/init.log, cprxd audio trigger, non-exiting SIGUSR1 flush, & fast SIGTERM flush verified"
 else
-    fail "Wave 17C drive-diag.sh (21n-2): failed (pid='${W17_PID_VAL}/${W17_DIAG_PID}' usr1=${W17_USR1_OK} alive=${W17_ALIVE_AFTER_USR1} cprx=${W17_CPRX_FLUSHED} shut_heavy=${W17_HAS_SHUTDOWN_HEAVY} flushed=$([ -f "${W17_DIAG}/run/drive-diag-flushed" ] && echo 1 || echo 0))"
+    fail "Wave 17C/25 drive-diag.sh (21n-2): failed (pid='${W17_PID_VAL}/${W17_DIAG_PID}' usr1=${W17_USR1_OK} alive=${W17_ALIVE_AFTER_USR1} cprx=${W17_CPRX_FLUSHED} shut_heavy=${W17_HAS_SHUTDOWN_HEAVY} flushed=$([ -f "${W17_DIAG}/run/drive-diag-flushed" ] && echo 1 || echo 0))"
 fi
 
 # 21n-3: Dormant `--auto-scan` `drive-diag.sh` writes `drive-diag.pid` and on `SIGTERM` stamps
@@ -6461,16 +6470,20 @@ _w21_armed_line() {
 W21_T_DEF=$(_w21_armed_line)
 W21_T_250=$(MZD_DIAG_POLL_US=250000 _w21_armed_line)
 W21_T_1000=$(MZD_DIAG_POLL_US=1000000 _w21_armed_line)
+W21_T_FMS=$(MZD_DIAG_POLL_US=500000 MZD_DIAG_FLUSH_MS=5000 _w21_armed_line)
+W21_T_BAD_FMS=$(MZD_DIAG_POLL_US=500000 MZD_DIAG_FLUSH_MS=bogus _w21_armed_line)
 W21_T_OVR=$(MZD_DIAG_POLL_US=500000 MZD_DIAG_TELEM_TICKS=3 MZD_DIAG_FLUSH_TICKS=7 MZD_DIAG_CPRXD_CHECK_TICKS=5 MZD_DIAG_REV_EXIT_DELAY_TICKS=6 _w21_armed_line)
 
-if printf '%s\n' "$W21_T_DEF" | grep -Fq 'poll_us=500000 telem_ticks=20 flush_ticks=10 active_flush_ticks=10 cprxd_check_ticks=2 rev_exit_delay_ticks=4' \
-    && printf '%s\n' "$W21_T_250" | grep -Fq 'poll_us=250000 telem_ticks=40 flush_ticks=20 active_flush_ticks=20 cprxd_check_ticks=4 rev_exit_delay_ticks=8' \
-    && printf '%s\n' "$W21_T_1000" | grep -Fq 'poll_us=1000000 telem_ticks=10 flush_ticks=5 active_flush_ticks=5 cprxd_check_ticks=1 rev_exit_delay_ticks=2' \
+if printf '%s\n' "$W21_T_DEF" | grep -Fq 'poll_us=500000 telem_ticks=20 flush_ticks=60 active_flush_ticks=60 cprxd_check_ticks=2 rev_exit_delay_ticks=4' \
+    && printf '%s\n' "$W21_T_250" | grep -Fq 'poll_us=250000 telem_ticks=40 flush_ticks=120 active_flush_ticks=120 cprxd_check_ticks=4 rev_exit_delay_ticks=8' \
+    && printf '%s\n' "$W21_T_1000" | grep -Fq 'poll_us=1000000 telem_ticks=10 flush_ticks=30 active_flush_ticks=30 cprxd_check_ticks=1 rev_exit_delay_ticks=2' \
+    && printf '%s\n' "$W21_T_FMS" | grep -Fq 'poll_us=500000 telem_ticks=20 flush_ticks=10 active_flush_ticks=10 cprxd_check_ticks=2 rev_exit_delay_ticks=4' \
+    && printf '%s\n' "$W21_T_BAD_FMS" | grep -Fq 'poll_us=500000 telem_ticks=20 flush_ticks=60 active_flush_ticks=60 cprxd_check_ticks=2 rev_exit_delay_ticks=4' \
     && printf '%s\n' "$W21_T_OVR" | grep -Fq 'poll_us=500000 telem_ticks=3 flush_ticks=7 active_flush_ticks=7 cprxd_check_ticks=5 rev_exit_delay_ticks=6' \
     && ! grep -Fq 'read_reverse_state()' "${INIT_DIR}/drive-diag.sh"; then
-    pass "Wave 21A single timebase & dead-code cleanup (21q-2): all tick cadences scale cleanly from POLL_INTERVAL_US, explicit overrides work, and dead read_reverse_state() removed"
+    pass "Wave 21A/25 single timebase & 30s flush cadence (21q-2): all tick cadences scale cleanly from POLL_INTERVAL_US, MZD_DIAG_FLUSH_MS + tick overrides work (fail-closed on bogus), and dead read_reverse_state() removed"
 else
-    fail "Wave 21A single timebase & dead-code cleanup (21q-2): failed (def='${W21_T_DEF}' 250='${W21_T_250}' 1000='${W21_T_1000}' ovr='${W21_T_OVR}')"
+    fail "Wave 21A/25 single timebase & 30s flush cadence (21q-2): failed (def='${W21_T_DEF}' 250='${W21_T_250}' 1000='${W21_T_1000}' fms='${W21_T_FMS}' bad='${W21_T_BAD_FMS}' ovr='${W21_T_OVR}')"
 fi
 
 # 21q-3: `rev_exit_heavy_countdown` off-by-1 fix — exact production block extracted from
@@ -6592,6 +6605,37 @@ if printf '%s\n' "$W23_CPU1_LINE" | grep -Fq '*coda*|*vdoa*|*2040000*|*etnaviv*|
     pass "Wave 23D Golden IRQ Invariant (21r): mmc1 co-located on CPU0 (echo 1) with 2020000/200c000 (never CPU1), coda/vdoa/gpu/imx_drm on CPU1 (echo 2), and zero-fork wl12xx*/wl12xx_wq renice -n -20 verified"
 else
     fail "Wave 23D Golden IRQ Invariant (21r): failed (irq156=$(cat "${W23_PROC}/irq/156/smp_affinity") irq285=$(cat "${W23_PROC}/irq/285/smp_affinity") irq281=$(cat "${W23_PROC}/irq/281/smp_affinity") renice='$(tr '\n' ';' < "$W23_RENICE_LOG")')"
+fi
+
+# ---------------------------------------------------------------------------
+# 21s (Wave 25): T=0 Instant Backup Camera Startup (`launch_camera` decoupled
+#                from `launch_alsa`, spawned in Step 1a BEFORE `guest_warmed`,
+#                loads `ensure_full_runtime_lib`, ZERO `amixer`/`i2cdump`/`media-ctl -p`)
+# ---------------------------------------------------------------------------
+W25_CAM_FN="${TMP_ROOT}/w25-launch-camera.sh"
+W25_ALSA_FN="${TMP_ROOT}/w25-launch-alsa.sh"
+awk '/^launch_camera\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init" > "$W25_CAM_FN"
+awk '/^launch_alsa\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init" > "$W25_ALSA_FN"
+W25_FIRST_CAM_CALL=$(grep -n '^launch_camera &$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W25_FIRST_ALSA_CALL=$(grep -n '^launch_alsa &$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W25_GUEST_GATE_LN=$(grep -n 'wait_for_guest_first_frame ' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+
+W25_CAM_CODE=$(grep -Ev '^[[:space:]]*#' "$W25_CAM_FN" || true)
+W25_ALSA_CODE=$(grep -Ev '^[[:space:]]*#' "$W25_ALSA_FN" || true)
+
+if [ -s "$W25_CAM_FN" ] && [ -s "$W25_ALSA_FN" ] \
+    && [ -n "$W25_FIRST_CAM_CALL" ] && [ -n "$W25_FIRST_ALSA_CALL" ] && [ -n "$W25_GUEST_GATE_LN" ] \
+    && [ "$W25_FIRST_CAM_CALL" -lt "$W25_GUEST_GATE_LN" ] \
+    && [ "$W25_FIRST_ALSA_CALL" -gt "$W25_GUEST_GATE_LN" ] \
+    && printf '%s\n' "$W25_CAM_CODE" | grep -Fq 'ensure_full_runtime_lib' \
+    && printf '%s\n' "$W25_CAM_CODE" | grep -Fq 'configure_camera_media_pipeline auto /usr/bin/media-ctl "$cam_mode_out"' \
+    && printf '%s\n' "$W25_CAM_CODE" | grep -Fq 'boot_stage "mzd_cam_spawned"' \
+    && ! printf '%s\n' "$W25_CAM_CODE" | grep -Eq 'amixer|ensure_codec_mclk_oscillating|i2cdump|media-ctl -p|usleep 1000000' \
+    && printf '%s\n' "$W25_ALSA_CODE" | grep -Fq 'ensure_codec_mclk_oscillating' \
+    && ! printf '%s\n' "$W25_ALSA_CODE" | grep -Fq 'mzd-cam'; then
+    pass "Wave 25 T=0 backup camera launch (21s): launch_camera decoupled from ALSA, loads lib-runtime, spawns pre-guest-warmed (line ${W25_FIRST_CAM_CALL} < ${W25_GUEST_GATE_LN} < alsa ${W25_FIRST_ALSA_CALL}), with zero blocking i2cdump/media-ctl -p"
+else
+    fail "Wave 25 T=0 backup camera launch (21s): failed (cam_ln=${W25_FIRST_CAM_CALL:-?} gate_ln=${W25_GUEST_GATE_LN:-?} alsa_ln=${W25_FIRST_ALSA_CALL:-?})"
 fi
 
 echo ""

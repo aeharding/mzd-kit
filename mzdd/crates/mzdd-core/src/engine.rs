@@ -305,6 +305,10 @@ pub struct MzdCoreEngine {
     last_global_real_time_ds: Option<(u32, u64)>,
     last_gnss_fix: Option<GnssFixObservation>,
     cam_signal: CameraSignalState,
+    /// Persisted & RAM-latched once `CameraSignalState::Locked` is ever observed so
+    /// `CameraPowerPolicy` keeps the 6 V rear camera rail warm `< 15 km/h` across
+    /// `IDLE_STREAMOFF` (`cam_signal: Locked -> Unknown`) and across reboots.
+    camera_ever_detected: bool,
     cam_standard: VideoStandard,
     cam_power_good: bool,
     boot_phase: u8,
@@ -364,10 +368,12 @@ impl MzdCoreEngine {
         let mut audio = AudioController::new(cfg.bose_amp, stealth_boot);
         let mut flight = FlightRecorder::default();
 
+        let mut camera_ever_detected = false;
         if let Some(ref prefs_path) = cfg.hw_prefs_path {
             if let Ok(prefs) = HwPrefs::load_file(prefs_path, audio.max_volume()) {
                 backlight.apply_prefs(&prefs);
                 audio.apply_prefs(&prefs);
+                camera_ever_detected = prefs.camera_ever_detected;
                 flight.record(0, "prefs", "hydrated persisted hw-prefs");
             }
         }
@@ -422,6 +428,7 @@ impl MzdCoreEngine {
             last_global_real_time_ds: None,
             last_gnss_fix: None,
             cam_signal: CameraSignalState::Unknown,
+            camera_ever_detected,
             cam_standard: VideoStandard::Ntsc,
             cam_power_good: true,
             boot_phase: 0,
@@ -517,6 +524,75 @@ impl MzdCoreEngine {
         self.last_global_real_time_ds
     }
 
+    /// True once a real OEM backup camera (`CameraSignalState::Locked`) has ever been observed
+    /// on this vehicle (either hydrated from `hw-prefs.cfg` or latched in this boot).
+    pub const fn camera_ever_detected(&self) -> bool {
+        self.camera_ever_detected
+    }
+
+    #[inline]
+    fn is_camera_detected(&self) -> bool {
+        self.camera_ever_detected || self.cam_signal == CameraSignalState::Locked
+    }
+
+    /// Evaluate [`CameraPowerPolicy`] with latched `is_camera_detected()` and emit
+    /// `HwBusCommand::CameraPower` + a concise flight-recorder line strictly on transitions.
+    fn sync_camera_power(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
+        let rev = self.dual_rev.is_effective_reverse();
+        let detected = self.is_camera_detected();
+        if let Some(en) = self.cam_pwr.evaluate(
+            now_ms,
+            rev,
+            self.power.quiescing || self.power.safe_shutdown_seen || self.power.stealth_dark,
+            detected,
+            self.speed_kph_x10,
+        ) {
+            self.flight.record(
+                now_ms,
+                "camera",
+                &format!(
+                    "power_en={en} rev={rev} detected={detected} speed_x10={}",
+                    self.speed_kph_x10
+                ),
+            );
+            out.bus_tx.push(HwBusCommand::CameraPower(en));
+        }
+    }
+
+    /// Ingest live camera lock-state transitions observed from `/run/mzd/camera.shm` (`mzd-cam`).
+    /// Latches `camera_ever_detected` (and persists `hw-prefs.cfg` once) on first `Locked` so
+    /// `CameraPowerPolicy` keeps 6 V rear camera power warm `< 15 km/h` even after `IDLE_STREAMOFF`
+    /// drops instantaneous `cam_signal` back to `Unknown`.
+    pub fn on_camera_signal_state(
+        &mut self,
+        signal: CameraSignalState,
+        now_ms: u64,
+    ) -> EngineStepOutput {
+        let mut out = EngineStepOutput::default();
+        let newly_detected = signal == CameraSignalState::Locked && !self.camera_ever_detected;
+        if newly_detected {
+            self.camera_ever_detected = true;
+            out.persist_hw_prefs = true;
+            self.flight.record(
+                now_ms,
+                "camera",
+                "camera_detected latched (persisting hw-prefs)",
+            );
+        }
+        if self.cam_signal != signal {
+            self.cam_signal = signal;
+            out.hal_events.push(HalEvent::Camera {
+                signal,
+                standard: self.cam_standard,
+                power_good: self.cam_power_good,
+            });
+        }
+        if newly_detected {
+            self.sync_camera_power(now_ms, &mut out);
+        }
+        out
+    }
+
     /// Snapshot current single-owner display & audio HW policies for atomic persistence.
     pub fn export_hw_prefs(&self) -> HwPrefs {
         let mut prefs = HwPrefs {
@@ -530,6 +606,7 @@ impl MzdCoreEngine {
             nav_vol: self.audio.nav_volume(),
             call_vol: self.audio.call_volume(),
             music_muted: self.audio.is_music_muted(),
+            camera_ever_detected: self.camera_ever_detected,
             eq: self.audio.eq_values().clone(),
         };
         prefs.sanitize(self.audio.max_volume());
@@ -1319,15 +1396,7 @@ impl MzdCoreEngine {
             if !rev_now {
                 self.guest_drm_yielded = false;
             }
-            if let Some(en) = self.cam_pwr.evaluate(
-                now_ms,
-                rev_now,
-                self.power.quiescing || self.power.safe_shutdown_seen || self.power.stealth_dark,
-                self.cam_signal == CameraSignalState::Locked,
-                self.speed_kph_x10,
-            ) {
-                out.bus_tx.push(HwBusCommand::CameraPower(en));
-            }
+            self.sync_camera_power(now_ms, out);
             self.evaluate_drm_failover(now_ms, out);
         }
     }
@@ -1887,18 +1956,7 @@ impl MzdCoreEngine {
                         out.hal_events.push(self.power.to_hal_event(now_ms));
                     }
                     if self.power.acc_on != prev_acc {
-                        let rev = self.dual_rev.is_effective_reverse();
-                        if let Some(en) = self.cam_pwr.evaluate(
-                            now_ms,
-                            rev,
-                            self.power.quiescing
-                                || self.power.safe_shutdown_seen
-                                || self.power.stealth_dark,
-                            self.cam_signal == CameraSignalState::Locked,
-                            self.speed_kph_x10,
-                        ) {
-                            out.bus_tx.push(HwBusCommand::CameraPower(en));
-                        }
+                        self.sync_camera_power(now_ms, &mut out);
                         need_lifecycle = true;
                         self.evaluate_drm_failover(now_ms, &mut out);
                     }
@@ -2375,15 +2433,7 @@ impl MzdCoreEngine {
             now_ms,
             out,
         );
-        if let Some(en) = self.cam_pwr.evaluate(
-            now_ms,
-            rev,
-            self.power.quiescing || self.power.safe_shutdown_seen || self.power.stealth_dark,
-            self.cam_signal == CameraSignalState::Locked,
-            self.speed_kph_x10,
-        ) {
-            out.bus_tx.push(HwBusCommand::CameraPower(en));
-        }
+        self.sync_camera_power(now_ms, out);
         out.hal_events.push(self.power.to_hal_event(now_ms));
         self.evaluate_drm_failover(now_ms, out);
     }
@@ -2570,15 +2620,7 @@ impl MzdCoreEngine {
             }
         }
 
-        if let Some(en) = self.cam_pwr.evaluate(
-            now_ms,
-            rev,
-            self.power.quiescing || self.power.safe_shutdown_seen || self.power.stealth_dark,
-            self.cam_signal == CameraSignalState::Locked,
-            self.speed_kph_x10,
-        ) {
-            out.bus_tx.push(HwBusCommand::CameraPower(en));
-        }
+        self.sync_camera_power(now_ms, &mut out);
 
         if self.early_boot_back.tick(now_ms, rev, self.speed_kph_x10) {
             self.flight.record(
@@ -3535,6 +3577,10 @@ impl MzdCoreEngine {
                 standard,
                 power_good,
             } => {
+                if signal == CameraSignalState::Locked && !self.camera_ever_detected {
+                    self.camera_ever_detected = true;
+                    out.persist_hw_prefs = true;
+                }
                 self.cam_signal = signal;
                 self.cam_standard = standard;
                 self.cam_power_good = power_good;
@@ -3543,6 +3589,7 @@ impl MzdCoreEngine {
                     standard,
                     power_good,
                 });
+                self.sync_camera_power(now_ms, out);
             }
             SimInject::TimeObservation(mut obs) => {
                 if obs.observed_mono_ms == 0 {
@@ -6540,5 +6587,147 @@ mod tests {
             .audio
             .eq_values()
             .contains_key(&AudioEqParam::Audiopilot));
+    }
+
+    #[test]
+    fn camera_ever_detected_keeps_6v_warm_after_idle_streamoff_and_persists_across_boots() {
+        let dir =
+            std::env::temp_dir().join(format!("mzd-w25-cam-detected-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefs_path = dir.join("hw-prefs.cfg");
+
+        // 1. Cameraless / bench CMU: never sees Locked -> camera_ever_detected stays false,
+        //    no hw-prefs write, and 6 V rail turns OFF after 30 s boot cooldown.
+        let mut bench =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        assert!(!bench.camera_ever_detected());
+        assert_eq!(
+            bench.tick(100).bus_tx,
+            vec![HwBusCommand::CameraPower(true)]
+        );
+        let bench_no_sig = bench.on_camera_signal_state(CameraSignalState::NoSignal, 1_000);
+        assert!(!bench.camera_ever_detected());
+        assert!(!bench_no_sig.persist_hw_prefs);
+        assert_eq!(
+            bench.tick(35_000).bus_tx,
+            vec![HwBusCommand::CameraPower(false)]
+        );
+
+        // 2. Real car (exact Wave 24B boot-005 @ 1890 s sequence):
+        //    Reverse locks camera -> latches camera_ever_detected + persists hw-prefs once ->
+        //    exits Reverse -> mzd-cam IDLE_STREAMOFF drops cam_signal back to Unknown ->
+        //    highway >= 20 km/h for 10 s turns 6 V OFF -> slowing <= 15 km/h to park
+        //    RE-ENABLES 6 V power BEFORE Reverse engages!
+        let mut car = MzdCoreEngine::new(
+            EngineConfig {
+                hw_prefs_path: Some(prefs_path.clone()),
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        assert!(!car.camera_ever_detected());
+        let _ = car.on_gpio43_edge(true, 1_000);
+        let lock_out = car.on_camera_signal_state(CameraSignalState::Locked, 1_350);
+        assert!(car.camera_ever_detected());
+        assert!(lock_out.persist_hw_prefs);
+        // Repeat Locked must NOT re-trigger hw-prefs writes.
+        let dup_lock = car.on_camera_signal_state(CameraSignalState::Locked, 1_400);
+        assert!(!dup_lock.persist_hw_prefs);
+
+        // Persist hw-prefs to disk for Boot #2 check below.
+        car.export_hw_prefs()
+            .save_file_atomic(&prefs_path)
+            .expect("save hw-prefs");
+
+        // Exit Reverse at 5 s; 3 s later (8 s) mzd-cam enters IDLE_STREAMOFF (cam_signal -> Unknown).
+        let _ = car.on_gpio43_edge(false, 5_000);
+        let idle_out = car.on_camera_signal_state(CameraSignalState::Unknown, 8_000);
+        assert!(!idle_out.persist_hw_prefs);
+        assert_eq!(
+            car.snapshot(8_000).camera_sig_state,
+            CameraSignalState::Unknown as u8
+        );
+        assert!(car.camera_ever_detected());
+
+        // Past 30 s post-Reverse cooldown at low speed (10 km/h): 6 V power MUST STAY ON!
+        let _ = car.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 100,
+                gear: VehicleGear::Drive,
+            }],
+            40_000,
+        );
+        assert!(
+            car.tick(40_000).bus_tx.is_empty(),
+            "6 V rail must stay warm <= 15 km/h even after IDLE_STREAMOFF dropped cam_signal to Unknown"
+        );
+
+        // Highway cruise (>= 20 km/h for 10 s): 6 V rail turns OFF cleanly.
+        let _ = car.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 500,
+                gear: VehicleGear::Drive,
+            }],
+            50_000,
+        );
+        assert!(car.tick(50_000).bus_tx.is_empty());
+        assert_eq!(
+            car.tick(60_000).bus_tx,
+            vec![HwBusCommand::CameraPower(false)]
+        );
+
+        // 30 minutes later (1890 s), driver slows to 12 km/h to park -> 6 V rail RE-ENABLES
+        // BEFORE shifting into Reverse so ADV7182 has pre_lock=1!
+        let _ = car.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 120,
+                gear: VehicleGear::Drive,
+            }],
+            1_885_000,
+        );
+        assert_eq!(
+            car.tick(1_885_000).bus_tx,
+            vec![HwBusCommand::CameraPower(true)]
+        );
+
+        // 3. Boot #2 (forward-pullout drive — NEVER shifts into Reverse at departure!):
+        //    Hydrates camera_ever_detected=true from hw-prefs.cfg so 6 V stays warm & re-enables < 15 km/h!
+        let mut car2 = MzdCoreEngine::new(
+            EngineConfig {
+                hw_prefs_path: Some(prefs_path.clone()),
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        assert!(car2.camera_ever_detected());
+        assert_eq!(car2.tick(100).bus_tx, vec![HwBusCommand::CameraPower(true)]);
+        // Past 30 s boot cooldown at 0 km/h with cam_signal still Unknown -> MUST stay ON!
+        assert!(car2.tick(35_000).bus_tx.is_empty());
+        // Highway >= 20 km/h for 10 s -> OFF, then slow <= 15 km/h -> ON!
+        let _ = car2.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 400,
+                gear: VehicleGear::Drive,
+            }],
+            40_000,
+        );
+        assert!(car2.tick(40_000).bus_tx.is_empty());
+        assert_eq!(
+            car2.tick(50_000).bus_tx,
+            vec![HwBusCommand::CameraPower(false)]
+        );
+        let _ = car2.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 100,
+                gear: VehicleGear::Drive,
+            }],
+            90_000,
+        );
+        assert_eq!(
+            car2.tick(90_000).bus_tx,
+            vec![HwBusCommand::CameraPower(true)]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
