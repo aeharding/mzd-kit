@@ -99,6 +99,98 @@ impl AmpStatus1Snapshot {
     }
 }
 
+/// `0x0195` (`TAU_Status`, PID `0xA08A`) `CONNECT_STANDBY` state constants (`vip.bin @ 0x0efef8`).
+pub const TAU_CONNECT_STANDBY: u8 = 0x00;
+pub const TAU_CONNECT_CONNECTED: u8 = 0x01;
+pub const TAU_CONNECT_DISCONNECTED: u8 = 0x02;
+
+/// Decoded Mazda Gen-1 `0x0195` (`TAU_Status`, CAN0 `0x411[4..5]`, 1-byte mask `0x7f`).
+///
+/// Verified against Renesas `vip.bin @ 0x0efef8`, `libjcimod_can @ 0x147e0`, and 49/49 real-car
+/// frames (`7f 00 01 01 01 00 00 00`):
+/// - bit 0 (`0xA0BE`): `tau_type`
+/// - bit 1 (`0xA088`): `dest_code`
+/// - bit 2 (`0xA089`): `xm_config`
+/// - bit 3 (`0xA08A`): `connect_standby` (`0 = Standby`, `1 = Connected`, `2 = Disconnected`)
+/// - bit 4 (`0xA08B`): `rses_connect`
+/// - bit 5 (`0xA08C`): `aux_connect`
+/// - bit 6 (`0xA06B`): `dab_config`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TauStatusSnapshot {
+    pub tau_type: Option<u8>,
+    pub dest_code: Option<u8>,
+    pub xm_config: Option<u8>,
+    pub connect_standby: Option<u8>,
+    pub rses_connect: Option<u8>,
+    pub aux_connect: Option<u8>,
+    pub dab_config: Option<u8>,
+    pub raw_len: u8,
+    pub raw_payload: [u8; 8],
+}
+
+impl TauStatusSnapshot {
+    pub fn with_raw(mut self, raw: &[u8]) -> Self {
+        let n = raw.len().min(self.raw_payload.len());
+        self.raw_len = n as u8;
+        self.raw_payload[..n].copy_from_slice(&raw[..n]);
+        self
+    }
+
+    pub fn raw_slice(&self) -> &[u8] {
+        let n = usize::from(self.raw_len).min(self.raw_payload.len());
+        &self.raw_payload[..n]
+    }
+
+    pub const fn has_any_field(&self) -> bool {
+        self.tau_type.is_some()
+            || self.dest_code.is_some()
+            || self.xm_config.is_some()
+            || self.connect_standby.is_some()
+            || self.rses_connect.is_some()
+            || self.aux_connect.is_some()
+            || self.dab_config.is_some()
+    }
+
+    pub const fn is_connected(&self) -> bool {
+        matches!(self.connect_standby, Some(TAU_CONNECT_CONNECTED))
+    }
+
+    pub const fn is_not_ready(&self) -> bool {
+        matches!(
+            self.connect_standby,
+            Some(TAU_CONNECT_STANDBY | TAU_CONNECT_DISCONNECTED)
+        )
+    }
+}
+
+/// Decoded Mazda Gen-1 `0x019D` (`SoundSelect_Status`, CAN0 `0x419`, 4 B `[0x01, active_src, interrupt_idx, ducking_state]`).
+///
+/// Verified against Renesas `vip.bin @ 0x0f27a4` & `0x0f6168`, `libjcimod_can @ 0x135ec`, and
+/// 51/51 real-car frames (`01 10 00 00` = `CMUMEDIA`): VIP's volume/mute handlers (`0x0f5ef4` /
+/// `0x0f5f60`) unlock only once `CAN0 0x419` confirms `active_src != 0x00` (`0x10 = CMUMEDIA`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SoundSelectStatusSnapshot {
+    pub active_src: u8,
+    pub interrupt_idx: u8,
+    pub ducking_state: u8,
+    pub raw_len: u8,
+    pub raw_payload: [u8; 4],
+}
+
+impl SoundSelectStatusSnapshot {
+    pub fn with_raw(mut self, raw: &[u8]) -> Self {
+        let n = raw.len().min(self.raw_payload.len());
+        self.raw_len = n as u8;
+        self.raw_payload[..n].copy_from_slice(&raw[..n]);
+        self
+    }
+
+    pub fn raw_slice(&self) -> &[u8] {
+        let n = usize::from(self.raw_len).min(self.raw_payload.len());
+        &self.raw_payload[..n]
+    }
+}
+
 /// Format raw wire bytes as compact lowercase hex (e.g. `a04d0201`) for flight-recorder logs.
 pub fn format_hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -147,6 +239,10 @@ pub enum HwBusEvent {
     DoorUnlockWake,
     AmpStatus2(AmpStatus2Snapshot),
     AmpStatus1(AmpStatus1Snapshot),
+    /// Decoded `0x0195` (`TAU_Status`, CAN0 `0x411`) readiness & configuration snapshot.
+    TauStatus(TauStatusSnapshot),
+    /// Decoded `0x019D` (`SoundSelect_Status`, CAN0 `0x419`) active source confirmation.
+    SoundSelectStatus(SoundSelectStatusSnapshot),
     AmpTrim {
         bose_amp: bool,
     },
@@ -194,6 +290,8 @@ pub enum HwBusCommand {
         prev: u8,
         broadcast: u8,
     },
+    /// Query VIP snapshot of `0x0195` (`TAU_Status`) via `0x01D5 [0x95, 0x01]` (`GenericMessage_Request`).
+    TauQueryStatus,
     /// Query VIP VolMgr persisted prompt volumes (`0x0244 [0xFF]` -> RX `0x0245`).
     TauGetPromptVolumes,
     /// Persist independent prompt volumes to VIP VolMgr (`0x0243 [bthf_vol, ringtone_vol, navi_vol]`).

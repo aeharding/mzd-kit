@@ -729,15 +729,19 @@ stage_mesa_shader_cache_tmpfs() {
 # Bounded wait for Guest Frame-1 (`/run/mzd/guest-ready` or `/run/mzd/healthy`) or cold-boot
 # Reverse (`/run/mzd/reverse-early`, preserving FMVSS 111 zero-delay camera bring-up) so
 # `mzdd` + `mzd-guest` own 100% of single-eMMC + 2-core CPU bandwidth until Frame 1 paints.
+# - When `on_ready_hook` (arg 7, optional shell function name) is supplied, invokes it immediately
+#   when `guest_ready`, `healthy`, `reverse_early`, or `reverse_during_reveal` fires — allowing
+#   `/init` to overlap RO `dbus-daemon` + `0 ms` `p4 remount,rw` + `bluetoothd` across the
+#   `guest-ready -> guest-warmed` window (and promote `mzd-cam` to `nice 0` within `<= 25 ms` on
+#   Reverse!) while keeping heavy Step 4e–5 jobs strictly post-`guest-warmed`.
 # - When `guest_warmed_path` (arg 6, e.g. `/run/mzd/guest-warmed`) is supplied and `guest_ready`
 #   triggered (NEVER on `reverse_early`, `healthy`, or `timeout`!), waits up to `reveal_hold_us`
 #   (e.g. `1100000` us = `1,100 ms` cap) in 25 ms slices for the Guest to finish deferred shader/FBO/VBO
-#   warming and stamp `guest_warmed_path`, releasing immediately on stamp and strictly BEFORE
-#   `mmcblk0p4` `remount,rw` and `mzd-vpu` CMA prewarm start.
+#   warming and stamp `guest_warmed_path`, releasing immediately on stamp.
 # - When `guest_warmed_path` is omitted, preserves the fixed `reveal_hold_us` reveal quiet window.
 # - Preempts mid-wait within `<= 25 ms` on `/run/mzd/reverse-early` for FMVSS 111 compliance!
 # Rejects symlinks and caps initial wait strictly at `max_ticks * 25 ms` (default 48 = 1,200 ms).
-# Usage: wait_for_guest_first_frame [guest_ready_path] [healthy_path] [reverse_early_path] [max_ticks_25ms] [reveal_hold_us] [guest_warmed_path]
+# Usage: wait_for_guest_first_frame [guest_ready_path] [healthy_path] [reverse_early_path] [max_ticks_25ms] [reveal_hold_us] [guest_warmed_path] [on_ready_hook]
 wait_for_guest_first_frame() {
     wg_ready="${1:-/run/mzd/guest-ready}"
     wg_healthy="${2:-/run/mzd/healthy}"
@@ -745,10 +749,14 @@ wait_for_guest_first_frame() {
     wg_max="${4:-48}"
     wg_hold_us="${5:-350000}"
     wg_warmed="${6:-}"
+    wg_on_ready="${7:-}"
     wg_i=0
     wg_reason=""
     while [ "$wg_i" -lt "$wg_max" ]; do
         if [ -f "$wg_rev" ] && [ ! -L "$wg_rev" ]; then
+            if [ -n "$wg_on_ready" ]; then
+                "$wg_on_ready" "reverse_early" || true
+            fi
             boot_stage "guest_first_frame_gate_reverse"
             echo "MZD_GUEST_FIRST_FRAME_GATE: reason=reverse_early wait_ms=$((wg_i * 25)) reveal_hold_ms=0"
             return 0
@@ -765,6 +773,9 @@ wait_for_guest_first_frame() {
         wg_i=$((wg_i + 1))
     done
     if [ -n "$wg_reason" ]; then
+        if [ -n "$wg_on_ready" ]; then
+            "$wg_on_ready" "$wg_reason" || true
+        fi
         wg_hold_ticks=0
         if [ -n "$wg_hold_us" ] && [ "$wg_hold_us" -gt 0 ] 2>/dev/null; then
             # When guest-warmed handoff is configured, only wait for guest-warmed on
@@ -778,6 +789,9 @@ wait_for_guest_first_frame() {
         wg_warmed_hit=0
         while [ "$wg_h" -lt "$wg_hold_ticks" ]; do
             if [ -f "$wg_rev" ] && [ ! -L "$wg_rev" ]; then
+                if [ -n "$wg_on_ready" ]; then
+                    "$wg_on_ready" "reverse_during_reveal" || true
+                fi
                 boot_stage "guest_first_frame_gate_reverse"
                 echo "MZD_GUEST_FIRST_FRAME_GATE: reason=reverse_during_reveal wait_ms=$((wg_i * 25)) reveal_hold_ms=$((wg_h * 25))"
                 return 0
@@ -1955,5 +1969,263 @@ resolve_wifi_ssid() {
         fi
     fi
     printf '%s\n' "Mazda Connect"
+}
+
+# Promote `/mnt/p3-persist` AND its 4 `/var` persist bind mounts from `ro` -> `rw` while keeping
+# `/` strictly kernel-locked `MNT_READONLY`.
+# On Linux 6.x/7.x, bind mounts cloned from an `ro` mount inherit their own per-vfsmount
+# `MNT_READONLY` flag, so clearing `SB_RDONLY` on `/mnt/p3-persist` MUST be followed by clearing
+# `MNT_READONLY` on each of the 4 persist bind mounts (`remount,rw,bind,noatime,nodiratime,...`).
+# Usage: promote_p3_persist_bind_mounts_rw <dev> <mnt> <bt_dst> <cp_dst> <mzd_dst> <sh_dst> [proc_mounts]
+promote_p3_persist_bind_mounts_rw() {
+    pr_dev="$1"
+    pr_mnt="$2"
+    pr_bt="$3"
+    pr_cp="$4"
+    pr_mzd="$5"
+    pr_sh="$6"
+    pr_proc="${7:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
+
+    if ! is_p3_persist_mounted_rw "$pr_mnt" "$pr_proc" "$pr_dev"; then
+        if ! remount_ext4_p3_persist_rw "$pr_mnt"; then
+            echo "MZD_P4_RW_PROMOTE_FAIL: superblock remount RW failed for $pr_dev on $pr_mnt" >&2
+            return 1
+        fi
+    fi
+    # Defense-in-depth: if `$pr_mnt` ever carried per-vfsmount `MNT_READONLY=1`, clearing
+    # `SB_RDONLY` above still leaves it `ro` until `MS_REMOUNT|MS_BIND` with `MS_RDONLY=0` runs.
+    if ! is_p3_persist_mounted_rw "$pr_mnt" "$pr_proc" "$pr_dev"; then
+        if ! mount -o remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$pr_mnt" 2>/dev/null; then
+            echo "MZD_P4_RW_PROMOTE_FAIL: bind remount RW failed for $pr_dev on $pr_mnt" >&2
+            return 1
+        fi
+    fi
+    if ! is_p3_persist_mounted_rw "$pr_mnt" "$pr_proc" "$pr_dev"; then
+        echo "MZD_P4_RW_PROMOTE_FAIL: $pr_mnt not RW in $pr_proc after remount" >&2
+        return 1
+    fi
+
+    for _pr_bm in "$pr_bt" "$pr_cp" "$pr_mzd" "$pr_sh"; do
+        [ -n "$_pr_bm" ] || continue
+        if [ -L "$_pr_bm" ] || [ ! -d "$_pr_bm" ]; then
+            echo "MZD_P4_RW_PROMOTE_FAIL: refusing non-directory/symlink bind mount $_pr_bm" >&2
+            return 1
+        fi
+        if ! is_p3_persist_mounted_rw "$_pr_bm" "$pr_proc" "$pr_dev"; then
+            if ! mount -o remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$_pr_bm" 2>/dev/null; then
+                echo "MZD_P4_RW_PROMOTE_FAIL: bind remount RW failed for $_pr_bm" >&2
+                return 1
+            fi
+        fi
+    done
+    return 0
+}
+
+# Background worker spawned once Frame-1 (`guest-ready`) paints on steady-state paired RO `p4`
+# boots (`0 ms` delay, overlapping `guest-ready -> guest-warmed`!) or after `guest-warmed` on
+# unpaired boots (`150 ms` stagger): promotes `/mnt/p3-persist` + 4 bind mounts RW (absorbing
+# Toshiba MMC04G's cold-12V first-write FTL stall off the UI critical path) and atomically stamps
+# `/run/mzd-init/p4-rw-ready`. Fails loudly (NEVER stamps marker on failure!).
+# Usage: promote_p3_persist_rw_async <dev> <mnt> <run_init> <bt_dst> <cp_dst> <mzd_dst> <sh_dst> [proc_mounts] [delay_us]
+promote_p3_persist_rw_async() {
+    pa_dev="$1"
+    pa_mnt="$2"
+    pa_run_init="$3"
+    pa_bt="$4"
+    pa_cp="$5"
+    pa_mzd="$6"
+    pa_sh="$7"
+    pa_proc="${8:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
+    pa_delay_us="${9:-200000}"
+
+    if [ -n "$pa_delay_us" ] && [ "$pa_delay_us" -gt 0 ] 2>/dev/null; then
+        usleep "$pa_delay_us" 2>/dev/null || true
+    fi
+
+    if ! promote_p3_persist_bind_mounts_rw "$pa_dev" "$pa_mnt" "$pa_bt" "$pa_cp" "$pa_mzd" "$pa_sh" "$pa_proc"; then
+        return 1
+    fi
+
+    pa_ready="${pa_run_init}/p4-rw-ready"
+    if ! _p3_write_file_atomic "$pa_ready" "dev=${pa_dev} mnt=${pa_mnt}" 022; then
+        echo "MZD_P4_RW_PROMOTE_FAIL: failed stamping $pa_ready" >&2
+        return 1
+    fi
+    boot_stage "p4_rw_ready"
+    echo "MZD_P4_RW_PROMOTED_OK: dev=${pa_dev} mnt=${pa_mnt}"
+    return 0
+}
+
+# Bounded wait for `/run/mzd-init/p4-rw-ready` before starting RW-requiring services
+# (`bluetoothd`, unpaired `cprxd`). Rejects symlinks and logs a loud timeout diagnostic (NEVER silent!).
+# Usage: wait_for_p4_rw_ready [marker_path] [max_ticks_10ms]
+wait_for_p4_rw_ready() {
+    wr_marker="${1:-/run/mzd-init/p4-rw-ready}"
+    wr_max="${2:-800}"
+    wr_i=0
+    while [ "$wr_i" -lt "$wr_max" ]; do
+        if [ -f "$wr_marker" ] && [ ! -L "$wr_marker" ]; then
+            return 0
+        fi
+        usleep 10000 2>/dev/null || sleep 1
+        wr_i=$((wr_i + 1))
+    done
+    echo "MZD_P4_RW_WAIT_TIMEOUT: ${wr_marker} not ready after $((wr_max * 10)) ms; continuing with current mount state" >&2
+    return 1
+}
+
+# Verify that `media-ctl -p` topology has the i.MX6Q/D IPU2 VDIC direct 60p deinterlacer graph
+# cleanly enabled:
+#   ipu2_csi1:1 -> ipu2_vdic:0 [ENABLED] (and /dev/video7 IDMAC + direct weave bypass disabled)
+#   ipu2_vdic:0 (720x480 field:seq-bt) -> ipu2_vdic:2 (720x480 field:none) -> ipu2_ic_prp:0 [ENABLED]
+#   ipu2_ic_prpvf:0 (720x480 field:none)
+# Reads `media-ctl -p` output on stdin; returns 0 iff every invariant holds.
+verify_vdic_camera_topology() {
+    awk '
+        /^- entity [0-9]+:/ {
+            cur = ""
+            pad = -1
+            if ($0 ~ /: ipu2_csi1 \(/) cur = "csi1"
+            else if ($0 ~ /: ipu2_vdic \(/) cur = "vdic"
+            else if ($0 ~ /: ipu2_ic_prp \(/) cur = "prp"
+            else if ($0 ~ /: ipu2_ic_prpvf \(/) cur = "prpvf"
+            next
+        }
+        /^[[:space:]]*pad[0-9]+:/ {
+            p = $1
+            sub(/^pad/, "", p)
+            sub(/:.*/, "", p)
+            pad = p + 0
+            next
+        }
+        cur == "csi1" && pad == 1 && /-> "ipu2_vdic":0 \[ENABLED\]/ { csi_to_vdic = 1 }
+        cur == "csi1" && pad == 1 && /-> "ipu2_ic_prp":0 \[ENABLED\]/ { csi_to_prp = 1 }
+        cur == "csi1" && pad == 2 && /-> "ipu2_csi1 capture":0 \[ENABLED\]/ { csi_to_idmac = 1 }
+        cur == "vdic" && pad == 0 && /720x480/ && /field:seq-bt/ { vdic_in_ok = 1 }
+        cur == "vdic" && pad == 2 && /720x480/ && /field:none/ { vdic_out_ok = 1 }
+        cur == "vdic" && pad == 2 && /-> "ipu2_ic_prp":0 \[ENABLED\]/ { vdic_to_prp = 1 }
+        cur == "prp" && pad == 1 && /-> "ipu2_ic_prpenc":0 \[ENABLED\]/ { prp_to_prpenc = 1 }
+        cur == "prp" && pad == 2 && /-> "ipu2_ic_prpvf":0 \[ENABLED\]/ { prp_to_prpvf = 1 }
+        cur == "prpvf" && pad == 0 && /720x480/ && /field:none/ { prpvf_in_ok = 1 }
+        cur == "prpvf" && pad == 1 && /-> "ipu2_ic_prpvf capture":0 \[ENABLED\]/ { prpvf_to_cap = 1 }
+        END {
+            ok = (csi_to_vdic && !csi_to_prp && !csi_to_idmac \
+                  && vdic_in_ok && vdic_out_ok && vdic_to_prp \
+                  && !prp_to_prpenc && prp_to_prpvf \
+                  && prpvf_in_ok && prpvf_to_cap)
+            exit(ok ? 0 : 1)
+        }
+    '
+}
+
+# Atomically publish the active backup camera pipeline mode ("vdic_60p" or "weave_30i").
+write_camera_pipeline_mode() {
+    cm_file="${1:-/run/mzd-init/camera-pipeline-mode}"
+    cm_val="$2"
+    [ -n "$cm_file" ] || return 0
+    [ ! -L "$cm_file" ] || return 0
+    cm_dir=$(dirname "$cm_file")
+    mkdir -p "$cm_dir" 2>/dev/null || return 0
+    cm_tmp="${cm_file}.tmp.$$"
+    rm -f "$cm_tmp" 2>/dev/null || true
+    if ( umask 022 && printf '%s\n' "$cm_val" > "$cm_tmp" ) 2>/dev/null; then
+        mv -f "$cm_tmp" "$cm_file" 2>/dev/null || rm -f "$cm_tmp" 2>/dev/null || true
+    else
+        rm -f "$cm_tmp" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# Configure the ADV7182 -> IPU2 CSI1 -> /dev/video6 backup camera media-controller pipeline (#68).
+# Safe default (MZD_CAM_VDIC=0, Wave 19A): proven zero-roll CSI1 -> IC_PRP -> IC_PRPVF weave 30i
+#   (Drive #9a zero-roll pipeline; paired with Reverse-gated mzd-cam DMA = 0 MB/s DMA in Drive):
+#     adv7182/adv7180:0 -> ipu2_csi1_mux -> ipu2_csi1:1 -> ipu2_ic_prp:0 -> ipu2_ic_prpvf:0 -> /dev/video6
+# Opt-in VDIC 60p path (mzd.cam_vdic=1 / MZD_CAM_VDIC=1): direct hardware VDIC 60p deinterlacer:
+#     adv7182/adv7180:0 -> ipu2_csi1_mux -> ipu2_csi1:1 -> ipu2_vdic:0 -> ipu2_vdic:2
+#       -> ipu2_ic_prp:0 -> ipu2_ic_prp:2 -> ipu2_ic_prpvf:0 -> ipu2_ic_prpvf:1 -> /dev/video6
+# Always keeps /dev/video7 (`ipu2_csi1`:2 -> `ipu2_csi1 capture`:0) explicitly disabled!
+# Usage: configure_camera_media_pipeline [auto|vdic|weave] [media_ctl_bin] [mode_out_file]
+configure_camera_media_pipeline() {
+    cmp_req="${1:-auto}"
+    cmp_mctl="${2:-${MZD_MEDIA_CTL_BIN:-/usr/bin/media-ctl}}"
+    cmp_mode_file="${3:-${MZD_CAM_MODE_FILE:-/run/mzd-init/camera-pipeline-mode}}"
+
+    [ -x "$cmp_mctl" ] || return 1
+
+    cmp_topo=$("$cmp_mctl" -p 2>/dev/null || true)
+    cmp_ent="adv7182 1-0020"
+    case "$cmp_topo" in
+        *"adv7182 1-0020"*) cmp_ent="adv7182 1-0020" ;;
+        *) cmp_ent="adv7180 1-0020" ;;
+    esac
+
+    cmp_has_vdic=0
+    case "$cmp_topo" in
+        *"ipu2_vdic"*) cmp_has_vdic=1 ;;
+    esac
+
+    cmp_try_vdic=1
+    cmp_fallback_reason="vdic_setup_failed"
+    if [ "$cmp_req" = "weave" ]; then
+        cmp_try_vdic=0
+        cmp_fallback_reason="requested_weave"
+    elif [ "$cmp_req" = "auto" ] && [ "${MZD_CAM_VDIC:-0}" != "1" ]; then
+        cmp_try_vdic=0
+        cmp_fallback_reason="disabled_cmdline"
+    elif [ "$cmp_has_vdic" -ne 1 ]; then
+        cmp_try_vdic=0
+        cmp_fallback_reason="no_vdic_entity"
+    fi
+
+    if [ "$cmp_try_vdic" -eq 1 ]; then
+        if "$cmp_mctl" -r >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'${cmp_ent}':0->'ipu2_csi1_mux':1[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_csi1_mux':2->'ipu2_csi1':0[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_csi1':1->'ipu2_ic_prp':0[0]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_csi1':1->'ipu2_vdic':0[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_vdic':2->'ipu2_ic_prp':0[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'${cmp_ent}':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_vdic':0[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_vdic':2[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" >/dev/null 2>&1; then
+            cmp_verify=$("$cmp_mctl" -p 2>/dev/null || true)
+            if printf '%s\n' "$cmp_verify" | verify_vdic_camera_topology; then
+                write_camera_pipeline_mode "$cmp_mode_file" "vdic_60p"
+                echo "CAMERA_PIPELINE_MODE: mode=vdic_60p field=none fps=59.94 sensor=${cmp_ent}"
+                return 0
+            fi
+            cmp_fallback_reason="vdic_verify_failed"
+        fi
+    fi
+
+    # Clean fail-safe fallback: reset links & wire proven zero-roll CSI1 -> IC_PRP -> IC_PRPVF (/dev/video6) weave 30i.
+    "$cmp_mctl" -r >/dev/null 2>&1 || true
+    "$cmp_mctl" -l "'${cmp_ent}':0->'ipu2_csi1_mux':1[1]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -l "'ipu2_csi1_mux':2->'ipu2_csi1':0[1]" >/dev/null 2>&1 || true
+    # Explicitly disable direct IDMAC/SMFC (/dev/video7) which rolls whenever NTSC active lines != 480 + VSC.
+    "$cmp_mctl" -l "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" >/dev/null 2>&1 || true
+    # Route unconditionally zero-roll CSI1 -> IC_PRP -> IC_PRPVF -> /dev/video6 (CSI_DATA_DEST=IC).
+    "$cmp_mctl" -l "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -l "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -l "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'${cmp_ent}':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
+    # Propagate exact NTSC-M 1001/30000 (33,367 us) frame interval onto ipu2_csi1:0 -> :1 -> IC_PRP -> IC_PRPVF.
+    "$cmp_mctl" -V "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480 field:seq-bt]" >/dev/null 2>&1 || true
+    write_camera_pipeline_mode "$cmp_mode_file" "weave_30i"
+    echo "CAMERA_PIPELINE_MODE: mode=weave_30i field=seq-bt fps=29.97 reason=${cmp_fallback_reason} sensor=${cmp_ent}"
+    return 0
 }
 

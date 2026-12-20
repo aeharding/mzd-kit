@@ -8,7 +8,10 @@ use mzd_protocol::{
     RadioBand, RotaryId, VehicleGear, MAX_PLAUSIBLE_BATTERY_MV, MIN_PLAUSIBLE_BATTERY_MV,
 };
 use mzdd_core::audio::AMP_MAX_VOLUME;
-use mzdd_core::bus::{AmpStatus1Snapshot, AmpStatus2Snapshot, HwBusCommand, HwBusEvent};
+use mzdd_core::bus::{
+    AmpStatus1Snapshot, AmpStatus2Snapshot, HwBusCommand, HwBusEvent, SoundSelectStatusSnapshot,
+    TauStatusSnapshot,
+};
 use mzdd_core::tuner::{AM_MIN_KHZ, AM_STEP_KHZ, FM_MIN_KHZ, FM_STEP_KHZ};
 use std::collections::VecDeque;
 
@@ -70,8 +73,10 @@ pub const MSG_SPI_COMM_READY: u16 = 0x0160;
 pub const MSG_AM_VOLUME_MUTE: u16 = 0x0187;
 pub const MSG_AM_AUDIO_SETTINGS: u16 = 0x0189;
 pub const MSG_RADIO_TUNE_SEEK: u16 = 0x0192;
+pub const MSG_TAU_STATUS: u16 = 0x0195;
 pub const MSG_AMP_STATUS_2: u16 = 0x019b;
 pub const MSG_AMP_STATUS_1: u16 = 0x019c;
+pub const MSG_SOUND_SELECT_STATUS: u16 = 0x019d;
 pub const MSG_RADIO_DIRECT_CONTROL: u16 = 0x01a1;
 pub const MSG_ENTERTAINMENT_MUTE_STATUS: u16 = 0x01aa;
 pub const MSG_AM_SOURCE_SELECT: u16 = 0x01b4;
@@ -225,6 +230,7 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
             prev,
             broadcast,
         } => VipMessage::new(MSG_AM_SET_LAST_MODE, &[active, prev, broadcast]),
+        HwBusCommand::TauQueryStatus => VipMessage::new(MSG_GENERIC_VIP_POLL_REQ, &[0x95, 0x01]),
         HwBusCommand::TauGetPromptVolumes => VipMessage::new(MSG_AM_GET_VOL_MGR, &[0xff]),
         HwBusCommand::TauSetPromptVolumes {
             bthf_vol,
@@ -492,6 +498,67 @@ impl AmpStatus1 {
 
 pub fn decode_amp_status_1_bose(payload: &[u8]) -> Option<bool> {
     AmpStatus1::decode(payload).and_then(|st| st.bose_amp)
+}
+
+/// Decode Mazda Gen-1 `0x0195` (`MSG_TAU_STATUS`, CAN0 `0x411[4..5]`, 1-byte mask `0x7f`).
+///
+/// Verified against `vip.bin @ 0x0efef8`, `libjcimod_can @ 0x147e0`, and 49/49 real-car frames
+/// (`7f 00 01 01 01 00 00 00`). Rejects empty payloads, continuation-bit masks (`0x80`), zero
+/// masks, or truncated payloads shorter than `1 + (mask & 0x7f).count_ones()`.
+pub fn decode_tau_status(payload: &[u8]) -> Option<TauStatusSnapshot> {
+    let mask = *payload.first()?;
+    if (mask & 0x80) != 0 || (mask & 0x7f) == 0 {
+        return None;
+    }
+    let needed = 1 + (mask & 0x7f).count_ones() as usize;
+    if payload.len() < needed {
+        return None;
+    }
+    let mut idx = 1usize;
+    let mut slots = [None; 7];
+    for (bit, slot) in slots.iter_mut().enumerate() {
+        if (mask & (1u8 << bit)) != 0 {
+            *slot = Some(payload[idx]);
+            idx += 1;
+        }
+    }
+    Some(
+        TauStatusSnapshot {
+            tau_type: slots[0],
+            dest_code: slots[1],
+            xm_config: slots[2],
+            connect_standby: slots[3],
+            rses_connect: slots[4],
+            aux_connect: slots[5],
+            dab_config: slots[6],
+            ..TauStatusSnapshot::default()
+        }
+        .with_raw(payload),
+    )
+}
+
+/// Decode Mazda Gen-1 `0x019D` (`MSG_SOUND_SELECT_STATUS`, CAN0 `0x419`, 4 B `[0x01, active_src, interrupt_idx, ducking_state]`).
+///
+/// Verified against `vip.bin @ 0x0f27a4` & `0x0f6168`, `libjcimod_can @ 0x135ec`, and 51/51
+/// real-car frames (`01 10 00 00` = `CMUMEDIA`). Rejects truncated payloads (`< 4 B`),
+/// continuation masks (`0x80`), or masks without bit 0 (`0x01`).
+pub fn decode_sound_select_status(payload: &[u8]) -> Option<SoundSelectStatusSnapshot> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let mask = payload[0];
+    if (mask & 0x80) != 0 || (mask & 0x01) == 0 {
+        return None;
+    }
+    Some(
+        SoundSelectStatusSnapshot {
+            active_src: payload[1],
+            interrupt_idx: payload[2],
+            ducking_state: payload[3],
+            ..SoundSelectStatusSnapshot::default()
+        }
+        .with_raw(&payload[..4]),
+    )
 }
 
 /// Decode VIP VolMgr prompt-volume snapshot `0x0245` (`[bthf_vol, ringtone_vol, navi_vol]`).
@@ -1463,6 +1530,13 @@ impl VipLinkState {
                     }
                 }
             }
+            MSG_TAU_STATUS => {
+                if let Some(snap) = decode_tau_status(p) {
+                    if snap.has_any_field() {
+                        out.push(HwBusEvent::TauStatus(snap));
+                    }
+                }
+            }
             MSG_AMP_STATUS_2 => {
                 if let Some(st) = AmpStatus2::decode(p) {
                     let snap = st.to_snapshot().with_raw(p);
@@ -1477,6 +1551,11 @@ impl VipLinkState {
                     if snap.has_any_field() {
                         out.push(HwBusEvent::AmpStatus1(snap));
                     }
+                }
+            }
+            MSG_SOUND_SELECT_STATUS => {
+                if let Some(snap) = decode_sound_select_status(p) {
+                    out.push(HwBusEvent::SoundSelectStatus(snap));
                 }
             }
             MSG_ENTERTAINMENT_MUTE_STATUS => {
@@ -2602,7 +2681,7 @@ mod tests {
         );
         assert_eq!(ack_r.status, AckStatus::Ok);
 
-        // 1. VBS Ready + LastMode (FM=0x03) -> routes Bose CMUMEDIA via 0x01b4 + 0x0240
+        // 1. VBS Ready + LastMode (FM=0x03) -> routes Bose CMUMEDIA spaced 60 ms apart via 0x0187 -> 0x01b4 -> 0x0187 + 0x0240
         let _ = eng.on_bus_events(
             &link.handle_rx(decode_wire(VipMessage::empty(MSG_VBS_READY)), 200),
             200,
@@ -2617,14 +2696,19 @@ mod tests {
             ),
             220,
         );
-        let route_out = eng.tick(250);
-        let tx_ids: Vec<u16> = route_out
-            .bus_tx
-            .iter()
-            .map(|c| encode_hw_command(*c).msg_id)
-            .collect();
+        let mut tx_ids = Vec::new();
+        for t in [250u64, 310, 370] {
+            let route_out = eng.tick(t);
+            tx_ids.extend(
+                route_out
+                    .bus_tx
+                    .iter()
+                    .map(|c| encode_hw_command(*c).msg_id),
+            );
+        }
         assert!(tx_ids.contains(&MSG_AM_SOURCE_SELECT));
         assert!(tx_ids.contains(&MSG_AM_SET_LAST_MODE));
+        assert!(eng.audio.tau_gate.routed);
 
         // 2. Bose 0x019b Media vol=18, then Guest Nav focus + HUD hold + SwcMute + HUD release:
         let _ = eng.on_bus_events(
@@ -3705,28 +3789,29 @@ mod tests {
             832,
         );
 
-        // 3. `tick()` fires exact 5-frame Bose CMUMEDIA routing sequence (`ent_muted=true` ->
-        //    includes `TauMute(false, MUTE_TYPE_SOFT)` `[0xa0, 0x24, 0x01, 0x01]` right after event-unmute!).
-        let route_out = eng.tick(833);
-        let encoded_route: Vec<(u16, Vec<u8>)> = route_out
-            .bus_tx
-            .iter()
-            .map(|c| {
+        // 3. `tick()` fires exact 5-frame Bose CMUMEDIA routing sequence spaced 60 ms apart
+        //    (`ent_muted=true` -> includes `TauMute(false, MUTE_TYPE_SOFT)` `[0xa0, 0x24, 0x01, 0x01]`
+        //    60 ms after event-unmute so VIP's 10 ms CAN0 loop never drops `EventMute OFF`!).
+        let mut encoded_route: Vec<(u64, u16, Vec<u8>)> = Vec::new();
+        for t in [833u64, 893, 953, 1_013] {
+            let route_out = eng.tick(t);
+            for c in &route_out.bus_tx {
                 let m = encode_hw_command(*c);
-                (m.msg_id, m.payload_slice().to_vec())
-            })
-            .filter(|(id, _)| *id != MSG_CAM_PWR_EN)
-            .collect();
+                if m.msg_id != MSG_CAM_PWR_EN {
+                    encoded_route.push((t, m.msg_id, m.payload_slice().to_vec()));
+                }
+            }
+        }
         assert_eq!(
             encoded_route,
             vec![
-                (MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x02, 0x02]),
-                (MSG_AM_SOURCE_SELECT, vec![0xa0, 0x68, 0x10, 0x03]),
-                (MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x02]),
-                (MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x01]),
-                (MSG_AM_SET_LAST_MODE, vec![0x23, 0x03, 0x03]),
+                (833, MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x02, 0x02]),
+                (893, MSG_AM_SOURCE_SELECT, vec![0xa0, 0x68, 0x10, 0x03]),
+                (953, MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x02]),
+                (1_013, MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x01]),
+                (1_013, MSG_AM_SET_LAST_MODE, vec![0x23, 0x03, 0x03]),
             ],
-            "TauRouteGate must emit exact Drive #8/#9a CMUMEDIA route + soft-unmute sequence when ent_muted=true"
+            "TauRouteGate must emit exact spaced Drive #8/#9a CMUMEDIA route + soft-unmute sequence when ent_muted=true"
         );
         assert!(eng.audio.tau_gate.routed);
 
@@ -3978,12 +4063,28 @@ mod tests {
         assert!(!eng.audio.tau_gate.routed);
         assert!(eng.tick(2_924).bus_tx.is_empty());
 
-        let route_tick = eng.tick(2_925);
-        assert!(eng.audio.tau_gate.routed);
-        assert!(route_tick.bus_tx.contains(&HwBusCommand::TauSourceSelect {
+        let route_tick0 = eng.tick(2_925);
+        assert!(route_tick0.bus_tx.contains(&HwBusCommand::TauMute {
+            muted: true,
+            mute_type: mzdd_core::audio::MUTE_TYPE_EVENT,
+        }));
+        let route_tick1 = eng.tick(2_985);
+        assert!(route_tick1.bus_tx.contains(&HwBusCommand::TauSourceSelect {
             new_src: 0x10,
             old_src: 0x03,
         }));
+        let route_tick2 = eng.tick(3_045);
+        assert!(route_tick2.bus_tx.contains(&HwBusCommand::TauMute {
+            muted: false,
+            mute_type: mzdd_core::audio::MUTE_TYPE_EVENT,
+        }));
+        // `ent_muted=true` -> SoftMute OFF + SetLastMode fire +60 ms later at `3_105 ms`!
+        let route_tick3 = eng.tick(3_105);
+        assert!(route_tick3.bus_tx.contains(&HwBusCommand::TauMute {
+            muted: false,
+            mute_type: mzdd_core::audio::MUTE_TYPE_SOFT,
+        }));
+        assert!(eng.audio.tau_gate.routed);
     }
 
     #[test]
@@ -4383,7 +4484,10 @@ mod tests {
             ),
             879,
         );
-        let _ = eng.tick(879);
+        for t in [879u64, 939, 999] {
+            let _ = eng.tick(t);
+        }
+        assert!(eng.audio.tau_gate.routed);
 
         let bose_019b = |nav: u8, bthf: u8, ring: u8, sw_mute: u8, vol: u8| {
             VipMessage::new(
@@ -4968,5 +5072,96 @@ mod tests {
             .all(|e| !matches!(e, HwBusEvent::GlobalRealTimeDs(_))));
         let _ = eng.on_bus_events(&evs_sna, 98_425);
         assert_eq!(eng.last_global_real_time_ds(), Some((ds2, 97_422)));
+    }
+
+    #[test]
+    fn wave25b_tau_status_0195_sound_select_019d_and_query_01d5_wire_codec() {
+        use mzdd_core::bus::{
+            SoundSelectStatusSnapshot, TauStatusSnapshot, TAU_CONNECT_CONNECTED,
+            TAU_CONNECT_DISCONNECTED, TAU_CONNECT_STANDBY,
+        };
+
+        // 1. Outbound `TauQueryStatus` encodes exact `0x01D5 [0x95, 0x01]` (`vip.bin @ 0x0f3d70`).
+        let q = encode_hw_command(HwBusCommand::TauQueryStatus);
+        assert_eq!(q.msg_id, MSG_GENERIC_VIP_POLL_REQ);
+        assert_eq!(q.payload_slice(), &[0x95, 0x01]);
+        assert_eq!(
+            format_hw_command_wire_hex(HwBusCommand::TauQueryStatus),
+            "01d5:9501"
+        );
+
+        // 2. Real-car `0x0195` (`7f 00 01 01 01 00 00 00`, 49/49 frames across 25 drives):
+        let live_connected = [0x7f, 0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00];
+        let snap = decode_tau_status(&live_connected).expect("live 0x0195");
+        assert_eq!(
+            snap,
+            TauStatusSnapshot {
+                tau_type: Some(0x00),
+                dest_code: Some(0x01),
+                xm_config: Some(0x01),
+                connect_standby: Some(TAU_CONNECT_CONNECTED),
+                rses_connect: Some(0x00),
+                aux_connect: Some(0x00),
+                dab_config: Some(0x00),
+                raw_len: 8,
+                raw_payload: live_connected,
+            }
+        );
+        assert!(snap.is_connected());
+        assert!(!snap.is_not_ready());
+
+        // `0x0195` Disconnected (`0x02`, emitted by `0x01D5 [0x95, 0x01]` when TAU timed out) & Standby (`0x00`):
+        let disc = decode_tau_status(&[0x7f, 0x00, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00]).unwrap();
+        assert_eq!(disc.connect_standby, Some(TAU_CONNECT_DISCONNECTED));
+        assert!(disc.is_not_ready());
+        let stby = decode_tau_status(&[0x08, TAU_CONNECT_STANDBY]).unwrap();
+        assert_eq!(stby.connect_standby, Some(TAU_CONNECT_STANDBY));
+        assert_eq!(stby.tau_type, None);
+        assert!(stby.is_not_ready());
+
+        // Malformed `0x0195` rejected fail-closed:
+        assert_eq!(decode_tau_status(&[]), None);
+        assert_eq!(decode_tau_status(&[0x00, 0x01]), None);
+        assert_eq!(decode_tau_status(&[0x81, 0x01, 0x01]), None);
+        assert_eq!(decode_tau_status(&[0x7f, 0x00, 0x01, 0x01]), None);
+
+        // 3. Real-car `0x019D` (`01 10 00 00` CMUMEDIA, 51/51 frames across 26 drives):
+        let cmumedia = decode_sound_select_status(&[0x01, 0x10, 0x00, 0x00]).unwrap();
+        assert_eq!(
+            cmumedia,
+            SoundSelectStatusSnapshot {
+                active_src: 0x10,
+                interrupt_idx: 0x00,
+                ducking_state: 0x00,
+                raw_len: 4,
+                raw_payload: [0x01, 0x10, 0x00, 0x00],
+            }
+        );
+        let navi_duck = decode_sound_select_status(&[0x01, 0x10, 0x01, 0x03]).unwrap();
+        assert_eq!(navi_duck.active_src, 0x10);
+        assert_eq!(navi_duck.interrupt_idx, 0x01);
+        assert_eq!(navi_duck.ducking_state, 0x03);
+        assert_eq!(decode_sound_select_status(&[0x01, 0x10, 0x00]), None);
+        assert_eq!(decode_sound_select_status(&[0x00, 0x10, 0x00, 0x00]), None);
+        assert_eq!(decode_sound_select_status(&[0x81, 0x10, 0x00, 0x00]), None);
+
+        // 4. VipLinkState roundtrip dispatches both `HwBusEvent::TauStatus` & `HwBusEvent::SoundSelectStatus`.
+        let roundtrip =
+            |id, data: &[u8]| match VipFrame::decode(&VipMessage::new(id, data).encode()) {
+                VipFrame::Data(m) => m,
+                other => panic!("unexpected frame: {other:?}"),
+            };
+        let mut link = VipLinkState::new();
+        assert_eq!(
+            link.handle_rx(roundtrip(MSG_TAU_STATUS, &live_connected), 100),
+            vec![HwBusEvent::TauStatus(snap)]
+        );
+        assert_eq!(
+            link.handle_rx(
+                roundtrip(MSG_SOUND_SELECT_STATUS, &[0x01, 0x10, 0x00, 0x00]),
+                120
+            ),
+            vec![HwBusEvent::SoundSelectStatus(cmumedia)]
+        );
     }
 }

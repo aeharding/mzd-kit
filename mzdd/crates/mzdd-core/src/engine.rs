@@ -1158,8 +1158,8 @@ impl MzdCoreEngine {
                 } => {
                     out.sync_guest_storage = true;
                     out.desired_pwm = Some(self.effective_lvds_pwm());
+                    self.audio.tau_gate.on_acc_off();
                     if !self.dual_rev.is_effective_reverse() {
-                        self.audio.tau_gate.on_acc_off();
                         self.audio.set_stealth_muted(true);
                         out.audio_hw = Some(self.audio.hw_target());
                         if self.audio.is_bose() {
@@ -2063,6 +2063,16 @@ impl MzdCoreEngine {
                         {
                             self.sync_prompt_volumes_to_bus(now_ms, &mut out);
                         }
+                        if self.audio.tau_gate.on_amp_status2_ack(*st) {
+                            self.flight.record(
+                                now_ms,
+                                "audio",
+                                &format!(
+                                    "tau_route_confirmed via=amp_vol stream={:?} vol={}",
+                                    outcome.resolved_stream, outcome.resolved_volume
+                                ),
+                            );
+                        }
                         if first_amp
                             || outcome.vol_changed
                             || outcome.mute_changed
@@ -2095,6 +2105,54 @@ impl MzdCoreEngine {
                 }
                 HwBusEvent::AmpStatus1(snap) => {
                     self.handle_amp_status1(*snap, now_ms, &mut out);
+                }
+                HwBusEvent::TauStatus(snap) => {
+                    if self.audio.tau_gate.on_tau_status(*snap, now_ms) {
+                        let raw_suffix = if snap.raw_len > 0 {
+                            format!(" raw={}", crate::bus::format_hex_bytes(snap.raw_slice()))
+                        } else {
+                            String::new()
+                        };
+                        let state_name = match snap.connect_standby {
+                            Some(crate::bus::TAU_CONNECT_STANDBY) => "Standby",
+                            Some(crate::bus::TAU_CONNECT_CONNECTED) => "Connected",
+                            Some(crate::bus::TAU_CONNECT_DISCONNECTED) => "Disconnected",
+                            Some(_) => "Unknown",
+                            None => "None",
+                        };
+                        self.flight.record(
+                            now_ms,
+                            "audio",
+                            &format!(
+                                "tau_status connect={:?}({state_name}) type={:?} dest={:?} xm={:?} rses={:?} aux={:?} dab={:?}{raw_suffix}",
+                                snap.connect_standby,
+                                snap.tau_type,
+                                snap.dest_code,
+                                snap.xm_config,
+                                snap.rses_connect,
+                                snap.aux_connect,
+                                snap.dab_config,
+                            ),
+                        );
+                    }
+                }
+                HwBusEvent::SoundSelectStatus(snap) => {
+                    let (changed, confirmed) = self.audio.tau_gate.on_sound_select_status(*snap);
+                    if changed || confirmed {
+                        let raw_suffix = if snap.raw_len > 0 {
+                            format!(" raw={}", crate::bus::format_hex_bytes(snap.raw_slice()))
+                        } else {
+                            String::new()
+                        };
+                        self.flight.record(
+                            now_ms,
+                            "audio",
+                            &format!(
+                                "sound_select active_src=0x{:02x} int={} duck={} confirmed={confirmed}{raw_suffix}",
+                                snap.active_src, snap.interrupt_idx, snap.ducking_state,
+                            ),
+                        );
+                    }
                 }
                 HwBusEvent::AmpTrim { bose_amp } => {
                     self.handle_amp_status1(
@@ -2393,6 +2451,7 @@ impl MzdCoreEngine {
             self.amp_trim_logged = false;
             self.deferred_amp_status1 = None;
             if self.is_tau_audio_allowed() {
+                out.bus_tx.push(HwBusCommand::TauQueryStatus);
                 out.bus_tx.push(HwBusCommand::TauGetPromptVolumes);
             }
             if !was_acc && self.backlight.on_acc_on(now_ms) {
@@ -2566,30 +2625,6 @@ impl MzdCoreEngine {
             .tau_gate
             .poll_route_detailed(now_ms, audio_allowed)
         {
-            let off_src = em
-                .cmds
-                .iter()
-                .find_map(|c| match *c {
-                    HwBusCommand::TauSourceSelect { old_src, .. } => Some(old_src),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            let soft_unmute = em.cmds.iter().any(|c| {
-                matches!(
-                    *c,
-                    HwBusCommand::TauMute {
-                        muted: false,
-                        mute_type: crate::audio::MUTE_TYPE_SOFT
-                    }
-                )
-            });
-            let reason_suffix = match em.reason {
-                TauRouteReason::ColdBoot => String::new(),
-                TauRouteReason::PrewakeAccWake { bose_confirmed } => {
-                    format!(" prewake_acc_wake=true bose_confirmed={bose_confirmed}")
-                }
-                TauRouteReason::LateBoseReroute => " reroute_on_bose_wake=true".to_string(),
-            };
             let tx_suffix = match self.cfg.bus_tx_wire_fmt {
                 Some(fmt_fn) if !em.cmds.is_empty() => {
                     let joined = em
@@ -2602,21 +2637,46 @@ impl MzdCoreEngine {
                 }
                 _ => String::new(),
             };
-            self.flight.record(
-                now_ms,
-                "audio",
-                &format!(
-                    "tau_routed cmumedia off_src=0x{off_src:02x} timeout={} soft_unmute={soft_unmute}{reason_suffix}{tx_suffix}",
-                    !had_last_mode
-                ),
-            );
+            if em.seq_started {
+                let reason_suffix = match em.reason {
+                    TauRouteReason::ColdBoot => String::new(),
+                    TauRouteReason::PrewakeAccWake { bose_confirmed } => {
+                        format!(" prewake_acc_wake=true bose_confirmed={bose_confirmed}")
+                    }
+                    TauRouteReason::LateBoseReroute => " reroute_on_bose_wake=true".to_string(),
+                    TauRouteReason::ClosedLoopRetry { attempt } => {
+                        format!(" retry=true attempt={attempt}")
+                    }
+                };
+                self.flight.record(
+                    now_ms,
+                    "audio",
+                    &format!(
+                        "tau_routed cmumedia off_src=0x{:02x} timeout={} soft_unmute={}{reason_suffix}{tx_suffix}",
+                        em.off_src, !had_last_mode, em.soft_unmute
+                    ),
+                );
+            } else {
+                self.flight.record(
+                    now_ms,
+                    "audio",
+                    &format!(
+                        "tau_route_step attempt={} done={}{tx_suffix}",
+                        em.attempt, em.seq_completed
+                    ),
+                );
+            }
             out.bus_tx.extend(em.cmds);
-            let stream_tx = self
-                .audio
-                .sync_tau_router_after_route(now_ms, em.reason == TauRouteReason::LateBoseReroute);
-            if !stream_tx.is_empty() {
-                self.record_tau_stream_tx(now_ms, &stream_tx);
-                out.bus_tx.extend(stream_tx);
+            if em.seq_completed {
+                let force_resync = matches!(
+                    em.reason,
+                    TauRouteReason::LateBoseReroute | TauRouteReason::ClosedLoopRetry { .. }
+                );
+                let stream_tx = self.audio.sync_tau_router_after_route(now_ms, force_resync);
+                if !stream_tx.is_empty() {
+                    self.record_tau_stream_tx(now_ms, &stream_tx);
+                    out.bus_tx.extend(stream_tx);
+                }
             }
         }
 
@@ -5760,33 +5820,40 @@ mod tests {
             "next_poll_timeout_ms must wake on exact +100 ms Bose settle deadline"
         );
 
-        // T_acc + 924 ms (24,420 ms = +100 ms settle): emits exact 3-frame CMUMEDIA sequence!
-        let route_tick = eng.tick(24_420);
+        // T_acc + 924 ms (24,420 ms = +100 ms settle): emits exact 3-frame CMUMEDIA sequence
+        // spaced 60 ms apart (`24,420` EventMute ON -> `24,480` SourceSelect -> `24,540` EventMute OFF)!
+        let step0 = eng.tick(24_420);
+        assert_eq!(
+            step0.bus_tx,
+            vec![HwBusCommand::TauMute {
+                muted: true,
+                mute_type: crate::audio::MUTE_TYPE_EVENT,
+            }]
+        );
+        assert!(!eng.audio.tau_gate.routed);
+        assert_eq!(eng.next_poll_timeout_ms(24_475), 5);
+        assert!(!has_tau_route_cmd(&eng.tick(24_479).bus_tx));
+        let step1 = eng.tick(24_480);
+        assert_eq!(
+            step1.bus_tx,
+            vec![HwBusCommand::TauSourceSelect {
+                new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                old_src: crate::audio::AUDIO_SRC_NONE,
+            }]
+        );
+        assert_eq!(eng.next_poll_timeout_ms(24_535), 5);
+        let step2 = eng.tick(24_540);
         assert!(eng.audio.tau_gate.routed);
         assert_eq!(
-            route_tick.bus_tx,
-            vec![
-                HwBusCommand::TauMute {
-                    muted: true,
-                    mute_type: crate::audio::MUTE_TYPE_EVENT,
-                },
-                HwBusCommand::TauSourceSelect {
-                    new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
-                    old_src: crate::audio::AUDIO_SRC_NONE,
-                },
-                HwBusCommand::TauMute {
-                    muted: false,
-                    mute_type: crate::audio::MUTE_TYPE_EVENT,
-                },
-            ]
-        );
-        assert_eq!(
-            eng.next_poll_timeout_ms(24_421),
-            100,
-            "once routed and bose_false refuted, reactor returns to 100 ms idle"
+            step2.bus_tx,
+            vec![HwBusCommand::TauMute {
+                muted: false,
+                mute_type: crate::audio::MUTE_TYPE_EVENT,
+            }]
         );
 
-        // T_route + 53 ms (24,473 ms): Bose replies with real Media vol=11 -> updates silently (`ui=0`)!
+        // T_route + 53 ms (24,593 ms): Bose replies with real Media vol=11 -> updates silently
+        // (`ui=0`), confirms routing, and cancels remaining retries -> reactor returns to 100 ms idle!
         let real_vol = eng.on_bus_events(
             &[HwBusEvent::AmpStatus2(crate::bus::AmpStatus2Snapshot {
                 event_mute: Some(false),
@@ -5798,7 +5865,13 @@ mod tests {
                 volume: Some(11),
                 ..crate::bus::AmpStatus2Snapshot::default()
             })],
-            24_473,
+            24_593,
+        );
+        assert!(eng.audio.tau_gate.is_route_confirmed());
+        assert_eq!(
+            eng.next_poll_timeout_ms(24_594),
+            100,
+            "once routed, confirmed, and bose_false refuted, reactor returns to 100 ms idle"
         );
         assert_eq!(eng.audio.media_volume(), 11);
         let sync_ui = real_vol
@@ -5814,7 +5887,7 @@ mod tests {
             "post-route Bose vol=11 sync must NOT flash an unsolicited Volume HUD"
         );
 
-        // Post-settle user knob turn (`25,000 ms`, `11 -> 12`) pops Volume HUD cleanly!
+        // Post-settle user knob turn (`25,100 ms`, `> 500 ms` after `24,540`, `11 -> 12`) pops Volume HUD cleanly!
         let user_turn = eng.on_bus_events(
             &[HwBusEvent::AmpStatus2(crate::bus::AmpStatus2Snapshot {
                 event_mute: Some(false),
@@ -5826,7 +5899,7 @@ mod tests {
                 volume: Some(12),
                 ..crate::bus::AmpStatus2Snapshot::default()
             })],
-            25_000,
+            25_100,
         );
         let turn_ui = user_turn
             .hal_events
@@ -5878,17 +5951,33 @@ mod tests {
             }],
             863,
         );
-        // Routes immediately on the very same millisecond (`0 ms` added delay!).
-        let route_tick = eng.tick(863);
-        assert!(eng.audio.tau_gate.routed);
-        assert!(route_tick.bus_tx.contains(&HwBusCommand::TauSourceSelect {
+        // Starts spaced sequence immediately on the very same millisecond (`0 ms` added delay!):
+        // `863` EventMute ON -> `923` SourceSelect -> `983` EventMute OFF.
+        let step0 = eng.tick(863);
+        assert!(step0.bus_tx.contains(&HwBusCommand::TauMute {
+            muted: true,
+            mute_type: crate::audio::MUTE_TYPE_EVENT,
+        }));
+        let step1 = eng.tick(923);
+        assert!(step1.bus_tx.contains(&HwBusCommand::TauSourceSelect {
             new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
             old_src: crate::audio::AUDIO_SRC_NONE,
         }));
+        let _ = eng.tick(983);
+        assert!(eng.audio.tau_gate.routed);
 
-        // Confirmation `AmpTrim(bose=true)` at 917 ms must NOT schedule a re-route.
-        let _ = eng.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: true }], 917);
-        assert_eq!(eng.next_poll_timeout_ms(917), 100);
+        // Confirmation `AmpTrim(bose=true)` + `SoundSelectStatus(CMUMEDIA)` must NOT schedule a re-route.
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::AmpTrim { bose_amp: true },
+                HwBusEvent::SoundSelectStatus(crate::bus::SoundSelectStatusSnapshot {
+                    active_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                    ..crate::bus::SoundSelectStatusSnapshot::default()
+                }),
+            ],
+            990,
+        );
+        assert_eq!(eng.next_poll_timeout_ms(990), 100);
         assert!(!has_tau_route_cmd(&eng.tick(1_200).bus_tx));
 
         let log = dump_flight_log(&mut eng, 1_300);
@@ -5927,53 +6016,76 @@ mod tests {
         let _ = eng.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: false }], 10_225);
         assert!(eng.audio.is_bose());
 
-        // No `bose=true` by +1,199 ms -> still waiting; exact +1,200 ms fires bounded fallback!
+        // No `bose=true` by +1,199 ms -> still waiting; exact +1,200 ms starts bounded fallback!
         assert_eq!(eng.next_poll_timeout_ms(11_195), 5);
         assert!(!has_tau_route_cmd(&eng.tick(11_199).bus_tx));
-        let fb_tick = eng.tick(11_200);
-        assert!(eng.audio.tau_gate.routed);
-        assert!(fb_tick.bus_tx.contains(&HwBusCommand::TauSourceSelect {
+        let fb0 = eng.tick(11_200);
+        assert!(fb0.bus_tx.contains(&HwBusCommand::TauMute {
+            muted: true,
+            mute_type: crate::audio::MUTE_TYPE_EVENT,
+        }));
+        let fb1 = eng.tick(11_260);
+        assert!(fb1.bus_tx.contains(&HwBusCommand::TauSourceSelect {
             new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
             old_src: crate::audio::AUDIO_SRC_NONE,
         }));
+        let _ = eng.tick(11_320);
+        assert!(eng.audio.tau_gate.routed);
 
-        // Guest starts a Nav prompt at 11_300 (before slow Bose amp finishes waking at 11_500).
+        // Guest starts a Nav prompt at 11_350 (before slow Bose amp finishes waking at 11_500).
         let (_, nav_out) = eng.handle_command(
             HalCommand::SetAudioFocus {
                 stream: AudioStream::Nav,
                 active: true,
             },
-            11_300,
+            11_350,
         );
         assert_eq!(nav_out.bus_tx, vec![HwBusCommand::TauNaviInterrupt(true)]);
 
         // Slow Bose amp wakes at T_acc + 1,500 ms (11_500): refutes deferred `bose=false` AND
-        // schedules EXACTLY ONE self-healing re-route +100 ms later (11_600)!
+        // schedules EXACTLY ONE self-healing re-route +100 ms later (11_600 -> 11_660 -> 11_720)!
         let _ = eng.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: true }], 11_500);
         assert_eq!(eng.next_poll_timeout_ms(11_595), 5);
         assert!(!has_tau_route_cmd(&eng.tick(11_599).bus_tx));
 
-        let heal_tick = eng.tick(11_600);
+        let heal0 = eng.tick(11_600);
         assert_eq!(
-            heal_tick.bus_tx,
+            heal0.bus_tx,
+            vec![HwBusCommand::TauMute {
+                muted: true,
+                mute_type: crate::audio::MUTE_TYPE_EVENT,
+            }]
+        );
+        let heal1 = eng.tick(11_660);
+        assert_eq!(
+            heal1.bus_tx,
+            vec![HwBusCommand::TauSourceSelect {
+                new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                old_src: crate::audio::AUDIO_SRC_NONE,
+            }]
+        );
+        let heal2 = eng.tick(11_720);
+        assert_eq!(
+            heal2.bus_tx,
             vec![
-                HwBusCommand::TauMute {
-                    muted: true,
-                    mute_type: crate::audio::MUTE_TYPE_EVENT,
-                },
-                HwBusCommand::TauSourceSelect {
-                    new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
-                    old_src: crate::audio::AUDIO_SRC_NONE,
-                },
                 HwBusCommand::TauMute {
                     muted: false,
                     mute_type: crate::audio::MUTE_TYPE_EVENT,
                 },
-                // Active Nav stream MUST be re-synced right after CMUMEDIA re-route!
+                // Active Nav stream MUST be re-synced right after spaced CMUMEDIA re-route finishes!
                 HwBusCommand::TauNaviInterrupt(true),
             ]
         );
-        assert_eq!(eng.next_poll_timeout_ms(11_601), 100);
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::SoundSelectStatus(
+                crate::bus::SoundSelectStatusSnapshot {
+                    active_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                    ..crate::bus::SoundSelectStatusSnapshot::default()
+                },
+            )],
+            11_750,
+        );
+        assert_eq!(eng.next_poll_timeout_ms(11_751), 100);
 
         // Passing 12_000 (T_acc + 2,000 ms) must NOT drop `bose_amp` (refuted at 11_500), and
         // repeated `bose=true` echoes must NEVER trigger a second re-route (no infinite loop!).
@@ -6027,13 +6139,24 @@ mod tests {
         let _ = non_bose.on_gpio106_acc(true, 5_000);
         assert_eq!(non_bose.next_poll_timeout_ms(5_895), 5);
         assert!(!has_tau_route_cmd(&non_bose.tick(5_899).bus_tx));
-        let nb_route = non_bose.tick(5_900);
-        assert!(non_bose.audio.tau_gate.routed);
+        let _ = non_bose.tick(5_900);
+        let nb_route = non_bose.tick(5_960);
         assert!(nb_route.bus_tx.contains(&HwBusCommand::TauSourceSelect {
             new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
             old_src: crate::audio::AUDIO_SRC_NONE,
         }));
-        assert_eq!(non_bose.next_poll_timeout_ms(5_901), 100);
+        let _ = non_bose.tick(6_020);
+        assert!(non_bose.audio.tau_gate.routed);
+        let _ = non_bose.on_bus_events(
+            &[HwBusEvent::SoundSelectStatus(
+                crate::bus::SoundSelectStatusSnapshot {
+                    active_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                    ..crate::bus::SoundSelectStatusSnapshot::default()
+                },
+            )],
+            6_040,
+        );
+        assert_eq!(non_bose.next_poll_timeout_ms(6_041), 100);
 
         // 2. Storage card moved from a Bose car to a genuine non-Bose car: `bose_amp=true` starts
         //    optimistic, suppresses `bose=false` at +225 ms, routes fallback at +1,200 ms, and
@@ -6070,7 +6193,18 @@ mod tests {
             .all(|e| !matches!(e, HalEvent::Audio { .. })));
 
         let _ = moved.tick(11_200);
+        let _ = moved.tick(11_260);
+        let _ = moved.tick(11_320);
         assert!(moved.audio.tau_gate.routed);
+        let _ = moved.on_bus_events(
+            &[HwBusEvent::SoundSelectStatus(
+                crate::bus::SoundSelectStatusSnapshot {
+                    active_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                    ..crate::bus::SoundSelectStatusSnapshot::default()
+                },
+            )],
+            11_350,
+        );
         assert!(moved.audio.is_bose());
         assert_eq!(moved.next_poll_timeout_ms(11_995), 5);
         let pre_exp = moved.tick(11_999);
@@ -6119,6 +6253,8 @@ mod tests {
             802,
         );
         assert!(has_tau_route_cmd(&eng.tick(803).bus_tx));
+        let _ = eng.tick(863);
+        let _ = eng.tick(923);
         assert!(eng.audio.tau_gate.routed);
 
         // ACC drops OFF -> enters Quiescing after debounce (`500 ms`).
@@ -6137,12 +6273,14 @@ mod tests {
         let _ = eng.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: false }], 10_825);
         let _ = eng.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: true }], 11_425);
         assert!(!has_tau_route_cmd(&eng.tick(11_524).bus_tx));
-        let rerouted = eng.tick(11_525);
-        assert!(eng.audio.tau_gate.routed);
+        let _ = eng.tick(11_525);
+        let rerouted = eng.tick(11_585);
         assert!(rerouted.bus_tx.contains(&HwBusCommand::TauSourceSelect {
             new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
             old_src: crate::audio::AUDIO_SRC_NONE,
         }));
+        let _ = eng.tick(11_645);
+        assert!(eng.audio.tau_gate.routed);
 
         // Aborted ACC-ON pulse (ACC OFF mid-wake while `bose=false` is deferred) cancels the
         // pending non-Bose drop so `bose_amp` never spuriously flips while ACC is OFF!
@@ -6227,9 +6365,21 @@ mod tests {
         assert!(!find_ui(&early_mute).user_initiated);
         let _ = pw.on_bus_events(&[HwBusEvent::EntertainmentMute(false)], 24_328);
 
-        // Routes cleanly at 24_420, and post-settle knob turn at 25_000 pops HUD immediately!
+        // Routes cleanly spaced at 24_420 -> 24_480 -> 24_540, confirms via 0x019D, and
+        // post-settle knob turn at 25_100 (> 500 ms after 24_540) pops HUD immediately!
         assert!(has_tau_route_cmd(&pw.tick(24_420).bus_tx));
-        let user_turn = pw.on_bus_events(&[vol_frame(12)], 25_000);
+        assert!(has_tau_route_cmd(&pw.tick(24_480).bus_tx));
+        assert!(has_tau_route_cmd(&pw.tick(24_540).bus_tx));
+        let _ = pw.on_bus_events(
+            &[HwBusEvent::SoundSelectStatus(
+                crate::bus::SoundSelectStatusSnapshot {
+                    active_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                    ..crate::bus::SoundSelectStatusSnapshot::default()
+                },
+            )],
+            24_560,
+        );
+        let user_turn = pw.on_bus_events(&[vol_frame(12)], 25_100);
         assert!(find_ui(&user_turn).user_initiated);
         assert_eq!(find_ui(&user_turn).level, 12);
 
@@ -6260,7 +6410,9 @@ mod tests {
             802,
         );
         let _ = q.tick(803);
-        let _ = q.on_bus_events(&[vol_frame(11)], 900);
+        let _ = q.tick(863);
+        let _ = q.tick(923);
+        let _ = q.on_bus_events(&[vol_frame(11)], 950);
         assert_eq!(q.audio.media_volume(), 11);
 
         // ACC OFF -> Quiescing -> ACC ON at 10_600:
@@ -6278,15 +6430,18 @@ mod tests {
         let _ = q.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: false }], 10_829);
         let _ = q.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: true }], 11_425);
         assert!(has_tau_route_cmd(&q.tick(11_525).bus_tx));
+        assert!(has_tau_route_cmd(&q.tick(11_585).bus_tx));
+        assert!(has_tau_route_cmd(&q.tick(11_645).bus_tx));
 
-        let q_restore = q.on_bus_events(&[vol_frame(11)], 11_578);
+        let q_restore = q.on_bus_events(&[vol_frame(11)], 11_698);
         assert_eq!(q.audio.media_volume(), 11);
+        assert!(q.audio.tau_gate.is_route_confirmed());
         assert!(
             !find_ui(&q_restore).user_initiated,
             "post-route Bose vol=11 sync at T_route + 53 ms must NOT flash Volume HUD"
         );
 
-        let q_knob = q.on_bus_events(&[vol_frame(12)], 12_100);
+        let q_knob = q.on_bus_events(&[vol_frame(12)], 12_200);
         assert!(find_ui(&q_knob).user_initiated);
         assert_eq!(find_ui(&q_knob).level, 12);
     }
@@ -6507,10 +6662,12 @@ mod tests {
             .eq_values()
             .contains_key(&AudioEqParam::SpeedVolume));
 
-        // +100 ms settle routes CMUMEDIA cleanly.
-        let route_tick = eng.tick(10_924);
+        // +100 ms settle starts spaced CMUMEDIA route cleanly (`10_924` -> `10_984` -> `11_044`).
+        let route_tick0 = eng.tick(10_924);
+        assert!(has_tau_route_cmd(&route_tick0.bus_tx));
+        let _ = eng.tick(10_984);
+        let _ = eng.tick(11_044);
         assert!(eng.audio.tau_gate.routed);
-        assert!(has_tau_route_cmd(&route_tick.bus_tx));
     }
 
     #[test]
@@ -6729,5 +6886,293 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave25b_w25_boot002_prewake_dropped_01b4_bounded_retry_019d_confirm_and_zero_hud_flash() {
+        use crate::bus::{
+            SoundSelectStatusSnapshot, TauStatusSnapshot, TAU_CONNECT_CONNECTED,
+            TAU_CONNECT_DISCONNECTED,
+        };
+
+        // Exact real-car Wave 25 `boot-002` Pre-Wake replay (`acc=false, prewake=true, bose=true`):
+        // - Pre-Wake: VBS Ready @ 858, LastMode @ 860, VolMgr @ 864 -> ZERO TAU route TX.
+        // - ACC ON @ 5,423 ms -> emits `TauQueryStatus` (0x01D5 [95,01]) + `TauGetPromptVolumes`,
+        //   ZERO premature TAU route TX at T+0.
+        // - VIP replies `0x0195 Disconnected (2)` @ 5,440 ms; TAU placeholder `0x019B vol=0` @ 5,654;
+        //   transient `0x019C bose=false` @ 5,655 (deferred!); `0x019C bose=true` @ 6,252.
+        // - Because `0x0195` explicitly said `Disconnected`, gate waits for `0x0195 Connected (1)`
+        //   @ 6,300 ms -> +100 ms settle starts Attempt #1 @ 6,400 ms (60 ms spaced!).
+        // - Waking TAU drops Attempt #1 (sends `0x019D active_src=0x00`) & Retry #1 (+600 ms = 7,000);
+        //   Retry #2 (+1,400 ms = 7,800) succeeds -> TAU replies `0x019D active_src=0x10` @ 7,890
+        //   (while `EventMute OFF` STILL fires at 7,920!) and `0x019B vol=9` @ 7,950 (SILENT `ui=0`!).
+        // - Remaining retries (+2,600 / +4,200 ms) are cancelled immediately (`next_poll_timeout_ms=100`);
+        //   post-settle physical knob turn @ 8,500 pops Volume HUD (`ui=1`).
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bose_amp: true,
+                power: crate::power::PowerConfig {
+                    prewake_enabled: true,
+                    prewake_timeout_ms: crate::power::PREWAKE_DEFAULT_HOLD_MS,
+                    init_acc_on: false,
+                },
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        assert!(eng.power.stealth_dark);
+
+        let _ = eng.on_bus_events(&[HwBusEvent::VbsReady], 858);
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::LastMode {
+                ent_muted: false,
+                active_src: 0x23,
+                prev_src: 0x03,
+                broadcast_src: 0x03,
+                current_src: 0x00,
+            }],
+            860,
+        );
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::PromptVolumes {
+                bthf_vol: 25,
+                ringtone_vol: 14,
+                navi_vol: 28,
+            }],
+            864,
+        );
+        assert!(!has_tau_route_cmd(&eng.tick(4_000).bus_tx));
+
+        // 1. ACC ON @ 5,423 ms -> proactively sends `0x01D5 [95, 01]` (`TauQueryStatus`) + `0x0244`.
+        let acc_out = eng.on_gpio106_acc(true, 5_423);
+        assert!(acc_out.bus_tx.contains(&HwBusCommand::TauQueryStatus));
+        assert!(acc_out.bus_tx.contains(&HwBusCommand::TauGetPromptVolumes));
+        assert!(!has_tau_route_cmd(&acc_out.bus_tx));
+
+        // 2. VIP replies `0x0195 Disconnected (2)` @ 5,440 ms while TAU is still powered off.
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::TauStatus(
+                TauStatusSnapshot {
+                    tau_type: Some(0),
+                    dest_code: Some(1),
+                    xm_config: Some(1),
+                    connect_standby: Some(TAU_CONNECT_DISCONNECTED),
+                    rses_connect: Some(0),
+                    aux_connect: Some(0),
+                    dab_config: Some(0),
+                    ..TauStatusSnapshot::default()
+                }
+                .with_raw(&[0x7f, 0x00, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00]),
+            )],
+            5_440,
+        );
+
+        // 3. TAU placeholder `0x019B vol=0` @ 5,654 + transient `0x019C bose=false` @ 5,655 + `bose=true` @ 6,252.
+        let vol_frame = |vol| {
+            HwBusEvent::AmpStatus2(crate::bus::AmpStatus2Snapshot {
+                event_mute: Some(false),
+                sw_mute: Some(false),
+                system_mute: Some(false),
+                bthf_vol_active: Some(false),
+                ringtone_vol_active: Some(false),
+                navi_vol_active: Some(false),
+                volume: Some(vol),
+                ..crate::bus::AmpStatus2Snapshot::default()
+            })
+        };
+        let _ = eng.on_bus_events(&[vol_frame(0)], 5_654);
+        let _ = eng.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: false }], 5_655);
+        assert!(eng.audio.is_bose());
+        let _ = eng.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: true }], 6_252);
+
+        // Even at 6,352 (+100 ms after bose=true), `0x0195` still says Disconnected -> waits for
+        // `0x0195 Connected (1)` (bounded by 5,423 + 1,200 = 6,623)!
+        assert!(!has_tau_route_cmd(&eng.tick(6_299).bus_tx));
+
+        // 4. `0x0195 Connected (1)` arrives @ 6,300 -> +100 ms settle starts Attempt #1 @ 6,400!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::TauStatus(
+                TauStatusSnapshot {
+                    tau_type: Some(0),
+                    dest_code: Some(1),
+                    xm_config: Some(1),
+                    connect_standby: Some(TAU_CONNECT_CONNECTED),
+                    rses_connect: Some(0),
+                    aux_connect: Some(0),
+                    dab_config: Some(0),
+                    ..TauStatusSnapshot::default()
+                }
+                .with_raw(&[0x7f, 0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00]),
+            )],
+            6_300,
+        );
+        assert_eq!(eng.next_poll_timeout_ms(6_395), 5);
+        assert!(!has_tau_route_cmd(&eng.tick(6_399).bus_tx));
+
+        // Attempt #1 spaced 60 ms apart (`6,400` -> `6,460` -> `6,520`).
+        let a1_s0 = eng.tick(6_400);
+        assert_eq!(
+            a1_s0.bus_tx,
+            vec![HwBusCommand::TauMute {
+                muted: true,
+                mute_type: crate::audio::MUTE_TYPE_EVENT,
+            }]
+        );
+        assert!(!has_tau_route_cmd(&eng.tick(6_459).bus_tx));
+        let a1_s1 = eng.tick(6_460);
+        assert_eq!(
+            a1_s1.bus_tx,
+            vec![HwBusCommand::TauSourceSelect {
+                new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                old_src: crate::audio::AUDIO_SRC_NONE,
+            }]
+        );
+        let a1_s2 = eng.tick(6_520);
+        assert_eq!(
+            a1_s2.bus_tx,
+            vec![HwBusCommand::TauMute {
+                muted: false,
+                mute_type: crate::audio::MUTE_TYPE_EVENT,
+            }]
+        );
+        assert!(eng.audio.tau_gate.routed);
+        assert!(!eng.audio.tau_gate.is_route_confirmed());
+
+        // 5. Waking TAU dropped Attempt #1 (`0x019D active_src=0x00 NONE` does NOT confirm!).
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::SoundSelectStatus(
+                SoundSelectStatusSnapshot {
+                    active_src: 0x00,
+                    interrupt_idx: 0,
+                    ducking_state: 0,
+                    ..SoundSelectStatusSnapshot::default()
+                }
+                .with_raw(&[0x01, 0x00, 0x00, 0x00]),
+            )],
+            6_600,
+        );
+        assert!(!eng.audio.tau_gate.is_route_confirmed());
+
+        // 6. Retry #1 fires at 6,400 + 600 = 7,000 ms (spaced 60 ms apart: 7,000 / 7,060 / 7,120).
+        assert!(!has_tau_route_cmd(&eng.tick(6_999).bus_tx));
+        let r1_s0 = eng.tick(7_000);
+        assert_eq!(
+            r1_s0.bus_tx,
+            vec![HwBusCommand::TauMute {
+                muted: true,
+                mute_type: crate::audio::MUTE_TYPE_EVENT,
+            }]
+        );
+        let r1_s1 = eng.tick(7_060);
+        assert_eq!(
+            r1_s1.bus_tx,
+            vec![HwBusCommand::TauSourceSelect {
+                new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                old_src: crate::audio::AUDIO_SRC_NONE,
+            }]
+        );
+        let r1_s2 = eng.tick(7_120);
+        assert_eq!(
+            r1_s2.bus_tx,
+            vec![HwBusCommand::TauMute {
+                muted: false,
+                mute_type: crate::audio::MUTE_TYPE_EVENT,
+            }]
+        );
+        assert!(!eng.audio.tau_gate.is_route_confirmed());
+
+        // 7. Retry #2 fires at 6,400 + 1,400 = 7,800 ms (7,800 EventMute ON -> 7,860 SourceSelect).
+        assert!(!has_tau_route_cmd(&eng.tick(7_799).bus_tx));
+        assert!(has_tau_route_cmd(&eng.tick(7_800).bus_tx));
+        assert_eq!(
+            eng.tick(7_860).bus_tx,
+            vec![HwBusCommand::TauSourceSelect {
+                new_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                old_src: crate::audio::AUDIO_SRC_NONE,
+            }]
+        );
+
+        // TAU accepts Retry #2 and emits `0x019D active_src=0x10 CMUMEDIA` at 7,890 ms!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::SoundSelectStatus(
+                SoundSelectStatusSnapshot {
+                    active_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                    interrupt_idx: 0,
+                    ducking_state: 0,
+                    ..SoundSelectStatusSnapshot::default()
+                }
+                .with_raw(&[0x01, 0x10, 0x00, 0x00]),
+            )],
+            7_890,
+        );
+        assert!(eng.audio.tau_gate.is_route_confirmed());
+
+        // EventMute OFF MUST STILL emit at 7,920 ms (never leave TAU stuck event-muted!).
+        let r2_s2 = eng.tick(7_920);
+        assert_eq!(
+            r2_s2.bus_tx,
+            vec![HwBusCommand::TauMute {
+                muted: false,
+                mute_type: crate::audio::MUTE_TYPE_EVENT,
+            }]
+        );
+        assert_eq!(
+            eng.next_poll_timeout_ms(7_921),
+            100,
+            "confirmation must cancel remaining retries immediately -> 100 ms idle"
+        );
+
+        // 8. Initial post-retry `0x019B vol=9` @ 7,950 hydrates silently (`ui=0`, ZERO Volume HUD!).
+        let recover_vol = eng.on_bus_events(&[vol_frame(9)], 7_950);
+        let recover_ui = recover_vol
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .expect("VolumeUi on recovery");
+        assert!(
+            !recover_ui.user_initiated,
+            "initial post-retry 0x019B vol=9 must NOT flash unsolicited Volume HUD"
+        );
+        assert_eq!(eng.audio.media_volume(), 9);
+
+        // 9. Remaining retry timestamps (`9,000` & `10,600`) emit ZERO TAU route commands!
+        assert!(!has_tau_route_cmd(&eng.tick(9_000).bus_tx));
+        assert!(!has_tau_route_cmd(&eng.tick(10_600).bus_tx));
+
+        // 10. Post-settle physical volume knob turn (`8,500 ms` -> `> 500 ms` after `7,920`, `9 -> 10`)
+        //     immediately pops Volume HUD (`ui=1`)!
+        let knob_turn = eng.on_bus_events(&[vol_frame(10)], 8_500);
+        let knob_ui = knob_turn
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .expect("VolumeUi on knob turn");
+        assert!(knob_ui.user_initiated);
+        assert_eq!(knob_ui.level, 10);
+
+        // Verify flight recorder contains every single Wave 25B telemetry milestone!
+        let log = dump_flight_log(&mut eng, 10_700);
+        assert!(
+            log.contains("tau_status connect=Some(2)(Disconnected)"),
+            "{log}"
+        );
+        assert!(
+            log.contains("tau_status connect=Some(1)(Connected)"),
+            "{log}"
+        );
+        assert!(log.contains("tau_route_step attempt=1 done=false"), "{log}");
+        assert!(log.contains("tau_route_step attempt=1 done=true"), "{log}");
+        assert!(log.contains("retry=true attempt=2"), "{log}");
+        assert!(log.contains("retry=true attempt=3"), "{log}");
+        assert!(
+            log.contains("sound_select active_src=0x10 int=0 duck=0 confirmed=true raw=01100000"),
+            "{log}"
+        );
     }
 }

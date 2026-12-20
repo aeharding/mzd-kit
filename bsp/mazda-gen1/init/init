@@ -270,18 +270,40 @@ launch_alsa() {
     fi
 }
 
-# Idempotent FMVSS 111 backup camera pipeline + mzd-cam daemon (Wave 25: spawned early in Step 1a
-# in parallel with mzdd & mzd-vpu, NEVER blocked behind guest_warmed or ALSA/amixer, and ZERO
-# critical-path media-ctl -p / i2cdump calls; drive-diag.sh captures adv7180-regs & camera-pipe async).
+# Promote early `nice +10` backup camera supervisor & daemon (`mzd-cam`) immediately to
+# normal `nice 0` on `/run/mzd/reverse-early` (FMVSS 111) or `guest_warmed`.
+promote_camera_nice0() {
+    # shellcheck disable=SC2046
+    promote_pids_nice0 \
+        /run/mzd-init/mzd-cam.pid \
+        /run/mzd-init/supervise-mzd-cam.pid \
+        $(pidof mzd-cam 2>/dev/null || true)
+}
+
+# Idempotent FMVSS 111 backup camera pipeline + mzd-cam daemon (Wave 25/25B: spawned early in
+# Step 1a using `lib-boot-fast.sh` ONLY — ZERO `ensure_full_runtime_lib` parse at T=0! Runs at
+# `nice +10` on non-Reverse boots so `media-ctl` never contends with `wlcore`/`hostapd`/`cprxd`
+# or `mzd-guest`, runs at `nice 0` immediately if `/run/mzd/reverse-early` or `guest-warmed-done`
+# already exists, and is promoted to `nice 0` within `<= 25 ms` on Reverse or `guest_warmed`).
+# Optional arg `$1`: nice level (`0` normal default, or `10` for Step 1a non-Reverse launch).
 launch_camera() {
+    _cam_nice="${1:-0}"
     if [ -x /usr/bin/media-ctl ] && [ -x /usr/bin/mzd-cam ] && [ ! -L /usr/bin/mzd-cam ] && [ -c /dev/video6 ] \
         && mkdir /run/mzd-init/cam.lock 2>/dev/null; then
-        ensure_full_runtime_lib
+        if [ "$_cam_nice" != "0" ] \
+            && { { [ -f /run/mzd/reverse-early ] && [ ! -L /run/mzd/reverse-early ]; } \
+                || { [ -f /run/mzd-init/guest-warmed-done ] && [ ! -L /run/mzd-init/guest-warmed-done ]; }; }; then
+            _cam_nice=0
+        fi
         # Configure IPU2 VDIC 60p hardware deinterlacer (CSI1 -> VDIC -> IC_PRP -> IC_PRPVF -> /dev/video6)
         # with 100% automatic fail-safe fallback to proven zero-roll CSI1 -> IC_PRP -> IC_PRPVF weave 30i
         # if MZD_CAM_VDIC=0, ipu2_vdic is absent, or any link/format/verification step fails.
         cam_mode_out=/run/mzd-init/camera-pipeline-mode
-        cam_pipe_line=$(configure_camera_media_pipeline auto /usr/bin/media-ctl "$cam_mode_out" 2>&1 || true)
+        if [ "$_cam_nice" != "0" ]; then
+            cam_pipe_line=$(renice_self_low_prio; configure_camera_media_pipeline auto /usr/bin/media-ctl "$cam_mode_out" 2>&1 || true)
+        else
+            cam_pipe_line=$(configure_camera_media_pipeline auto /usr/bin/media-ctl "$cam_mode_out" 2>&1 || true)
+        fi
         if [ -n "$cam_pipe_line" ]; then
             echo "$cam_pipe_line"
             printf '%s\n' "$cam_pipe_line" >> /tmp/v4l2_cam.log 2>&1
@@ -290,9 +312,24 @@ launch_camera() {
         # pure black free-run (0x0C=0x02, 0x0D=0x88), and 0xF4=0x00 are owned exclusively by the
         # kernel adv7180 driver (patch 0012 + DTS adi,force-bt656-4 & adi,default-input=<0x0e>);
         # ZERO raw userspace i2cset writes and ZERO competing i2cdump / media-ctl -p calls during lock.
-        # Keep FMVSS 111 safety-critical Reverse camera daemon at normal scheduling priority (nice 0).
-        MZD_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
-            /usr/bin/mzd-cam --camera-sock /run/mzd/camera.sock /dev/video6 &
+        # Re-check Reverse / guest-warmed right before launching mzd-cam so a race where either
+        # arrived mid-pipeline spawns mzd-cam directly at normal `nice 0`.
+        if [ "$_cam_nice" != "0" ] \
+            && { { [ -f /run/mzd/reverse-early ] && [ ! -L /run/mzd/reverse-early ]; } \
+                || { [ -f /run/mzd-init/guest-warmed-done ] && [ ! -L /run/mzd-init/guest-warmed-done ]; }; }; then
+            _cam_nice=0
+        fi
+        if [ "$_cam_nice" = "0" ]; then
+            MZD_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
+                /usr/bin/mzd-cam --camera-sock /run/mzd/camera.sock /dev/video6 &
+        else
+            MZD_CAM_MODE_FILE="$cam_mode_out" run_at_nice "$_cam_nice" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
+                /usr/bin/mzd-cam --camera-sock /run/mzd/camera.sock /dev/video6 &
+            if { [ -f /run/mzd/reverse-early ] && [ ! -L /run/mzd/reverse-early ]; } \
+                || { [ -f /run/mzd-init/guest-warmed-done ] && [ ! -L /run/mzd-init/guest-warmed-done ]; }; then
+                promote_camera_nice0
+            fi
+        fi
         boot_stage "mzd_cam_spawned"
     fi
 }
@@ -335,8 +372,8 @@ launch_mzd_services() {
     return 0
 }
 
-# Promote early steady-state `nice +5` radio daemons (`hostapd`, `udhcpd`, `cprxd`) back to
-# normal `nice 0` immediately on `guest_warmed`.
+# Promote early steady-state radio & camera daemons (`hostapd`, `udhcpd`, `cprxd`, `mzd-cam`)
+# back to normal `nice 0` immediately on `guest_warmed`.
 promote_early_radio_nice0() {
     # shellcheck disable=SC2046
     promote_pids_nice0 \
@@ -344,7 +381,9 @@ promote_early_radio_nice0() {
         /run/mzd-init/udhcpd.pid \
         /run/mzd-init/cprxd.pid \
         /run/mzd-init/supervise-cprxd.pid \
-        $(pidof hostapd udhcpd cprxd 2>/dev/null || true)
+        /run/mzd-init/mzd-cam.pid \
+        /run/mzd-init/supervise-mzd-cam.pid \
+        $(pidof hostapd udhcpd cprxd mzd-cam 2>/dev/null || true)
 }
 
 # Idempotent Wi-Fi AP + udhcpd bring-up (default persisted/Ch 11 off Apple 2.4 GHz AWDL social Ch 6
@@ -610,6 +649,121 @@ HEOF
     fi
 }
 
+# Idempotent async `p4` RO -> RW promotion (`promote_p3_persist_rw_async` lives in `lib-boot-fast.sh`!).
+# Called with `0` us delay at `guest-ready` on paired `MZD_EARLY_RADIO=1` boots (overlapping
+# Toshiba eMMC's cold first-write FTL stall with `guest-ready -> guest-warmed`), `150000` us on
+# `reverse-early`, or `150000` us post-`guest-warmed` fallback for unpaired/timeout boots.
+launch_p4_rw_promotion() {
+    _p4_delay_us="${1:-150000}"
+    if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "${MZD_P3_PERSIST_DEFERRED_RW:-0}" -eq 1 ] \
+        && mkdir /run/mzd-init/p4-rw-promote.lock 2>/dev/null; then
+        promote_p3_persist_rw_async "$MZD_PATH_A_DEV" /mnt/p3-persist /run/mzd-init \
+            /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd /var/cache/mesa-shader-cache \
+            /proc/mounts "$_p4_delay_us" &
+    fi
+}
+
+# Idempotent BlueZ + post-`p4-rw-ready` lease-sync / unpaired-sidecar bring-up subshell.
+# Uses strictly `lib-boot-fast.sh` helpers (`wait_for_p4_rw_ready`, `trigger_udhcpd_lease_sync`,
+# `sync_bt_public_addr`, `boot_stage`) so on `MZD_EARLY_RADIO=1` it launches `bluetoothd` the
+# instant `p4-rw-ready` + `dbus` + `bt-addr-ready` complete during `guest-ready -> guest-warmed`!
+launch_bluetooth_stack_async() {
+    mkdir /run/mzd-init/bt-stack.lock 2>/dev/null || return 0
+    (
+        if [ "$MZD_EARLY_RADIO" -eq 0 ]; then
+            if [ "$MZD_VAULT_PRESTAGED" -eq 0 ]; then
+                i=0
+                while [ "$i" -lt 800 ]; do
+                    [ -f /run/mzd-init/persist-ready ] && break
+                    usleep 10000
+                    i=$((i + 1))
+                done
+            fi
+            launch_dbus
+            # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / #47 / #50):
+            # Runs RO before staggered `p4 remount,rw` so TI UART4 `.bts` upload overlaps with eMMC FTL!
+            sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
+        fi
+
+        # Ensure Path A ext4 persistence (`/var/lib/bluetooth` + `/var/lib/greenlight/carplay`) is
+        # RW before launching `bluetoothd` (and `cprxd` on unpaired Boot #1) and before persisting leases!
+        if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ]; then
+            wait_for_p4_rw_ready /run/mzd-init/p4-rw-ready 800 || true
+        fi
+
+        # Flush any DHCP lease granted while `p4` was RO into `/var/lib/greenlight/carplay/dhcp-leases.txt`
+        # (0 eMMC writes on steady-state boots where `dhcp-leases.txt` is already identical!).
+        trigger_udhcpd_lease_sync /run/mzd-init/udhcpd.pid /var/lib/misc/udhcpd.leases "$INIT_DIR/udhcpd-lease-sync.sh" /var/lib/greenlight/carplay/dhcp-leases.txt
+
+        if [ "$MZD_EARLY_RADIO" -eq 1 ]; then
+            launch_dbus
+            # Bounded wait for early `sync_bt_public_addr` (0 ms in steady state; eliminates cold
+            # Reverse + older-Stage-1 race between `mzd-carrier bt-addr` and `bluetoothd`!).
+            _bt_w=0
+            while [ "$_bt_w" -lt 300 ]; do
+                [ -f /run/mzd-init/bt-addr-ready ] && [ ! -L /run/mzd-init/bt-addr-ready ] && break
+                usleep 10000
+                _bt_w=$((_bt_w + 1))
+            done
+        fi
+
+        if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
+            if [ ! -S /run/dbus/system_bus_socket ] && [ -x /usr/bin/dbus-daemon ]; then
+                i=0
+                while [ "$i" -lt 300 ]; do
+                    [ -S /run/dbus/system_bus_socket ] && break
+                    usleep 10000
+                    i=$((i + 1))
+                done
+            fi
+            # Run bluetoothd at normal nice 0 (matching cprxd; mzd-guest stays nice -5) so BT pairing,
+            # Settings UI, and Profile1 fallback never starve behind nice +10 batch jobs.
+            /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
+            boot_stage "bt_ready"
+        fi
+
+        # Launch declarative opt-in sidecar services (idempotent lock: no-op if already launched early!)
+        launch_mzd_services
+
+        # Follow-up lease flush 10 s after `p4-rw-ready` so first-boot iPhone DHCP leases persist cleanly.
+        if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]; then
+            (
+                sleep 10
+                trigger_udhcpd_lease_sync /run/mzd-init/udhcpd.pid /var/lib/misc/udhcpd.leases "$INIT_DIR/udhcpd-lease-sync.sh" /var/lib/greenlight/carplay/dhcp-leases.txt
+            ) &
+        fi
+    ) &
+}
+
+# Callback invoked by `wait_for_guest_first_frame` the instant Frame 1 (`guest_ready`) or
+# Reverse (`reverse_early` / `reverse_during_reveal`) fires:
+# - Promotes `mzd-cam` to `nice 0` immediately on Reverse (FMVSS 111).
+# - On paired `MZD_EARLY_RADIO=1` + `MZD_P3_PERSIST_ACTIVE=1`, starts RO `dbus-daemon`,
+#   `p4 remount,rw` (`0 ms` delay on `guest_ready`, `150 ms` on `reverse_early`), and
+#   `bluetoothd` wait-chain immediately — overlapping Toshiba eMMC FTL with `guest-ready -> guest-warmed`!
+on_guest_first_frame_ready() {
+    _gfr_reason="$1"
+    case "$_gfr_reason" in
+        reverse_early|reverse_during_reveal)
+            promote_camera_nice0
+            ;;
+    esac
+    if [ "$MZD_EARLY_RADIO" -eq 1 ] && [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ]; then
+        case "$_gfr_reason" in
+            guest_ready)
+                launch_dbus
+                launch_p4_rw_promotion 0
+                launch_bluetooth_stack_async
+                ;;
+            reverse_early)
+                launch_dbus
+                launch_p4_rw_promotion 150000
+                launch_bluetooth_stack_async
+                ;;
+        esac
+    fi
+}
+
 boot_stage "init_start"
 parse_cmdline /proc/cmdline
 
@@ -765,33 +919,35 @@ else
     fi
 fi
 
-# 1a. Wave 14A Pre-Reveal Tuning, VPU Prewarm & Early Steady-State RO Radio (~0.60 s):
+# 1a. Wave 14A/25B Pre-Reveal Tuning, VPU Prewarm, Low-Prio Camera & Early Steady-State RO Radio (~0.60 s):
 #     - `lo` + `printk` + `coda_vpu.disable_reorder=1` take < 1 ms (zero forks for sysctls).
 #     - `launch_vpu` starts CODA960's ~409 ms CMA buffer prewarm at `nice +10` RIGHT HERE
-#       (zero GPU usage, zero `p4` RW dependency), completing by ~1.01 s — completely BEFORE
-#       `mzd-guest` opens DRM/EGL (~1.25 s) and reveals backlight (~2.18 s), eliminating the
-#       post-reveal `t = 5.66 s` `251.2 ms` CMA/DMABUF boot stutter!
+#       (zero GPU usage, zero `p4` RW dependency), completing BEFORE DRM/EGL reveal.
+#     - `launch_camera 10 &` configures the camera pipeline using `lib-boot-fast.sh` ONLY (ZERO
+#       `lib-runtime.sh` parse!) at `nice +10` on non-Reverse boots (promoting to `nice 0` immediately
+#       on `/run/mzd/reverse-early` or `guest_warmed`) so 14 `media-ctl` forks never contend with
+#       `wlcore`/`hostapd`/`cprxd` or `mzd-guest`.
 #     - On steady-state paired boots (`MZD_EARLY_RADIO=1`), mount `debugfs` (< 0.5 ms so
 #       `wlcore/sleep_auth` is writable before `hostapd`) and launch `hostapd`+`udhcpd` AND
-#       `sync_bt_public_addr`+`cprxd` (`nice +5`, strictly below `mzd-guest` `nice -5`) right
-#       alongside `mzdd` (~0.60 s instead of ~1.04 s = -450 ms cold CarPlay connect!).
+#       `sync_bt_public_addr`+`cprxd` at **`nice 0`** (`mzd-guest` stays strictly higher priority at
+#       `nice -5`, while `mzd-vpu` and non-Reverse `launch_camera` stay `nice +10`).
 #     - On unpaired Boot #1 / Live-USB Try (`MZD_EARLY_RADIO=0`), radio stays strictly after
 #       the Frame-1 / `guest-warmed` gate + `p4-rw-ready` so fresh pairing writes cleanly to RW `p4`.
 ip link set lo up 2>/dev/null || true
 write_sysctl /proc/sys/kernel/printk "2 4 1 3"
 write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1
 launch_vpu
-launch_camera &
+launch_camera 10 &
 if [ "$MZD_EARLY_RADIO" -eq 1 ]; then
     mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
     boot_stage "early_radio_spawned"
-    start_wifi_ap_stack 5 &
+    start_wifi_ap_stack 0 &
     (
         # 2 ms `changed=false` no-op once Stage 1 injects `local-bd-address`; full fallback on
         # older Stage 1 so `hci0` always holds Mazda's paired BD_ADDR before `cprxd` pages!
         sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
         : > /run/mzd-init/bt-addr-ready 2>/dev/null || true
-        launch_mzd_services 5
+        launch_mzd_services 0
     ) &
 fi
 
@@ -828,22 +984,26 @@ elif [ -x /bin/mzd-guest ] && [ ! -L /bin/mzd-guest ]; then
 fi
 
 # 1c. Uncontested Guest Frame-1 & `/run/mzd/guest-warmed` gate (`<= 1.2 s` Frame 1 + bounded
-#     `<= 1,100 ms` warm hold, aborting within `<= 25 ms` on `/run/mzd/reverse-early` for FMVSS 111)
-#     strictly BEFORE `p4 remount,rw` and `dbus`/`bluetoothd`!
+#     `<= 1,100 ms` warm hold, aborting within `<= 25 ms` on `/run/mzd/reverse-early` for FMVSS 111):
+#     `on_guest_first_frame_ready` overlaps RO `dbus-daemon` + `0 ms` `p4 remount,rw` + `bluetoothd`
+#     with `guest-ready -> guest-warmed` on paired `MZD_EARLY_RADIO=1` boots (and promotes `mzd-cam`
+#     on Reverse), while heavy Step 4e–5 jobs stay strictly post-`guest-warmed`!
 if [ "$MZD_GUEST_LAUNCHED" -eq 1 ]; then
-    wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed || true
+    wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed on_guest_first_frame_ready || true
 fi
 
-# Stamp `/run/mzd-init/guest-warmed-done` strictly BEFORE `promote_early_radio_nice0` so any early
-# radio subshell still mid-probe spawns directly at `nice 0` (and re-sweeps on TOCTOU overlap!).
+# Stamp `/run/mzd-init/guest-warmed-done` strictly BEFORE promoting `mzd-cam` / radio daemons so any
+# subshell still mid-probe spawns directly at `nice 0` (and re-sweeps on TOCTOU overlap!).
 : > /run/mzd-init/guest-warmed-done 2>/dev/null || true
 
-# Promote early `nice +5` radio daemons (and all worker threads) immediately to normal `nice 0`
-# on `guest_warmed`, with +300 ms / +1000 ms follow-ups in case `hostapd` or `cprxd` finished
-# `exec`ing or spawning worker threads right after `guest_warmed`.
+# Promote `mzd-cam` unconditionally (all boot modes) and early radio daemons (defense-in-depth)
+# to normal `nice 0` immediately on `guest_warmed`, with +300 ms / +1000 ms follow-ups.
+promote_camera_nice0
 if [ "$MZD_EARLY_RADIO" -eq 1 ]; then
     promote_early_radio_nice0
     ( usleep 300000 2>/dev/null || true; promote_early_radio_nice0; usleep 700000 2>/dev/null || true; promote_early_radio_nice0 ) &
+else
+    ( usleep 300000 2>/dev/null || true; promote_camera_nice0; usleep 700000 2>/dev/null || true; promote_camera_nice0 ) &
 fi
 
 # Lazy-load deferred/Step-5 helpers from full `lib-runtime.sh` strictly AFTER `guest_warmed`.
@@ -878,89 +1038,19 @@ fi
 #         `hostapd`+`udhcpd`, and `bt-addr` BEFORE 150 ms-staggered `p4 remount,rw`, then gate
 #         `bluetoothd` + `cprxd` strictly behind `p4-rw-ready`.
 #       - Steady-state paired boot (`MZD_EARLY_RADIO=1`): Wi-Fi AP + direct-MGMT `cprxd` are
-#         already live (and just promoted to `nice 0`); defer `dbus-daemon` + `bluetoothd` strictly
-#         behind `p4-rw-ready` (0 RO-BlueZ risk!) and flush any early RO DHCP lease!
+#         already live at `nice 0`, and `dbus` + `0 ms` `p4 remount,rw` + `bluetoothd` already
+#         started at `guest-ready` (idempotent locks below act as fallback on timeout/no-guest!).
 if [ "$MZD_EARLY_RADIO" -eq 0 ]; then
     mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
     launch_dbus
     start_wifi_ap_stack 0 &
 fi
 
-(
-    if [ "$MZD_EARLY_RADIO" -eq 0 ]; then
-        if [ "$MZD_VAULT_PRESTAGED" -eq 0 ]; then
-            i=0
-            while [ "$i" -lt 800 ]; do
-                [ -f /run/mzd-init/persist-ready ] && break
-                usleep 10000
-                i=$((i + 1))
-            done
-        fi
-        launch_dbus
-        # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / #47 / #50):
-        # Runs RO before staggered `p4 remount,rw` so TI UART4 `.bts` upload overlaps with eMMC FTL!
-        sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
-    fi
+launch_bluetooth_stack_async
 
-    # Ensure Path A ext4 persistence (`/var/lib/bluetooth` + `/var/lib/greenlight/carplay`) is
-    # RW before launching `bluetoothd` (and `cprxd` on unpaired Boot #1) and before persisting leases!
-    if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ]; then
-        wait_for_p4_rw_ready /run/mzd-init/p4-rw-ready 800 || true
-    fi
-
-    # Flush any DHCP lease granted while `p4` was RO into `/var/lib/greenlight/carplay/dhcp-leases.txt`
-    # (0 eMMC writes on steady-state boots where `dhcp-leases.txt` is already identical!).
-    trigger_udhcpd_lease_sync /run/mzd-init/udhcpd.pid /var/lib/misc/udhcpd.leases "$INIT_DIR/udhcpd-lease-sync.sh" /var/lib/greenlight/carplay/dhcp-leases.txt
-
-    if [ "$MZD_EARLY_RADIO" -eq 1 ]; then
-        launch_dbus
-        # Bounded wait for early `sync_bt_public_addr` (0 ms in steady state; eliminates cold
-        # Reverse + older-Stage-1 race between `mzd-carrier bt-addr` and `bluetoothd`!).
-        _bt_w=0
-        while [ "$_bt_w" -lt 300 ]; do
-            [ -f /run/mzd-init/bt-addr-ready ] && [ ! -L /run/mzd-init/bt-addr-ready ] && break
-            usleep 10000
-            _bt_w=$((_bt_w + 1))
-        done
-    fi
-
-    if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
-        if [ ! -S /run/dbus/system_bus_socket ] && [ -x /usr/bin/dbus-daemon ]; then
-            i=0
-            while [ "$i" -lt 300 ]; do
-                [ -S /run/dbus/system_bus_socket ] && break
-                usleep 10000
-                i=$((i + 1))
-            done
-        fi
-        # Run bluetoothd at normal nice 0 (matching cprxd; mzd-guest stays nice -5) so BT pairing,
-        # Settings UI, and Profile1 fallback never starve behind nice +10 batch jobs.
-        /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
-        boot_stage "bt_ready"
-    fi
-
-    # Launch declarative opt-in sidecar services (idempotent lock: no-op if already launched early!)
-    launch_mzd_services
-
-    # Follow-up lease flush 10 s after `p4-rw-ready` so first-boot iPhone DHCP leases persist cleanly.
-    if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]; then
-        (
-            sleep 10
-            trigger_udhcpd_lease_sync /run/mzd-init/udhcpd.pid /var/lib/misc/udhcpd.leases "$INIT_DIR/udhcpd-lease-sync.sh" /var/lib/greenlight/carplay/dhcp-leases.txt
-        ) &
-    fi
-) &
-
-# 4c. Staggered background `p4` RO -> RW promotion (`150 ms` delay after RO radio bring-up above!):
-#     Lets `dbus-daemon`, `hostapd` + `wl128x-fw-5-sr.bin`, and `mzd-carrier bt-addr` + TI `.bts`
-#     fault their ~1.5 MiB RO binaries/firmware into RAM and start UART4/SDIO firmware uploads
-#     BEFORE Toshiba MMC04G's ~1.06 s cold first-write FTL stall locks `mmcblk0p4`, overlapping
-#     both hardware radio boots 100% inside the `remount,rw` window while `/` stays `MNT_READONLY`!
-if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "${MZD_P3_PERSIST_DEFERRED_RW:-0}" -eq 1 ]; then
-    promote_p3_persist_rw_async "$MZD_PATH_A_DEV" /mnt/p3-persist /run/mzd-init \
-        /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd /var/cache/mesa-shader-cache \
-        /proc/mounts 150000 &
-fi
+# 4c. Staggered background `p4` RO -> RW promotion (`150 ms` fallback for unpaired/timeout boots;
+#     idempotent no-op when paired `on_guest_first_frame_ready` already launched at `guest-ready`!).
+launch_p4_rw_promotion 150000
 
 # 4d. Zero-write steady-state Mesa shader cache sync-back (strictly internal Path A, NEVER Live-USB!).
 #     Waits for `p4-rw-ready` + post-warm settle, then atomically copies ONLY newly compiled

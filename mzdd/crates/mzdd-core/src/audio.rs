@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Board-agnostic Audio Normalizer (Bose/External TAU + Standard Line DSP, EQ, & Auto Mic Bias).
 
-use crate::bus::{AmpStatus1Snapshot, AmpStatus2Snapshot, HwBusCommand};
+use crate::bus::{
+    AmpStatus1Snapshot, AmpStatus2Snapshot, HwBusCommand, SoundSelectStatusSnapshot,
+    TauStatusSnapshot, TAU_CONNECT_CONNECTED, TAU_CONNECT_DISCONNECTED, TAU_CONNECT_STANDBY,
+};
 use crate::prefs::HwPrefs;
 use mzd_protocol::{
     AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, HalEvent, VolumeEventOrigin,
     VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
     PROMPT_MIN_VOLUME as PROTO_PROMPT_MIN_VOL, STICKY_LATCH_MS as PROTO_STICKY_LATCH_MS,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 pub const AMP_MAX_VOLUME: u8 = AMP_MAX_VOLUME_BOSE;
 pub const MUTE_TYPE_SOFT: u8 = 0x01;
@@ -20,7 +23,21 @@ pub const AUDIO_SRC_BTHF: u8 = 0x13;
 pub const AUDIO_SRC_RINGTONE_PROMPT: u8 = 0x18;
 pub const LAST_MODE_SRC_CARPLAY: u8 = 0x23;
 
-/// Wait timeout for `0x0242` (`LastModeStatus`) after VBS Ready before falling back to `off_src = 0x00`.
+/// Minimum spacing (`60 ms`) between consecutive CAN0 audio control frames (`0x0187` EventMute ON
+/// -> `0x01B4` SourceSelect CMUMEDIA -> `0x0187` EventMute OFF [-> `0x0187` SoftMute OFF]) so
+/// Renesas VIP's 10 ms CAN0 TX loop drains every frame onto Private CAN0 without `EventMute OFF`
+/// overwriting `RAM[0x1bde]` (matches Stock `ControlLogic.lua` 50 ms spacing + 10 ms margin).
+pub const TAU_ROUTE_CMD_SPACING_MS: u64 = 60;
+/// Bounded closed-loop retry offsets (ms from Attempt #1 start) when neither `0x019D`
+/// (`SoundSelect_Status` `active_src == 0x10 CMUMEDIA`) nor a post-route non-zero `0x019B`
+/// volume ACK confirms TAU accepted `CMUMEDIA`. Cancelled immediately on confirmation.
+pub const TAU_ROUTE_RETRY_OFFSETS_MS: [u64; 4] = [600, 1_400, 2_600, 4_200];
+/// Minimum post-ACC elapsed time (`200 ms`) required to trust a post-ACC `0x0195` (`TAU_Status`
+/// `connect_standby == 1`) when no preceding `Standby`/`Disconnected` (`0`/`2`) or `bose=false`
+/// boot transient was observed (guards against stale pre-ACC VIP snapshots).
+pub const TAU_PREWAKE_MIN_CONNECT_ELAPSED_MS: u64 = 200;
+/// Wait timeout for `0x0242` (`LastModeStatus`) / `0x0195` ready after VBS Ready before falling
+/// back cleanly.
 pub const TAU_LAST_MODE_WAIT_TIMEOUT_MS: u64 = 600;
 /// Calm settle (`100 ms`) after post-ACC `0x019c` (`AmpTrim { bose_amp: true }`) arrives so
 /// TAU & Bose MS-CAN handshake is 100% ready before emitting `CMUMEDIA` routing.
@@ -83,10 +100,14 @@ pub enum TauRouteReason {
     /// Normal `acc=true` cold boot (`MSG_VBS_READY + LastMode` or `600 ms` fallback).
     ColdBoot,
     /// Post-PreWake / Post-Quiesce ACC-ON wake window satisfied (`AmpTrim { bose_amp: true }` +
-    /// `100 ms` settle, `1,200 ms` Bose fallback, or `900 ms` non-Bose settle).
+    /// `100 ms` settle, `0x0195` `Connected` + `100 ms` settle, `1,200 ms` Bose fallback, or
+    /// `900 ms` non-Bose settle).
     PrewakeAccWake { bose_confirmed: bool },
     /// One-shot self-healing re-route after a late post-route `AmpTrim { bose_amp: true }`.
     LateBoseReroute,
+    /// Bounded closed-loop retry (`attempt = 2..=5`) after neither `0x019D` (`active_src == 0x10`)
+    /// nor a post-route non-zero `0x019B` volume ACK confirmed TAU accepted `CMUMEDIA`.
+    ClosedLoopRetry { attempt: u8 },
 }
 
 /// Emission bundle returned by [`TauRouteGate::poll_route_detailed`].
@@ -94,6 +115,30 @@ pub enum TauRouteReason {
 pub struct TauRouteEmission {
     pub cmds: Vec<HwBusCommand>,
     pub reason: TauRouteReason,
+    /// 1-based attempt number (`1` = initial / late-Bose route, `2..=5` = closed-loop retry).
+    pub attempt: u8,
+    /// `true` on the first spaced step (`t + 0 ms`) of an attempt.
+    pub seq_started: bool,
+    /// `true` on the final spaced step of an attempt (sets `routed = true` & triggers stream sync).
+    pub seq_completed: bool,
+    /// Resolved `off_src` for flight-recorder logging.
+    pub off_src: u8,
+    /// Whether `SoftMute OFF` (`0x0187 [0xA0, 0x24, 0x01, 0x01]`) is scheduled in this sequence.
+    pub soft_unmute: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScheduledTauTx {
+    due_ms: u64,
+    cmd: HwBusCommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveRouteMeta {
+    reason: TauRouteReason,
+    attempt: u8,
+    off_src: u8,
+    soft_unmute: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,24 +148,57 @@ struct AccWakeWindow {
     saw_bose_boot_transient: bool,
     pending_bose_false_drop: bool,
     bose_ready_at_ms: Option<u64>,
+    saw_tau_not_ready: bool,
+    tau_ready_at_ms: Option<u64>,
 }
 
 impl AccWakeWindow {
     const fn route_ready_at_ms(self) -> u64 {
-        if let Some(bose_ms) = self.bose_ready_at_ms {
-            bose_ms.saturating_add(TAU_POST_BOSE_WAKE_SETTLE_MS)
-        } else if self.bose_expected {
-            self.started_ms.saturating_add(TAU_PREWAKE_BOSE_FALLBACK_MS)
+        if self.bose_expected {
+            let fallback = self.started_ms.saturating_add(TAU_PREWAKE_BOSE_FALLBACK_MS);
+            if let Some(bose_ms) = self.bose_ready_at_ms {
+                if self.saw_tau_not_ready && self.tau_ready_at_ms.is_none() {
+                    fallback
+                } else {
+                    let ready_ms = match self.tau_ready_at_ms {
+                        Some(t) if t > bose_ms => t,
+                        _ => bose_ms,
+                    };
+                    ready_ms.saturating_add(TAU_POST_BOSE_WAKE_SETTLE_MS)
+                }
+            } else {
+                fallback
+            }
         } else {
-            self.started_ms
-                .saturating_add(TAU_PREWAKE_NONBOSE_SETTLE_MS)
+            let fallback = self
+                .started_ms
+                .saturating_add(TAU_PREWAKE_NONBOSE_SETTLE_MS);
+            if let Some(tau_ms) = self.tau_ready_at_ms {
+                let candidate = tau_ms.saturating_add(TAU_POST_BOSE_WAKE_SETTLE_MS);
+                if candidate < fallback {
+                    candidate
+                } else {
+                    fallback
+                }
+            } else {
+                fallback
+            }
         }
     }
 }
 
-/// Observe-only boot & post-ACC wake gate for external amp `CMUMEDIA` routing (`0x0242` or `600 ms`
-/// fallback on normal `acc=true` cold boot; post-ACC TAU/Bose wake settle on Door-Open Stealth
-/// Pre-Wake / Quiesce recovery; one-shot self-healing re-route on late Bose amp wake).
+/// Observe-only boot & post-ACC closed-loop wake gate for external amp `CMUMEDIA` routing:
+/// - Normal `acc=true` cold boot: waits for `0x0242` (or `600 ms` fallback) and any explicit
+///   `0x0195` `Standby`/`Disconnected` readiness transition.
+/// - Door-Open Stealth Pre-Wake / Quiesce recovery: waits for Bose amp wake (`0x019C bose=true`)
+///   + `0x0195` readiness (`+100 ms` settle) or bounded fallback (`1,200 ms` Bose / `900 ms` non-Bose).
+/// - Emits `EventMute ON (0x0187)` -> `60 ms` -> `SourceSelect CMUMEDIA (0x01B4)` -> `60 ms` ->
+///   `EventMute OFF (0x0187)` [-> `60 ms` -> `SoftMute OFF (0x0187)`] via a non-blocking
+///   tick-scheduled TX queue so VIP's 10 ms CAN0 TX loop drains every frame cleanly.
+/// - Tracks closed-loop confirmation via `0x019D` (`active_src == 0x10 CMUMEDIA`) OR post-route
+///   non-zero `0x019B` volume ACK, retrying up to 4 bounded times (`+600`, `+1400`, `+2600`,
+///   `+4200 ms`) and cancelling immediately on confirmation (never leaving `EventMute ON` open!).
+///
 /// Never emits bus commands while `audio_allowed == false` (stealth pre-wake / ACC-OFF).
 #[derive(Debug, Default, Clone)]
 pub struct TauRouteGate {
@@ -131,6 +209,16 @@ pub struct TauRouteGate {
     acc_wake: Option<AccWakeWindow>,
     reroute_at_ms: Option<u64>,
     late_bose_reroute_used: bool,
+    last_tau_status: Option<TauStatusSnapshot>,
+    last_sound_select: Option<SoundSelectStatusSnapshot>,
+    route_confirmed: bool,
+    source_select_sent: bool,
+    first_attempt_started_ms: Option<u64>,
+    active_meta: Option<ActiveRouteMeta>,
+    pending_tx: VecDeque<ScheduledTauTx>,
+    next_retry_idx: usize,
+    next_retry_at_ms: Option<u64>,
+    last_route_tx_ms: Option<u64>,
 }
 
 impl TauRouteGate {
@@ -142,30 +230,144 @@ impl TauRouteGate {
         self.cached_last_mode = Some(lm);
     }
 
+    pub fn last_tau_status(&self) -> Option<TauStatusSnapshot> {
+        self.last_tau_status
+    }
+
+    pub fn last_sound_select(&self) -> Option<SoundSelectStatusSnapshot> {
+        self.last_sound_select
+    }
+
+    pub const fn is_route_confirmed(&self) -> bool {
+        self.route_confirmed
+    }
+
+    pub const fn is_tau_connected(&self) -> bool {
+        match self.last_tau_status {
+            Some(s) => s.is_connected(),
+            None => false,
+        }
+    }
+
+    pub fn has_pending_tx(&self) -> bool {
+        !self.pending_tx.is_empty()
+    }
+
+    /// Ingest a decoded `0x0195` (`TAU_Status`, CAN0 `0x411`) snapshot.
+    /// Returns `true` iff any tracked status field changed (for deduplicated flight logging).
+    pub fn on_tau_status(&mut self, snap: TauStatusSnapshot, now_ms: u64) -> bool {
+        let changed = self.last_tau_status.map_or(true, |prev| {
+            prev.connect_standby != snap.connect_standby
+                || prev.tau_type != snap.tau_type
+                || prev.dest_code != snap.dest_code
+                || prev.xm_config != snap.xm_config
+                || prev.rses_connect != snap.rses_connect
+                || prev.aux_connect != snap.aux_connect
+                || prev.dab_config != snap.dab_config
+        });
+        self.last_tau_status = Some(snap);
+
+        if let Some(w) = self.acc_wake.as_mut() {
+            match snap.connect_standby {
+                Some(TAU_CONNECT_STANDBY | TAU_CONNECT_DISCONNECTED) => {
+                    w.saw_tau_not_ready = true;
+                }
+                Some(TAU_CONNECT_CONNECTED) => {
+                    let qualifies = w.saw_tau_not_ready
+                        || w.saw_bose_boot_transient
+                        || now_ms
+                            >= w.started_ms
+                                .saturating_add(TAU_PREWAKE_MIN_CONNECT_ELAPSED_MS);
+                    if qualifies {
+                        w.tau_ready_at_ms.get_or_insert(now_ms);
+                    }
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    /// Ingest a decoded `0x019D` (`SoundSelect_Status`, CAN0 `0x419`) frame.
+    /// Returns `(status_changed, newly_confirmed)`:
+    /// - When `active_src == AUDIO_SRC_CMUMEDIA (0x10)` arrives AFTER `SourceSelect` was sent,
+    ///   marks `route_confirmed = true` and cancels all future retries (while preserving any
+    ///   in-flight `EventMute OFF` step so TAU can never remain event-muted).
+    pub fn on_sound_select_status(&mut self, snap: SoundSelectStatusSnapshot) -> (bool, bool) {
+        let changed = self.last_sound_select.map_or(true, |prev| {
+            prev.active_src != snap.active_src
+                || prev.interrupt_idx != snap.interrupt_idx
+                || prev.ducking_state != snap.ducking_state
+        });
+        self.last_sound_select = Some(snap);
+
+        let newly_confirmed = if self.source_select_sent
+            && !self.route_confirmed
+            && snap.active_src == AUDIO_SRC_CMUMEDIA
+        {
+            self.route_confirmed = true;
+            self.next_retry_at_ms = None;
+            true
+        } else {
+            false
+        };
+        (changed, newly_confirmed)
+    }
+
+    /// Confirm closed-loop routing from a post-`SourceSelect` non-zero `0x019B` (`AmpStatus2`)
+    /// volume frame (`volume > 0 && event_mute != Some(true)`).
+    /// Returns `true` iff `route_confirmed` just transitioned `false -> true`.
+    pub fn on_amp_status2_ack(&mut self, st: AmpStatus2Snapshot) -> bool {
+        if self.source_select_sent
+            && !self.route_confirmed
+            && st.volume.is_some_and(|v| v > 0)
+            && st.event_mute != Some(true)
+        {
+            self.route_confirmed = true;
+            self.next_retry_at_ms = None;
+            return true;
+        }
+        false
+    }
+
     /// Arm a post-PreWake / post-Quiesce ACC-ON wake window where TAU and the Bose external amp
     /// may have been powered off and are now cold-booting on MS-CAN.
     ///
     /// Preserves `wait_started_ms` and `cached_last_mode` (VIP already delivered `0x0144`/`0x0242`
-    /// during Pre-Wake), resets `routed = false` so `CMUMEDIA` is NOT fired at `T_acc + 0 ms`,
-    /// and arms bounded wait/settle timers until TAU/Bose are awake.
+    /// during Pre-Wake), resets `routed = false` and closed-loop confirmation state so `CMUMEDIA`
+    /// is NOT fired at `T_acc + 0 ms`, and arms bounded wait/settle timers until TAU/Bose are awake.
     pub fn on_acc_wake(&mut self, now_ms: u64, bose_expected: bool) {
         self.routed = false;
         self.routed_at_ms = None;
         self.reroute_at_ms = None;
         self.late_bose_reroute_used = false;
+        self.route_confirmed = false;
+        self.source_select_sent = false;
+        self.first_attempt_started_ms = None;
+        self.active_meta = None;
+        self.pending_tx.clear();
+        self.next_retry_idx = 0;
+        self.next_retry_at_ms = None;
+        self.last_route_tx_ms = None;
         self.acc_wake = Some(AccWakeWindow {
             started_ms: now_ms,
             bose_expected,
             saw_bose_boot_transient: false,
             pending_bose_false_drop: false,
             bose_ready_at_ms: None,
+            saw_tau_not_ready: false,
+            tau_ready_at_ms: None,
         });
     }
 
-    /// Cancel any in-flight transient `bose=false` drop or late-Bose re-route when ACC drops OFF
-    /// so an aborted ACC-ON pulse cannot mutate amp profile or fire stale routing while ACC is OFF.
+    /// Cancel any in-flight spaced TX queue, pending retries, transient `bose=false` drop, or
+    /// late-Bose re-route when ACC drops OFF / SafeShutdown begins so an aborted ACC-ON pulse
+    /// cannot mutate amp profile or emit stale routing while ACC is OFF.
     pub fn on_acc_off(&mut self) {
         self.reroute_at_ms = None;
+        self.pending_tx.clear();
+        self.active_meta = None;
+        self.next_retry_at_ms = None;
         if let Some(w) = self.acc_wake.as_mut() {
             w.pending_bose_false_drop = false;
         }
@@ -178,7 +380,7 @@ impl TauRouteGate {
     /// - Records qualifying post-ACC `bose=true` readiness (after a `bose=false` transient OR
     ///   `>= 400 ms` post-ACC) to trigger routing `+100 ms` later.
     /// - Schedules at most ONE self-healing `CMUMEDIA` re-route (`+100 ms` settle) if `bose=true`
-    ///   arrives AFTER `routed` had already fired (e.g. slow >1.2 s Bose cold boot or `false -> true`
+    ///   arrives AFTER routing had already started (e.g. slow >1.2 s Bose cold boot or `false -> true`
     ///   profile flip).
     pub fn on_amp_trim(
         &mut self,
@@ -205,6 +407,7 @@ impl TauRouteGate {
         }
 
         // `bose_amp == true`
+        let route_already_started = self.routed || self.first_attempt_started_ms.is_some();
         if let Some(w) = self.acc_wake.as_mut() {
             w.pending_bose_false_drop = false;
             let qualifies = w.saw_bose_boot_transient
@@ -213,7 +416,7 @@ impl TauRouteGate {
                 w.bose_expected = true;
                 let first_bose_ready = w.bose_ready_at_ms.is_none();
                 w.bose_ready_at_ms.get_or_insert(now_ms);
-                if self.routed
+                if route_already_started
                     && audio_allowed
                     && (first_bose_ready || !current_bose)
                     && !self.late_bose_reroute_used
@@ -222,7 +425,11 @@ impl TauRouteGate {
                     self.late_bose_reroute_used = true;
                 }
             }
-        } else if !current_bose && self.routed && audio_allowed && !self.late_bose_reroute_used {
+        } else if !current_bose
+            && route_already_started
+            && audio_allowed
+            && !self.late_bose_reroute_used
+        {
             self.reroute_at_ms = Some(now_ms.saturating_add(TAU_POST_BOSE_WAKE_SETTLE_MS));
             self.late_bose_reroute_used = true;
         }
@@ -260,23 +467,33 @@ impl TauRouteGate {
             earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
         };
 
-        if !self.routed {
+        if let Some(front) = self.pending_tx.front() {
+            consider(front.due_ms);
+        } else if !self.routed {
             if let Some(wait_t0) = self.wait_started_ms {
-                let lm_ready_at = if self.cached_last_mode.is_some() {
-                    0
-                } else {
+                let need_lm_or_tau_wait = self.cached_last_mode.is_none()
+                    || (self.acc_wake.is_none()
+                        && self.last_tau_status.is_some_and(|s| s.is_not_ready()));
+                let lm_ready_at = if need_lm_or_tau_wait {
                     wait_t0.saturating_add(TAU_LAST_MODE_WAIT_TIMEOUT_MS)
+                } else {
+                    0
                 };
                 if let Some(w) = self.acc_wake {
                     consider(w.route_ready_at_ms().max(lm_ready_at));
-                } else if self.cached_last_mode.is_none() {
+                } else if need_lm_or_tau_wait {
                     consider(lm_ready_at);
                 }
             }
-        }
-
-        if let Some(reroute_at) = self.reroute_at_ms {
-            consider(reroute_at);
+        } else {
+            if let Some(reroute_at) = self.reroute_at_ms {
+                consider(reroute_at);
+            }
+            if !self.route_confirmed {
+                if let Some(retry_at) = self.next_retry_at_ms {
+                    consider(retry_at);
+                }
+            }
         }
 
         if let Some(w) = self.acc_wake {
@@ -304,24 +521,32 @@ impl TauRouteGate {
         self.routed_at_ms
     }
 
-    /// Returns `true` during the post-ACC TAU/Bose wake settle window before `CMUMEDIA` routing
-    /// completes (bounded by `TAU_BOSE_TRANSIENT_SUPPRESS_MS` = `2,000 ms`) OR during the
-    /// `AMP_BOOT_SETTLE_MS` (`500 ms`) window immediately following `CMUMEDIA` routing.
+    /// Returns `true` during:
+    /// - the post-ACC TAU/Bose wake settle window before `CMUMEDIA` routing completes (bounded by
+    ///   `TAU_BOSE_TRANSIENT_SUPPRESS_MS` = `2,000 ms`),
+    /// - any actively in-flight spaced `0x0187 -> 0x01B4 -> 0x0187` sequence,
+    /// - the `AMP_BOOT_SETTLE_MS` (`500 ms`) window immediately following any route/retry TX, OR
+    /// - an active unconfirmed post-ACC closed-loop retry epoch (bounded to `4.2 s`).
+    ///
     /// Suppresses unsolicited Volume HUD popups from booting placeholder (`vol=0`) or initial
-    /// Bose sync (`vol=11`) `0x019b` / `0x01aa` echoes.
+    /// Bose sync (`vol=11`) `0x019b` / `0x01aa` echoes across initial route AND retries.
     pub fn in_post_acc_settle(&self, now_ms: u64) -> bool {
-        (!self.routed
+        let in_pre_route_acc_wake = !self.routed
             && self.acc_wake.is_some_and(|w| {
                 now_ms.saturating_sub(w.started_ms) < TAU_BOSE_TRANSIENT_SUPPRESS_MS
-            }))
-            || self
-                .routed_at_ms
-                .is_some_and(|t0| now_ms.saturating_sub(t0) < AMP_BOOT_SETTLE_MS)
+            });
+        let in_active_sequence = !self.pending_tx.is_empty();
+        let in_post_tx_settle = self
+            .last_route_tx_ms
+            .or(self.routed_at_ms)
+            .is_some_and(|t0| now_ms.saturating_sub(t0) < AMP_BOOT_SETTLE_MS);
+        let in_unconfirmed_acc_retry =
+            self.acc_wake.is_some() && !self.route_confirmed && self.next_retry_at_ms.is_some();
+        in_pre_route_acc_wake || in_active_sequence || in_post_tx_settle || in_unconfirmed_acc_retry
     }
 
-    fn build_route_cmds(&self) -> Vec<HwBusCommand> {
-        let mut cmds = Vec::with_capacity(5);
-        let (off_src, ent_muted, set_last_mode) = match self.cached_last_mode {
+    fn resolve_route_params(&self) -> (u8, bool, Option<(u8, u8, u8)>) {
+        match self.cached_last_mode {
             Some(lm) => {
                 let off = if lm.current_src == AUDIO_SRC_CMUMEDIA {
                     AUDIO_SRC_NONE
@@ -336,36 +561,147 @@ impl TauRouteGate {
                 (off, lm.ent_muted, set_lm)
             }
             None => (AUDIO_SRC_NONE, false, None),
-        };
-        cmds.push(HwBusCommand::TauMute {
-            muted: true,
-            mute_type: MUTE_TYPE_EVENT,
+        }
+    }
+
+    fn start_spaced_sequence(
+        &mut self,
+        now_ms: u64,
+        reason: TauRouteReason,
+        attempt: u8,
+        include_last_mode: bool,
+        include_status_query: bool,
+    ) -> TauRouteEmission {
+        let (off_src, ent_muted, set_last_mode) = self.resolve_route_params();
+        self.pending_tx.clear();
+        if include_status_query {
+            // `0x01D5 [0x95, 0x01]` is a VIP-internal read-only snapshot query (zero CAN0 TX).
+            self.pending_tx.push_back(ScheduledTauTx {
+                due_ms: now_ms,
+                cmd: HwBusCommand::TauQueryStatus,
+            });
+        }
+        // Step 0 (`t + 0 ms`): EventMute ON (`0x0187 [A0,24,02,02]`)
+        self.pending_tx.push_back(ScheduledTauTx {
+            due_ms: now_ms,
+            cmd: HwBusCommand::TauMute {
+                muted: true,
+                mute_type: MUTE_TYPE_EVENT,
+            },
         });
-        cmds.push(HwBusCommand::TauSourceSelect {
-            new_src: AUDIO_SRC_CMUMEDIA,
-            old_src: off_src,
+        // Step 1 (`t + 60 ms`): SourceSelect CMUMEDIA (`0x01B4 [A0,68,10,off_src]`)
+        let t_src = now_ms.saturating_add(TAU_ROUTE_CMD_SPACING_MS);
+        self.pending_tx.push_back(ScheduledTauTx {
+            due_ms: t_src,
+            cmd: HwBusCommand::TauSourceSelect {
+                new_src: AUDIO_SRC_CMUMEDIA,
+                old_src: off_src,
+            },
         });
-        cmds.push(HwBusCommand::TauMute {
-            muted: false,
-            mute_type: MUTE_TYPE_EVENT,
-        });
-        // If Stock `0x0242` (`LastModeStatus`) reported `ent_muted == true` (e.g. muted prior to
-        // shutdown), explicitly release Bose TAU soft mute (`0x0187 [0xA0, 0x24, 0x01, 0x01]`)
-        // right after event-unmute so CarPlay/CMUMEDIA never boots silently soft-muted.
-        if ent_muted {
-            cmds.push(HwBusCommand::TauMute {
+        // Step 2 (`t + 120 ms`): EventMute OFF (`0x0187 [A0,24,01,02]`)
+        let t_unmute = t_src.saturating_add(TAU_ROUTE_CMD_SPACING_MS);
+        self.pending_tx.push_back(ScheduledTauTx {
+            due_ms: t_unmute,
+            cmd: HwBusCommand::TauMute {
                 muted: false,
-                mute_type: MUTE_TYPE_SOFT,
+                mute_type: MUTE_TYPE_EVENT,
+            },
+        });
+        // Optional Step 3 (`t + 180 ms`): SoftMute OFF (`0x0187 [A0,24,01,01]`) when Stock
+        // `0x0242` reported `ent_muted == true` — spaced 60 ms after EventMute OFF so both
+        // `0x0187` frames drain cleanly onto Private CAN0 without overwriting `RAM[0x1bde]`.
+        let mut final_ms = t_unmute;
+        if ent_muted {
+            final_ms = t_unmute.saturating_add(TAU_ROUTE_CMD_SPACING_MS);
+            self.pending_tx.push_back(ScheduledTauTx {
+                due_ms: final_ms,
+                cmd: HwBusCommand::TauMute {
+                    muted: false,
+                    mute_type: MUTE_TYPE_SOFT,
+                },
             });
         }
-        if let Some((active, prev, broadcast)) = set_last_mode {
-            cmds.push(HwBusCommand::TauSetLastMode {
-                active,
-                prev,
-                broadcast,
-            });
+        if include_last_mode {
+            if let Some((active, prev, broadcast)) = set_last_mode {
+                // `0x0240` updates VIP-internal LastMode RAM (not CAN0 `0x31A`/`0x31B`).
+                self.pending_tx.push_back(ScheduledTauTx {
+                    due_ms: final_ms,
+                    cmd: HwBusCommand::TauSetLastMode {
+                        active,
+                        prev,
+                        broadcast,
+                    },
+                });
+            }
         }
-        cmds
+
+        let meta = ActiveRouteMeta {
+            reason,
+            attempt,
+            off_src,
+            soft_unmute: ent_muted,
+        };
+        self.active_meta = Some(meta);
+        self.drain_due_steps(now_ms, true)
+            .expect("t+0 step is immediately due")
+    }
+
+    fn drain_due_steps(&mut self, now_ms: u64, seq_started: bool) -> Option<TauRouteEmission> {
+        let mut cmds = Vec::new();
+        while let Some(&front) = self.pending_tx.front() {
+            if front.due_ms > now_ms {
+                break;
+            }
+            let item = self.pending_tx.pop_front().unwrap();
+            if matches!(
+                item.cmd,
+                HwBusCommand::TauSourceSelect {
+                    new_src: AUDIO_SRC_CMUMEDIA,
+                    ..
+                }
+            ) {
+                self.source_select_sent = true;
+            }
+            cmds.push(item.cmd);
+        }
+        if cmds.is_empty() {
+            return None;
+        }
+        self.last_route_tx_ms = Some(now_ms);
+        let seq_completed = self.pending_tx.is_empty();
+        let meta = self.active_meta.unwrap_or(ActiveRouteMeta {
+            reason: TauRouteReason::ColdBoot,
+            attempt: 1,
+            off_src: AUDIO_SRC_NONE,
+            soft_unmute: false,
+        });
+        if seq_completed {
+            self.routed = true;
+            self.routed_at_ms = Some(now_ms);
+            self.active_meta = None;
+            if !self.route_confirmed {
+                if let Some(&offset) = TAU_ROUTE_RETRY_OFFSETS_MS.get(self.next_retry_idx) {
+                    let base = self.first_attempt_started_ms.unwrap_or(now_ms);
+                    let target = base
+                        .saturating_add(offset)
+                        .max(now_ms.saturating_add(TAU_ROUTE_CMD_SPACING_MS));
+                    self.next_retry_at_ms = Some(target);
+                } else {
+                    self.next_retry_at_ms = None;
+                }
+            } else {
+                self.next_retry_at_ms = None;
+            }
+        }
+        Some(TauRouteEmission {
+            cmds,
+            reason: meta.reason,
+            attempt: meta.attempt,
+            seq_started,
+            seq_completed,
+            off_src: meta.off_src,
+            soft_unmute: meta.soft_unmute,
+        })
     }
 
     pub fn poll_route(&mut self, now_ms: u64, audio_allowed: bool) -> Vec<HwBusCommand> {
@@ -382,19 +718,49 @@ impl TauRouteGate {
         if !audio_allowed {
             return None;
         }
+        // 1. Drain any due step of an already-started spaced TX sequence first (never overlap
+        //    two `EventMute ON -> SourceSelect -> EventMute OFF` brackets!).
+        if !self.pending_tx.is_empty() {
+            return self.drain_due_steps(now_ms, false);
+        }
+        // 2. Post-initial-route self-healing re-route or bounded closed-loop retries:
         if self.routed {
             if let Some(reroute_at) = self.reroute_at_ms {
                 if now_ms >= reroute_at {
                     self.reroute_at_ms = None;
-                    self.routed_at_ms = Some(now_ms);
-                    return Some(TauRouteEmission {
-                        cmds: self.build_route_cmds(),
-                        reason: TauRouteReason::LateBoseReroute,
-                    });
+                    self.route_confirmed = false;
+                    self.source_select_sent = false;
+                    self.first_attempt_started_ms = Some(now_ms);
+                    self.next_retry_idx = 0;
+                    self.next_retry_at_ms = None;
+                    return Some(self.start_spaced_sequence(
+                        now_ms,
+                        TauRouteReason::LateBoseReroute,
+                        1,
+                        true,
+                        false,
+                    ));
+                }
+            }
+            if !self.route_confirmed {
+                if let Some(retry_at) = self.next_retry_at_ms {
+                    if now_ms >= retry_at {
+                        self.next_retry_at_ms = None;
+                        self.next_retry_idx += 1;
+                        let attempt = (self.next_retry_idx + 1) as u8;
+                        return Some(self.start_spaced_sequence(
+                            now_ms,
+                            TauRouteReason::ClosedLoopRetry { attempt },
+                            attempt,
+                            false,
+                            !self.is_tau_connected(),
+                        ));
+                    }
                 }
             }
             return None;
         }
+        // 3. Initial route readiness check (ColdBoot vs PrewakeAccWake):
         let wait_t0 = self.wait_started_ms?;
         let timed_out = now_ms.saturating_sub(wait_t0) >= TAU_LAST_MODE_WAIT_TIMEOUT_MS;
         if self.cached_last_mode.is_none() && !timed_out {
@@ -408,14 +774,17 @@ impl TauRouteGate {
                 bose_confirmed: w.bose_ready_at_ms.is_some(),
             }
         } else {
+            if self.last_tau_status.is_some_and(|s| s.is_not_ready()) && !timed_out {
+                return None;
+            }
             TauRouteReason::ColdBoot
         };
-        self.routed = true;
-        self.routed_at_ms = Some(now_ms);
-        Some(TauRouteEmission {
-            cmds: self.build_route_cmds(),
-            reason,
-        })
+        self.first_attempt_started_ms = Some(now_ms);
+        self.next_retry_idx = 0;
+        self.next_retry_at_ms = None;
+        self.route_confirmed = false;
+        self.source_select_sent = false;
+        Some(self.start_spaced_sequence(now_ms, reason, 1, true, false))
     }
 }
 
@@ -1390,6 +1759,26 @@ pub const fn volume_to_tlv320_pcm(step: u8, max_vol: u8) -> u8 {
 mod tests {
     use super::*;
 
+    /// Test helper: drain a full 60 ms-spaced [`TauRouteGate`] sequence starting at `t0`,
+    /// returning `(tx_ms, cmd)` pairs in chronological order.
+    fn drain_spaced_route(gate: &mut TauRouteGate, t0: u64) -> Vec<(u64, HwBusCommand)> {
+        let mut out = Vec::new();
+        let mut t = t0;
+        for _ in 0..8 {
+            let cmds = gate.poll_route(t, true);
+            for c in cmds {
+                out.push((t, c));
+            }
+            if !gate.has_pending_tx() {
+                break;
+            }
+            t = gate
+                .next_deadline_ms(true)
+                .unwrap_or(t + TAU_ROUTE_CMD_SPACING_MS);
+        }
+        out
+    }
+
     #[test]
     fn tau_route_gate_stays_observe_only_during_stealth_and_routes_on_acc_on() {
         let mut gate = TauRouteGate::default();
@@ -1403,22 +1792,41 @@ mod tests {
         });
         assert!(gate.poll_route(1_500, false).is_empty());
         assert!(!gate.routed);
-        let cmds = gate.poll_route(1_505, true);
-        assert_eq!(cmds.len(), 4);
+        // Spaced 60 ms apart: EventMute ON @ 1505, SourceSelect @ 1565, EventMute OFF + SetLastMode @ 1625!
+        let step0 = gate.poll_route(1_505, true);
         assert_eq!(
-            cmds[1],
-            HwBusCommand::TauSourceSelect {
+            step0,
+            vec![HwBusCommand::TauMute {
+                muted: true,
+                mute_type: MUTE_TYPE_EVENT,
+            }]
+        );
+        assert!(!gate.routed);
+        assert!(gate.poll_route(1_564, true).is_empty());
+        let step1 = gate.poll_route(1_565, true);
+        assert_eq!(
+            step1,
+            vec![HwBusCommand::TauSourceSelect {
                 new_src: AUDIO_SRC_CMUMEDIA,
                 old_src: 0x03,
-            }
+            }]
         );
+        assert!(gate.poll_route(1_624, true).is_empty());
+        let step2 = gate.poll_route(1_625, true);
+        assert!(gate.routed);
         assert_eq!(
-            cmds[3],
-            HwBusCommand::TauSetLastMode {
-                active: LAST_MODE_SRC_CARPLAY,
-                prev: 0x03,
-                broadcast: 0x03,
-            }
+            step2,
+            vec![
+                HwBusCommand::TauMute {
+                    muted: false,
+                    mute_type: MUTE_TYPE_EVENT,
+                },
+                HwBusCommand::TauSetLastMode {
+                    active: LAST_MODE_SRC_CARPLAY,
+                    prev: 0x03,
+                    broadcast: 0x03,
+                },
+            ]
         );
     }
 
@@ -1466,31 +1874,47 @@ mod tests {
             broadcast_src: 0x03,
             current_src: 0x03,
         });
-        let cmds = gate.poll_route(810, true);
+        let trace = drain_spaced_route(&mut gate, 810);
+        assert!(gate.routed);
         assert_eq!(
-            cmds,
+            trace,
             vec![
-                HwBusCommand::TauMute {
-                    muted: true,
-                    mute_type: MUTE_TYPE_EVENT,
-                },
-                HwBusCommand::TauSourceSelect {
-                    new_src: AUDIO_SRC_CMUMEDIA,
-                    old_src: 0x03,
-                },
-                HwBusCommand::TauMute {
-                    muted: false,
-                    mute_type: MUTE_TYPE_EVENT,
-                },
-                HwBusCommand::TauMute {
-                    muted: false,
-                    mute_type: MUTE_TYPE_SOFT,
-                },
-                HwBusCommand::TauSetLastMode {
-                    active: LAST_MODE_SRC_CARPLAY,
-                    prev: 0x03,
-                    broadcast: 0x03,
-                },
+                (
+                    810,
+                    HwBusCommand::TauMute {
+                        muted: true,
+                        mute_type: MUTE_TYPE_EVENT,
+                    },
+                ),
+                (
+                    870,
+                    HwBusCommand::TauSourceSelect {
+                        new_src: AUDIO_SRC_CMUMEDIA,
+                        old_src: 0x03,
+                    },
+                ),
+                (
+                    930,
+                    HwBusCommand::TauMute {
+                        muted: false,
+                        mute_type: MUTE_TYPE_EVENT,
+                    },
+                ),
+                (
+                    990,
+                    HwBusCommand::TauMute {
+                        muted: false,
+                        mute_type: MUTE_TYPE_SOFT,
+                    },
+                ),
+                (
+                    990,
+                    HwBusCommand::TauSetLastMode {
+                        active: LAST_MODE_SRC_CARPLAY,
+                        prev: 0x03,
+                        broadcast: 0x03,
+                    },
+                ),
             ]
         );
     }
@@ -1604,7 +2028,8 @@ mod tests {
             broadcast_src: 0x03,
             current_src: 0x00,
         });
-        let _ = audio.tau_gate.poll_route(879, true);
+        let _ = drain_spaced_route(&mut audio.tau_gate, 879);
+        assert!(audio.tau_gate.routed);
 
         let frame = |nav, bthf, ring, sw_mute, vol| AmpStatus2Snapshot {
             event_mute: Some(false),
@@ -1737,7 +2162,8 @@ mod tests {
             broadcast_src: 0x03,
             current_src: 0x00,
         });
-        let _ = audio.tau_gate.poll_route(110, true);
+        let _ = drain_spaced_route(&mut audio.tau_gate, 110);
+        assert!(audio.tau_gate.routed);
 
         // Boot settle on Media vol=12
         let _ = audio.on_amp_status2(
@@ -1843,7 +2269,8 @@ mod tests {
             broadcast_src: 0x03,
             current_src: 0x00,
         });
-        let _ = audio.tau_gate.poll_route(110, true);
+        let _ = drain_spaced_route(&mut audio.tau_gate, 110);
+        assert!(audio.tau_gate.routed);
 
         let full = |nav, sw_mute, vol| AmpStatus2Snapshot {
             event_mute: Some(false),
@@ -1902,7 +2329,8 @@ mod tests {
             broadcast_src: 0x03,
             current_src: 0x00,
         });
-        let _ = audio.tau_gate.poll_route(110, true);
+        let _ = drain_spaced_route(&mut audio.tau_gate, 110);
+        assert!(audio.tau_gate.routed);
 
         let _ = audio.on_amp_status2(
             AmpStatus2Snapshot {
@@ -2000,6 +2428,21 @@ mod tests {
                 bose_confirmed: true
             }
         );
+        assert!(em.seq_started && !em.seq_completed);
+        assert_eq!(gate.next_deadline_ms(true), Some(10_560));
+        let _ = gate.poll_route_detailed(10_560, true).unwrap();
+        assert_eq!(gate.next_deadline_ms(true), Some(10_620));
+        let end = gate.poll_route_detailed(10_620, true).unwrap();
+        assert!(end.seq_completed);
+        assert!(gate.routed);
+        // Confirming via 0x019D CMUMEDIA cancels retries -> idle (`None`).
+        assert_eq!(
+            gate.on_sound_select_status(SoundSelectStatusSnapshot {
+                active_src: AUDIO_SRC_CMUMEDIA,
+                ..SoundSelectStatusSnapshot::default()
+            }),
+            (true, true)
+        );
         assert_eq!(gate.next_deadline_ms(true), None);
 
         // Conversely, after a `bose=false` transient at +225 ms, a fast `bose=true` at +350 ms
@@ -2049,6 +2492,16 @@ mod tests {
             .poll_route_detailed(810, true)
             .expect("cold boot routes immediately");
         assert_eq!(initial.reason, TauRouteReason::ColdBoot);
+        let _ = gate.poll_route_detailed(870, true).unwrap();
+        let _ = gate.poll_route_detailed(930, true).unwrap();
+        assert!(gate.routed);
+        assert_eq!(
+            gate.on_sound_select_status(SoundSelectStatusSnapshot {
+                active_src: AUDIO_SRC_CMUMEDIA,
+                ..SoundSelectStatusSnapshot::default()
+            }),
+            (true, true)
+        );
 
         // If `current_bose` was `false` and `bose=true` later arrives, schedule ONE re-route (+100 ms).
         assert_eq!(
@@ -2060,6 +2513,15 @@ mod tests {
             .poll_route_detailed(1_600, true)
             .expect("one-shot self-healing re-route");
         assert_eq!(reroute.reason, TauRouteReason::LateBoseReroute);
+        let _ = gate.poll_route_detailed(1_660, true).unwrap();
+        let _ = gate.poll_route_detailed(1_720, true).unwrap();
+        assert_eq!(
+            gate.on_sound_select_status(SoundSelectStatusSnapshot {
+                active_src: AUDIO_SRC_CMUMEDIA,
+                ..SoundSelectStatusSnapshot::default()
+            }),
+            (false, true)
+        );
         assert_eq!(gate.next_deadline_ms(true), None);
 
         // Subsequent echoes never re-trigger.
@@ -2069,6 +2531,149 @@ mod tests {
         );
         assert_eq!(gate.next_deadline_ms(true), None);
         assert!(gate.poll_route_detailed(2_500, true).is_none());
+    }
+
+    #[test]
+    fn wave25b_spaced_60ms_sequence_bounded_retries_and_mid_sequence_019d_confirm() {
+        // 1. Mid-sequence 0x019D CMUMEDIA arrival (after SourceSelect @ t+60, before EventMute OFF @ t+120)
+        //    confirms routing & cancels future retries while STILL completing EventMute OFF!
+        let mut gate = TauRouteGate::default();
+        gate.on_vbs_ready(500);
+        gate.on_last_mode(CachedLastMode {
+            ent_muted: false,
+            active_src: 0x23,
+            prev_src: 0x03,
+            broadcast_src: 0x03,
+            current_src: 0x00,
+        });
+        let s0 = gate.poll_route_detailed(500, true).unwrap();
+        assert_eq!(
+            s0.cmds,
+            vec![HwBusCommand::TauMute {
+                muted: true,
+                mute_type: MUTE_TYPE_EVENT,
+            }]
+        );
+        // Premature 0x019D before SourceSelect is sent must NOT confirm.
+        assert_eq!(
+            gate.on_sound_select_status(SoundSelectStatusSnapshot {
+                active_src: AUDIO_SRC_CMUMEDIA,
+                ..SoundSelectStatusSnapshot::default()
+            }),
+            (true, false)
+        );
+        assert!(!gate.is_route_confirmed());
+
+        let s1 = gate.poll_route_detailed(560, true).unwrap();
+        assert_eq!(
+            s1.cmds,
+            vec![HwBusCommand::TauSourceSelect {
+                new_src: AUDIO_SRC_CMUMEDIA,
+                old_src: AUDIO_SRC_NONE,
+            }]
+        );
+        // 0x019D == 0x10 right after SourceSelect confirms cleanly!
+        assert_eq!(
+            gate.on_sound_select_status(SoundSelectStatusSnapshot {
+                active_src: AUDIO_SRC_CMUMEDIA,
+                ..SoundSelectStatusSnapshot::default()
+            }),
+            (false, true)
+        );
+        assert!(gate.is_route_confirmed());
+        // EventMute OFF MUST STILL emit at t+120 (never leave TAU event-muted!).
+        assert_eq!(gate.next_deadline_ms(true), Some(620));
+        let s2 = gate.poll_route_detailed(620, true).unwrap();
+        assert!(s2.seq_completed);
+        assert_eq!(
+            s2.cmds,
+            vec![HwBusCommand::TauMute {
+                muted: false,
+                mute_type: MUTE_TYPE_EVENT,
+            }]
+        );
+        assert_eq!(gate.next_deadline_ms(true), None);
+
+        // 2. When unconfirmed, EXACTLY 4 bounded retries fire at +600, +1400, +2600, +4200 ms
+        //    (each spaced 60 ms apart!), then stop permanently.
+        let mut retry_gate = TauRouteGate::default();
+        retry_gate.on_vbs_ready(1_000);
+        retry_gate.on_last_mode(CachedLastMode {
+            ent_muted: false,
+            active_src: 0x23,
+            prev_src: 0x03,
+            broadcast_src: 0x03,
+            current_src: 0x00,
+        });
+        let a1 = drain_spaced_route(&mut retry_gate, 1_000);
+        assert_eq!(a1.len(), 3);
+        assert_eq!(a1[1].0 - a1[0].0, TAU_ROUTE_CMD_SPACING_MS);
+        assert_eq!(a1[2].0 - a1[1].0, TAU_ROUTE_CMD_SPACING_MS);
+
+        let mut retry_starts = Vec::new();
+        for &offset in &TAU_ROUTE_RETRY_OFFSETS_MS {
+            let expected_start = 1_000 + offset;
+            assert_eq!(retry_gate.next_deadline_ms(true), Some(expected_start));
+            assert!(retry_gate
+                .poll_route_detailed(expected_start - 1, true)
+                .is_none());
+            let r_start = retry_gate
+                .poll_route_detailed(expected_start, true)
+                .expect("retry starts at exact offset");
+            assert!(matches!(
+                r_start.reason,
+                TauRouteReason::ClosedLoopRetry { .. }
+            ));
+            // Since 0x0195 Connected hasn't been seen, retry refreshes 0x01D5 alongside EventMute ON!
+            assert_eq!(
+                r_start.cmds,
+                vec![
+                    HwBusCommand::TauQueryStatus,
+                    HwBusCommand::TauMute {
+                        muted: true,
+                        mute_type: MUTE_TYPE_EVENT,
+                    },
+                ]
+            );
+            retry_starts.push(expected_start);
+            let r_src = retry_gate
+                .poll_route_detailed(expected_start + 60, true)
+                .unwrap();
+            assert_eq!(
+                r_src.cmds,
+                vec![HwBusCommand::TauSourceSelect {
+                    new_src: AUDIO_SRC_CMUMEDIA,
+                    old_src: AUDIO_SRC_NONE,
+                }]
+            );
+            let r_unm = retry_gate
+                .poll_route_detailed(expected_start + 120, true)
+                .unwrap();
+            assert!(r_unm.seq_completed);
+        }
+        assert_eq!(retry_starts, vec![1_600, 2_400, 3_600, 5_200]);
+        assert_eq!(
+            retry_gate.next_deadline_ms(true),
+            None,
+            "bounded retries must stop after 4 attempts"
+        );
+        assert!(retry_gate.poll_route_detailed(10_000, true).is_none());
+
+        // 3. on_acc_off() immediately cancels an in-flight spaced sequence so zero stale frames leak.
+        let mut abort_gate = TauRouteGate::default();
+        abort_gate.on_vbs_ready(2_000);
+        abort_gate.on_last_mode(CachedLastMode {
+            ent_muted: false,
+            active_src: 0x23,
+            prev_src: 0x03,
+            broadcast_src: 0x03,
+            current_src: 0x00,
+        });
+        assert!(abort_gate.poll_route_detailed(2_000, true).is_some());
+        assert!(abort_gate.has_pending_tx());
+        abort_gate.on_acc_off();
+        assert!(!abort_gate.has_pending_tx());
+        assert_eq!(abort_gate.next_deadline_ms(true), None);
     }
 
     #[test]

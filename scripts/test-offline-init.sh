@@ -1352,14 +1352,15 @@ else
 fi
 
 if grep -Fq 'configure_camera_media_pipeline' "${INIT_DIR}/init" \
-    && grep -Fq 'adv7182 1-0020' "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq 'adv7180 1-0020' "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq 'adv7182 1-0020' "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq 'adv7180 1-0020' "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" "${INIT_DIR}/lib-boot-fast.sh" \
     && ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/init" \
+    && ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/lib-boot-fast.sh" \
     && ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/lib-runtime.sh"; then
-    pass "Drive #4/#5: /init + lib-runtime.sh auto-detect adv7182/adv7180 entity, set ipu2_csi1:0 @1001/30000 NTSC-M nominal, & execute zero raw i2cset writes"
+    pass "Drive #4/#5: /init + lib-boot-fast.sh auto-detect adv7182/adv7180 entity, set ipu2_csi1:0 @1001/30000 NTSC-M nominal, & execute zero raw i2cset writes"
 else
-    fail "Drive #4/#5: /init + lib-runtime.sh missing adv7182 entity detect, @1001/30000 CSI nominal, or still runs raw i2cset"
+    fail "Drive #4/#5: /init + lib-boot-fast.sh missing adv7182 entity detect, @1001/30000 CSI nominal, or still runs raw i2cset"
 fi
 
 if grep -Fq '0x00981970' "$CAM_SRC" \
@@ -1510,21 +1511,21 @@ echo "[15/18] Drive #6 /dev/video6 unconditional zero-roll pipeline, CKO2 12MHz 
 
 if grep -Fq '[ -c /dev/video6 ]' "${INIT_DIR}/init" \
     && grep -Fq 'configure_camera_media_pipeline auto /usr/bin/media-ctl "$cam_mode_out"' "${INIT_DIR}/init" \
-    && grep -Fq "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq "'ipu2_csi1':1->'ipu2_vdic':0[1]" "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq "'ipu2_vdic':2->'ipu2_ic_prp':0[1]" "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_vdic':0[1]" "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq "'ipu2_vdic':2->'ipu2_ic_prp':0[1]" "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-boot-fast.sh" \
     && grep -Fq '/usr/bin/mzd-cam --camera-sock /run/mzd/camera.sock /dev/video6' "${INIT_DIR}/init" \
     && ! grep -Fq '/dev/video7' "${INIT_DIR}/init"; then
-    pass "Drive #6/#68: /init wires /dev/video6 via configure_camera_media_pipeline (VDIC 60p + weave 30i fallback), explicitly disables /dev/video7 & launches /usr/bin/mzd-cam /dev/video6"
+    pass "Drive #6/#68: /init wires /dev/video6 via configure_camera_media_pipeline in lib-boot-fast.sh (VDIC 60p + weave 30i fallback), explicitly disables /dev/video7 & launches /usr/bin/mzd-cam /dev/video6"
 else
-    fail "Drive #6/#68: /init or lib-runtime.sh missing /dev/video6 VDIC/weave media-ctl pipeline, /dev/video7 disable, or /dev/video6 launch"
+    fail "Drive #6/#68: /init or lib-boot-fast.sh missing /dev/video6 VDIC/weave media-ctl pipeline, /dev/video7 disable, or /dev/video6 launch"
 fi
 
 if grep -Fq '#define DEFAULT_DEV "/dev/video6"' "$CAM_SRC" \
@@ -4556,17 +4557,17 @@ else
     fail "Wave 7B persist (21f-10): wait_for_p4_rw_ready check failed (sym_rc=${W7B_SYM_RC} miss_rc=${W7B_MISS_RC})"
 fi
 
-# 21f-11 (W7B/W14A): main /init runs `launch_vpu` pre-reveal right after `mzdd_spawned` + `disable_reorder=1`
-#        (finishing CODA960 CMA prewarm before DRM/reveal), gates `promote_p3_persist_rw_async` + `dbus`/camera
-#        behind `wait_for_guest_first_frame` after `mzd_guest_spawned`, and gates `bluetoothd` + unpaired `cprxd`
-#        strictly behind `wait_for_p4_rw_ready`!
+# 21f-11 (W7B/W14A/W25B): main /init runs `launch_vpu` pre-reveal right after `mzdd_spawned` + `disable_reorder=1`
+#        (finishing CODA960 CMA prewarm before DRM/reveal), gates `launch_p4_rw_promotion` + `launch_bluetooth_stack_async`
+#        behind `wait_for_guest_first_frame` (or its `on_guest_first_frame_ready` hook after `guest-ready`/`reverse-early`)
+#        strictly after `mzd_guest_spawned`, and gates `bluetoothd` + unpaired `cprxd` strictly behind `wait_for_p4_rw_ready`!
 INIT_MZDD_SPAWN_LN=$(grep -n 'boot_stage "mzdd_spawned"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-INIT_FRAME1_GATE_LN=$(grep -n 'wait_for_guest_first_frame' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-INIT_PROMOTE_LN=$(grep -n 'promote_p3_persist_rw_async' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_FRAME1_GATE_LN=$(grep -n '^[[:space:]]*wait_for_guest_first_frame ' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_PROMOTE_LN=$(grep -n '^launch_p4_rw_promotion 150000$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_VPU_LN=$(grep -n '^launch_vpu$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_WAIT_RW_LN=$(grep -n 'wait_for_p4_rw_ready' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_BTD_LN=$(grep -n '/usr/libexec/bluetooth/bluetoothd -n' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-INIT_SVC_LN=$(grep -n 'launch_mzd_services$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_SVC_LN=$(grep -n '^[[:space:]]*launch_mzd_services$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 if [ -n "$INIT_MZDD_SPAWN_LN" ] && [ -n "$INIT_FRAME1_GATE_LN" ] && [ -n "$INIT_PROMOTE_LN" ] && [ -n "$INIT_VPU_LN" ] \
     && [ -n "$INIT_WAIT_RW_LN" ] && [ -n "$INIT_BTD_LN" ] && [ -n "$INIT_SVC_LN" ] \
     && [ "$INIT_VPU_LN" -gt "$INIT_MZDD_SPAWN_LN" ] \
@@ -4575,9 +4576,9 @@ if [ -n "$INIT_MZDD_SPAWN_LN" ] && [ -n "$INIT_FRAME1_GATE_LN" ] && [ -n "$INIT_
     && [ "$INIT_PROMOTE_LN" -gt "$INIT_FRAME1_GATE_LN" ] \
     && [ "$INIT_WAIT_RW_LN" -lt "$INIT_BTD_LN" ] \
     && [ "$INIT_WAIT_RW_LN" -lt "$INIT_SVC_LN" ]; then
-    pass "Wave 7B/14A fast init (21f-11): launch_vpu prewarms pre-reveal after mzdd_spawned, Guest Frame-1 gate runs after mzd_guest_spawned before async p4 RW promote, and wait_for_p4_rw_ready gates bluetoothd + unpaired cprxd"
+    pass "Wave 7B/14A/25B fast init (21f-11): launch_vpu prewarms pre-reveal after mzdd_spawned, Guest Frame-1 gate runs after mzd_guest_spawned before async p4 RW promote, and wait_for_p4_rw_ready gates bluetoothd + unpaired cprxd"
 else
-    fail "Wave 7B/14A fast init (21f-11): ordering check failed (mzdd=${INIT_MZDD_SPAWN_LN} vpu=${INIT_VPU_LN} guest=${INIT_GUEST_LN} gate=${INIT_FRAME1_GATE_LN} promote=${INIT_PROMOTE_LN} wait_rw=${INIT_WAIT_RW_LN} btd=${INIT_BTD_LN} svc=${INIT_SVC_LN})"
+    fail "Wave 7B/14A/25B fast init (21f-11): ordering check failed (mzdd=${INIT_MZDD_SPAWN_LN} vpu=${INIT_VPU_LN} guest=${INIT_GUEST_LN} gate=${INIT_FRAME1_GATE_LN} promote=${INIT_PROMOTE_LN} wait_rw=${INIT_WAIT_RW_LN} btd=${INIT_BTD_LN} svc=${INIT_SVC_LN})"
 fi
 
 # 21f-12 (W7B P0 live-silicon Live-USB Try regression): init MUST mount devtmpfs/sysfs via pure-shell
@@ -5286,25 +5287,27 @@ else
     fail "Wave 12 Fix 2 (21k-2): failed (a_rc=${W12_WCH_A_RC} a='${W12_WCH_A}' b='${W12_WCH_B}' c_ex=${W12_WCH_C_EXISTS} d_ex=${W12_WCH_D_EXISTS} sym_rc=${W12_WCH_SYM_RC})"
 fi
 
-# 21k-3 (Wave 12/13A Fixes 3 & 4): Unpaired/non-early RO radio bring-up (`launch_dbus`,
-#        `start_wifi_ap_stack 0`, `sync_bt_public_addr`) launches strictly AFTER
-#        `wait_for_guest_first_frame` and BEFORE 150 ms-staggered `promote_p3_persist_rw_async`,
+# 21k-3 (Wave 12/13A/25B Fixes 3 & 4): Unpaired/non-early RO radio bring-up (`launch_dbus`,
+#        `start_wifi_ap_stack 0`, `launch_bluetooth_stack_async`) launches strictly AFTER
+#        `wait_for_guest_first_frame` and BEFORE 150 ms-staggered `launch_p4_rw_promotion 150000`,
 #        while `wait_for_p4_rw_ready` stays strictly before `bluetoothd` & unpaired `launch_mzd_services`!
-W12_DBUS_LN=$(grep -n '^[[:space:]]*launch_dbus$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-W12_WAP_UNPAIRED_LN=$(grep -n 'start_wifi_ap_stack 0 &' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-W12_BTADDR_UNPAIRED_LN=$(grep -n 'sync_bt_public_addr /var/lib/bluetooth' "${INIT_DIR}/init" | tail -n 1 | cut -d: -f1)
-W12_PROMOTE_LN=$(grep -n 'promote_p3_persist_rw_async' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W12_DBUS_LN=$(awk -v min="${INIT_FRAME1_GATE_LN:-0}" 'NR > min && /^[[:space:]]*launch_dbus$/ { print NR; exit }' "${INIT_DIR}/init")
+W12_WAP_UNPAIRED_LN=$(awk -v min="${INIT_FRAME1_GATE_LN:-0}" 'NR > min && /start_wifi_ap_stack 0 &/ { print NR; exit }' "${INIT_DIR}/init")
+W12_BTSTACK_UNPAIRED_LN=$(awk -v min="${INIT_FRAME1_GATE_LN:-0}" 'NR > min && /^launch_bluetooth_stack_async$/ { print NR; exit }' "${INIT_DIR}/init")
+W12_PROMOTE_LN=$(awk -v min="${INIT_FRAME1_GATE_LN:-0}" 'NR > min && /^launch_p4_rw_promotion 150000$/ { print NR; exit }' "${INIT_DIR}/init")
+W12_BTSTACK_BODY=$(awk '/^launch_bluetooth_stack_async\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init")
 if [ -n "$INIT_FRAME1_GATE_LN" ] && [ -n "$W12_DBUS_LN" ] && [ -n "$W12_WAP_UNPAIRED_LN" ] \
-    && [ -n "$W12_BTADDR_UNPAIRED_LN" ] && [ -n "$W12_PROMOTE_LN" ] \
+    && [ -n "$W12_BTSTACK_UNPAIRED_LN" ] && [ -n "$W12_PROMOTE_LN" ] \
     && [ "$W12_DBUS_LN" -gt "$INIT_FRAME1_GATE_LN" ] \
     && [ "$W12_WAP_UNPAIRED_LN" -gt "$W12_DBUS_LN" ] \
-    && [ "$W12_BTADDR_UNPAIRED_LN" -gt "$W12_WAP_UNPAIRED_LN" ] \
-    && [ "$W12_PROMOTE_LN" -gt "$W12_BTADDR_UNPAIRED_LN" ] \
-    && grep -Fq '/proc/mounts 150000 &' "${INIT_DIR}/init" \
+    && [ "$W12_BTSTACK_UNPAIRED_LN" -gt "$W12_WAP_UNPAIRED_LN" ] \
+    && [ "$W12_PROMOTE_LN" -gt "$W12_BTSTACK_UNPAIRED_LN" ] \
+    && printf '%s\n' "$W12_BTSTACK_BODY" | grep -Fq 'sync_bt_public_addr /var/lib/bluetooth' \
+    && grep -Fq 'launch_p4_rw_promotion 150000' "${INIT_DIR}/init" \
     && grep -Fq 'configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0' "${INIT_DIR}/init"; then
-    pass "Wave 12/13A Fixes 3 & 4 (21k-3): unpaired RO radio bring-up (dbus/hostapd/bt-addr @ nice 0) spawns before 150 ms-staggered p4 remount,rw while bluetoothd + unpaired cprxd stay gated on p4-rw-ready"
+    pass "Wave 12/13A/25B Fixes 3 & 4 (21k-3): unpaired RO radio bring-up (dbus/hostapd/bt-addr @ nice 0) spawns before 150 ms-staggered p4 remount,rw while bluetoothd + unpaired cprxd stay gated on p4-rw-ready"
 else
-    fail "Wave 12/13A Fixes 3 & 4 (21k-3): ordering failed (gate=${INIT_FRAME1_GATE_LN} dbus=${W12_DBUS_LN} wap=${W12_WAP_UNPAIRED_LN} btaddr=${W12_BTADDR_UNPAIRED_LN} promote=${W12_PROMOTE_LN})"
+    fail "Wave 12/13A/25B Fixes 3 & 4 (21k-3): ordering failed (gate=${INIT_FRAME1_GATE_LN} dbus=${W12_DBUS_LN} wap=${W12_WAP_UNPAIRED_LN} btstack=${W12_BTSTACK_UNPAIRED_LN} promote=${W12_PROMOTE_LN})"
 fi
 
 # 21k-4 (Wave 12 Fix 5): `mzd_vpu.cpp` eagerly sends CMD_REGISTER_BUFFERS on `MZD_VPU_CLIENT_CONNECTED`
@@ -5465,23 +5468,23 @@ printf 'schema = 1\nname = "Greenlight"\n' > "${W13_B1_DIR}/p3-persist/mzd-boot/
 printf 'target=os\nOS_ID=greenlight\n' > "${W13_B1_DIR}/run-boot/p3-booted"
 W13_B1_RC=0
 MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${W13_B1_DIR}/p3-persist' '${W13_B1_DIR}/run-boot' '${W13_B1_DIR}/run-init' '${W13_B1_DIR}/bt' '${W13_B1_DIR}/cp' '${W13_B1_DIR}/mzd' '${W13_B1_DIR}/shaders'" >/dev/null 2>&1 || W13_B1_RC=$?
-if [ "$W13_FAST_SZ" -gt 10000 ] && [ "$W13_FAST_SZ" -lt "$W13_FULL_SZ" ] \
+if [ "$W13_FAST_SZ" -gt 10000 ] && [ "$W13_FAST_SZ" -lt 105000 ] && [ "$W13_FULL_SZ" -gt 50000 ] \
     && [ "$W13_SELF_CONTAINED_ERR" = "OK" ] \
     && [ "$W13_FAST_PSK_RC" -eq 0 ] && [ "${#W13_FAST_PSK_OUT}" -ge 16 ] && [ -s "${W13_DIR}/fast-only-psk" ] \
     && [ "$W13_B1_RC" -eq 0 ] && [ -s "${W13_B1_DIR}/run-init/wifi-psk" ] \
     && [ -n "$W13_INIT_SRC_FAST_LN" ] && [ -n "$W13_INIT_LAZY_LN" ] \
     && [ "$W13_INIT_SRC_FAST_LN" -lt "$INIT_GUEST_LN" ] \
     && [ "$W13_INIT_LAZY_LN" -gt "$INIT_FRAME1_GATE_LN" ] \
-    && sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; command -v init_path_a_p3_persistence >/dev/null && command -v is_steady_state_paired_boot >/dev/null && command -v acquire_cmuboot_rw_lock >/dev/null" \
+    && sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; command -v init_path_a_p3_persistence >/dev/null && command -v is_steady_state_paired_boot >/dev/null && command -v acquire_cmuboot_rw_lock >/dev/null && command -v configure_camera_media_pipeline >/dev/null && command -v promote_p3_persist_rw_async >/dev/null && command -v wait_for_p4_rw_ready >/dev/null" \
     && sh -c ". '${INIT_DIR}/lib-runtime.sh'; command -v init_path_a_p3_persistence >/dev/null && command -v discover_storage_partitions >/dev/null" \
     && grep -Fq '"bsp/mazda-gen1/init/lib-boot-fast.sh"' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && grep -Fq '"bsp/mazda-gen1/init/udhcpd-lease-sync.sh"' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && grep -Fq 'for helper in lib-boot-fast.sh lib-runtime.sh udhcpd-lease-sync.sh ' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && grep -Fq 'udhcpd dumpleases ' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && grep -Fq 'has_dumpleases = "dumpleases" in applets' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
-    pass "Wave 13A lib-boot-fast split (21l-2): self-contained (${W13_FAST_SZ} B, 0 runtime-only leaks, Boot #1 PSK+persist PASS standalone), lazy lib-runtime.sh (${W13_FULL_SZ} B), and build-base-image.sh dumpleases gate verified"
+    pass "Wave 13A/25B lib-boot-fast split (21l-2): self-contained (${W13_FAST_SZ} B < 105 KiB, 0 runtime-only leaks, camera+p4-RW+Boot#1 standalone PASS), lazy lib-runtime.sh (${W13_FULL_SZ} B > 50 KiB deferred), and build-base-image.sh dumpleases gate verified"
 else
-    fail "Wave 13A lib-boot-fast split (21l-2): failed (fast=${W13_FAST_SZ} full=${W13_FULL_SZ} sc=${W13_SELF_CONTAINED_ERR} psk_rc=${W13_FAST_PSK_RC} b1_rc=${W13_B1_RC} src=${W13_INIT_SRC_FAST_LN} lazy=${W13_INIT_LAZY_LN})"
+    fail "Wave 13A/25B lib-boot-fast split (21l-2): failed (fast=${W13_FAST_SZ} full=${W13_FULL_SZ} sc=${W13_SELF_CONTAINED_ERR} psk_rc=${W13_FAST_PSK_RC} b1_rc=${W13_B1_RC} src=${W13_INIT_SRC_FAST_LN} lazy=${W13_INIT_LAZY_LN})"
 fi
 
 # 21l-3 (Wave 13A): Ultra-lean self-contained `cprxd.sh` — ZERO `lib-runtime.sh` sourcing on steady-state
@@ -5640,8 +5643,9 @@ ln -s "${W13_DIR}/valid.pid" "${W13_DIR}/sym.pid"
 MZD_RENICE_BIN="${W13_DIR}/renice-bin/renice" sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; promote_pids_nice0 '${W13_DIR}/pid1.pid' '${W13_DIR}/sym.pid' '${W13_DIR}/valid.pid' 1 9876"
 
 # Early-radio /init ordering + zero-race `/run/mzd-init/guest-warmed-done` & `bt-addr-ready` gates!
-W13_EARLY_WAP_LN=$(grep -n 'start_wifi_ap_stack 5 &' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-W13_EARLY_SVC_LN=$(grep -n 'launch_mzd_services 5$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+# Wave 25B A2: early radio runs at `nice 0` (`mzd-guest` is already `nice -5`, zero `nice +5` starvation!).
+W13_EARLY_WAP_LN=$(awk -v s="${W12_MZDD_LN:-0}" -v e="${W12_MESA_LN:-0}" 'NR > s && NR < e && /start_wifi_ap_stack 0 &/ { print NR; exit }' "${INIT_DIR}/init")
+W13_EARLY_SVC_LN=$(awk -v s="${W12_MZDD_LN:-0}" -v e="${W12_MESA_LN:-0}" 'NR > s && NR < e && /launch_mzd_services 0$/ { print NR; exit }' "${INIT_DIR}/init")
 W13_WARM_DONE_LN=$(grep -n '^: > /run/mzd-init/guest-warmed-done' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W13_PROMOTE_N0_LN=$(awk -v min="${W13_WARM_DONE_LN:-0}" 'NR > min && /^[[:space:]]*promote_early_radio_nice0$/ { print NR; exit }' "${INIT_DIR}/init")
 W13_LEASE_TRIG_LN=$(grep -n 'trigger_udhcpd_lease_sync /run/mzd-init/udhcpd.pid' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
@@ -5674,9 +5678,9 @@ if [ "$W13_PAIRED_OK" -eq 1 ] && [ "$W13_TRY_REJECT" -eq 1 ] \
     && printf '%s\n' "$W13_LMS_BODY" | grep -Fq 'promote_early_radio_nice0' \
     && printf '%s\n' "$W13_WAP_BODY" | grep -Fq '/run/mzd-init/guest-warmed-done' \
     && printf '%s\n' "$W13_WAP_BODY" | grep -Fq 'promote_early_radio_nice0'; then
-    pass "Wave 13A early steady-state RO radio (21l-4): paired detection, race-free guest-warmed-done + nice 0 promotion, bt-addr-ready handoff, and unpaired/BlueZ post-p4-rw-ready verified"
+    pass "Wave 13A/25B early steady-state RO radio (21l-4): paired detection, nice 0 early radio (zero nice +5 starvation), race-free guest-warmed-done + nice 0 promotion, bt-addr-ready handoff, and unpaired/BlueZ post-p4-rw-ready verified"
 else
-    fail "Wave 13A early steady-state RO radio (21l-4): failed (ok=${W13_PAIRED_OK} try=${W13_TRY_REJECT} unp=${W13_UNPAIRED_REJECT} nolk=${W13_NOLK_REJECT} sym=${W13_SYMCP_REJECT} n5='${W13_NICE5_OUT}' renice='$(cat "$W13_RENICE_LOG" 2>/dev/null)' ew=${W13_EARLY_WAP_LN} es=${W13_EARLY_SVC_LN} wd=${W13_WARM_DONE_LN} p0=${W13_PROMOTE_N0_LN} lt=${W13_LEASE_TRIG_LN} bts=${W13_BT_ADDR_STAMP_LN} btw=${W13_BT_ADDR_WAIT_LN} btd=${W13_BTD_LAUNCH_LN})"
+    fail "Wave 13A/25B early steady-state RO radio (21l-4): failed (ok=${W13_PAIRED_OK} try=${W13_TRY_REJECT} unp=${W13_UNPAIRED_REJECT} nolk=${W13_NOLK_REJECT} sym=${W13_SYMCP_REJECT} n5='${W13_NICE5_OUT}' renice='$(cat "$W13_RENICE_LOG" 2>/dev/null)' ew=${W13_EARLY_WAP_LN} es=${W13_EARLY_SVC_LN} wd=${W13_WARM_DONE_LN} p0=${W13_PROMOTE_N0_LN} lt=${W13_LEASE_TRIG_LN} bts=${W13_BT_ADDR_STAMP_LN} btw=${W13_BT_ADDR_WAIT_LN} btd=${W13_BTD_LAUNCH_LN})"
 fi
 
 # 21l-5 (Wave 13A): `trigger_udhcpd_lease_sync` invokes sync hook cleanly while refusing PID 1 & symlink pidfiles!
@@ -5701,7 +5705,7 @@ fi
 #        and BlueZ `main.conf` `Class = 0x200408` + `FastConnectable = true`!
 W14_LO_LN=$(grep -n '^ip link set lo up' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W14_REORDER_LN=$(grep -n '^write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-W25_CAM_LN=$(grep -n '^launch_camera &$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W25_CAM_LN=$(grep -n '^launch_camera 10 &$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W14_EARLY_RAD_LN=$(grep -n 'boot_stage "early_radio_spawned"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W14_DBGFS_EARLY_LN=$(awk -v s="${W14_LO_LN:-0}" -v e="${W14_EARLY_RAD_LN:-0}" 'NR > s && NR < e && /mount -t debugfs/ { print NR; exit }' "${INIT_DIR}/init")
 if [ -n "$W14_LO_LN" ] && [ -n "$W14_REORDER_LN" ] && [ -n "$INIT_VPU_LN" ] && [ -n "$W25_CAM_LN" ] \
@@ -6608,17 +6612,18 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 21s (Wave 25): T=0 Instant Backup Camera Startup (`launch_camera` decoupled
-#                from `launch_alsa`, spawned in Step 1a BEFORE `guest_warmed`,
-#                loads `ensure_full_runtime_lib`, ZERO `amixer`/`i2cdump`/`media-ctl -p`)
+# 21s (Wave 25/25B): T=0 Instant Backup Camera Startup (`launch_camera` decoupled
+#                    from `launch_alsa`, spawned in Step 1a at `nice +10` BEFORE
+#                    `guest_warmed`, uses `lib-boot-fast.sh` ONLY — ZERO
+#                    `ensure_full_runtime_lib`, ZERO `amixer`/`i2cdump`/`media-ctl -p`)
 # ---------------------------------------------------------------------------
 W25_CAM_FN="${TMP_ROOT}/w25-launch-camera.sh"
 W25_ALSA_FN="${TMP_ROOT}/w25-launch-alsa.sh"
 awk '/^launch_camera\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init" > "$W25_CAM_FN"
 awk '/^launch_alsa\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init" > "$W25_ALSA_FN"
-W25_FIRST_CAM_CALL=$(grep -n '^launch_camera &$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W25_FIRST_CAM_CALL=$(grep -n '^launch_camera 10 &$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W25_FIRST_ALSA_CALL=$(grep -n '^launch_alsa &$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-W25_GUEST_GATE_LN=$(grep -n 'wait_for_guest_first_frame ' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W25_GUEST_GATE_LN=$(grep -n '^[[:space:]]*wait_for_guest_first_frame ' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 
 W25_CAM_CODE=$(grep -Ev '^[[:space:]]*#' "$W25_CAM_FN" || true)
 W25_ALSA_CODE=$(grep -Ev '^[[:space:]]*#' "$W25_ALSA_FN" || true)
@@ -6627,15 +6632,137 @@ if [ -s "$W25_CAM_FN" ] && [ -s "$W25_ALSA_FN" ] \
     && [ -n "$W25_FIRST_CAM_CALL" ] && [ -n "$W25_FIRST_ALSA_CALL" ] && [ -n "$W25_GUEST_GATE_LN" ] \
     && [ "$W25_FIRST_CAM_CALL" -lt "$W25_GUEST_GATE_LN" ] \
     && [ "$W25_FIRST_ALSA_CALL" -gt "$W25_GUEST_GATE_LN" ] \
-    && printf '%s\n' "$W25_CAM_CODE" | grep -Fq 'ensure_full_runtime_lib' \
+    && ! printf '%s\n' "$W25_CAM_CODE" | grep -Fq 'ensure_full_runtime_lib' \
+    && printf '%s\n' "$W25_CAM_CODE" | grep -Fq 'renice_self_low_prio' \
+    && printf '%s\n' "$W25_CAM_CODE" | grep -Fq 'run_at_nice "$_cam_nice"' \
+    && printf '%s\n' "$W25_CAM_CODE" | grep -Fq '/run/mzd/reverse-early' \
     && printf '%s\n' "$W25_CAM_CODE" | grep -Fq 'configure_camera_media_pipeline auto /usr/bin/media-ctl "$cam_mode_out"' \
     && printf '%s\n' "$W25_CAM_CODE" | grep -Fq 'boot_stage "mzd_cam_spawned"' \
     && ! printf '%s\n' "$W25_CAM_CODE" | grep -Eq 'amixer|ensure_codec_mclk_oscillating|i2cdump|media-ctl -p|usleep 1000000' \
     && printf '%s\n' "$W25_ALSA_CODE" | grep -Fq 'ensure_codec_mclk_oscillating' \
     && ! printf '%s\n' "$W25_ALSA_CODE" | grep -Fq 'mzd-cam'; then
-    pass "Wave 25 T=0 backup camera launch (21s): launch_camera decoupled from ALSA, loads lib-runtime, spawns pre-guest-warmed (line ${W25_FIRST_CAM_CALL} < ${W25_GUEST_GATE_LN} < alsa ${W25_FIRST_ALSA_CALL}), with zero blocking i2cdump/media-ctl -p"
+    pass "Wave 25/25B T=0 backup camera launch (21s): launch_camera decoupled from ALSA, zero lib-runtime parse, nice +10 non-Reverse (nice 0 on reverse-early), pre-guest-warmed (line ${W25_FIRST_CAM_CALL} < ${W25_GUEST_GATE_LN} < alsa ${W25_FIRST_ALSA_CALL})"
 else
-    fail "Wave 25 T=0 backup camera launch (21s): failed (cam_ln=${W25_FIRST_CAM_CALL:-?} gate_ln=${W25_GUEST_GATE_LN:-?} alsa_ln=${W25_FIRST_ALSA_CALL:-?})"
+    fail "Wave 25/25B T=0 backup camera launch (21s): failed (cam_ln=${W25_FIRST_CAM_CALL:-?} gate_ln=${W25_GUEST_GATE_LN:-?} alsa_ln=${W25_FIRST_ALSA_CALL:-?})"
+fi
+
+# ---------------------------------------------------------------------------
+# 21t (Wave 25B): Boot Timing Recovery (A1 standalone lib-boot-fast camera +
+#                 nice 0 promotion, A2 early radio nice 0, A3 behavioral
+#                 wait_for_guest_first_frame on_ready_hook overlapping p4 RW +
+#                 dbus + bluetoothd with guest-ready -> guest-warmed!)
+# ---------------------------------------------------------------------------
+W25B_DIR="${TMP_ROOT}/w25b"
+mkdir -p "${W25B_DIR}/cam" "${W25B_DIR}/hook-gr" "${W25B_DIR}/hook-rev" "${W25B_DIR}/hook-mid" "${W25B_DIR}/hook-sym"
+
+# 21t-1 (A1): Standalone lib-boot-fast.sh (NO lib-runtime.sh!) runs configure_camera_media_pipeline,
+#             and promote_camera_nice0 promotes mzd-cam on BOTH Reverse & guest_warmed (all boot modes).
+cat > "${W25B_DIR}/cam/mock-media-ctl.sh" << 'W25B_MCTL'
+#!/bin/sh
+if [ "$1" = "-p" ]; then
+    echo "- entity 1: adv7182 1-0020 (1 pad)"
+fi
+exit 0
+W25B_MCTL
+chmod +x "${W25B_DIR}/cam/mock-media-ctl.sh"
+W25B_CAM_FAST_OUT=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; configure_camera_media_pipeline auto '${W25B_DIR}/cam/mock-media-ctl.sh' '${W25B_DIR}/cam/mode'" 2>&1)
+W25B_CAM_FAST_RC=$?
+W25B_CAM_FAST_MODE=$(cat "${W25B_DIR}/cam/mode" 2>/dev/null || true)
+W25B_PROM_CAM_FN=$(awk '/^promote_camera_nice0\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init")
+W25B_POST_GATE_PROM_CAM=$(awk -v min="${W25_GUEST_GATE_LN:-0}" 'NR > min && /^promote_camera_nice0$/ { print NR; exit }' "${INIT_DIR}/init")
+if [ "$W25B_CAM_FAST_RC" -eq 0 ] \
+    && [ "$W25B_CAM_FAST_MODE" = "weave_30i" ] \
+    && printf '%s\n' "$W25B_CAM_FAST_OUT" | grep -Fq 'CAMERA_PIPELINE_MODE: mode=weave_30i' \
+    && printf '%s\n' "$W25B_PROM_CAM_FN" | grep -Fq '/run/mzd-init/mzd-cam.pid' \
+    && printf '%s\n' "$W25B_PROM_CAM_FN" | grep -Fq '/run/mzd-init/supervise-mzd-cam.pid' \
+    && [ -n "$W25B_POST_GATE_PROM_CAM" ]; then
+    pass "Wave 25B A1 camera fast-path (21t-1): configure_camera_media_pipeline runs standalone from lib-boot-fast.sh (0 lib-runtime parse) and promote_camera_nice0 runs unconditionally post-gate"
+else
+    fail "Wave 25B A1 camera fast-path (21t-1): failed (rc=${W25B_CAM_FAST_RC} mode='${W25B_CAM_FAST_MODE}' out='${W25B_CAM_FAST_OUT}' prom_ln=${W25B_POST_GATE_PROM_CAM:-?})"
+fi
+
+# 21t-2 (A2): Step 1a early radio (`MZD_EARLY_RADIO=1`) spawns Wi-Fi AP & cprxd at `nice 0`
+#             (zero `nice +5` calls left in Step 1a), while `mzd-vpu` and non-Reverse `launch_camera` stay `nice +10`.
+W25B_STEP1A=$(awk '/^launch_vpu$/{p=1} p{print} /^stage_mesa_shader_cache_tmpfs/{exit}' "${INIT_DIR}/init")
+if printf '%s\n' "$W25B_STEP1A" | grep -Fq 'start_wifi_ap_stack 0 &' \
+    && printf '%s\n' "$W25B_STEP1A" | grep -Fq 'launch_mzd_services 0' \
+    && ! printf '%s\n' "$W25B_STEP1A" | grep -Fq 'start_wifi_ap_stack 5' \
+    && ! printf '%s\n' "$W25B_STEP1A" | grep -Fq 'launch_mzd_services 5' \
+    && printf '%s\n' "$W25B_STEP1A" | grep -Fq 'launch_camera 10 &'; then
+    pass "Wave 25B A2 early radio nice 0 (21t-2): Step 1a spawns hostapd/udhcpd & cprxd at nice 0 (0 nice +5 starvation) while keeping launch_camera at nice +10"
+else
+    fail "Wave 25B A2 early radio nice 0 (21t-2): Step 1a nice levels mismatch"
+fi
+
+# 21t-3 (A3): Behavioral `wait_for_guest_first_frame` `on_ready_hook` test (standalone `lib-boot-fast.sh`):
+#             (a) guest-ready fires hook IMMEDIATELY BEFORE guest-warmed while continuing to hold until guest-warmed,
+#             (b) reverse-early fires hook immediately with reveal_hold_ms=0,
+#             (c) mid-reveal reverse fires guest_ready then reverse_during_reveal <= 25 ms,
+#             (d) symlinked guest-ready / timeout NEVER fires hook,
+#             (e) /init wires `on_guest_first_frame_ready` (0 ms p4 RW on guest_ready, 150 ms on reverse_early)
+#                 while hwclock / settle-boot / launch_alsa / Step 5 remain strictly post-guest-warmed!
+: > "${W25B_DIR}/hook-gr/ready"
+( sleep 0.08; : > "${W25B_DIR}/hook-gr/warmed" ) &
+W25B_GR_BG=$!
+W25B_GR_OUT=$(sh -c "
+    . '${INIT_DIR}/lib-boot-fast.sh'
+    _h() {
+        _w=0
+        [ -f '${W25B_DIR}/hook-gr/warmed' ] && _w=1
+        printf 'HOOK:%s:warmed=%d\n' \"\$1\" \"\$_w\"
+    }
+    wait_for_guest_first_frame '${W25B_DIR}/hook-gr/ready' '${W25B_DIR}/hook-gr/healthy' '${W25B_DIR}/hook-gr/rev' 4 400000 '${W25B_DIR}/hook-gr/warmed' _h
+" 2>&1)
+wait "$W25B_GR_BG" 2>/dev/null || true
+
+: > "${W25B_DIR}/hook-rev/rev"
+W25B_REV_OUT=$(sh -c "
+    . '${INIT_DIR}/lib-boot-fast.sh'
+    _h() { printf 'HOOK:%s\n' \"\$1\"; }
+    wait_for_guest_first_frame '${W25B_DIR}/hook-rev/ready' '${W25B_DIR}/hook-rev/healthy' '${W25B_DIR}/hook-rev/rev' 4 400000 '${W25B_DIR}/hook-rev/warmed' _h
+" 2>&1)
+
+: > "${W25B_DIR}/hook-mid/ready"
+( sleep 0.05; : > "${W25B_DIR}/hook-mid/rev" ) &
+W25B_MID_BG=$!
+W25B_MID_OUT=$(sh -c "
+    . '${INIT_DIR}/lib-boot-fast.sh'
+    _h() { printf 'HOOK:%s\n' \"\$1\"; }
+    wait_for_guest_first_frame '${W25B_DIR}/hook-mid/ready' '${W25B_DIR}/hook-mid/healthy' '${W25B_DIR}/hook-mid/rev' 4 400000 '${W25B_DIR}/hook-mid/warmed' _h
+" 2>&1)
+wait "$W25B_MID_BG" 2>/dev/null || true
+
+ln -s /dev/null "${W25B_DIR}/hook-sym/ready"
+W25B_SYM_RC=0
+W25B_SYM_OUT=$(sh -c "
+    . '${INIT_DIR}/lib-boot-fast.sh'
+    _h() { printf 'HOOK:%s\n' \"\$1\"; }
+    wait_for_guest_first_frame '${W25B_DIR}/hook-sym/ready' '${W25B_DIR}/hook-sym/healthy' '${W25B_DIR}/hook-sym/rev' 1 50000 '${W25B_DIR}/hook-sym/warmed' _h
+" 2>&1) || W25B_SYM_RC=$?
+
+W25B_HOOK_FN=$(awk '/^on_guest_first_frame_ready\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init")
+W25B_HWCLOCK_LN=$(grep -n 'hwclock -s' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W25B_SETTLE_LN=$(grep -n 'settle-boot\.sh' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W25B_DIAG_LN=$(grep -n '"\$INIT_DIR/drive-diag\.sh"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+if printf '%s\n' "$W25B_GR_OUT" | grep -Fq 'HOOK:guest_ready:warmed=0' \
+    && printf '%s\n' "$W25B_GR_OUT" | grep -Fq 'reason=guest_warmed' \
+    && printf '%s\n' "$W25B_REV_OUT" | grep -Fq 'HOOK:reverse_early' \
+    && printf '%s\n' "$W25B_REV_OUT" | grep -Fq 'reason=reverse_early wait_ms=0 reveal_hold_ms=0' \
+    && printf '%s\n' "$W25B_MID_OUT" | grep -Fq 'HOOK:guest_ready' \
+    && printf '%s\n' "$W25B_MID_OUT" | grep -Fq 'HOOK:reverse_during_reveal' \
+    && printf '%s\n' "$W25B_MID_OUT" | grep -Fq 'reason=reverse_during_reveal' \
+    && [ "$W25B_SYM_RC" -ne 0 ] && ! printf '%s\n' "$W25B_SYM_OUT" | grep -Fq 'HOOK:' \
+    && grep -Fq 'wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed on_guest_first_frame_ready' "${INIT_DIR}/init" \
+    && printf '%s\n' "$W25B_HOOK_FN" | grep -Fq 'promote_camera_nice0' \
+    && printf '%s\n' "$W25B_HOOK_FN" | grep -Fq 'launch_p4_rw_promotion 0' \
+    && printf '%s\n' "$W25B_HOOK_FN" | grep -Fq 'launch_p4_rw_promotion 150000' \
+    && printf '%s\n' "$W25B_HOOK_FN" | grep -Fq 'launch_bluetooth_stack_async' \
+    && [ -n "$W25B_HWCLOCK_LN" ] && [ "$W25B_HWCLOCK_LN" -gt "$W25_GUEST_GATE_LN" ] \
+    && [ -n "$W25B_SETTLE_LN" ] && [ "$W25B_SETTLE_LN" -gt "$W25_GUEST_GATE_LN" ] \
+    && [ -n "$W25B_DIAG_LN" ] && [ "$W25B_DIAG_LN" -gt "$W25_GUEST_GATE_LN" ]; then
+    pass "Wave 25B A3 guest-ready p4/dbus/bt overlap (21t-3): hook fires at guest-ready BEFORE guest-warmed (0 ms p4 RW) and <=25 ms on Reverse, rejects symlinks, and keeps hwclock/settle-boot/launch_alsa/drive-diag strictly post-guest-warmed"
+else
+    fail "Wave 25B A3 guest-ready p4/dbus/bt overlap (21t-3): failed (gr='${W25B_GR_OUT}' rev='${W25B_REV_OUT}' mid='${W25B_MID_OUT}' sym_rc=${W25B_SYM_RC} sym='${W25B_SYM_OUT}')"
 fi
 
 echo ""

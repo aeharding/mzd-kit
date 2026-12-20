@@ -233,11 +233,13 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
         ],
         50,
     );
-    let route_out = b.tick(60);
+    let _ = b.tick(60);
+    let route_out = b.tick(120);
     assert!(route_out.bus_tx.contains(&HwBusCommand::TauSourceSelect {
         new_src: AUDIO_SRC_CMUMEDIA,
         old_src: 0x03,
     }));
+    let _ = b.tick(180);
 
     // 2. Bose 0x019b double boot burst (< 500 ms) updates media volume silently (ZERO overlay!).
     b.send_bus(
@@ -249,7 +251,7 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
             volume: Some(18),
             ..AmpStatus2Snapshot::default()
         })],
-        100,
+        200,
     );
     let ui1 = find_volume_ui(&b.drain_hal_events()).expect("boot burst 1 VolumeUi");
     assert!(!ui1.user_initiated);
