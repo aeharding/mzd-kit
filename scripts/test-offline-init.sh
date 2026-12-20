@@ -1644,7 +1644,7 @@ else
     fail "Drive #7: Patch 0013 or build-cmu-image.sh fail-closed gate missing!"
 fi
 
-# 18b: select_quiet_wifi_channel() ±20 MHz overlap scoring + tie-break 6 -> 11 -> 1 (Wave 23D Golden RF: Apple 2.4 GHz AWDL social Ch 6)
+# 18b: select_quiet_wifi_channel() ±20 MHz overlap scoring + tie-break 11 -> 1 -> 6 (Wave 24B Trial E2: Ch 11 + interworking=1 + mmc1=CPU0, off Apple AWDL Ch 6)
 # shellcheck source=../bsp/mazda-gen1/init/lib-runtime.sh
 . "${INIT_DIR}/lib-runtime.sh"
 D7_GARAGE=$(printf 'BSS 02:00:5e:00:53:a1(on wlan0)\n\tfreq: 2422\n\tsignal: -55.00 dBm\n\tSSID: Home1\nBSS 02:00:5e:00:53:a2(on wlan0)\n\tfreq: 2422\n\tsignal: -56.00 dBm\n\tSSID: Home2\n' | select_quiet_wifi_channel)
@@ -1652,16 +1652,16 @@ assert_eq "$D7_GARAGE" "selected=11 ch1=2/-55 ch6=2/-55 ch11=0/none" \
     "Drive #7: Ch 3 (2422 MHz @ -55 dBm) overlaps Ch 1 & Ch 6 (±20 MHz) and selects clean Ch 11"
 
 D7_EMPTY=$(printf '' | select_quiet_wifi_channel)
-assert_eq "$D7_EMPTY" "selected=6 ch1=0/none ch6=0/none ch11=0/none" \
-    "Wave 23D Golden RF: empty Wi-Fi scan tie-breaks deterministically 6 -> 11 -> 1 to Ch 6"
+assert_eq "$D7_EMPTY" "selected=11 ch1=0/none ch6=0/none ch11=0/none" \
+    "Wave 24B Trial E2 Golden RF: empty Wi-Fi scan tie-breaks deterministically 11 -> 1 -> 6 to Ch 11 (off AWDL Ch 6)"
 
 D7_TIE16=$(printf 'BSS aa:11:22:33:44:55(on wlan0)\n\tfreq: 2462\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
-assert_eq "$D7_TIE16" "selected=6 ch1=0/none ch6=0/none ch11=1/-50" \
-    "Wave 23D Golden RF: Ch 11 congested with Ch 1 & Ch 6 empty tie-breaks 6 -> 11 -> 1 to Ch 6"
+assert_eq "$D7_TIE16" "selected=1 ch1=0/none ch6=0/none ch11=1/-50" \
+    "Wave 24B Trial E2 Golden RF: Ch 11 congested with Ch 1 & Ch 6 empty tie-breaks 11 -> 1 -> 6 to Ch 1 (avoids AWDL Ch 6)"
 
 D9_TIE111=$(printf 'BSS aa:11:22:33:44:66(on wlan0)\n\tfreq: 2437\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
 assert_eq "$D9_TIE111" "selected=11 ch1=0/none ch6=1/-50 ch11=0/none" \
-    "Wave 23D Golden RF: Ch 6 congested with Ch 1 & Ch 11 empty tie-breaks 6 -> 11 -> 1 to Ch 11"
+    "Wave 24B Trial E2 Golden RF: Ch 6 congested with Ch 1 & Ch 11 empty tie-breaks 11 -> 1 -> 6 to Ch 11"
 
 D9_ONLY1=$(printf 'BSS aa:11:22:33:44:66(on wlan0)\n\tfreq: 2437\n\tsignal: -50.00 dBm\nBSS aa:11:22:33:44:77(on wlan0)\n\tfreq: 2462\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
 assert_eq "$D9_ONLY1" "selected=1 ch1=0/none ch6=1/-50 ch11=1/-50" \
@@ -1671,7 +1671,7 @@ D7_PICK6=$(printf 'BSS aa:01:02:03:04:05(on wlan0)\n\tfreq: 2462\n\tsignal: -52.
 assert_eq "$D7_PICK6" "selected=6 ch1=1/-58 ch6=1/-85 ch11=1/-52" \
     "Drive #7: Ch 11 & Ch 1 strong vs Ch 6 weak selects Ch 6"
 
-# 18c: /init quiet-channel auto-scan default (fallback Ch 6), zero-DAD wlan0, LAA BMAC & static_lease udhcpd wiring
+# 18c: /init quiet-channel auto-scan default (fallback Ch 11), zero-DAD wlan0, LAA BMAC & static_lease udhcpd wiring
 SCAN_LINE=$(grep -n 'iw dev wlan0 scan' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 PERSIST_WAIT_LINE=$(grep -n '\[ -f /run/mzd-init/persist-ready \]' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 NODAD_LINE=$(grep -n 'configure_wlan0_ipv6_nodad' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
@@ -1681,8 +1681,8 @@ if grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
     && grep -Fq '/run/mzd-init/wifi-channel' "${INIT_DIR}/init" \
     && grep -Fq '/run/mzd-init/wifi-auto-channel' "${INIT_DIR}/init" \
     && grep -Fq 'WIFI_AUTO_CHANNEL:' "${INIT_DIR}/init" \
-    && grep -Fq 'WIFI_CH="6"' "${INIT_DIR}/init" \
-    && grep -Fq 'WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-6}"' "${INIT_DIR}/init" \
+    && grep -Fq 'WIFI_CH="11"' "${INIT_DIR}/init" \
+    && grep -Fq 'WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-11}"' "${INIT_DIR}/init" \
     && grep -Fq 'if [ "$MZD_WIFI_AUTO_CHANNEL" = "1" ]; then' "${INIT_DIR}/init" \
     && grep -Fq 'BT_FIRST=$(printf "%02x" $(( (0x$FIRST_HEX | 0x02) & 0xfe ))' "${INIT_DIR}/init" \
     && grep -Fq 'generate_udhcpd_conf /tmp/udhcpd.conf' "${INIT_DIR}/init" \
@@ -1690,39 +1690,39 @@ if grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
     && [ -n "$SCAN_LINE" ] && [ -n "$PERSIST_WAIT_LINE" ] && [ "$SCAN_LINE" -lt "$PERSIST_WAIT_LINE" ] \
     && [ -n "$NODAD_LINE" ] && [ -n "$WLAN_UP_LINE" ] && [ "$NODAD_LINE" -lt "$WLAN_UP_LINE" ] \
     && [ -n "$HOSTAPD_LINE" ] && [ "$NODAD_LINE" -lt "$HOSTAPD_LINE" ]; then
-    pass "Wave 23D Wi-Fi Fix: /init defaults to Ch 6 fallback + quiet-channel scan before persist-ready, sets LAA BMAC, wlan0 IPv6 nodad before UP/hostapd & static_lease udhcpd.conf"
+    pass "Wave 24B Trial E2 Wi-Fi Fix: /init defaults to Ch 11 fallback + quiet-channel scan before persist-ready, sets LAA BMAC, wlan0 IPv6 nodad before UP/hostapd & static_lease udhcpd.conf"
 else
-    fail "Wave 23D Wi-Fi Fix: /init missing Ch 6 default, scan guard, LAA BMAC, nodad ordering, or static_lease udhcpd wiring (scan=${SCAN_LINE}, persist=${PERSIST_WAIT_LINE}, nodad=${NODAD_LINE}, up=${WLAN_UP_LINE}, hostapd=${HOSTAPD_LINE})"
+    fail "Wave 24B Trial E2 Wi-Fi Fix: /init missing Ch 11 default, scan guard, LAA BMAC, nodad ordering, or static_lease udhcpd wiring (scan=${SCAN_LINE}, persist=${PERSIST_WAIT_LINE}, nodad=${NODAD_LINE}, up=${WLAN_UP_LINE}, hostapd=${HOSTAPD_LINE})"
 fi
 
-# 18c-2: parse_cmdline defaults fast single-fw boot (MZD_WIFI_AUTO_CHANNEL=0) + Ch 6 (Apple AWDL social channel),
-#        supports opt-in mzd.wifi_auto_channel=1, tracks explicit channel override, and fails closed to Ch 6
+# 18c-2: parse_cmdline defaults fast single-fw boot (MZD_WIFI_AUTO_CHANNEL=0) + Ch 11 (off Apple AWDL Ch 6),
+#        supports opt-in mzd.wifi_auto_channel=1, tracks explicit channel override, and fails closed to Ch 11
 W2_CMD_DEF="${TMP_ROOT}/w2-cmdline-default"
 printf 'console=ttymxc1,115200 root=/dev/ram0\n' > "$W2_CMD_DEF"
 parse_cmdline "$W2_CMD_DEF"
-assert_eq "$MZD_WIFI_CHANNEL" "6" "Wave 23D Wi-Fi Fix: default MZD_WIFI_CHANNEL is 6 (Apple 2.4 GHz AWDL social channel)"
-assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "0" "Wave 23D Wi-Fi Fix: default MZD_WIFI_CHANNEL_EXPLICIT is 0"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Wave 23D Wi-Fi Fix: default MZD_WIFI_AUTO_CHANNEL is 0 (no cold-boot double fw scan)"
+assert_eq "$MZD_WIFI_CHANNEL" "11" "Wave 24B Trial E2 Wi-Fi Fix: default MZD_WIFI_CHANNEL is 11 (off Apple AWDL Ch 6)"
+assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "0" "Wave 24B Trial E2 Wi-Fi Fix: default MZD_WIFI_CHANNEL_EXPLICIT is 0"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Wave 24B Trial E2 Wi-Fi Fix: default MZD_WIFI_AUTO_CHANNEL is 0 (no cold-boot double fw scan)"
 
 W2_CMD_OPT="${TMP_ROOT}/w2-cmdline-opt"
-printf 'console=ttymxc1 greenlight.wifi_channel=11 greenlight.wifi_auto_channel=1\n' > "$W2_CMD_OPT"
+printf 'console=ttymxc1 greenlight.wifi_channel=6 greenlight.wifi_auto_channel=1\n' > "$W2_CMD_OPT"
 parse_cmdline "$W2_CMD_OPT"
-assert_eq "$MZD_WIFI_CHANNEL" "11" "Wave 23D Wi-Fi Fix: greenlight.wifi_channel=11 compat override accepted"
-assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "1" "Wave 23D Wi-Fi Fix: explicit wifi_channel marks MZD_WIFI_CHANNEL_EXPLICIT=1"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Wave 23D Wi-Fi Fix: greenlight.wifi_auto_channel=1 opt-in scan accepted"
+assert_eq "$MZD_WIFI_CHANNEL" "6" "Wave 24B Trial E2 Wi-Fi Fix: greenlight.wifi_channel=6 compat override accepted"
+assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "1" "Wave 24B Trial E2 Wi-Fi Fix: explicit wifi_channel marks MZD_WIFI_CHANNEL_EXPLICIT=1"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Wave 24B Trial E2 Wi-Fi Fix: greenlight.wifi_auto_channel=1 opt-in scan accepted"
 
 W2_CMD_ENV="${TMP_ROOT}/w2-cmdline-env"
 printf 'MZD_WIFI_CHANNEL=1 MZD_WIFI_AUTO_CHANNEL=1\n' > "$W2_CMD_ENV"
 parse_cmdline "$W2_CMD_ENV"
-assert_eq "$MZD_WIFI_CHANNEL" "1" "Wave 23D Wi-Fi Fix: MZD_WIFI_CHANNEL=1 token accepted"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Wave 23D Wi-Fi Fix: MZD_WIFI_AUTO_CHANNEL=1 opt-in accepted"
+assert_eq "$MZD_WIFI_CHANNEL" "1" "Wave 24B Trial E2 Wi-Fi Fix: MZD_WIFI_CHANNEL=1 token accepted"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Wave 24B Trial E2 Wi-Fi Fix: MZD_WIFI_AUTO_CHANNEL=1 opt-in accepted"
 
 W2_CMD_BAD="${TMP_ROOT}/w2-cmdline-bad"
 printf 'mzd.wifi_channel=3 mzd.wifi_auto_channel=yes\n' > "$W2_CMD_BAD"
 parse_cmdline "$W2_CMD_BAD"
-assert_eq "$MZD_WIFI_CHANNEL" "6" "Wave 23D Wi-Fi Fix: invalid non-1/6/11 channel fails closed to Ch 6"
-assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "0" "Wave 23D Wi-Fi Fix: invalid wifi_channel leaves MZD_WIFI_CHANNEL_EXPLICIT=0"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Wave 23D Wi-Fi Fix: non-0/1 wifi_auto_channel fails closed to default 0"
+assert_eq "$MZD_WIFI_CHANNEL" "11" "Wave 24B Trial E2 Wi-Fi Fix: invalid non-1/6/11 channel fails closed to Ch 11"
+assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "0" "Wave 24B Trial E2 Wi-Fi Fix: invalid wifi_channel leaves MZD_WIFI_CHANNEL_EXPLICIT=0"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Wave 24B Trial E2 Wi-Fi Fix: non-0/1 wifi_auto_channel fails closed to default 0"
 
 # 18c-3: configure_wlan0_ipv6_nodad writes 0 strictly to all 5 wlan0 IPv6 DAD knobs
 W2_IPV6_DIR="${TMP_ROOT}/w2-ipv6-wlan0"
@@ -2081,7 +2081,8 @@ else
 fi
 
 # ===========================================================================
-# GOLDEN RF/AP & IRQ INVARIANT GATE (Wave 23D — Empirically Proven Bench A/B)
+# GOLDEN RF/AP & IRQ INVARIANT GATE (Wave 24B Trial E2 — Empirically Proven Bench A/B:
+# Ch 11 + interworking=1 + mmc1=CPU0)
 # WARNING: NEVER alter ANY hostapd RF/AP, 802.11u interworking, default
 # channel, sysctl, or IRQ affinity parameter locked below without a
 # single-variable live Mazda i.MX6Q + WL1285Q silicon A/B proof receipt!
@@ -2111,14 +2112,18 @@ if grep -Fq 'interworking=1' "${INIT_DIR}/init" \
     && grep -Fq 'ieee80211n=1' "${INIT_DIR}/init" \
     && grep -Fq 'dtim_period=1' "${INIT_DIR}/init" \
     && grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
-    && grep -Fq 'WIFI_CH="6"' "${INIT_DIR}/init" \
-    && grep -Fq 'MZD_WIFI_CHANNEL="6"' "${INIT_DIR}/lib-boot-fast.sh" \
+    && grep -Fq 'WIFI_CH="11"' "${INIT_DIR}/init" \
+    && ! grep -Fq 'WIFI_CH="6"' "${INIT_DIR}/init" \
+    && grep -Fq 'MZD_WIFI_CHANNEL="11"' "${INIT_DIR}/lib-boot-fast.sh" \
+    && ! grep -Fq 'MZD_WIFI_CHANNEL="6"' "${INIT_DIR}/lib-boot-fast.sh" \
+    && ! grep -Fq 'selected=6' "${INIT_DIR}/init" \
+    && ! grep -Fq 'selected=6' "${INIT_DIR}/lib-runtime.sh" \
     && grep -Fq 'tcp_low_latency 1' "${INIT_DIR}/init" \
     && grep -Fq 'tcp_rmem "4096 262144 1048576"' "${INIT_DIR}/init" \
     && grep -Fq 'tcp_wmem "4096 65536 770048"' "${INIT_DIR}/init"; then
-    pass "Wave 23D Golden RF/AP Invariant: /init enforces 802.11u interworking=1 (internet=0/asra=0/esr=0/uesa=0/venue=10:1/ant=4), default Ch 6, beacon_int=40, uapsd=0, zero pre-hostapd iw power_save off, AP EDCA tx_queue_data*, wpa_group_rekey=86400, tcp_low_latency=1, and bounded tcp_rmem/wmem"
+    pass "Wave 24B Trial E2 Golden RF/AP Invariant: /init enforces 802.11u interworking=1 (internet=0/asra=0/esr=0/uesa=0/venue=10:1/ant=4), default Ch 11 (zero Ch 6 defaults/fallbacks), beacon_int=40, uapsd=0, zero pre-hostapd iw power_save off, AP EDCA tx_queue_data*, wpa_group_rekey=86400, tcp_low_latency=1, and bounded tcp_rmem/wmem"
 else
-    fail "Wave 23D Golden RF/AP Invariant: /init hostapd/sysctl/channel template violated golden RF/AP gate!"
+    fail "Wave 24B Trial E2 Golden RF/AP Invariant: /init hostapd/sysctl/channel template violated golden RF/AP gate!"
 fi
 
 if ! grep -Fq 'cur_rev=$(read_reverse_state)' "${INIT_DIR}/drive-diag.sh" \

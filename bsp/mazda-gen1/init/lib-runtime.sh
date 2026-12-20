@@ -1624,8 +1624,8 @@ scan_usb_boot_stock_escape() {
 # Score 2.4 GHz non-overlapping Wi-Fi channels (1=2412, 6=2437, 11=2462 MHz) from full
 # `iw dev <if> scan` text using linear signal-power interference summation (zero libm
 # dependency for BusyBox awk) with exact ±20 MHz channel overlap weighting (`|df| <= 20 MHz`)
-# and deterministic tie-break 6 -> 11 -> 1 (center Ch 6 preferred over band-edge channels,
-# matching Stock Mazda / Open Connect).
+# and deterministic tie-break 11 -> 1 -> 6 (Wave 24B Trial E2: off Apple 2.4 GHz AWDL
+# social Ch 6; Ch 11 + interworking=1 + mmc1=CPU0).
 # Usage: select_quiet_wifi_channel [scan_file]   (reads stdin when scan_file omitted)
 # Output: selected=<1|6|11> ch1=<count>/<max_dbm|none> ch6=<count>/<max_dbm|none> ch11=<count>/<max_dbm|none>
 select_quiet_wifi_channel() {
@@ -1720,15 +1720,15 @@ select_quiet_wifi_channel() {
         }
         END {
             flush_bss()
-            best = 6
-            best_score = score[6]
-            if (score[11] < best_score) {
-                best = 11
-                best_score = score[11]
-            }
+            best = 11
+            best_score = score[11]
             if (score[1] < best_score) {
                 best = 1
                 best_score = score[1]
+            }
+            if (score[6] < best_score) {
+                best = 6
+                best_score = score[6]
             }
             s1  = cnt[1]  "/" (has_max[1]  ? sprintf("%.0f", max_dbm[1])  : "none")
             s6  = cnt[6]  "/" (has_max[6]  ? sprintf("%.0f", max_dbm[6])  : "none")
@@ -1738,12 +1738,12 @@ select_quiet_wifi_channel() {
     '
     if [ -n "$sq_src" ]; then
         if [ -f "$sq_src" ] && [ -r "$sq_src" ]; then
-            awk "$sq_awk" "$sq_src" 2>/dev/null || echo "selected=6 ch1=0/none ch6=0/none ch11=0/none"
+            awk "$sq_awk" "$sq_src" 2>/dev/null || echo "selected=11 ch1=0/none ch6=0/none ch11=0/none"
         else
-            echo "selected=6 ch1=0/none ch6=0/none ch11=0/none"
+            echo "selected=11 ch1=0/none ch6=0/none ch11=0/none"
         fi
     else
-        awk "$sq_awk" 2>/dev/null || echo "selected=6 ch1=0/none ch6=0/none ch11=0/none"
+        awk "$sq_awk" 2>/dev/null || echo "selected=11 ch1=0/none ch6=0/none ch11=0/none"
     fi
 }
 

@@ -349,9 +349,10 @@ promote_early_radio_nice0() {
         $(pidof hostapd udhcpd cprxd 2>/dev/null || true)
 }
 
-# Idempotent Wi-Fi AP + udhcpd bring-up (default persisted/Ch 6 Apple 2.4 GHz AWDL social channel
-# single WL1285Q firmware upload, opt-in quiet-channel scan via `mzd.wifi_auto_channel=1`, IPv6 nodad
-# before UP/hostapd, static_lease + notify_file lease-sync hook, and 30 s inactivity eviction).
+# Idempotent Wi-Fi AP + udhcpd bring-up (default persisted/Ch 11 off Apple 2.4 GHz AWDL social Ch 6
+# — Wave 24B Trial E2: Ch 11 + interworking=1 + mmc1=CPU0, single WL1285Q firmware upload, opt-in
+# quiet-channel scan via `mzd.wifi_auto_channel=1`, IPv6 nodad before UP/hostapd, static_lease +
+# notify_file lease-sync hook, and 30 s inactivity eviction).
 # Optional arg `$1`: nice level (`0` normal, `5` early parallel).
 start_wifi_ap_stack() {
     _wap_nice="${1:-0}"
@@ -368,14 +369,14 @@ start_wifi_ap_stack() {
         # non-tentative in <1 ms (instant IPv6 mDNS at t+0 ms!).
         configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
 
-        WIFI_CH="6"
-        case "${MZD_WIFI_CHANNEL:-6}" in
+        WIFI_CH="11"
+        case "${MZD_WIFI_CHANNEL:-11}" in
             1|6|11) WIFI_CH="$MZD_WIFI_CHANNEL" ;;
         esac
         WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=${WIFI_CH} mode=${MZD_WIFI_CHANNEL_MODE:-fixed_default} elapsed_ms=0"
         if [ "$MZD_WIFI_AUTO_CHANNEL" = "1" ]; then
             ensure_full_runtime_lib
-            # Opt-in 2.4 GHz pre-hostapd quiet-channel scan (overlaps persist-ready wait, prefers 6 -> 11 -> 1).
+            # Opt-in 2.4 GHz pre-hostapd quiet-channel scan (overlaps persist-ready wait, prefers 11 -> 1 -> 6).
             scan_t0=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0)
             if [ -x /usr/bin/iw ]; then
                 /usr/bin/iw dev wlan0 set type managed 2>/dev/null || true
@@ -406,17 +407,17 @@ start_wifi_ap_stack() {
                     cand_ch=$(printf '%s\n' "$sel_summary" | awk '{ for (k = 1; k <= NF; k++) if ($k ~ /^selected=/) { sub(/^selected=/, "", $k); print $k; exit } }')
                     case "$cand_ch" in
                         1|6|11) WIFI_CH="$cand_ch" ;;
-                        *) WIFI_CH="6" ;;
+                        *) WIFI_CH="11" ;;
                     esac
                     WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: ${sel_summary} elapsed_ms=${scan_ms}"
                 else
-                    WIFI_CH="6"
-                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=6 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=${scan_ms} fallback=scan_rc_${scan_rc}"
+                    WIFI_CH="11"
+                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=11 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=${scan_ms} fallback=scan_rc_${scan_rc}"
                 fi
                 rm -f "$scan_out" 2>/dev/null || true
             else
-                WIFI_CH="6"
-                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=6 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=0 fallback=no_iw"
+                WIFI_CH="11"
+                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=11 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=0 fallback=no_iw"
             fi
         fi
         printf '%s\n' "$WIFI_CH" > /run/mzd-init/wifi-channel.tmp 2>/dev/null \
@@ -615,17 +616,17 @@ boot_stage "init_start"
 parse_cmdline /proc/cmdline
 
 # Default fast-connect Wi-Fi channel (`MZD_WIFI_AUTO_CHANNEL=0`): publish fixed/persisted
-# channel immediately at T=0 (default Ch 6 Apple 2.4 GHz AWDL social channel, updated from
-# RO `p4:/mzd-boot/persist/init/wifi-channel` once persistence adopts) so cold boot performs ONE
-# single WL1285Q firmware upload (~750 ms vs ~3.2 s double-boot scan). Opt-in quiet-channel scan
-# remains available via `mzd.wifi_auto_channel=1`.
+# channel immediately at T=0 (default Ch 11 off Apple 2.4 GHz AWDL social Ch 6 — Wave 24B Trial E2:
+# Ch 11 + interworking=1 + mmc1=CPU0, updated from RO `p4:/mzd-boot/persist/init/wifi-channel` once
+# persistence adopts) so cold boot performs ONE single WL1285Q firmware upload (~750 ms vs ~3.2 s
+# double-boot scan). Opt-in quiet-channel scan remains available via `mzd.wifi_auto_channel=1`.
 if [ "${MZD_WIFI_CHANNEL_EXPLICIT:-0}" = "1" ]; then
     MZD_WIFI_CHANNEL_MODE="cmdline_explicit"
 else
     MZD_WIFI_CHANNEL_MODE="fixed_default"
 fi
 if [ "$MZD_WIFI_AUTO_CHANNEL" != "1" ]; then
-    WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-6}"
+    WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-11}"
     printf '%s\n' "$WIFI_INIT_CH" > /run/mzd-init/wifi-channel.tmp 2>/dev/null \
         && mv -f /run/mzd-init/wifi-channel.tmp /run/mzd-init/wifi-channel 2>/dev/null || true
     printf 'WIFI_AUTO_CHANNEL: selected=%s mode=%s elapsed_ms=0\n' "$WIFI_INIT_CH" "$MZD_WIFI_CHANNEL_MODE" \
