@@ -3806,7 +3806,9 @@ mod tests {
         assert!(eng.audio.hw_target().muted);
 
         // ACC turns ON via GPIO106: `SyncStealth` MUST immediately unmute TLV320 (`muted=false`)
-        // on Bose even though `music_muted == true` from `0x019b`, AND next tick routes CMUMEDIA!
+        // on Bose even though `music_muted == true` from `0x019b`, while `TauRouteGate` holds
+        // `CMUMEDIA` until TAU/Bose finish ACC-ON boot (`0x019c bose=false` deferred at `+225 ms`,
+        // `0x019c bose=true` at `+825 ms`, `CMUMEDIA` routed at `+925 ms`)!
         let acc_out = eng.on_gpio106_acc(true, 2_000);
         assert!(!eng.power.stealth_dark);
         let hw_acc = acc_out
@@ -3818,7 +3820,40 @@ mod tests {
             "ACC ON on Bose must immediately unmute TLV320 line-out even if music_muted=true"
         );
 
-        let route_tick = eng.tick(2_010);
+        let early_tick = eng.tick(2_010);
+        assert!(
+            !eng.audio.tau_gate.routed,
+            "must NOT fire CMUMEDIA at T_acc + 10 ms while TAU/Bose are still powered off"
+        );
+        assert!(early_tick.bus_tx.iter().all(|c| !matches!(
+            c,
+            HwBusCommand::TauSourceSelect { .. }
+                | HwBusCommand::TauMute { .. }
+                | HwBusCommand::TauSetLastMode { .. }
+        )));
+
+        // Transient `0x019c bose=false` at T_acc + 225 ms is suppressed (no `bose_amp=false` bounce).
+        let trim_false = [0xff, 0x01, 0x01, 0x01, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00];
+        let trim_true = [0xff, 0x01, 0x01, 0x01, 0x01, 0x00, 0xff, 0x00, 0x00, 0x00];
+        let false_out = eng.on_bus_events(
+            &link.handle_rx(roundtrip_wire(MSG_AMP_STATUS_1, &trim_false), 2_225),
+            2_225,
+        );
+        assert!(eng.audio.is_bose());
+        assert!(false_out
+            .hal_events
+            .iter()
+            .all(|e| !matches!(e, mzd_protocol::HalEvent::Audio { .. })));
+
+        // Bose amp finishes cold power-on at T_acc + 825 ms -> +100 ms settle routes at 2_925 ms!
+        let _ = eng.on_bus_events(
+            &link.handle_rx(roundtrip_wire(MSG_AMP_STATUS_1, &trim_true), 2_825),
+            2_825,
+        );
+        assert!(!eng.audio.tau_gate.routed);
+        assert!(eng.tick(2_924).bus_tx.is_empty());
+
+        let route_tick = eng.tick(2_925);
         assert!(eng.audio.tau_gate.routed);
         assert!(route_tick.bus_tx.contains(&HwBusCommand::TauSourceSelect {
             new_src: 0x10,

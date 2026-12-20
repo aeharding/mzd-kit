@@ -22,6 +22,22 @@ pub const LAST_MODE_SRC_CARPLAY: u8 = 0x23;
 
 /// Wait timeout for `0x0242` (`LastModeStatus`) after VBS Ready before falling back to `off_src = 0x00`.
 pub const TAU_LAST_MODE_WAIT_TIMEOUT_MS: u64 = 600;
+/// Calm settle (`100 ms`) after post-ACC `0x019c` (`AmpTrim { bose_amp: true }`) arrives so
+/// TAU & Bose MS-CAN handshake is 100% ready before emitting `CMUMEDIA` routing.
+pub const TAU_POST_BOSE_WAKE_SETTLE_MS: u64 = 100;
+/// Minimum post-ACC elapsed time (`400 ms`) required to trust a post-ACC `AmpTrim { bose_amp: true }`
+/// when no preceding `bose=false` boot transient was observed (guards against stale pre-ACC echoes).
+pub const TAU_PREWAKE_BOSE_MIN_ELAPSED_MS: u64 = 400;
+/// Bounded fallback deadline (`1,200 ms`) after Door-Open Pre-Wake / Quiesce ACC-ON when Bose is
+/// expected (`bose_expected == true`) and `0x019c` does not arrive (e.g. bench / no-CAN / slow amp).
+pub const TAU_PREWAKE_BOSE_FALLBACK_MS: u64 = 1_200;
+/// Bounded settle (`900 ms`) after Door-Open Pre-Wake / Quiesce ACC-ON when non-Bose is expected
+/// (`bose_expected == false`) so internal TAU finishes cold power-on before `CMUMEDIA` routing.
+pub const TAU_PREWAKE_NONBOSE_SETTLE_MS: u64 = 900;
+/// Post-ACC transient suppression window (`2,000 ms`) during which a `T_acc + ~225 ms`
+/// `AmpTrim { bose_amp: false }` boot blip is deferred when Bose is expected (prevents spurious
+/// `bose_amp=false` UI / `SET_NAV_SPLIT` bounce; falls back cleanly to non-Bose if unrefuted at 2 s).
+pub const TAU_BOSE_TRANSIENT_SUPPRESS_MS: u64 = 2_000;
 /// Sticky volume-knob latch window (`2500 ms`) after a prompt/call ends.
 pub const STICKY_LATCH_MS: u64 = PROTO_STICKY_LATCH_MS as u64;
 /// Minimum audible step for Nav/Voice/Call prompts (`4`).
@@ -49,14 +65,72 @@ pub struct CachedLastMode {
     pub current_src: u8,
 }
 
-/// Observe-only boot gate for external amp `CMUMEDIA` routing (`0x0242` or `600 ms` fallback).
-/// Never emits bus commands while `audio_allowed == false` (stealth pre-wake).
+/// Decision returned when feeding a hardware `0x019c` (`AmpTrim { bose_amp }`) event into
+/// [`TauRouteGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmpTrimDecision {
+    /// Apply `set_bose_amp(bose_amp)` and publish `HalEvent::Audio` normally.
+    Apply,
+    /// Defer a transient post-ACC `bose=false` boot blip while the Bose external amp is still
+    /// powering up on MS-CAN (`T_acc + ~225 ms` on real cars). `first_deferred` is `true` only on
+    /// the first suppressed blip in the current ACC wake window for deduplicated flight logging.
+    DeferredPrewakeBoot { first_deferred: bool },
+}
+
+/// Reason why [`TauRouteGate::poll_route_detailed`] emitted `CMUMEDIA` routing commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TauRouteReason {
+    /// Normal `acc=true` cold boot (`MSG_VBS_READY + LastMode` or `600 ms` fallback).
+    ColdBoot,
+    /// Post-PreWake / Post-Quiesce ACC-ON wake window satisfied (`AmpTrim { bose_amp: true }` +
+    /// `100 ms` settle, `1,200 ms` Bose fallback, or `900 ms` non-Bose settle).
+    PrewakeAccWake { bose_confirmed: bool },
+    /// One-shot self-healing re-route after a late post-route `AmpTrim { bose_amp: true }`.
+    LateBoseReroute,
+}
+
+/// Emission bundle returned by [`TauRouteGate::poll_route_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TauRouteEmission {
+    pub cmds: Vec<HwBusCommand>,
+    pub reason: TauRouteReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AccWakeWindow {
+    started_ms: u64,
+    bose_expected: bool,
+    saw_bose_boot_transient: bool,
+    pending_bose_false_drop: bool,
+    bose_ready_at_ms: Option<u64>,
+}
+
+impl AccWakeWindow {
+    const fn route_ready_at_ms(self) -> u64 {
+        if let Some(bose_ms) = self.bose_ready_at_ms {
+            bose_ms.saturating_add(TAU_POST_BOSE_WAKE_SETTLE_MS)
+        } else if self.bose_expected {
+            self.started_ms.saturating_add(TAU_PREWAKE_BOSE_FALLBACK_MS)
+        } else {
+            self.started_ms
+                .saturating_add(TAU_PREWAKE_NONBOSE_SETTLE_MS)
+        }
+    }
+}
+
+/// Observe-only boot & post-ACC wake gate for external amp `CMUMEDIA` routing (`0x0242` or `600 ms`
+/// fallback on normal `acc=true` cold boot; post-ACC TAU/Bose wake settle on Door-Open Stealth
+/// Pre-Wake / Quiesce recovery; one-shot self-healing re-route on late Bose amp wake).
+/// Never emits bus commands while `audio_allowed == false` (stealth pre-wake / ACC-OFF).
 #[derive(Debug, Default, Clone)]
 pub struct TauRouteGate {
     pub routed: bool,
     wait_started_ms: Option<u64>,
     routed_at_ms: Option<u64>,
     cached_last_mode: Option<CachedLastMode>,
+    acc_wake: Option<AccWakeWindow>,
+    reroute_at_ms: Option<u64>,
+    late_bose_reroute_used: bool,
 }
 
 impl TauRouteGate {
@@ -66,6 +140,152 @@ impl TauRouteGate {
 
     pub fn on_last_mode(&mut self, lm: CachedLastMode) {
         self.cached_last_mode = Some(lm);
+    }
+
+    /// Arm a post-PreWake / post-Quiesce ACC-ON wake window where TAU and the Bose external amp
+    /// may have been powered off and are now cold-booting on MS-CAN.
+    ///
+    /// Preserves `wait_started_ms` and `cached_last_mode` (VIP already delivered `0x0144`/`0x0242`
+    /// during Pre-Wake), resets `routed = false` so `CMUMEDIA` is NOT fired at `T_acc + 0 ms`,
+    /// and arms bounded wait/settle timers until TAU/Bose are awake.
+    pub fn on_acc_wake(&mut self, now_ms: u64, bose_expected: bool) {
+        self.routed = false;
+        self.routed_at_ms = None;
+        self.reroute_at_ms = None;
+        self.late_bose_reroute_used = false;
+        self.acc_wake = Some(AccWakeWindow {
+            started_ms: now_ms,
+            bose_expected,
+            saw_bose_boot_transient: false,
+            pending_bose_false_drop: false,
+            bose_ready_at_ms: None,
+        });
+    }
+
+    /// Cancel any in-flight transient `bose=false` drop or late-Bose re-route when ACC drops OFF
+    /// so an aborted ACC-ON pulse cannot mutate amp profile or fire stale routing while ACC is OFF.
+    pub fn on_acc_off(&mut self) {
+        self.reroute_at_ms = None;
+        if let Some(w) = self.acc_wake.as_mut() {
+            w.pending_bose_false_drop = false;
+        }
+    }
+
+    /// Ingest a hardware `0x019c` (`AmpTrim { bose_amp }`) event:
+    /// - During the `2,000 ms` post-ACC wake window when Bose is expected and not yet confirmed,
+    ///   defers transient `bose=false` blips (`T_acc + ~225 ms` while Bose amp is still booting)
+    ///   instead of flipping `bose_amp = false`.
+    /// - Records qualifying post-ACC `bose=true` readiness (after a `bose=false` transient OR
+    ///   `>= 400 ms` post-ACC) to trigger routing `+100 ms` later.
+    /// - Schedules at most ONE self-healing `CMUMEDIA` re-route (`+100 ms` settle) if `bose=true`
+    ///   arrives AFTER `routed` had already fired (e.g. slow >1.2 s Bose cold boot or `false -> true`
+    ///   profile flip).
+    pub fn on_amp_trim(
+        &mut self,
+        bose_amp: bool,
+        current_bose: bool,
+        audio_allowed: bool,
+        now_ms: u64,
+    ) -> AmpTrimDecision {
+        if !bose_amp {
+            if let Some(w) = self.acc_wake.as_mut() {
+                if audio_allowed
+                    && w.bose_expected
+                    && w.bose_ready_at_ms.is_none()
+                    && now_ms < w.started_ms.saturating_add(TAU_BOSE_TRANSIENT_SUPPRESS_MS)
+                {
+                    let first_deferred = !w.saw_bose_boot_transient;
+                    w.saw_bose_boot_transient = true;
+                    w.pending_bose_false_drop = true;
+                    return AmpTrimDecision::DeferredPrewakeBoot { first_deferred };
+                }
+                w.pending_bose_false_drop = false;
+            }
+            return AmpTrimDecision::Apply;
+        }
+
+        // `bose_amp == true`
+        if let Some(w) = self.acc_wake.as_mut() {
+            w.pending_bose_false_drop = false;
+            let qualifies = w.saw_bose_boot_transient
+                || now_ms >= w.started_ms.saturating_add(TAU_PREWAKE_BOSE_MIN_ELAPSED_MS);
+            if qualifies {
+                w.bose_expected = true;
+                let first_bose_ready = w.bose_ready_at_ms.is_none();
+                w.bose_ready_at_ms.get_or_insert(now_ms);
+                if self.routed
+                    && audio_allowed
+                    && (first_bose_ready || !current_bose)
+                    && !self.late_bose_reroute_used
+                {
+                    self.reroute_at_ms = Some(now_ms.saturating_add(TAU_POST_BOSE_WAKE_SETTLE_MS));
+                    self.late_bose_reroute_used = true;
+                }
+            }
+        } else if !current_bose && self.routed && audio_allowed && !self.late_bose_reroute_used {
+            self.reroute_at_ms = Some(now_ms.saturating_add(TAU_POST_BOSE_WAKE_SETTLE_MS));
+            self.late_bose_reroute_used = true;
+        }
+        AmpTrimDecision::Apply
+    }
+
+    /// Returns `true` once the `2,000 ms` post-ACC suppression window elapses with an earlier
+    /// `AmpTrim { bose_amp: false }` still unrefuted (allowing clean fallback to non-Bose if a
+    /// storage card is moved to a non-Bose vehicle).
+    pub fn poll_bose_transient_expiry(&mut self, now_ms: u64, audio_allowed: bool) -> bool {
+        if !audio_allowed {
+            return false;
+        }
+        let Some(w) = self.acc_wake.as_mut() else {
+            return false;
+        };
+        if w.pending_bose_false_drop
+            && now_ms >= w.started_ms.saturating_add(TAU_BOSE_TRANSIENT_SUPPRESS_MS)
+        {
+            w.pending_bose_false_drop = false;
+            w.bose_expected = false;
+            return true;
+        }
+        false
+    }
+
+    /// Next monotonic deadline (ms) at which [`Self::poll_route_detailed`] or
+    /// [`Self::poll_bose_transient_expiry`] will have work to execute, or `None` when idle.
+    pub fn next_deadline_ms(&self, audio_allowed: bool) -> Option<u64> {
+        if !audio_allowed {
+            return None;
+        }
+        let mut earliest: Option<u64> = None;
+        let mut consider = |dl: u64| {
+            earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
+        };
+
+        if !self.routed {
+            if let Some(wait_t0) = self.wait_started_ms {
+                let lm_ready_at = if self.cached_last_mode.is_some() {
+                    0
+                } else {
+                    wait_t0.saturating_add(TAU_LAST_MODE_WAIT_TIMEOUT_MS)
+                };
+                if let Some(w) = self.acc_wake {
+                    consider(w.route_ready_at_ms().max(lm_ready_at));
+                } else if self.cached_last_mode.is_none() {
+                    consider(lm_ready_at);
+                }
+            }
+        }
+
+        if let Some(reroute_at) = self.reroute_at_ms {
+            consider(reroute_at);
+        }
+
+        if let Some(w) = self.acc_wake {
+            if w.pending_bose_false_drop {
+                consider(w.started_ms.saturating_add(TAU_BOSE_TRANSIENT_SUPPRESS_MS));
+            }
+        }
+
+        earliest
     }
 
     pub fn cached_last_mode(&self) -> Option<CachedLastMode> {
@@ -80,19 +300,7 @@ impl TauRouteGate {
         self.routed_at_ms
     }
 
-    pub fn poll_route(&mut self, now_ms: u64, audio_allowed: bool) -> Vec<HwBusCommand> {
-        if self.routed || !audio_allowed {
-            return Vec::new();
-        }
-        let Some(wait_t0) = self.wait_started_ms else {
-            return Vec::new();
-        };
-        let timed_out = now_ms.saturating_sub(wait_t0) >= TAU_LAST_MODE_WAIT_TIMEOUT_MS;
-        if self.cached_last_mode.is_none() && !timed_out {
-            return Vec::new();
-        }
-        self.routed = true;
-        self.routed_at_ms = Some(now_ms);
+    fn build_route_cmds(&self) -> Vec<HwBusCommand> {
         let mut cmds = Vec::with_capacity(5);
         let (off_src, ent_muted, set_last_mode) = match self.cached_last_mode {
             Some(lm) => {
@@ -140,6 +348,56 @@ impl TauRouteGate {
         }
         cmds
     }
+
+    pub fn poll_route(&mut self, now_ms: u64, audio_allowed: bool) -> Vec<HwBusCommand> {
+        self.poll_route_detailed(now_ms, audio_allowed)
+            .map(|em| em.cmds)
+            .unwrap_or_default()
+    }
+
+    pub fn poll_route_detailed(
+        &mut self,
+        now_ms: u64,
+        audio_allowed: bool,
+    ) -> Option<TauRouteEmission> {
+        if !audio_allowed {
+            return None;
+        }
+        if self.routed {
+            if let Some(reroute_at) = self.reroute_at_ms {
+                if now_ms >= reroute_at {
+                    self.reroute_at_ms = None;
+                    self.routed_at_ms = Some(now_ms);
+                    return Some(TauRouteEmission {
+                        cmds: self.build_route_cmds(),
+                        reason: TauRouteReason::LateBoseReroute,
+                    });
+                }
+            }
+            return None;
+        }
+        let wait_t0 = self.wait_started_ms?;
+        let timed_out = now_ms.saturating_sub(wait_t0) >= TAU_LAST_MODE_WAIT_TIMEOUT_MS;
+        if self.cached_last_mode.is_none() && !timed_out {
+            return None;
+        }
+        let reason = if let Some(w) = self.acc_wake {
+            if now_ms < w.route_ready_at_ms() {
+                return None;
+            }
+            TauRouteReason::PrewakeAccWake {
+                bose_confirmed: w.bose_ready_at_ms.is_some(),
+            }
+        } else {
+            TauRouteReason::ColdBoot
+        };
+        self.routed = true;
+        self.routed_at_ms = Some(now_ms);
+        Some(TauRouteEmission {
+            cmds: self.build_route_cmds(),
+            reason,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -158,6 +416,12 @@ pub struct TauAudioStreamRouter {
 }
 
 impl TauAudioStreamRouter {
+    /// Reset cached TAU stream back to `Media` (used on ACC-ON wake and before a
+    /// self-healing `CMUMEDIA` re-route so any active `Nav`/`Voice`/`Call` focus re-syncs cleanly).
+    pub fn reset_to_media(&mut self) {
+        self.current = TauActiveMode::Media;
+    }
+
     /// Returns `true` if the external amp bus is currently switched to `stream`'s channel.
     pub const fn matches_stream(&self, stream: AudioStream) -> bool {
         matches!(
@@ -495,6 +759,26 @@ impl AudioController {
         self.stealth_muted = muted;
     }
 
+    /// Arm the post-PreWake / post-Quiesce ACC-ON TAU wake window and reset cached TAU stream state.
+    pub fn on_acc_wake(&mut self, now_ms: u64) {
+        self.tau_gate.on_acc_wake(now_ms, self.bose_amp);
+        self.tau_router.reset_to_media();
+    }
+
+    /// Re-sync `TauAudioStreamRouter` immediately after `TauRouteGate` emits `CMUMEDIA` routing.
+    /// Pass `force_resync = true` on a late-Bose self-healing re-route because re-sending
+    /// `0x01b4 CMUMEDIA` returns TAU to `Media` and any active `Nav`/`Voice`/`Call` must re-apply.
+    pub fn sync_tau_router_after_route(
+        &mut self,
+        now_ms: u64,
+        force_resync: bool,
+    ) -> Vec<HwBusCommand> {
+        if force_resync {
+            self.tau_router.reset_to_media();
+        }
+        self.sync_tau_router_and_flush_mute(now_ms)
+    }
+
     fn sync_tau_router_and_flush_mute(&mut self, now_ms: u64) -> Vec<HwBusCommand> {
         if !self.bose_amp || self.stealth_muted {
             return Vec::new();
@@ -784,7 +1068,11 @@ impl AudioController {
         }
 
         let first_rx = *self.first_amp_rx_ms.get_or_insert(now_ms);
-        let in_boot_burst = now_ms.saturating_sub(first_rx) < AMP_BOOT_SETTLE_MS;
+        let in_boot_burst = now_ms.saturating_sub(first_rx) < AMP_BOOT_SETTLE_MS
+            || self
+                .tau_gate
+                .routed_at_ms()
+                .is_some_and(|t0| now_ms.saturating_sub(t0) < AMP_BOOT_SETTLE_MS);
         let stream = self.resolve_amp_stream();
         let stream_switched = self.last_external_amp_stream != Some(stream);
         let prev_vol = self.stream_volume(stream);
@@ -1554,5 +1842,122 @@ mod tests {
             AudioStream::Media,
             "held-past-deadline Nav latch must prune immediately when HUD closes"
         );
+    }
+
+    #[test]
+    fn tau_route_gate_ignores_stale_early_bose_true_and_preserves_monotonic_settle() {
+        let mut gate = TauRouteGate::default();
+        gate.on_vbs_ready(737);
+        gate.on_last_mode(CachedLastMode {
+            ent_muted: false,
+            active_src: 0x23,
+            prev_src: 0x03,
+            broadcast_src: 0x03,
+            current_src: 0x00,
+        });
+        gate.on_acc_wake(10_000, true);
+
+        // Stale pre-ACC `bose=true` at +50 ms (< 400 ms without prior `bose=false`) is ignored!
+        assert_eq!(
+            gate.on_amp_trim(true, true, true, 10_050),
+            AmpTrimDecision::Apply
+        );
+        assert_eq!(
+            gate.next_deadline_ms(true),
+            Some(10_000 + TAU_PREWAKE_BOSE_FALLBACK_MS)
+        );
+        assert!(gate.poll_route_detailed(10_200, true).is_none());
+
+        // Qualifying `bose=true` at +400 ms arms +100 ms settle at 10_500; a repeat `bose=true`
+        // at 10_450 MUST NOT push the settle deadline forward!
+        assert_eq!(
+            gate.on_amp_trim(true, true, true, 10_400),
+            AmpTrimDecision::Apply
+        );
+        assert_eq!(gate.next_deadline_ms(true), Some(10_500));
+        assert_eq!(
+            gate.on_amp_trim(true, true, true, 10_450),
+            AmpTrimDecision::Apply
+        );
+        assert_eq!(gate.next_deadline_ms(true), Some(10_500));
+        assert!(gate.poll_route_detailed(10_499, true).is_none());
+        let em = gate
+            .poll_route_detailed(10_500, true)
+            .expect("routes at 10_500");
+        assert_eq!(
+            em.reason,
+            TauRouteReason::PrewakeAccWake {
+                bose_confirmed: true
+            }
+        );
+        assert_eq!(gate.next_deadline_ms(true), None);
+
+        // Conversely, after a `bose=false` transient at +225 ms, a fast `bose=true` at +350 ms
+        // (< 400 ms!) DOES qualify immediately because the boot transient already occurred.
+        gate.on_acc_wake(20_000, true);
+        assert_eq!(
+            gate.on_amp_trim(false, true, true, 20_225),
+            AmpTrimDecision::DeferredPrewakeBoot {
+                first_deferred: true
+            }
+        );
+        assert_eq!(
+            gate.on_amp_trim(false, true, true, 20_260),
+            AmpTrimDecision::DeferredPrewakeBoot {
+                first_deferred: false
+            }
+        );
+        assert_eq!(
+            gate.on_amp_trim(true, true, true, 20_350),
+            AmpTrimDecision::Apply
+        );
+        assert_eq!(gate.next_deadline_ms(true), Some(20_450));
+        assert!(gate.poll_route_detailed(20_449, true).is_none());
+        let em2 = gate
+            .poll_route_detailed(20_450, true)
+            .expect("routes at 20_450");
+        assert_eq!(
+            em2.reason,
+            TauRouteReason::PrewakeAccWake {
+                bose_confirmed: true
+            }
+        );
+    }
+
+    #[test]
+    fn tau_route_gate_normal_boot_false_to_true_bose_flip_self_heals_once() {
+        let mut gate = TauRouteGate::default();
+        gate.on_vbs_ready(800);
+        gate.on_last_mode(CachedLastMode {
+            ent_muted: false,
+            active_src: 0x23,
+            prev_src: 0x03,
+            broadcast_src: 0x03,
+            current_src: 0x00,
+        });
+        let initial = gate
+            .poll_route_detailed(810, true)
+            .expect("cold boot routes immediately");
+        assert_eq!(initial.reason, TauRouteReason::ColdBoot);
+
+        // If `current_bose` was `false` and `bose=true` later arrives, schedule ONE re-route (+100 ms).
+        assert_eq!(
+            gate.on_amp_trim(true, false, true, 1_500),
+            AmpTrimDecision::Apply
+        );
+        assert_eq!(gate.next_deadline_ms(true), Some(1_600));
+        let reroute = gate
+            .poll_route_detailed(1_600, true)
+            .expect("one-shot self-healing re-route");
+        assert_eq!(reroute.reason, TauRouteReason::LateBoseReroute);
+        assert_eq!(gate.next_deadline_ms(true), None);
+
+        // Subsequent echoes never re-trigger.
+        assert_eq!(
+            gate.on_amp_trim(true, false, true, 2_000),
+            AmpTrimDecision::Apply
+        );
+        assert_eq!(gate.next_deadline_ms(true), None);
+        assert!(gate.poll_route_detailed(2_500, true).is_none());
     }
 }
