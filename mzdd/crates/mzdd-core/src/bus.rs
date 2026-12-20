@@ -65,6 +65,40 @@ impl AmpStatus2Snapshot {
     }
 }
 
+/// Decoded external-amp status frame #1 (`0x019c` `AMP_Status_1` on Mazda Gen-1 TAU/Bose).
+///
+/// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x1646c`, `libjcimod_am @ 0x9960..0xaca4`)
+/// and live Bose Mazda3 captures (`ff 01 01 01 01 00 ff 00 00 00`):
+/// 2-byte continuation PID mask (`0..8`) carrying AudioPilot (`b0`), Centerpoint (`b1`),
+/// Bose amp flag (`b2`), Bass (`b3`, signed `i8 -6..=+6`), Treble (`b4`, signed `i8 -6..=+6`),
+/// Balance (`b5`, signed `i8 -8..=+8`), Fade (`b6`, signed `i8 -8..=+8`), and Non-Bose
+/// SpeedVolume/ALC (`b7`, unsigned `0..=7`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AmpStatus1Snapshot {
+    pub audiopilot: Option<bool>,
+    pub centerpoint: Option<bool>,
+    pub bose_amp: Option<bool>,
+    pub bass: Option<i8>,
+    pub treble: Option<i8>,
+    pub balance: Option<i8>,
+    pub fade: Option<i8>,
+    pub speed_volume: Option<u8>,
+}
+
+impl AmpStatus1Snapshot {
+    /// Returns `true` if at least one recognized valid field was decoded.
+    pub const fn has_any_field(&self) -> bool {
+        self.audiopilot.is_some()
+            || self.centerpoint.is_some()
+            || self.bose_amp.is_some()
+            || self.bass.is_some()
+            || self.treble.is_some()
+            || self.balance.is_some()
+            || self.fade.is_some()
+            || self.speed_volume.is_some()
+    }
+}
+
 /// Format raw wire bytes as compact lowercase hex (e.g. `a04d0201`) for flight-recorder logs.
 pub fn format_hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -112,6 +146,7 @@ pub enum HwBusEvent {
     BatteryMv(u16),
     DoorUnlockWake,
     AmpStatus2(AmpStatus2Snapshot),
+    AmpStatus1(AmpStatus1Snapshot),
     AmpTrim {
         bose_amp: bool,
     },
@@ -123,6 +158,15 @@ pub enum HwBusEvent {
         broadcast_src: u8,
         current_src: u8,
     },
+    /// VIP VolMgr persisted prompt volumes (`0x0245`: `[bthf_vol, ringtone_vol, navi_vol]`, `0..=63`).
+    PromptVolumes {
+        bthf_vol: u8,
+        ringtone_vol: u8,
+        navi_vol: u8,
+    },
+    /// Continuous BCM/ECU `GlobalRealTime` clock (`0x0123 0xC000`, PID `0xDF51`) in deciseconds
+    /// (`0.1 s/LSB`; SNA `0xFFFF_FFFF` already filtered out by board HAL).
+    GlobalRealTimeDs(u32),
     /// Independent normalized time observation (RTC, GNSS, or vehicle bus).
     TimeObservation(TimeObservation),
 }
@@ -135,12 +179,38 @@ pub enum HwBusCommand {
     CameraPower(bool),
     NormalMode,
     PowerdownReady,
-    TauMute { muted: bool, mute_type: u8 },
+    TauMute {
+        muted: bool,
+        mute_type: u8,
+    },
     TauVolume(u8),
-    TauSourceSelect { new_src: u8, old_src: u8 },
+    TauSourceSelect {
+        new_src: u8,
+        old_src: u8,
+    },
     TauNaviInterrupt(bool),
-    TauSetLastMode { active: u8, prev: u8, broadcast: u8 },
-    TauEq { param: AudioEqParam, value: i8 },
-    RadioDirectTune { band: RadioBand, freq_khz: u32 },
-    RadioSeek { up: bool },
+    TauSetLastMode {
+        active: u8,
+        prev: u8,
+        broadcast: u8,
+    },
+    /// Query VIP VolMgr persisted prompt volumes (`0x0244 [0xFF]` -> RX `0x0245`).
+    TauGetPromptVolumes,
+    /// Persist independent prompt volumes to VIP VolMgr (`0x0243 [bthf_vol, ringtone_vol, navi_vol]`).
+    TauSetPromptVolumes {
+        bthf_vol: u8,
+        ringtone_vol: u8,
+        navi_vol: u8,
+    },
+    TauEq {
+        param: AudioEqParam,
+        value: i8,
+    },
+    RadioDirectTune {
+        band: RadioBand,
+        freq_khz: u32,
+    },
+    RadioSeek {
+        up: bool,
+    },
 }

@@ -277,22 +277,22 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 
 ### 6.6 Audio, Bose EQ, EvtVolumeUi, and Night Trim Ranges
 
-- **Volume ceilings & per-stream bounds:** Read `EvtHello.max_volume` / `state.shm.max_volume` (`0..=63` on Bose/TAU `MZD_FLAG_BOSE_AMP`; `0..=100` on standard amp). Defaults: `Media` = `24` (`0..=max_volume`), `Nav`/`Chime` = `28` (`4..=max_volume`, `PROMPT_MIN_VOLUME = 4`), `Call`/`Voice` = `30` (`4..=max_volume`).
+- **Volume ceilings & per-stream bounds:** Read `EvtHello.max_volume` / `state.shm.max_volume` (`0..=63` on both Bose and Standard Mazda Gen-1 TAU; `MZD_FLAG_BOSE_AMP` indicates Bose trim). Defaults: `Media` = `24` (`0..=max_volume`), `Nav`/`Chime` = `28` (`4..=max_volume`, `PROMPT_MIN_VOLUME = 4`), `Voice` = `28` (`0x0245[1]` ringtone/voice prompt slot), `Call` = `30` (`0x0245[0]` BTHF slot).
 - **Focus priority & latch:** `Call > Voice > Nav|Chime > Media`. Active `Call`/`Voice` automatically enables `MSG_MIC_PWR_EN`. After a prompt/call ends, `latched_stream` holds for `2,500 ms` (`STICKY_LATCH_MS`) or while `CmdSetVolumeHudHold { active: true }` (`0x0104`) is held. `CmdSetMute` (`0x0102`) mutes `Media` only and never clears an active prompt latch.
 
 <!-- generated:protocol-audio-eq:start -->
 | `AudioEqParam` (`u8`) | Range (`i8`) | Default | Hardware Scope | VIP PID (`0x0189`) |
 |---|---|---|---|---|
-| `0` `Bass` | `-6..=+6` | `0` | Bose & Standard (`Verified`) | `0x2C` (`0..=12`) |
-| `1` `Treble` | `-6..=+6` | `0` | Bose & Standard (`Verified`) | `0x2E` (`0..=12`) |
-| `2` `Fade` | `-8..=+8` | `0` | Bose & Standard (`Verified`) | `0x30` (`0..=16`) |
-| `3` `Balance` | `-8..=+8` | `0` | Bose & Standard (`Verified`) | `0x32` (`0..=16`) |
-| `4` `SpeedVolume (ALC)` | `0..=7` | `0` | Bose & Standard (`Verified`) | `0x34` (`0..=7`) |
-| `5` `Centerpoint` | `0..=1` *(bool)* | `0` | **Bose only** (`Unsupported` if `!bose_amp`) | `0x83` (`0\|1`) |
-| `6` `Audiopilot` | `0..=1` *(bool)* | `0` | **Bose only** (`Unsupported` if `!bose_amp`) | `0x84` (`0\|1`) |
+| `0` `Bass` | `-6..=+6` | `0` | Bose & Standard (`Verified`) | `0x2C` (signed `i8` `-6..=+6`) |
+| `1` `Treble` | `-6..=+6` | `0` | Bose & Standard (`Verified`) | `0x2E` (signed `i8` `-6..=+6`) |
+| `2` `Fade` | `-8..=+8` | `0` | Bose & Standard (`Verified`) | `0x30` (signed `i8` `-8..=+8`) |
+| `3` `Balance` | `-8..=+8` | `0` | Bose & Standard (`Verified`) | `0x32` (signed `i8` `-8..=+8`) |
+| `4` `SpeedVolume (ALC)` | `0..=7` | `0` | **Standard only** (`Unsupported` if `bose_amp`) | `0x34` (`0..=7`) |
+| `5` `Centerpoint` | `0..=1` *(bool)* | `0` | **Bose only** (`Unsupported` if `!bose_amp`) | `0x83` (TX `1`=off/`2`=on; RX `0`/`1`) |
+| `6` `Audiopilot` | `0..=1` *(bool)* | `0` | **Bose only** (`Unsupported` if `!bose_amp`) | `0x84` (TX `1`=off/`2`=on; RX `0`/`1`) |
 <!-- generated:protocol-audio-eq:end -->
 
-- **EQ guards & single source of truth:** Canonical bounds live in `mzd-protocol` (`AudioEqParam::bounds()` / `canonical_descriptors()`) and `sdk/include/mzd.h` (`MZD_EQ_*_MIN`/`MAX`). `CmdSetEq` (`0x0105`) returns `AckStatus::InhibitedByReverse` in Reverse, `Unsupported` for Bose-only params on non-Bose trims, and `InvalidValue` out of range. Inspect `EvtHello.verified_eq_mask` (`1 << param`) and `EvtHello.audio_eq`.
+- **EQ guards & single source of truth:** Canonical bounds live in `mzd-protocol` (`AudioEqParam::bounds()` / `canonical_descriptors()`) and `sdk/include/mzd.h` (`MZD_EQ_*_MIN`/`MAX`). `CmdSetEq` (`0x0105`) returns `AckStatus::InhibitedByReverse` in Reverse, `Unsupported` for trim-incompatible params (Bose-only `Centerpoint`/`Audiopilot` on standard trims, or Standard-only `SpeedVolume` on Bose trims), and `InvalidValue` out of range. Inspect `EvtHello.verified_eq_mask` (`1 << param`) and `EvtHello.audio_eq`.
 - **`EvtVolumeUi` (`0x0011`) semantics:** Layer 1 consumes `RotaryId::Volume`, `CarKey::SwcVolUp`, `SwcVolDown`, and `SwcMute` completely below the API (never emitting them raw on `input.sock`) and publishes normalized volume state via `state.shm`, `EvtAudio`, and `EvtVolumeUi`. `user_initiated == 1` reports a genuine driver-initiated volume/mute change (`event_origin`: `0`=`UserKnob`, `1`=`UserSwc`, `2`=`UserMute`, `3`=`HardwareSync`); initial `500 ms` TAU `0x019b` boot bursts, stream-switch echoes, and unchanged resyncs emit `user_initiated == 0`. Guests choose how to present volume feedback. `SwcMute` sets `display_stream = Media` while keeping `latched_stream` intact.
 - **Night brightness trim (`CmdSetNightTrim` `0x0116`):** Signed `step: i8` in **`-5..=+5`** (default `0`, `InvalidValue` outside range; persisted in Layer-1 `hw-prefs.cfg`). Maps directly onto the Stock `74.00.324A` 11-step Night PWM table `[10, 20, 30, 50, 90, 150, 250, 390, 620, 940, 1500]` (step `-5` = PWM `10`, never `0`; Reverse enforces Night floor `>= 233`) without modifying Day brightness (`CmdSetBrightness` `0x0110` / `CmdSetBrightnessStep` `0x0111`, Day table `[100, 230, 500, 1140, 2430, 5000, 5890, 6670, 7440, 8450, 9800]`, Reverse Day floor `>= 1500`).
 

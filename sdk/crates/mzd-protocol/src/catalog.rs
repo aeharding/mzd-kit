@@ -674,7 +674,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
             notes: "Adjust Bass, Treble, Fade, Balance, and speed-compensated volume—plus Bose Centerpoint and AudioPilot on Bose-equipped cars. Unsupported controls hide automatically on standard trims.",
-            tech_note: "Canonical bounds in `mzd-protocol` (`CmdSetEq` `0x0105`): Bass/Treble `-6..=+6`, Fade/Balance `-8..=+8`, SpeedVolume `0..=7`, Bose-only Centerpoint/AudioPilot `0..=1`; inspect `EvtHello.verified_eq_mask`.",
+            tech_note: "Canonical bounds in `mzd-protocol` (`CmdSetEq` `0x0105`): Bass/Treble `-6..=+6`, Fade/Balance `-8..=+8`, Standard-only SpeedVolume/ALC `0..=7`, Bose-only Centerpoint/AudioPilot `0..=1`; inspect `EvtHello.verified_eq_mask`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.6",
                 protocol_anchor: "66-audio-bose-eq-evtvolumeui-and-night-trim-ranges",
@@ -2557,7 +2557,7 @@ pub const fn audio_eq_param_meta(param: AudioEqParam) -> AudioEqParamMeta {
             range_str: "`-6..=+6`",
             default_val: 0,
             hardware_scope: "Bose & Standard (`Verified`)",
-            vip_pid: "`0x2C` (`0..=12`)",
+            vip_pid: "`0x2C` (signed `i8` `-6..=+6`)",
         },
         AudioEqParam::Treble => AudioEqParamMeta {
             param,
@@ -2565,7 +2565,7 @@ pub const fn audio_eq_param_meta(param: AudioEqParam) -> AudioEqParamMeta {
             range_str: "`-6..=+6`",
             default_val: 0,
             hardware_scope: "Bose & Standard (`Verified`)",
-            vip_pid: "`0x2E` (`0..=12`)",
+            vip_pid: "`0x2E` (signed `i8` `-6..=+6`)",
         },
         AudioEqParam::Fade => AudioEqParamMeta {
             param,
@@ -2573,7 +2573,7 @@ pub const fn audio_eq_param_meta(param: AudioEqParam) -> AudioEqParamMeta {
             range_str: "`-8..=+8`",
             default_val: 0,
             hardware_scope: "Bose & Standard (`Verified`)",
-            vip_pid: "`0x30` (`0..=16`)",
+            vip_pid: "`0x30` (signed `i8` `-8..=+8`)",
         },
         AudioEqParam::Balance => AudioEqParamMeta {
             param,
@@ -2581,14 +2581,14 @@ pub const fn audio_eq_param_meta(param: AudioEqParam) -> AudioEqParamMeta {
             range_str: "`-8..=+8`",
             default_val: 0,
             hardware_scope: "Bose & Standard (`Verified`)",
-            vip_pid: "`0x32` (`0..=16`)",
+            vip_pid: "`0x32` (signed `i8` `-8..=+8`)",
         },
         AudioEqParam::SpeedVolume => AudioEqParamMeta {
             param,
             name: "SpeedVolume (ALC)",
             range_str: "`0..=7`",
             default_val: 0,
-            hardware_scope: "Bose & Standard (`Verified`)",
+            hardware_scope: "**Standard only** (`Unsupported` if `bose_amp`)",
             vip_pid: "`0x34` (`0..=7`)",
         },
         AudioEqParam::Centerpoint => AudioEqParamMeta {
@@ -2597,7 +2597,7 @@ pub const fn audio_eq_param_meta(param: AudioEqParam) -> AudioEqParamMeta {
             range_str: "`0..=1` *(bool)*",
             default_val: 0,
             hardware_scope: "**Bose only** (`Unsupported` if `!bose_amp`)",
-            vip_pid: "`0x83` (`0|1`)",
+            vip_pid: "`0x83` (TX `1`=off/`2`=on; RX `0`/`1`)",
         },
         AudioEqParam::Audiopilot => AudioEqParamMeta {
             param,
@@ -2605,7 +2605,7 @@ pub const fn audio_eq_param_meta(param: AudioEqParam) -> AudioEqParamMeta {
             range_str: "`0..=1` *(bool)*",
             default_val: 0,
             hardware_scope: "**Bose only** (`Unsupported` if `!bose_amp`)",
-            vip_pid: "`0x84` (`0|1`)",
+            vip_pid: "`0x84` (TX `1`=off/`2`=on; RX `0`/`1`)",
         },
     }
 }

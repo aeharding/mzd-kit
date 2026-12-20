@@ -81,8 +81,10 @@ pub const BOOT_PROMPT_YIELD_TIMEOUT_MS: u32 = 500;
 pub const CRASH_LOOP_BANNER_THRESHOLD: u8 = 3;
 
 /// Canonical Layer-1 audio stream ceilings and latch timing.
+/// Mazda Gen-1 TAU hardware enforces `0..=63` unconditionally on both Bose and Standard trims
+/// (verified in Stock `libjcimod_am @ 0x9798`).
 pub const AMP_MAX_VOLUME_BOSE: u8 = 63;
-pub const AMP_MAX_VOLUME_STANDARD: u8 = 100;
+pub const AMP_MAX_VOLUME_STANDARD: u8 = 63;
 pub const PROMPT_MIN_VOLUME: u8 = 4;
 pub const STICKY_LATCH_MS: u32 = 2_500;
 

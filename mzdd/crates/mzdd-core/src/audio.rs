@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Board-agnostic Audio Normalizer (Bose/External TAU + Standard Line DSP, EQ, & Auto Mic Bias).
 
-use crate::bus::{AmpStatus2Snapshot, HwBusCommand};
+use crate::bus::{AmpStatus1Snapshot, AmpStatus2Snapshot, HwBusCommand};
 use crate::prefs::HwPrefs;
 use mzd_protocol::{
     AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, HalEvent, VolumeEventOrigin,
@@ -296,6 +296,10 @@ impl TauRouteGate {
         self.cached_last_mode.is_some()
     }
 
+    pub fn has_pending_bose_transient(&self) -> bool {
+        self.acc_wake.is_some_and(|w| w.pending_bose_false_drop)
+    }
+
     pub fn routed_at_ms(&self) -> Option<u64> {
         self.routed_at_ms
     }
@@ -581,7 +585,10 @@ pub struct AudioController {
     media_vol: u8,
     remembered_media_vol: u8,
     nav_vol: u8,
+    ringtone_vol: u8,
     call_vol: u8,
+    vol_mgr_hydrated: bool,
+    last_synced_vol_mgr: Option<(u8, u8, u8)>,
     music_muted: bool,
     stealth_muted: bool,
     nav_active: bool,
@@ -608,18 +615,10 @@ pub struct AudioController {
 impl AudioController {
     pub fn new(bose_amp: bool, stealth_muted: bool) -> Self {
         let mut eq = BTreeMap::new();
-        for p in [
-            AudioEqParam::Bass,
-            AudioEqParam::Treble,
-            AudioEqParam::Fade,
-            AudioEqParam::Balance,
-            AudioEqParam::SpeedVolume,
-        ] {
-            eq.insert(p, 0);
-        }
-        if bose_amp {
-            eq.insert(AudioEqParam::Centerpoint, 0);
-            eq.insert(AudioEqParam::Audiopilot, 0);
+        for p in AudioEqParam::ALL {
+            if p.is_supported_on(bose_amp) {
+                eq.insert(p, p.default_value());
+            }
         }
         Self {
             bose_amp,
@@ -627,7 +626,10 @@ impl AudioController {
             media_vol: 24,
             remembered_media_vol: 24,
             nav_vol: 28,
+            ringtone_vol: 28,
             call_vol: 30,
+            vol_mgr_hydrated: false,
+            last_synced_vol_mgr: None,
             music_muted: false,
             stealth_muted,
             nav_active: false,
@@ -689,8 +691,16 @@ impl AudioController {
         self.nav_vol
     }
 
+    pub fn ringtone_volume(&self) -> u8 {
+        self.ringtone_vol
+    }
+
     pub fn call_volume(&self) -> u8 {
         self.call_vol
+    }
+
+    pub const fn is_vol_mgr_hydrated(&self) -> bool {
+        self.vol_mgr_hydrated
     }
 
     pub fn eq_values(&self) -> &BTreeMap<AudioEqParam, i8> {
@@ -709,10 +719,11 @@ impl AudioController {
             self.remembered_media_vol = self.media_vol;
         }
         self.nav_vol = prefs.nav_vol.clamp(PROMPT_MIN_VOLUME, max);
+        self.ringtone_vol = self.nav_vol;
         self.call_vol = prefs.call_vol.clamp(PROMPT_MIN_VOLUME, max);
         self.music_muted = prefs.music_muted;
         for (&param, &val) in &prefs.eq {
-            if param.is_bose_only() && !self.bose_amp {
+            if !param.is_supported_on(self.bose_amp) {
                 continue;
             }
             self.eq.insert(param, param.clamp(val));
@@ -760,14 +771,94 @@ impl AudioController {
         self.media_vol = self.media_vol.min(max);
         self.remembered_media_vol = self.remembered_media_vol.min(max);
         self.nav_vol = self.nav_vol.min(max);
+        self.ringtone_vol = self.ringtone_vol.min(max);
         self.call_vol = self.call_vol.min(max);
         if bose {
+            self.eq.remove(&AudioEqParam::SpeedVolume);
             self.eq.entry(AudioEqParam::Centerpoint).or_insert(0);
             self.eq.entry(AudioEqParam::Audiopilot).or_insert(0);
         } else {
             self.eq.remove(&AudioEqParam::Centerpoint);
             self.eq.remove(&AudioEqParam::Audiopilot);
+            self.eq.entry(AudioEqParam::SpeedVolume).or_insert(0);
         }
+    }
+
+    /// Hydrate trim-applicable EQ fields from a decoded `0x019c` (`AmpStatus1Snapshot`) frame.
+    /// Returns `true` iff at least one live EQ value in `self.eq` changed.
+    pub fn apply_amp_status1_eq(&mut self, snap: &AmpStatus1Snapshot) -> bool {
+        let mut changed = false;
+        let mut apply = |param: AudioEqParam, val: i8| {
+            if !param.is_supported_on(self.bose_amp) {
+                return;
+            }
+            let clamped = param.clamp(val);
+            if self.eq.get(&param).copied() != Some(clamped) {
+                self.eq.insert(param, clamped);
+                changed = true;
+            }
+        };
+        if let Some(v) = snap.bass {
+            apply(AudioEqParam::Bass, v);
+        }
+        if let Some(v) = snap.treble {
+            apply(AudioEqParam::Treble, v);
+        }
+        if let Some(v) = snap.balance {
+            apply(AudioEqParam::Balance, v);
+        }
+        if let Some(v) = snap.fade {
+            apply(AudioEqParam::Fade, v);
+        }
+        if let Some(v) = snap.speed_volume {
+            apply(AudioEqParam::SpeedVolume, v as i8);
+        }
+        if let Some(v) = snap.centerpoint {
+            apply(AudioEqParam::Centerpoint, i8::from(v));
+        }
+        if let Some(v) = snap.audiopilot {
+            apply(AudioEqParam::Audiopilot, i8::from(v));
+        }
+        changed
+    }
+
+    /// Hydrate independent prompt volumes from hardware VIP VolMgr `0x0245`
+    /// (`[bthf_vol, ringtone_vol, navi_vol]`). Preserves exact hardware values (`0..=63`) without
+    /// clamping up to `PROMPT_MIN_VOLUME` so TAU remains the true source of truth.
+    /// Returns `true` iff any prompt volume changed from its previous cached value.
+    pub fn on_prompt_volumes(&mut self, bthf_vol: u8, ringtone_vol: u8, navi_vol: u8) -> bool {
+        let call = bthf_vol.min(AMP_MAX_VOLUME);
+        let ring = ringtone_vol.min(AMP_MAX_VOLUME);
+        let nav = navi_vol.min(AMP_MAX_VOLUME);
+        let changed = self.call_vol != call || self.ringtone_vol != ring || self.nav_vol != nav;
+        self.call_vol = call;
+        self.ringtone_vol = ring;
+        self.nav_vol = nav;
+        self.vol_mgr_hydrated = true;
+        self.last_synced_vol_mgr = Some((call, ring, nav));
+        changed
+    }
+
+    /// Emit `HwBusCommand::TauSetPromptVolumes` (`0x0243`) when VIP VolMgr has been hydrated from
+    /// `0x0245`, TAU audio is allowed (`!stealth_dark && acc_on && !quiescing`), and the
+    /// `(bthf_vol, ringtone_vol, navi_vol)` 3-tuple changed since the last hardware sync.
+    pub fn take_prompt_volumes_persist_cmd(
+        &mut self,
+        tau_audio_allowed: bool,
+    ) -> Option<HwBusCommand> {
+        if !tau_audio_allowed || !self.vol_mgr_hydrated {
+            return None;
+        }
+        let cur = (self.call_vol, self.ringtone_vol, self.nav_vol);
+        if self.last_synced_vol_mgr == Some(cur) {
+            return None;
+        }
+        self.last_synced_vol_mgr = Some(cur);
+        Some(HwBusCommand::TauSetPromptVolumes {
+            bthf_vol: cur.0,
+            ringtone_vol: cur.1,
+            navi_vol: cur.2,
+        })
     }
 
     pub fn set_stealth_muted(&mut self, muted: bool) {
@@ -879,7 +970,8 @@ impl AudioController {
         match stream {
             AudioStream::Media => self.media_vol,
             AudioStream::Nav | AudioStream::Chime => self.nav_vol,
-            AudioStream::Voice | AudioStream::Call => self.call_vol,
+            AudioStream::Voice => self.ringtone_vol,
+            AudioStream::Call => self.call_vol,
         }
     }
 
@@ -908,7 +1000,8 @@ impl AudioController {
                 }
             }
             AudioStream::Nav | AudioStream::Chime => self.nav_vol = clamped,
-            AudioStream::Voice | AudioStream::Call => self.call_vol = clamped,
+            AudioStream::Voice => self.ringtone_vol = clamped,
+            AudioStream::Call => self.call_vol = clamped,
         }
         clamped
     }
@@ -1205,7 +1298,7 @@ impl AudioController {
         if reverse_active {
             return Err(AckStatus::InhibitedByReverse);
         }
-        if param.is_bose_only() && !self.bose_amp {
+        if !param.is_supported_on(self.bose_amp) {
             return Err(AckStatus::Unsupported);
         }
         if !param.is_valid(value) {
@@ -1598,7 +1691,8 @@ mod tests {
             .unwrap();
         assert_eq!(s_sync.resolved_stream, AudioStream::Voice);
         assert!(!s_sync.ui_event.user_initiated);
-        assert_eq!(audio.call_volume(), 16);
+        assert_eq!(audio.ringtone_volume(), 16);
+        assert_eq!(audio.call_volume(), 30);
         assert_eq!(
             audio.media_volume(),
             7,
@@ -1612,7 +1706,8 @@ mod tests {
         assert!(s_turn.ui_event.user_initiated);
         assert_eq!(s_turn.ui_event.display_stream, AudioStream::Voice);
         assert_eq!(s_turn.ui_event.level, 14);
-        assert_eq!(audio.call_volume(), 14);
+        assert_eq!(audio.ringtone_volume(), 14);
+        assert_eq!(audio.call_volume(), 30);
         assert_eq!(audio.media_volume(), 7);
 
         // 7. Siri ends (`72_241 ms`) -> Bose returns to Media vol=7 (`72_352 ms`, silent!)
@@ -1968,5 +2063,74 @@ mod tests {
         );
         assert_eq!(gate.next_deadline_ms(true), None);
         assert!(gate.poll_route_detailed(2_500, true).is_none());
+    }
+
+    #[test]
+    fn wave24a_bose_vs_standard_speed_volume_alc_and_max_volume_63() {
+        assert_eq!(AMP_MAX_VOLUME_BOSE, 63);
+        assert_eq!(AMP_MAX_VOLUME_STANDARD, 63);
+
+        // Bose trim: max_volume=63, Centerpoint/Audiopilot Verified, SpeedVolume (ALC) Unsupported!
+        let mut bose = AudioController::new(true, false);
+        assert_eq!(bose.max_volume(), 63);
+        assert_eq!(bose.verified_eq_mask(), 0x6F);
+        assert!(!bose.eq_values().contains_key(&AudioEqParam::SpeedVolume));
+        assert!(bose.eq_values().contains_key(&AudioEqParam::Centerpoint));
+        assert!(bose.eq_values().contains_key(&AudioEqParam::Audiopilot));
+        assert_eq!(
+            bose.set_eq(AudioEqParam::SpeedVolume, 3, false),
+            Err(AckStatus::Unsupported)
+        );
+        assert!(bose.set_eq(AudioEqParam::Centerpoint, 1, false).is_ok());
+        assert!(bose.set_eq(AudioEqParam::Audiopilot, 1, false).is_ok());
+        let bose_descs = bose.eq_descriptors();
+        assert_eq!(
+            bose_descs
+                .iter()
+                .find(|d| d.param == AudioEqParam::SpeedVolume)
+                .unwrap()
+                .support,
+            mzd_protocol::CapabilitySupport::Unsupported
+        );
+
+        // Standard (Non-Bose) trim: max_volume=63, SpeedVolume (ALC) Verified, Bose DSP Unsupported!
+        let mut std_audio = AudioController::new(false, false);
+        assert_eq!(std_audio.max_volume(), 63);
+        assert_eq!(std_audio.verified_eq_mask(), 0x1F);
+        assert!(std_audio
+            .eq_values()
+            .contains_key(&AudioEqParam::SpeedVolume));
+        assert!(!std_audio
+            .eq_values()
+            .contains_key(&AudioEqParam::Centerpoint));
+        assert!(!std_audio
+            .eq_values()
+            .contains_key(&AudioEqParam::Audiopilot));
+        assert_eq!(
+            std_audio.set_eq(AudioEqParam::SpeedVolume, 5, false),
+            Ok(None)
+        );
+        assert_eq!(
+            std_audio.eq_values().get(&AudioEqParam::SpeedVolume),
+            Some(&5)
+        );
+        assert_eq!(
+            std_audio.set_eq(AudioEqParam::Centerpoint, 1, false),
+            Err(AckStatus::Unsupported)
+        );
+        assert_eq!(
+            std_audio.set_eq(AudioEqParam::Audiopilot, 1, false),
+            Err(AckStatus::Unsupported)
+        );
+
+        // Switching Bose -> Standard -> Bose cleanly swaps SpeedVolume vs Centerpoint/Audiopilot.
+        bose.set_bose_amp(false);
+        assert!(bose.eq_values().contains_key(&AudioEqParam::SpeedVolume));
+        assert!(!bose.eq_values().contains_key(&AudioEqParam::Centerpoint));
+        assert!(!bose.eq_values().contains_key(&AudioEqParam::Audiopilot));
+        bose.set_bose_amp(true);
+        assert!(!bose.eq_values().contains_key(&AudioEqParam::SpeedVolume));
+        assert!(bose.eq_values().contains_key(&AudioEqParam::Centerpoint));
+        assert!(bose.eq_values().contains_key(&AudioEqParam::Audiopilot));
     }
 }

@@ -903,7 +903,7 @@ mod tests {
                     max_volume: 63,
                     region: mzd_protocol::VehicleRegion::NorthAmerica,
                     boot1_bytes: 0,
-                    verified_eq_mask: 0x7F,
+                    verified_eq_mask: mzd_protocol::AudioEqParam::verified_mask(true),
                     verified_bcm_mask: 0,
                     audio_eq: vec![],
                     vehicle_settings: vec![],

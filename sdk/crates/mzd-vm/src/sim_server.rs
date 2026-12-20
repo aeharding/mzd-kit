@@ -252,7 +252,9 @@ impl ApiMockState {
     fn new(run_dir: PathBuf) -> Self {
         let mut eq = BTreeMap::new();
         for p in AudioEqParam::ALL {
-            eq.insert(p, p.default_value());
+            if p.is_supported_on(true) {
+                eq.insert(p, p.default_value());
+            }
         }
         Self {
             run_dir,
@@ -1197,8 +1199,13 @@ impl ApiMockState {
             HalCommand::SetEq { param, value } => {
                 if rev {
                     err_ack(AckStatus::InhibitedByReverse, "eq inhibited in reverse")
-                } else if param.is_bose_only() && !self.bose_amp {
-                    err_ack(AckStatus::Unsupported, "bose-only eq parameter")
+                } else if !param.is_supported_on(self.bose_amp) {
+                    let msg = if param.is_bose_only() {
+                        "bose-only eq parameter"
+                    } else {
+                        "standard-only eq parameter"
+                    };
+                    err_ack(AckStatus::Unsupported, msg)
                 } else if !param.is_valid(value) {
                     err_ack(AckStatus::InvalidValue, "eq value out of range")
                 } else {
@@ -1744,11 +1751,13 @@ impl ApiMockState {
                 self.nav_vol = self.nav_vol.min(max);
                 self.call_vol = self.call_vol.min(max);
                 if bose_amp {
+                    self.eq.remove(&AudioEqParam::SpeedVolume);
                     self.eq.entry(AudioEqParam::Centerpoint).or_insert(0);
                     self.eq.entry(AudioEqParam::Audiopilot).or_insert(0);
                 } else {
                     self.eq.remove(&AudioEqParam::Centerpoint);
                     self.eq.remove(&AudioEqParam::Audiopilot);
+                    self.eq.entry(AudioEqParam::SpeedVolume).or_insert(0);
                 }
                 out.broadcast.push(self.audio_event(now_ms));
                 ok_ack("sim injected", false)

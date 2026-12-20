@@ -8,7 +8,7 @@ use mzd_protocol::{
     RadioBand, RotaryId, VehicleGear, MAX_PLAUSIBLE_BATTERY_MV, MIN_PLAUSIBLE_BATTERY_MV,
 };
 use mzdd_core::audio::AMP_MAX_VOLUME;
-use mzdd_core::bus::{AmpStatus2Snapshot, HwBusCommand, HwBusEvent};
+use mzdd_core::bus::{AmpStatus1Snapshot, AmpStatus2Snapshot, HwBusCommand, HwBusEvent};
 use mzdd_core::tuner::{AM_MIN_KHZ, AM_STEP_KHZ, FM_MIN_KHZ, FM_STEP_KHZ};
 use std::collections::VecDeque;
 
@@ -79,6 +79,9 @@ pub const MSG_GENERIC_VIP_POLL_REQ: u16 = 0x01d5;
 pub const MSG_AM_SET_LAST_MODE: u16 = 0x0240;
 pub const MSG_AM_GET_LAST_MODE: u16 = 0x0241;
 pub const MSG_LAST_MODE_STATUS: u16 = 0x0242;
+pub const MSG_AM_SET_VOL_MGR: u16 = 0x0243;
+pub const MSG_AM_GET_VOL_MGR: u16 = 0x0244;
+pub const MSG_AM_VOL_MGR_STATUS: u16 = 0x0245;
 
 pub const VBS_CMD_PREFIX: u8 = 0xa0;
 pub const ATOD_BATTERY_CHANNEL: u8 = 0x03;
@@ -222,6 +225,19 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
             prev,
             broadcast,
         } => VipMessage::new(MSG_AM_SET_LAST_MODE, &[active, prev, broadcast]),
+        HwBusCommand::TauGetPromptVolumes => VipMessage::new(MSG_AM_GET_VOL_MGR, &[0xff]),
+        HwBusCommand::TauSetPromptVolumes {
+            bthf_vol,
+            ringtone_vol,
+            navi_vol,
+        } => VipMessage::new(
+            MSG_AM_SET_VOL_MGR,
+            &[
+                bthf_vol.min(AMP_MAX_VOLUME),
+                ringtone_vol.min(AMP_MAX_VOLUME),
+                navi_vol.min(AMP_MAX_VOLUME),
+            ],
+        ),
         HwBusCommand::TauEq { param, value } => {
             // Stock `libjcimod_am` `VBS_AM_SetAudioProfile_svc` (`0x4704..0x4e54`) + 517/517 live
             // Bose `0x019C` captures: Bass/Treble (`-6..=+6`) and Fade/Balance (`-8..=+8`) are
@@ -398,18 +414,99 @@ impl AmpStatus2 {
     }
 }
 
-pub fn decode_amp_status_1_bose(payload: &[u8]) -> Option<bool> {
-    let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
-    for bit in 0u16..8 {
-        if (mask & (1u16 << bit)) != 0 {
-            let val = *payload.get(idx)?;
-            idx += 1;
-            if bit == 2 {
-                return Some(val == 1);
+/// Decoded Mazda Gen-1 Private CAN `0x019c` (`MSG_AMP_STATUS_1`) 8-PID amp & EQ status frame.
+///
+/// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x1646c`, `libjcimod_am @ 0x9960..0xaca4`)
+/// and live Bose Mazda3 captures (`ff 01 01 01 01 00 ff 00 00 00`):
+/// - `b0` (`0xA0B4`): AudioPilot (`0=off, 1=on`)
+/// - `b1` (`0xA0B5`): Centerpoint (`0=off, 1=on`)
+/// - `b2` (`0xA0B6`): Bose external amp flag (`0=Standard, 1=Bose`)
+/// - `b3` (`0xA0A8`): Bass (`i8 -6..=+6`)
+/// - `b4` (`0xA0A9`): Treble (`i8 -6..=+6`)
+/// - `b5` (`0xA0AA`): Balance (`i8 -8..=+8`)
+/// - `b6` (`0xA0AB`): Fade (`i8 -8..=+8`)
+/// - `b7` (`0xA0AC`): Non-Bose SpeedVolume / ALC (`u8 0..=7`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AmpStatus1 {
+    pub audiopilot: Option<bool>,
+    pub centerpoint: Option<bool>,
+    pub bose_amp: Option<bool>,
+    pub bass: Option<i8>,
+    pub treble: Option<i8>,
+    pub balance: Option<i8>,
+    pub fade: Option<i8>,
+    pub speed_volume: Option<u8>,
+}
+
+impl AmpStatus1 {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+        let mut st = Self::default();
+        for bit in 0u16..8 {
+            if (mask & (1u16 << bit)) != 0 {
+                let val = *payload.get(idx)?;
+                idx += 1;
+                match bit {
+                    0 => st.audiopilot = decode_amp_bool_flag(val),
+                    1 => st.centerpoint = decode_amp_bool_flag(val),
+                    2 => st.bose_amp = decode_amp_bool_flag(val),
+                    3 => {
+                        let v = val as i8;
+                        st.bass = AudioEqParam::Bass.is_valid(v).then_some(v);
+                    }
+                    4 => {
+                        let v = val as i8;
+                        st.treble = AudioEqParam::Treble.is_valid(v).then_some(v);
+                    }
+                    5 => {
+                        let v = val as i8;
+                        st.balance = AudioEqParam::Balance.is_valid(v).then_some(v);
+                    }
+                    6 => {
+                        let v = val as i8;
+                        st.fade = AudioEqParam::Fade.is_valid(v).then_some(v);
+                    }
+                    7 => {
+                        st.speed_volume = (val <= 7).then_some(val);
+                    }
+                    _ => {}
+                }
             }
         }
+        Some(st)
     }
-    None
+
+    pub const fn to_snapshot(&self) -> AmpStatus1Snapshot {
+        AmpStatus1Snapshot {
+            audiopilot: self.audiopilot,
+            centerpoint: self.centerpoint,
+            bose_amp: self.bose_amp,
+            bass: self.bass,
+            treble: self.treble,
+            balance: self.balance,
+            fade: self.fade,
+            speed_volume: self.speed_volume,
+        }
+    }
+}
+
+pub fn decode_amp_status_1_bose(payload: &[u8]) -> Option<bool> {
+    AmpStatus1::decode(payload).and_then(|st| st.bose_amp)
+}
+
+/// Decode VIP VolMgr prompt-volume snapshot `0x0245` (`[bthf_vol, ringtone_vol, navi_vol]`).
+/// Rejects truncated payloads (`< 3 B`) or any out-of-range / SNA slot (`> AMP_MAX_VOLUME = 63`).
+pub fn decode_vol_mgr_status(payload: &[u8]) -> Option<(u8, u8, u8)> {
+    if payload.len() < 3 {
+        return None;
+    }
+    let bthf = payload[0];
+    let ringtone = payload[1];
+    let navi = payload[2];
+    if bthf > AMP_MAX_VOLUME || ringtone > AMP_MAX_VOLUME || navi > AMP_MAX_VOLUME {
+        return None;
+    }
+    Some((bthf, ringtone, navi))
 }
 
 /// Decoded Mazda Gen-1 Public CAN `0x0100` (`MSG_WHEEL_SPEED`) 4-wheel speed frame.
@@ -759,15 +856,17 @@ impl PowerTrainDataFrame {
 /// Decoded Mazda Gen-1 Public CAN `0x0123` (`MSG_GCC_TELEMETRY`, little-endian `u16` sub-opcode).
 ///
 /// Verified across `2,959` live car frames (`payload[0..2]` is `u16 LE`, NOT big-endian):
-/// - `0xC000` (`[0x00, 0xC0]`, `len >= 8`): `global_real_time_s` (`u32 LE@2`), `power_mode_raw`
-///   (`payload[6]`), and coarse `250 mV`-step CAN supply voltage (`payload[7] * 250` mV, plausibility
-///   guarded `5000..=20000` mV so it stays separate from the calibrated 18 mV ATOD ADC rail).
+/// - `0xC000` (`[0x00, 0xC0]`, `len >= 8`): `global_real_time_ds` (`u32 LE@2`, `0.1 s/LSB`
+///   deciseconds; SNA `0xFFFF_FFFF` -> `None` per Stock `libjcimod_vwm @ 0x1b554`),
+///   `power_mode_raw` (`payload[6]`), and coarse `250 mV`-step CAN supply voltage
+///   (`payload[7] * 250` mV, plausibility guarded `5000..=20000` mV so it stays separate from
+///   the calibrated 18 mV ATOD ADC rail).
 /// - `0xC001` (`[0x01, 0xC0]`, `len >= 7`): `odometer_km` (`u32 LE@2`, SNA `>= 0xFFFF_FFFE`) and
 ///   outside ambient temperature (`payload[6] - 40` °C, SNA `0xFF`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GccTelemetryFrame {
     RuntimeVoltage {
-        global_real_time_s: u32,
+        global_real_time_ds: Option<u32>,
         power_mode_raw: u8,
         supply_voltage_mv: Option<u16>,
     },
@@ -786,8 +885,8 @@ impl GccTelemetryFrame {
                 if payload.len() < 8 {
                     return None;
                 }
-                let global_real_time_s =
-                    u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let raw_grt = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let global_real_time_ds = (raw_grt != u32::MAX).then_some(raw_grt);
                 let power_mode_raw = payload[6];
                 let raw_v = payload[7];
                 let mv = u16::from(raw_v).saturating_mul(250);
@@ -796,7 +895,7 @@ impl GccTelemetryFrame {
                     && (MIN_PLAUSIBLE_BATTERY_MV..=MAX_PLAUSIBLE_BATTERY_MV).contains(&mv))
                 .then_some(mv);
                 Some(Self::RuntimeVoltage {
-                    global_real_time_s,
+                    global_real_time_ds,
                     power_mode_raw,
                     supply_voltage_mv,
                 })
@@ -1233,8 +1332,9 @@ impl VipLinkState {
                 // Mirror vim_app / GpioChip.ko + VBS/TAU startup handshake (verified against
                 // Stock `74.00.324A` and live Bose vehicle captures): reply with SPI Comm Ready
                 // (0x0160), Mic enable (0x004a), VBS Ready (0x0144 [0x01]), generic VIP snapshot
-                // poll for TAU status (0x01d5 [0x95, 0x01]), and LastMode query (0x0241 [0x00]).
-                // Note: 0x0144/0x01d5/0x0241 are observe-only/handshake probes — actual TAU
+                // poll for TAU status (0x01d5 [0x95, 0x01]), Stock LastMode query (0x0241 [0xFF]),
+                // and Stock VolMgr prompt-volume query (0x0244 [0xFF]).
+                // Note: 0x0144/0x01d5/0x0241/0x0244 are observe-only/handshake probes — actual TAU
                 // source select (`0x01b4`) and unmute (`0x0187`) remain strictly gated by
                 // `TauRouteGate::poll_route(now_ms, !stealth_dark && acc_on)`.
                 // Never echo MSG_SYS_HELLO back or disturb active CameraPowerPolicy.
@@ -1242,7 +1342,8 @@ impl VipLinkState {
                 self.enqueue(VipMessage::ascii_bool(MSG_MIC_PWR_EN, true));
                 self.enqueue(VipMessage::new(MSG_VBS_READY, &[0x01]));
                 self.enqueue(VipMessage::new(MSG_GENERIC_VIP_POLL_REQ, &[0x95, 0x01]));
-                self.enqueue(VipMessage::new(MSG_AM_GET_LAST_MODE, &[0x00]));
+                self.enqueue(VipMessage::new(MSG_AM_GET_LAST_MODE, &[0xff]));
+                self.enqueue(VipMessage::new(MSG_AM_GET_VOL_MGR, &[0xff]));
                 out.push(HwBusEvent::BusHello);
             }
             MSG_HB_REQ => {
@@ -1333,6 +1434,13 @@ impl VipLinkState {
             }
             MSG_GCC_TELEMETRY => {
                 if let Some(f) = GccTelemetryFrame::decode(p) {
+                    if let GccTelemetryFrame::RuntimeVoltage {
+                        global_real_time_ds: Some(ds),
+                        ..
+                    } = f
+                    {
+                        out.push(HwBusEvent::GlobalRealTimeDs(ds));
+                    }
                     let delta = f.to_powertrain_delta();
                     if !delta.is_empty() {
                         out.push(HwBusEvent::Powertrain(delta));
@@ -1364,8 +1472,11 @@ impl VipLinkState {
                 }
             }
             MSG_AMP_STATUS_1 => {
-                if let Some(bose_amp) = decode_amp_status_1_bose(p) {
-                    out.push(HwBusEvent::AmpTrim { bose_amp });
+                if let Some(st) = AmpStatus1::decode(p) {
+                    let snap = st.to_snapshot();
+                    if snap.has_any_field() {
+                        out.push(HwBusEvent::AmpStatus1(snap));
+                    }
                 }
             }
             MSG_ENTERTAINMENT_MUTE_STATUS => {
@@ -1383,6 +1494,15 @@ impl VipLinkState {
                         prev_src: p[2],
                         broadcast_src: p[3],
                         current_src: p[4],
+                    });
+                }
+            }
+            MSG_AM_VOL_MGR_STATUS => {
+                if let Some((bthf_vol, ringtone_vol, navi_vol)) = decode_vol_mgr_status(p) {
+                    out.push(HwBusEvent::PromptVolumes {
+                        bthf_vol,
+                        ringtone_vol,
+                        navi_vol,
                     });
                 }
             }
@@ -3157,13 +3277,15 @@ mod tests {
         assert_eq!(
             GccTelemetryFrame::decode(&raw_123_c000),
             Some(GccTelemetryFrame::RuntimeVoltage {
-                global_real_time_s: 0xc060_bc3b,
+                global_real_time_ds: Some(0xc060_bc3b),
                 power_mode_raw: 0x07,
                 supply_voltage_mv: Some(14_500),
             })
         );
         let evs = link.handle_rx(roundtrip_wire(MSG_GCC_TELEMETRY, &raw_123_c000), 1_200);
+        assert!(evs.contains(&HwBusEvent::GlobalRealTimeDs(0xc060_bc3b)));
         let step = eng.on_bus_events(&evs, 1_200);
+        assert_eq!(eng.last_global_real_time_ds(), Some((0xc060_bc3b, 1_200)));
         assert!(step.hal_events.iter().any(|e| matches!(
             e,
             mzd_protocol::HalEvent::Powertrain(pt) if pt.can_battery_mv == Some(14_500)
@@ -3544,8 +3666,9 @@ mod tests {
             Arc::new(DualSourceReverse::new()),
         );
 
-        // 1. Exact real-car Drive #8/#9a boot: RX `MSG_SYS_HELLO` (`0x0002`) MUST enqueue all 5
-        //    reply/probe frames (`0x0160`, `0x004a "1"`, `0x0144 [01]`, `0x01d5 [95, 01]`, `0x0241 [00]`).
+        // 1. Exact real-car Drive #8/#9a boot: RX `MSG_SYS_HELLO` (`0x0002`) MUST enqueue all 6
+        //    reply/probe frames (`0x0160`, `0x004a "1"`, `0x0144 [01]`, `0x01d5 [95, 01]`,
+        //    `0x0241 [ff]`, `0x0244 [ff]`).
         let hello_evs = link.handle_rx(roundtrip_wire(MSG_SYS_HELLO, &[]), 706);
         assert_eq!(hello_evs, vec![HwBusEvent::BusHello]);
         let mut hello_tx = Vec::new();
@@ -3559,7 +3682,8 @@ mod tests {
                 (MSG_MIC_PWR_EN, b"1".to_vec()),
                 (MSG_VBS_READY, vec![0x01]),
                 (MSG_GENERIC_VIP_POLL_REQ, vec![0x95, 0x01]),
-                (MSG_AM_GET_LAST_MODE, vec![0x00]),
+                (MSG_AM_GET_LAST_MODE, vec![0xff]),
+                (MSG_AM_GET_VOL_MGR, vec![0xff]),
             ],
             "RX MSG_SYS_HELLO must enqueue exact Stock 74.00.324A VBS/TAU startup probe"
         );
@@ -3698,7 +3822,7 @@ mod tests {
             })
             .collect();
         assert!(
-            log.contains("vbs_tau_probe_tx 0x0144+0x01d5+0x0241"),
+            log.contains("vbs_tau_probe_tx 0x0144+0x01d5+0x0241+0x0244"),
             "{log}"
         );
         assert!(
@@ -3767,6 +3891,7 @@ mod tests {
         assert!(tx_ids.contains(&MSG_VBS_READY));
         assert!(tx_ids.contains(&MSG_GENERIC_VIP_POLL_REQ));
         assert!(tx_ids.contains(&MSG_AM_GET_LAST_MODE));
+        assert!(tx_ids.contains(&MSG_AM_GET_VOL_MGR));
 
         // VIP replies with `0x0144`, `0x0242`, and `0x019b` (`sw_mute=true`) during stealth dark:
         // TAU MUST NOT route or unmute while stealth_dark!
@@ -4373,7 +4498,8 @@ mod tests {
             })
             .unwrap();
         assert!(!s_sync_ui.user_initiated);
-        assert_eq!(eng.audio.call_volume(), 16);
+        assert_eq!(eng.audio.ringtone_volume(), 16);
+        assert_eq!(eng.audio.call_volume(), 30);
         assert_eq!(eng.audio.media_volume(), 6);
 
         let s_knob = eng.on_bus_events(&link.handle_rx(bose_019b(0, 0, 1, 0, 14), 69_819), 69_819);
@@ -4388,7 +4514,8 @@ mod tests {
         assert!(s_knob_ui.user_initiated);
         assert_eq!(s_knob_ui.display_stream, AudioStream::Voice);
         assert_eq!(s_knob_ui.level, 14);
-        assert_eq!(eng.audio.call_volume(), 14);
+        assert_eq!(eng.audio.ringtone_volume(), 14);
+        assert_eq!(eng.audio.call_volume(), 30);
         assert_eq!(eng.audio.media_volume(), 6);
 
         // Flight recorder records exact TX wire hex (`tx=0187:a04d0201`, `tx=0187:a04d0101`,
@@ -4455,5 +4582,344 @@ mod tests {
         assert_eq!(s_mute_ui.display_stream, AudioStream::Media);
         assert_eq!(s_mute_ui.latched_stream, AudioStream::Voice);
         assert!(s_mute_ui.music_muted);
+    }
+
+    #[test]
+    fn wave24a_amp_status1_full_8field_bose_and_standard_decode_and_boot_eq_hydration() {
+        use mzd_protocol::HalEvent;
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        // 1. Live real-car Bose `0x019C` capture (`ff 01 01 01 01 00 ff 00 00 00`):
+        //    AudioPilot=1, Centerpoint=1, Bose=1, Bass=0, Treble=-1 (0xFF), Balance=0, Fade=0, ALC=0.
+        let live_bose = [0xff, 0x01, 0x01, 0x01, 0x01, 0x00, 0xff, 0x00, 0x00, 0x00];
+        let decoded = AmpStatus1::decode(&live_bose).expect("live Bose 0x019C");
+        assert_eq!(decoded.audiopilot, Some(true));
+        assert_eq!(decoded.centerpoint, Some(true));
+        assert_eq!(decoded.bose_amp, Some(true));
+        assert_eq!(decoded.bass, Some(0));
+        assert_eq!(decoded.treble, Some(-1));
+        assert_eq!(decoded.balance, Some(0));
+        assert_eq!(decoded.fade, Some(0));
+        assert_eq!(decoded.speed_volume, Some(0));
+        assert_eq!(decode_amp_status_1_bose(&live_bose), Some(true));
+
+        // 2. Signed extremes & out-of-range/SNA rejection + truncation rejection.
+        let extremes = [
+            0xff,
+            0x01,
+            0x00,         // audiopilot=false
+            0x01,         // centerpoint=true
+            0x00,         // bose=false
+            (-6i8) as u8, // bass=-6 (0xFA)
+            6u8,          // treble=+6
+            (-8i8) as u8, // balance=-8 (0xF8)
+            8u8,          // fade=+8
+            7u8,          // speed_volume=7
+        ];
+        let dec_ext = AmpStatus1::decode(&extremes).expect("extremes");
+        assert_eq!(dec_ext.bass, Some(-6));
+        assert_eq!(dec_ext.treble, Some(6));
+        assert_eq!(dec_ext.balance, Some(-8));
+        assert_eq!(dec_ext.fade, Some(8));
+        assert_eq!(dec_ext.speed_volume, Some(7));
+
+        let sna = [0xff, 0x01, 0xff, 0x02, 0xff, 0x7f, 0x80, 0x09, 0xf7, 0x08];
+        let dec_sna = AmpStatus1::decode(&sna).expect("sna frame parses to empty snapshot");
+        assert!(!dec_sna.to_snapshot().has_any_field());
+        assert_eq!(AmpStatus1::decode(&[0xff, 0x01, 0x01]), None);
+
+        // 3. End-to-end boot EQ hydration through VipLinkState -> MzdCoreEngine.
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bose_amp: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let evs1 = link.handle_rx(VipMessage::new(MSG_AMP_STATUS_1, &live_bose), 900);
+        let out1 = eng.on_bus_events(&evs1, 900);
+        assert!(
+            out1.persist_hw_prefs,
+            "changed EQ from 0x019C must trigger hw-prefs persist"
+        );
+        assert_eq!(eng.audio.eq_values().get(&AudioEqParam::Treble), Some(&-1));
+        assert_eq!(
+            eng.audio.eq_values().get(&AudioEqParam::Centerpoint),
+            Some(&1)
+        );
+        assert_eq!(
+            eng.audio.eq_values().get(&AudioEqParam::Audiopilot),
+            Some(&1)
+        );
+        assert!(
+            !eng.audio
+                .eq_values()
+                .contains_key(&AudioEqParam::SpeedVolume),
+            "Bose trim must NOT store non-Bose SpeedVolume"
+        );
+        assert!(out1.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Audio { bose_amp: true, eq, .. }
+                if eq.get(&AudioEqParam::Treble) == Some(&-1)
+                    && eq.get(&AudioEqParam::Audiopilot) == Some(&1)
+        )));
+
+        // Identical repeat 0x019C boot echo MUST NOT trigger redundant eMMC hw-prefs writes!
+        let evs2 = link.handle_rx(VipMessage::new(MSG_AMP_STATUS_1, &live_bose), 1_200);
+        let out2 = eng.on_bus_events(&evs2, 1_200);
+        assert!(
+            !out2.persist_hw_prefs,
+            "identical repeat 0x019C echo must NOT rewrite hw-prefs"
+        );
+
+        // Standard (Non-Bose) 0x019C hydrates Bass/Treble/Balance/Fade/SpeedVolume and drops Bose DSP.
+        let std_frame = [
+            0xff,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            2u8,
+            (-2i8) as u8,
+            3u8,
+            (-3i8) as u8,
+            5u8,
+        ];
+        let evs3 = link.handle_rx(VipMessage::new(MSG_AMP_STATUS_1, &std_frame), 1_500);
+        let out3 = eng.on_bus_events(&evs3, 1_500);
+        assert!(!eng.audio.is_bose());
+        assert!(out3.persist_hw_prefs);
+        assert_eq!(eng.audio.eq_values().get(&AudioEqParam::Bass), Some(&2));
+        assert_eq!(eng.audio.eq_values().get(&AudioEqParam::Treble), Some(&-2));
+        assert_eq!(eng.audio.eq_values().get(&AudioEqParam::Balance), Some(&3));
+        assert_eq!(eng.audio.eq_values().get(&AudioEqParam::Fade), Some(&-3));
+        assert_eq!(
+            eng.audio.eq_values().get(&AudioEqParam::SpeedVolume),
+            Some(&5)
+        );
+        assert!(!eng
+            .audio
+            .eq_values()
+            .contains_key(&AudioEqParam::Centerpoint));
+        assert!(!eng
+            .audio
+            .eq_values()
+            .contains_key(&AudioEqParam::Audiopilot));
+    }
+
+    #[test]
+    fn wave24a_volmgr_0244_0245_0243_end_to_end_tau_source_of_truth() {
+        use mzd_protocol::{HalCommand, HalEvent, VolumeEventOrigin};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        // Wire encoder/decoder validation for 0x0243/0x0244/0x0245.
+        assert_eq!(
+            encode_hw_command(HwBusCommand::TauGetPromptVolumes),
+            VipMessage::new(MSG_AM_GET_VOL_MGR, &[0xff])
+        );
+        assert_eq!(
+            encode_hw_command(HwBusCommand::TauSetPromptVolumes {
+                bthf_vol: 25,
+                ringtone_vol: 14,
+                navi_vol: 99,
+            }),
+            VipMessage::new(MSG_AM_SET_VOL_MGR, &[25, 14, 63])
+        );
+        assert_eq!(decode_vol_mgr_status(&[22, 16]), None);
+        assert_eq!(decode_vol_mgr_status(&[64, 16, 17]), None);
+        assert_eq!(decode_vol_mgr_status(&[22, 0xff, 17]), None);
+        assert_eq!(decode_vol_mgr_status(&[22, 16, 17]), Some((22, 16, 17)));
+
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bose_amp: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // 1. Before 0x0245 hydration, prompt volume changes MUST NOT emit 0x0243 (never clobber NVRAM!).
+        assert!(!eng.audio.is_vol_mgr_hydrated());
+        let (_, pre_cmd) = eng.handle_command(
+            HalCommand::SetVolume {
+                level: 21,
+                stream: Some(AudioStream::Nav),
+            },
+            500,
+        );
+        assert!(
+            pre_cmd
+                .bus_tx
+                .iter()
+                .all(|c| !matches!(c, HwBusCommand::TauSetPromptVolumes { .. })),
+            "must NOT emit 0x0243 before 0x0245 hydration: {:?}",
+            pre_cmd.bus_tx
+        );
+
+        // 2. RX `0x0245 [22, 16, 17]` hydrates Call=22, Voice/Ringtone=16, Nav=17 silently (`ui=0`),
+        //    emits ZERO `0x0243`, and syncs `HwPrefs` only when changed!
+        let rx_245 = link.handle_rx(VipMessage::new(MSG_AM_VOL_MGR_STATUS, &[22, 16, 17]), 800);
+        assert_eq!(
+            rx_245,
+            vec![HwBusEvent::PromptVolumes {
+                bthf_vol: 22,
+                ringtone_vol: 16,
+                navi_vol: 17,
+            }]
+        );
+        let hyd = eng.on_bus_events(&rx_245, 800);
+        assert!(eng.audio.is_vol_mgr_hydrated());
+        assert_eq!(eng.audio.call_volume(), 22);
+        assert_eq!(eng.audio.ringtone_volume(), 16);
+        assert_eq!(eng.audio.nav_volume(), 17);
+        assert!(hyd.bus_tx.is_empty(), "RX 0x0245 must NOT echo 0x0243");
+        assert!(hyd.persist_hw_prefs);
+        assert!(hyd.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Audio {
+                nav_volume: 17,
+                call_volume: 22,
+                ..
+            }
+        )));
+        assert!(hyd.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VolumeUi(u)
+                if !u.user_initiated && u.event_origin == VolumeEventOrigin::HardwareSync
+        )));
+
+        // Identical repeat 0x0245 echo produces ZERO hw-prefs write and ZERO 0x0243 TX!
+        let hyd_dup = eng.on_bus_events(&rx_245, 900);
+        assert!(!hyd_dup.persist_hw_prefs);
+        assert!(hyd_dup.bus_tx.is_empty());
+
+        // 3. Hardware knob via `0x019B` changing Nav `17 -> 19` persists exact `0x0243 [22, 16, 19]`!
+        let nav_19 = VipMessage::new(
+            MSG_AMP_STATUS_2,
+            &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 19],
+        );
+        let nav_step = eng.on_bus_events(&link.handle_rx(nav_19, 2_000), 2_000);
+        assert_eq!(
+            nav_step.bus_tx,
+            vec![HwBusCommand::TauSetPromptVolumes {
+                bthf_vol: 22,
+                ringtone_vol: 16,
+                navi_vol: 19,
+            }]
+        );
+
+        // 4. Hardware knob via `0x019B` changing Siri/Voice `16 -> 14` persists `0x0243 [22, 14, 19]`!
+        let voice_14 = VipMessage::new(
+            MSG_AMP_STATUS_2,
+            &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 14],
+        );
+        let voice_step = eng.on_bus_events(&link.handle_rx(voice_14, 3_000), 3_000);
+        assert_eq!(
+            voice_step.bus_tx,
+            vec![HwBusCommand::TauSetPromptVolumes {
+                bthf_vol: 22,
+                ringtone_vol: 14,
+                navi_vol: 19,
+            }]
+        );
+
+        // 5. Guest IPC `CmdSetVolume` for Call `22 -> 25` persists `0x0243 [25, 14, 19]`!
+        let (_, call_step) = eng.handle_command(
+            HalCommand::SetVolume {
+                level: 25,
+                stream: Some(AudioStream::Call),
+            },
+            4_000,
+        );
+        assert!(call_step
+            .bus_tx
+            .contains(&HwBusCommand::TauSetPromptVolumes {
+                bthf_vol: 25,
+                ringtone_vol: 14,
+                navi_vol: 19,
+            }));
+
+        // 6. Media volume change NEVER emits `0x0243`!
+        let (_, media_step) = eng.handle_command(
+            HalCommand::SetVolume {
+                level: 12,
+                stream: Some(AudioStream::Media),
+            },
+            5_000,
+        );
+        assert!(media_step
+            .bus_tx
+            .iter()
+            .all(|c| !matches!(c, HwBusCommand::TauSetPromptVolumes { .. })));
+
+        // 7. Hardware `0x0245` values below `PROMPT_MIN_VOLUME` (`[2, 3, 1]`) are preserved verbatim!
+        let low_245 = link.handle_rx(VipMessage::new(MSG_AM_VOL_MGR_STATUS, &[2, 3, 1]), 6_000);
+        let low_out = eng.on_bus_events(&low_245, 6_000);
+        assert_eq!(eng.audio.call_volume(), 2);
+        assert_eq!(eng.audio.ringtone_volume(), 3);
+        assert_eq!(eng.audio.nav_volume(), 1);
+        assert!(low_out.bus_tx.is_empty());
+    }
+
+    #[test]
+    fn wave24a_gcc_c000_global_real_time_ds_deciseconds_and_sna_filter() {
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        // Live Mazda3 trace: `3,227,565,115 -> 3,227,565,125` (+10 ticks per 1.0 s = deciseconds!).
+        let ds1: u32 = 3_227_565_115;
+        let ds2: u32 = 3_227_565_125;
+        let mut p1 = [0x00, 0xc0, 0, 0, 0, 0, 0x07, 0x3a];
+        p1[2..6].copy_from_slice(&ds1.to_le_bytes());
+        let mut p2 = [0x00, 0xc0, 0, 0, 0, 0, 0x07, 0x3a];
+        p2[2..6].copy_from_slice(&ds2.to_le_bytes());
+
+        assert_eq!(
+            GccTelemetryFrame::decode(&p1),
+            Some(GccTelemetryFrame::RuntimeVoltage {
+                global_real_time_ds: Some(ds1),
+                power_mode_raw: 0x07,
+                supply_voltage_mv: Some(14_500),
+            })
+        );
+
+        let mut link = VipLinkState::new();
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        assert_eq!(eng.last_global_real_time_ds(), None);
+
+        let evs1 = link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, &p1), 96_417);
+        assert!(evs1.contains(&HwBusEvent::GlobalRealTimeDs(ds1)));
+        let _ = eng.on_bus_events(&evs1, 96_417);
+        assert_eq!(eng.last_global_real_time_ds(), Some((ds1, 96_417)));
+
+        let evs2 = link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, &p2), 97_422);
+        assert!(evs2.contains(&HwBusEvent::GlobalRealTimeDs(ds2)));
+        let _ = eng.on_bus_events(&evs2, 97_422);
+        assert_eq!(eng.last_global_real_time_ds(), Some((ds2, 97_422)));
+
+        // SNA `0xFFFF_FFFF` (`libjcimod_vwm @ 0x1b554`) decodes to `None` and NEVER overwrites!
+        let sna_p = [0x00, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x07, 0x3a];
+        assert_eq!(
+            GccTelemetryFrame::decode(&sna_p),
+            Some(GccTelemetryFrame::RuntimeVoltage {
+                global_real_time_ds: None,
+                power_mode_raw: 0x07,
+                supply_voltage_mv: Some(14_500),
+            })
+        );
+        let evs_sna = link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, &sna_p), 98_425);
+        assert!(evs_sna
+            .iter()
+            .all(|e| !matches!(e, HwBusEvent::GlobalRealTimeDs(_))));
+        let _ = eng.on_bus_events(&evs_sna, 98_425);
+        assert_eq!(eng.last_global_real_time_ds(), Some((ds2, 97_422)));
     }
 }

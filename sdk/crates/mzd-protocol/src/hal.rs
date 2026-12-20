@@ -456,6 +456,23 @@ impl AudioEqParam {
         matches!(self, Self::Centerpoint | Self::Audiopilot)
     }
 
+    /// Returns `true` for non-Bose (standard) only parameters (`SpeedVolume` / ALC `0x34`).
+    /// Bose-equipped vehicles replace ALC with `Audiopilot` (`0x84`).
+    #[inline]
+    pub const fn is_non_bose_only(self) -> bool {
+        matches!(self, Self::SpeedVolume)
+    }
+
+    /// Returns `true` if this EQ parameter is supported on the given amp trim.
+    #[inline]
+    pub const fn is_supported_on(self, bose_amp: bool) -> bool {
+        if bose_amp {
+            !self.is_non_bose_only()
+        } else {
+            !self.is_bose_only()
+        }
+    }
+
     /// Returns `true` if `value` lies within [`Self::bounds()`].
     #[inline]
     pub const fn is_valid(self, value: i8) -> bool {
@@ -481,10 +498,10 @@ impl AudioEqParam {
         let mut out = Vec::with_capacity(Self::ALL.len());
         for param in Self::ALL {
             let (min, max) = param.bounds();
-            let support = if param.is_bose_only() && !bose_amp {
-                CapabilitySupport::Unsupported
-            } else {
+            let support = if param.is_supported_on(bose_amp) {
                 CapabilitySupport::Verified
+            } else {
+                CapabilitySupport::Unsupported
             };
             out.push(AudioEqDescriptor {
                 param,
@@ -499,17 +516,21 @@ impl AudioEqParam {
     }
 
     /// Canonical `EvtHello::verified_eq_mask` bitmask for the given amp trim.
+    ///
+    /// - Bose (`bose_amp == true`): `0x6F` (Bass, Treble, Fade, Balance, Centerpoint, Audiopilot;
+    ///   `SpeedVolume` / Non-Bose ALC bit 4 is clear because Bose uses AudioPilot).
+    /// - Standard (`bose_amp == false`): `0x1F` (Bass, Treble, Fade, Balance, SpeedVolume).
     #[inline]
     pub const fn verified_mask(bose_amp: bool) -> u32 {
-        let mut mask = Self::Bass.mask_bit()
+        let base = Self::Bass.mask_bit()
             | Self::Treble.mask_bit()
             | Self::Fade.mask_bit()
-            | Self::Balance.mask_bit()
-            | Self::SpeedVolume.mask_bit();
+            | Self::Balance.mask_bit();
         if bose_amp {
-            mask |= Self::Centerpoint.mask_bit() | Self::Audiopilot.mask_bit();
+            base | Self::Centerpoint.mask_bit() | Self::Audiopilot.mask_bit()
+        } else {
+            base | Self::SpeedVolume.mask_bit()
         }
-        mask
     }
 }
 
@@ -5579,18 +5600,33 @@ mod tests {
         assert!(AudioEqParam::Fade.is_valid(8));
         assert!(!AudioEqParam::Fade.is_valid(9));
         assert_eq!(AudioEqParam::SpeedVolume.clamp(12), 7);
-        assert_eq!(AudioEqParam::verified_mask(true), 0x7F);
+        assert!(AudioEqParam::SpeedVolume.is_non_bose_only());
+        assert!(!AudioEqParam::Bass.is_non_bose_only());
+        assert!(!AudioEqParam::SpeedVolume.is_supported_on(true));
+        assert!(AudioEqParam::SpeedVolume.is_supported_on(false));
+        assert!(AudioEqParam::Centerpoint.is_supported_on(true));
+        assert!(!AudioEqParam::Centerpoint.is_supported_on(false));
+        assert_eq!(AudioEqParam::verified_mask(true), 0x6F);
         assert_eq!(AudioEqParam::verified_mask(false), 0x1F);
 
         let bose_descs = AudioEqParam::canonical_descriptors(true, true);
         assert_eq!(bose_descs.len(), 7);
-        assert!(bose_descs
-            .iter()
-            .all(|d| d.support == CapabilitySupport::Verified && d.live_tx));
+        for d in &bose_descs {
+            if d.param == AudioEqParam::SpeedVolume {
+                assert_eq!(d.support, CapabilitySupport::Unsupported);
+                assert!(!d.live_tx);
+            } else {
+                assert_eq!(d.support, CapabilitySupport::Verified);
+                assert!(d.live_tx);
+            }
+        }
         let std_descs = AudioEqParam::canonical_descriptors(false, true);
+        assert_eq!(std_descs[4].support, CapabilitySupport::Verified);
+        assert!(std_descs[4].live_tx);
         assert_eq!(std_descs[5].support, CapabilitySupport::Unsupported);
         assert!(!std_descs[5].live_tx);
         assert_eq!(std_descs[6].support, CapabilitySupport::Unsupported);
+        assert!(!std_descs[6].live_tx);
 
         assert!(RadioBand::Fm.is_valid_frequency(VehicleRegion::NorthAmerica, 89_900));
         assert!(!RadioBand::Fm.is_valid_frequency(VehicleRegion::NorthAmerica, 89_800));

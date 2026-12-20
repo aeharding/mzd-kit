@@ -2730,7 +2730,17 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "AmSetPromptVolumeTx",
-        summary: "3 B prompt/mixer volume persistence command to VIP",
+        summary: "3 B [bthf_vol, ringtone_vol, navi_vol] (0..=63) VIP VolMgr prompt-volume persistence",
+    },
+    VipMsgEntry {
+        msg_id: 0x0244,
+        dir: VipDirection::Tx,
+        domain: VipDomain::Audio,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "AmGetPromptVolumeTx",
+        summary: "1 B [0xff] request for VIP VolMgr prompt-volume snapshot (replied via 0x0245)",
     },
     VipMsgEntry {
         msg_id: 0x0245,
@@ -2740,7 +2750,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PromptVolumeSnapshot",
-        summary: "VIP prompt-volume snapshot response",
+        summary: "3 B [bthf_vol, ringtone_vol, navi_vol] (0..=63) VIP VolMgr prompt-volume snapshot",
     },
 ];
 
@@ -2827,6 +2837,9 @@ mod tests {
             vip::MSG_AM_SET_LAST_MODE,
             vip::MSG_AM_GET_LAST_MODE,
             vip::MSG_LAST_MODE_STATUS,
+            vip::MSG_AM_SET_VOL_MGR,
+            vip::MSG_AM_GET_VOL_MGR,
+            vip::MSG_AM_VOL_MGR_STATUS,
         ];
         for id in core_ids {
             assert!(
@@ -2850,8 +2863,8 @@ mod tests {
         assert_eq!(lookup_vip_msg(0x0131).unwrap().dir, VipDirection::BiDi);
         assert_eq!(lookup_vip_msg(0x0145).unwrap().dir, VipDirection::Tx);
 
-        // Proven Stock 74.00.324A Commander / console switches:
-        assert_eq!(VIP_MSG_CATALOG.len(), 266);
+        // Proven Stock 74.00.324A Commander / console switches + VIP VolMgr 0x0244:
+        assert_eq!(VIP_MSG_CATALOG.len(), 267);
         assert_eq!(lookup_vip_msg(0x0091).unwrap().name, "SwcVolDownAlt");
         assert_eq!(lookup_vip_msg(0x0092).unwrap().name, "SwcTrackNextAlt");
         assert_eq!(lookup_vip_msg(0x0093).unwrap().name, "SwcTrackPrevAlt");

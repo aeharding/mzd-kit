@@ -219,7 +219,7 @@ fn inject_script_updates_shm_and_forwards_canonical_input_wire_codes() {
 
     // Verify final atomic state.shm snapshot reflects every mutation
     let snap = shm.read();
-    assert_eq!(snap.max_volume, 100);
+    assert_eq!(snap.max_volume, mzd_protocol::AMP_MAX_VOLUME_STANDARD);
     assert_eq!(snap.battery_mv, 13_450);
     assert_eq!(snap.speed_kph_x10, 455);
     assert_eq!(snap.steering_deg_x10, -125);

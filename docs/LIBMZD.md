@@ -67,7 +67,7 @@ mzd-hal-mazda-gen1 = { path = "../mzd-kit/mzdd/crates/mzd-hal-mazda-gen1" }
 | `mzd_hal_mazda_gen1::lvds_uart` | 11-byte LVDS PWM encoder, 4-slot zero-alloc touch decoder, and `linux::LvdsUart` | Codec portable; `lvds_uart::linux` is Linux-only |
 | `mzd_hal_mazda_gen1::sdlp` | `#![forbid(unsafe_code)]` UART5 SDLP (`0x7E`/`0x7D`, CRC-16/KERMIT) & RDS-TMC / HD Radio / VICS / DSQM payload decoders | Portable (macOS + Linux) |
 | `mzd_hal_mazda_gen1::linux_hw` | `LinuxReverseGpio` (`pread` `GPIO43`), `AsyncAlsaWorker`, `Rs485RdsPort`, `write_wl12xx_bt_coex`, read-only `read_rtc_observation` | Linux-only (`#[cfg(target_os = "linux")]`) |
-| `mzd_hal_mazda_gen1::vip_capture` & `vip_catalog` | Bounded zero-`serde` JSONL VIP frame capture (`<= 64 MiB`, `O_NOFOLLOW`) and 263-entry sorted MsgID reference catalog | Portable |
+| `mzd_hal_mazda_gen1::vip_capture` & `vip_catalog` | Bounded zero-`serde` JSONL VIP frame capture (`<= 64 MiB`, `O_NOFOLLOW`) and 267-entry sorted MsgID reference catalog | Portable |
 | `mzd_hal_mazda_gen1::core` | Re-export of board-agnostic `mzdd-core` (`MzdCoreEngine`, `DualSourceReverse`, `AudioController`, `BacklightController`, `PowerSupervisor`, `TunerController`, `RdsDecoder`, `TimeSourceRegistry`) | Portable |
 | `mzd_hal_mazda_gen1::protocol` | Re-export of `mzd-protocol` (`HalEvent`, `PowertrainTelemetry`, `MzdInputEvent`, `StateSnapshot`, C-ABI constants & timing ceilings) | Portable |
 
@@ -114,6 +114,6 @@ On a Mazda Gen-1 CMU booted with `mzd.mzdd=0` (or `[runtime] mzdd = false`), run
 ## See Also
 
 - [`PROTOCOL_V1.md`](PROTOCOL_V1.md) (§11: Disabling `mzdd` & Direct Hardware via `libmzd`)
-- [`VIP_SPI_MAP.md`](VIP_SPI_MAP.md) (complete 263-entry Mazda Connect Gen-1 VIP SPI reference map)
+- [`VIP_SPI_MAP.md`](VIP_SPI_MAP.md) (complete 267-entry Mazda Connect Gen-1 VIP SPI reference map)
 - [`UART5_SDLP_RDS.md`](UART5_SDLP_RDS.md) (UART5 RS-485 `jciTds` SDLP wire framing & RDS-TMC)
 - [`HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) (Mazda Connect Gen-1 hardware quirk & safety catalog)

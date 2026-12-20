@@ -1143,6 +1143,18 @@ fn scenario_audio_eq_canonical_ranges_bose_gating_and_reverse_inhibit(
     let mut id = 10u32;
     for param in AudioEqParam::ALL {
         let (min, max) = param.bounds();
+        if !param.is_supported_on(true) {
+            // Bose uses AudioPilot (`0x84`) instead of non-Bose ALC (`SpeedVolume` `0x34`).
+            send_cmd_expect(
+                &mut hal,
+                id,
+                HalCommand::SetEq { param, value: max },
+                AckStatus::Unsupported,
+                ctx,
+            );
+            id += 1;
+            continue;
+        }
         send_cmd_expect(
             &mut hal,
             id,
@@ -1183,12 +1195,49 @@ fn scenario_audio_eq_canonical_ranges_bose_gating_and_reverse_inhibit(
         id += 1;
     }
 
-    // Switch to non-Bose standard amp -> max_volume=100, Bose-only EQ returns Unsupported.
+    // Switch to non-Bose standard amp -> max_volume=63 (`AMP_MAX_VOLUME_STANDARD`), Bose-only EQ
+    // returns Unsupported, and Standard-only `SpeedVolume` (ALC `0..=7`) becomes Verified.
     b.stimulate(CarStimulus::AmpProfile { bose_amp: false });
     let snap = wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
         s.max_volume == AMP_MAX_VOLUME_STANDARD && !s.has_flag(MzdFlags::BOSE_AMP)
     });
     assert_eq!(snap.max_volume, AMP_MAX_VOLUME_STANDARD, "[{ctx}]");
+    assert_eq!(snap.max_volume, 63, "[{ctx}]");
+
+    let (alc_min, alc_max) = AudioEqParam::SpeedVolume.bounds();
+    send_cmd_expect(
+        &mut hal,
+        id,
+        HalCommand::SetEq {
+            param: AudioEqParam::SpeedVolume,
+            value: alc_min,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    id += 1;
+    send_cmd_expect(
+        &mut hal,
+        id,
+        HalCommand::SetEq {
+            param: AudioEqParam::SpeedVolume,
+            value: alc_max,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    id += 1;
+    send_cmd_expect(
+        &mut hal,
+        id,
+        HalCommand::SetEq {
+            param: AudioEqParam::SpeedVolume,
+            value: alc_max + 1,
+        },
+        AckStatus::InvalidValue,
+        ctx,
+    );
+    id += 1;
 
     send_cmd_expect(
         &mut hal,

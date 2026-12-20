@@ -2783,7 +2783,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.3 (0x0103) &amp; §6.6 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="car" data-search="audio &amp; radio bose &amp; tone equalizer verified on car verified on car adjust bass, treble, fade, balance, and speed-compensated volume—plus bose centerpoint and audiopilot on bose-equipped cars. unsupported controls hide automatically on standard trims. canonical bounds in `mzd-protocol` (`cmdseteq` `0x0105`): bass/treble `-6..=+6`, fade/balance `-8..=+8`, speedvolume `0..=7`, bose-only centerpoint/audiopilot `0..=1`; inspect `evthello.verified_eq_mask`. car ↔ os">
+            <article class="cap-card" data-status="car" data-search="audio &amp; radio bose &amp; tone equalizer verified on car verified on car adjust bass, treble, fade, balance, and speed-compensated volume—plus bose centerpoint and audiopilot on bose-equipped cars. unsupported controls hide automatically on standard trims. canonical bounds in `mzd-protocol` (`cmdseteq` `0x0105`): bass/treble `-6..=+6`, fade/balance `-8..=+8`, standard-only speedvolume/alc `0..=7`, bose-only centerpoint/audiopilot `0..=1`; inspect `evthello.verified_eq_mask`. car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
@@ -2793,7 +2793,7 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Canonical bounds in <code>mzd-protocol</code> (<code>CmdSetEq</code> <code>0x0105</code>): Bass/Treble <code>-6..=+6</code>, Fade/Balance <code>-8..=+8</code>, SpeedVolume <code>0..=7</code>, Bose-only Centerpoint/AudioPilot <code>0..=1</code>; inspect <code>EvtHello.verified_eq_mask</code>.</p>
+                  <p class="cap-tech-body">Canonical bounds in <code>mzd-protocol</code> (<code>CmdSetEq</code> <code>0x0105</code>): Bass/Treble <code>-6..=+6</code>, Fade/Balance <code>-8..=+8</code>, Standard-only SpeedVolume/ALC <code>0..=7</code>, Bose-only Centerpoint/AudioPilot <code>0..=1</code>; inspect <code>EvtHello.verified_eq_mask</code>.</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.6 in API Reference">Wire spec &rarr;</a>
               </div>

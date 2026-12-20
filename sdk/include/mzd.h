@@ -90,7 +90,7 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_CRASH_LOOP_BANNER_THRESHOLD  3u
 
 #define MZD_AMP_MAX_VOLUME_BOSE        63u
-#define MZD_AMP_MAX_VOLUME_STANDARD    100u
+#define MZD_AMP_MAX_VOLUME_STANDARD    63u
 #define MZD_PROMPT_MIN_VOLUME          4u
 #define MZD_STICKY_LATCH_MS            2500u
 

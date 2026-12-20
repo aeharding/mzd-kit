@@ -248,9 +248,9 @@ mzdd --vip-capture /tmp/vip-full-burst.jsonl \
 
 ---
 
-## 8. Bus Domain Summary (Full 263-Entry Catalog)
+## 8. Bus Domain Summary (Full 267-Entry Catalog)
 
-The complete sorted 263-entry RX/TX/BiDi catalog (`0x0002..=0x0245`) is maintained as a single
+The complete sorted 267-entry RX/TX/BiDi catalog (`0x0002..=0x0245`) is maintained as a single
 source of truth in [`mzdd/crates/mzd-hal-mazda-gen1/src/vip_catalog.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip_catalog.rs)
 and enforced by unit tests (strict ascending order, 10-bit bounds, coverage of all core `vip.rs`
 constants, and explicit `ObservedUnknown` marking for `0x0039`, `0x0153`, `0x01AF`):
@@ -262,4 +262,4 @@ constants, and explicit `ObservedUnknown` marking for `0x0039`, `0x0153`, `0x01A
 | `0x0100..=0x017F` | Public CAN (Vehicle) | Wheel speed (`0x0100`), powertrain/RPM/fuel (`0x0107`/`0x011B`/`0x015B`), HEC cluster/parking brake (`0x0118`), AT gear (`0x011A`), EPAS steering (`0x0119`), GCC odometer/temp/config (`0x0123`), i-ELOOP (`0x0112`/`0x0147`/`0x0149`/`0x0179`/`0x0134`), customization (`0x0125..=0x0142`, `0x0170..=0x0171`), maintenance & driver ID (`0x0131`, `0x0145`, `0x0176`), HUD (`0x0132`/`0x0145`/`0x0156`), VBS/SPI ready (`0x0144`/`0x0160`), unknown `0x0153` |
 | `0x0180..=0x01E5` | Private CAN (Infotainment & Audio) | TAU/Radio tune & seek (`0x0182..=0x0185`, `0x0192`, `0x0195..=0x0198`, `0x01A1`, `0x01B5`, `0x01BB`/`0x01BC`), Bose AMP volume/mute/EQ/source (`0x0187`, `0x0189`, `0x019B..=0x019D`, `0x01AA`, `0x01B3`/`0x01B4`), HD/XM/DAB/CD/DVD/DTV/TMC (`0x0180..=0x01E5`), generic snapshot poll (`0x01D5`), unknown `0x01AF` |
 | `0x0201..=0x0234` | Diagnostics | DTC read/clear, routine control, test-screen & system-failure notifications (`0x0210`) |
-| `0x0240..=0x0245` | VIP Audio State | Last-mode audio source persistence (`0x0240`/`0x0241`/`0x0242`) and prompt volumes (`0x0243`/`0x0245`) |
+| `0x0240..=0x0245` | VIP Audio State | Last-mode audio source persistence (`0x0240`/`0x0241`/`0x0242`) and prompt volumes (`0x0243`/`0x0244`/`0x0245`) |
