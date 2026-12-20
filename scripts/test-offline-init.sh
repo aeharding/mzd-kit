@@ -4557,13 +4557,13 @@ else
     fail "Wave 7B persist (21f-10): wait_for_p4_rw_ready check failed (sym_rc=${W7B_SYM_RC} miss_rc=${W7B_MISS_RC})"
 fi
 
-# 21f-11 (W7B/W14A/W25B): main /init runs `launch_vpu` pre-reveal right after `mzdd_spawned` + `disable_reorder=1`
+# 21f-11 (W7B/W14A/W25C): main /init runs `launch_vpu` pre-reveal right after `mzdd_spawned` + `disable_reorder=1`
 #        (finishing CODA960 CMA prewarm before DRM/reveal), gates `launch_p4_rw_promotion` + `launch_bluetooth_stack_async`
-#        behind `wait_for_guest_first_frame` (or its `on_guest_first_frame_ready` hook after `guest-ready`/`reverse-early`)
-#        strictly after `mzd_guest_spawned`, and gates `bluetoothd` + unpaired `cprxd` strictly behind `wait_for_p4_rw_ready`!
+#        strictly AFTER `wait_for_guest_first_frame` (`guest-warmed` / `reverse-early`) strictly after `mzd_guest_spawned`,
+#        and gates `bluetoothd` + unpaired `cprxd` strictly behind `wait_for_p4_rw_ready`!
 INIT_MZDD_SPAWN_LN=$(grep -n 'boot_stage "mzdd_spawned"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_FRAME1_GATE_LN=$(grep -n '^[[:space:]]*wait_for_guest_first_frame ' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-INIT_PROMOTE_LN=$(grep -n '^launch_p4_rw_promotion 150000$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_PROMOTE_LN=$(grep -n '^[[:space:]]*launch_p4_rw_promotion 150000$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_VPU_LN=$(grep -n '^launch_vpu$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_WAIT_RW_LN=$(grep -n 'wait_for_p4_rw_ready' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_BTD_LN=$(grep -n '/usr/libexec/bluetooth/bluetoothd -n' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
@@ -5294,7 +5294,7 @@ fi
 W12_DBUS_LN=$(awk -v min="${INIT_FRAME1_GATE_LN:-0}" 'NR > min && /^[[:space:]]*launch_dbus$/ { print NR; exit }' "${INIT_DIR}/init")
 W12_WAP_UNPAIRED_LN=$(awk -v min="${INIT_FRAME1_GATE_LN:-0}" 'NR > min && /start_wifi_ap_stack 0 &/ { print NR; exit }' "${INIT_DIR}/init")
 W12_BTSTACK_UNPAIRED_LN=$(awk -v min="${INIT_FRAME1_GATE_LN:-0}" 'NR > min && /^launch_bluetooth_stack_async$/ { print NR; exit }' "${INIT_DIR}/init")
-W12_PROMOTE_LN=$(awk -v min="${INIT_FRAME1_GATE_LN:-0}" 'NR > min && /^launch_p4_rw_promotion 150000$/ { print NR; exit }' "${INIT_DIR}/init")
+W12_PROMOTE_LN=$(awk -v min="${INIT_FRAME1_GATE_LN:-0}" 'NR > min && /^[[:space:]]*launch_p4_rw_promotion 150000$/ { print NR; exit }' "${INIT_DIR}/init")
 W12_BTSTACK_BODY=$(awk '/^launch_bluetooth_stack_async\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init")
 if [ -n "$INIT_FRAME1_GATE_LN" ] && [ -n "$W12_DBUS_LN" ] && [ -n "$W12_WAP_UNPAIRED_LN" ] \
     && [ -n "$W12_BTSTACK_UNPAIRED_LN" ] && [ -n "$W12_PROMOTE_LN" ] \
@@ -6694,13 +6694,15 @@ else
     fail "Wave 25B A2 early radio nice 0 (21t-2): Step 1a nice levels mismatch"
 fi
 
-# 21t-3 (A3): Behavioral `wait_for_guest_first_frame` `on_ready_hook` test (standalone `lib-boot-fast.sh`):
+# 21t-3 (A3/Wave 25C): Behavioral `wait_for_guest_first_frame` `on_ready_hook` test (standalone `lib-boot-fast.sh`):
 #             (a) guest-ready fires hook IMMEDIATELY BEFORE guest-warmed while continuing to hold until guest-warmed,
 #             (b) reverse-early fires hook immediately with reveal_hold_ms=0,
 #             (c) mid-reveal reverse fires guest_ready then reverse_during_reveal <= 25 ms,
 #             (d) symlinked guest-ready / timeout NEVER fires hook,
-#             (e) /init wires `on_guest_first_frame_ready` (0 ms p4 RW on guest_ready, 150 ms on reverse_early)
-#                 while hwclock / settle-boot / launch_alsa / Step 5 remain strictly post-guest-warmed!
+#             (e) /init wires `on_guest_first_frame_ready` (ONLY RO `launch_dbus` + Reverse camera promotion;
+#                 ZERO `p4 remount,rw` during `guest-ready -> guest-warmed`!), while `launch_p4_rw_promotion 0`
+#                 (early radio) / `150000` (unpaired), `launch_bluetooth_stack_async`, `hwclock`, `settle-boot`,
+#                 `launch_alsa`, and `drive-diag.sh` remain strictly post-guest-warmed!
 : > "${W25B_DIR}/hook-gr/ready"
 ( sleep 0.08; : > "${W25B_DIR}/hook-gr/warmed" ) &
 W25B_GR_BG=$!
@@ -6741,6 +6743,7 @@ W25B_SYM_OUT=$(sh -c "
 " 2>&1) || W25B_SYM_RC=$?
 
 W25B_HOOK_FN=$(awk '/^on_guest_first_frame_ready\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init")
+W25B_HOOK_CODE=$(printf '%s\n' "$W25B_HOOK_FN" | grep -Ev '^[[:space:]]*#' || true)
 W25B_HWCLOCK_LN=$(grep -n 'hwclock -s' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W25B_SETTLE_LN=$(grep -n 'settle-boot\.sh' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W25B_DIAG_LN=$(grep -n '"\$INIT_DIR/drive-diag\.sh"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
@@ -6753,16 +6756,188 @@ if printf '%s\n' "$W25B_GR_OUT" | grep -Fq 'HOOK:guest_ready:warmed=0' \
     && printf '%s\n' "$W25B_MID_OUT" | grep -Fq 'reason=reverse_during_reveal' \
     && [ "$W25B_SYM_RC" -ne 0 ] && ! printf '%s\n' "$W25B_SYM_OUT" | grep -Fq 'HOOK:' \
     && grep -Fq 'wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed on_guest_first_frame_ready' "${INIT_DIR}/init" \
-    && printf '%s\n' "$W25B_HOOK_FN" | grep -Fq 'promote_camera_nice0' \
-    && printf '%s\n' "$W25B_HOOK_FN" | grep -Fq 'launch_p4_rw_promotion 0' \
-    && printf '%s\n' "$W25B_HOOK_FN" | grep -Fq 'launch_p4_rw_promotion 150000' \
-    && printf '%s\n' "$W25B_HOOK_FN" | grep -Fq 'launch_bluetooth_stack_async' \
+    && printf '%s\n' "$W25B_HOOK_CODE" | grep -Fq 'promote_camera_nice0' \
+    && printf '%s\n' "$W25B_HOOK_CODE" | grep -Fq 'launch_dbus' \
+    && ! printf '%s\n' "$W25B_HOOK_CODE" | grep -Fq 'launch_p4_rw_promotion' \
+    && ! printf '%s\n' "$W25B_HOOK_CODE" | grep -Fq 'launch_bluetooth_stack_async' \
     && [ -n "$W25B_HWCLOCK_LN" ] && [ "$W25B_HWCLOCK_LN" -gt "$W25_GUEST_GATE_LN" ] \
     && [ -n "$W25B_SETTLE_LN" ] && [ "$W25B_SETTLE_LN" -gt "$W25_GUEST_GATE_LN" ] \
     && [ -n "$W25B_DIAG_LN" ] && [ "$W25B_DIAG_LN" -gt "$W25_GUEST_GATE_LN" ]; then
-    pass "Wave 25B A3 guest-ready p4/dbus/bt overlap (21t-3): hook fires at guest-ready BEFORE guest-warmed (0 ms p4 RW) and <=25 ms on Reverse, rejects symlinks, and keeps hwclock/settle-boot/launch_alsa/drive-diag strictly post-guest-warmed"
+    pass "Wave 25B/25C guest-ready RO dbus hook (21t-3): hook fires early RO dbus + Reverse nice-0 before guest-warmed, never triggers p4 remount,rw during reveal, rejects symlinks, and keeps Step 4c-5 strictly post-guest-warmed"
 else
-    fail "Wave 25B A3 guest-ready p4/dbus/bt overlap (21t-3): failed (gr='${W25B_GR_OUT}' rev='${W25B_REV_OUT}' mid='${W25B_MID_OUT}' sym_rc=${W25B_SYM_RC} sym='${W25B_SYM_OUT}')"
+    fail "Wave 25B/25C guest-ready RO dbus hook (21t-3): failed (gr='${W25B_GR_OUT}' rev='${W25B_REV_OUT}' mid='${W25B_MID_OUT}' sym_rc=${W25B_SYM_RC} sym='${W25B_SYM_OUT}')"
+fi
+
+# ---------------------------------------------------------------------------
+# 21u (Wave 25C): Eliminate 744 ms `p4 remount,rw` Reveal Stall + Early `/tmp/mzd-wifi-ssid`
+#                 + Zero-Fork / Zero-Sleep `cprxd.sh` Name Resolution
+# ---------------------------------------------------------------------------
+W25C_DIR="${TMP_ROOT}/w25c"
+mkdir -p "${W25C_DIR}"
+
+# 21u-1: `p4 remount,rw` stays strictly AFTER `wait_for_guest_first_frame` AND `ensure_full_runtime_lib`
+#        (0 ms delay on `MZD_EARLY_RADIO=1`, 150 ms on `MZD_EARLY_RADIO=0`), AND `start_wifi_ap_stack`
+#        resolves & atomically publishes `/tmp/mzd-wifi-ssid` BEFORE waiting for `/sys/class/net/wlan0`!
+W25C_ENSURE_POST_LN=$(awk -v min="${W25_GUEST_GATE_LN:-0}" 'NR > min && /^ensure_full_runtime_lib$/ { print NR; exit }' "${INIT_DIR}/init")
+W25C_PROM0_LN=$(awk -v min="${W25_GUEST_GATE_LN:-0}" 'NR > min && /^[[:space:]]*launch_p4_rw_promotion 0$/ { print NR; exit }' "${INIT_DIR}/init")
+W25C_PROM150_LN=$(awk -v min="${W25_GUEST_GATE_LN:-0}" 'NR > min && /^[[:space:]]*launch_p4_rw_promotion 150000$/ { print NR; exit }' "${INIT_DIR}/init")
+W25C_WAP_SSID_LN=$(awk '/^start_wifi_ap_stack\(\)/{p=1} p && /mv -f \/tmp\/mzd-wifi-ssid\.tmp \/tmp\/mzd-wifi-ssid/{print NR; exit}' "${INIT_DIR}/init")
+W25C_WAP_WLAN_WAIT_LN=$(awk '/^start_wifi_ap_stack\(\)/{p=1} p && /\[ -d \/sys\/class\/net\/wlan0 \] && break/{print NR; exit}' "${INIT_DIR}/init")
+if [ -n "$W25C_ENSURE_POST_LN" ] && [ -n "$W25C_PROM0_LN" ] && [ -n "$W25C_PROM150_LN" ] \
+    && [ "$W25C_PROM0_LN" -gt "$W25C_ENSURE_POST_LN" ] \
+    && [ "$W25C_PROM150_LN" -gt "$W25C_PROM0_LN" ] \
+    && [ -n "$W25C_WAP_SSID_LN" ] && [ -n "$W25C_WAP_WLAN_WAIT_LN" ] \
+    && [ "$W25C_WAP_SSID_LN" -lt "$W25C_WAP_WLAN_WAIT_LN" ]; then
+    pass "Wave 25C p4 post-warmed & early SSID publish (21u-1): launch_p4_rw_promotion 0/150000 strictly post-guest-warmed & post-ensure_full_runtime_lib, and start_wifi_ap_stack publishes /tmp/mzd-wifi-ssid before wlan0 wait"
+else
+    fail "Wave 25C p4 post-warmed & early SSID publish (21u-1): failed (ensure=${W25C_ENSURE_POST_LN:-?} p0=${W25C_PROM0_LN:-?} p150=${W25C_PROM150_LN:-?} ssid_ln=${W25C_WAP_SSID_LN:-?} wlan_ln=${W25C_WAP_WLAN_WAIT_LN:-?})"
+fi
+
+# 21u-2: Spy `tr`/`awk`/`usleep`/`sleep` behavioral proof on `cprxd.sh`:
+#   (a) Real Greenlight-style `/etc/mzd/guest.toml` (with UTF-8 comment) and NO `/run/mzd-init/bt-name`
+#       and NO `/tmp/mzd-wifi-ssid` -> 0 calls to `tr`, `awk`, `usleep`, `sleep` AND resolves
+#       `CPRX_SSID=Mazda Greenlight` + `CPRX_NAME=Mazda Greenlight`!
+#   (b) Pre-published `/tmp/mzd-wifi-ssid` + `/etc/mzd/bt-name` -> 0 calls to `tr`/`awk`/`usleep`/`sleep`
+#       and honors separate Wi-Fi SSID vs BT alias!
+#   (c) Completely absent local alias sources (no `guest.toml`/`os-name`/`bt-name`/`/run/mzd-init/bt-name`)
+#       with unset `CPRX_BT_NAME_WAIT_TICKS` -> bounded to EXACTLY 3 `usleep` ticks (<= 30 ms, NOT 200 ms!)
+#       and falls back to `"Mazda Connect"`!
+W25C_SPY_BIN="${W25C_DIR}/spy-bin"
+W25C_SPY_LOG="${W25C_DIR}/spy.log"
+mkdir -p "$W25C_SPY_BIN"
+for _tool in tr awk usleep sleep; do
+    cat > "${W25C_SPY_BIN}/${_tool}" << EOF
+#!/bin/sh
+printf '%s %s\n' "${_tool}" "\$*" >> "${W25C_SPY_LOG}"
+exit 0
+EOF
+    chmod +x "${W25C_SPY_BIN}/${_tool}"
+done
+
+W25C_CP="${W25C_DIR}/cp-fast"
+W25C_CP_INIT="${W25C_DIR}/cp-fast-init"
+mkdir -p "${W25C_CP}/usr/bin" "${W25C_CP}/tmp" "${W25C_CP}/etc/mzd" \
+    "${W25C_CP}/run/mzd-init" "${W25C_CP}/sys/class/net/wlan0" \
+    "${W25C_CP}/var/lib/bluetooth/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05" \
+    "${W25C_CP}/var/lib/greenlight/carplay" "$W25C_CP_INIT"
+cat > "${W25C_CP_INIT}/supervise.sh" << 'W25C_SUP'
+#!/bin/sh
+printf 'CPRX_SSID=%s\nCPRX_NAME=%s\nCPRX_BT_ALIAS=%s\n' "${CPRX_SSID:-}" "${CPRX_NAME:-}" "${CPRX_BT_ALIAS:-}" > "${CPRX_ROOT}/captured.env"
+exit 0
+W25C_SUP
+chmod +x "${W25C_CP_INIT}/supervise.sh"
+printf '#!/bin/sh\nexit 0\n' > "${W25C_CP}/usr/bin/cprxd"
+chmod +x "${W25C_CP}/usr/bin/cprxd"
+printf '0c:d9:c1:8d:89:38\n' > "${W25C_CP}/sys/class/net/wlan0/address"
+printf '[LinkKey]\nKey=00112233445566778899AABBCCDDEEFF\n' > "${W25C_CP}/var/lib/bluetooth/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05/info"
+printf 'HOMEKIT_PAIRED_BLOB_151B' > "${W25C_CP}/var/lib/greenlight/carplay/homekit.bin"
+printf 'E4:53:41:B8:C2:05\n' > "${W25C_CP}/var/lib/greenlight/carplay/bt-last.txt"
+printf '11\n' > "${W25C_CP}/run/mzd-init/wifi-channel"
+printf 'StableCarPsk12345678\n' > "${W25C_CP}/run/mzd-init/wifi-psk"
+chmod 700 "${W25C_CP}/var/lib/greenlight/carplay"
+cat > "${W25C_CP}/etc/mzd/guest.toml" << 'W25C_TOML'
+# SPDX-License-Identifier: GPL-3.0-or-later
+# mzd-kit Guest Application Manifest (v1) — Greenlight OS Infotainment Guest
+
+[runtime]
+name = "Wrong Section"
+
+[guest]
+id = "greenlight"
+namespace = "ignored"
+name = "Greenlight"
+version = "2.0.0"
+W25C_TOML
+
+# (a) guest.toml present, NO /run/mzd-init/bt-name, NO /tmp/mzd-wifi-ssid -> 0 forks & 0 sleeps!
+: > "$W25C_SPY_LOG"
+W25C_A_RC=0
+PATH="${W25C_SPY_BIN}:${PATH}" \
+MZD_INIT_DIR="$W25C_CP_INIT" \
+CPRX_ROOT="$W25C_CP" \
+MZD_BT_NAME="" \
+MZD_INSTALLED_OS_NAME="" \
+sh "$CPRXD_HOOK" >/dev/null 2>&1 || W25C_A_RC=$?
+W25C_A_SPY=$(cat "$W25C_SPY_LOG" 2>/dev/null || true)
+W25C_A_ENV=$(cat "${W25C_CP}/captured.env" 2>/dev/null || true)
+
+# (b) /tmp/mzd-wifi-ssid + /etc/mzd/bt-name present -> 0 forks & 0 sleeps, separate SSID vs BT alias!
+printf 'Mazda Greenlight\n' > "${W25C_CP}/tmp/mzd-wifi-ssid"
+printf 'My Custom Mazda\n' > "${W25C_CP}/etc/mzd/bt-name"
+rm -f "${W25C_CP}/captured.env"
+: > "$W25C_SPY_LOG"
+W25C_B_RC=0
+PATH="${W25C_SPY_BIN}:${PATH}" \
+MZD_INIT_DIR="$W25C_CP_INIT" \
+CPRX_ROOT="$W25C_CP" \
+MZD_BT_NAME="" \
+MZD_INSTALLED_OS_NAME="" \
+sh "$CPRXD_HOOK" >/dev/null 2>&1 || W25C_B_RC=$?
+W25C_B_SPY=$(cat "$W25C_SPY_LOG" 2>/dev/null || true)
+W25C_B_ENV=$(cat "${W25C_CP}/captured.env" 2>/dev/null || true)
+
+# (c) NO local alias sources -> waits AT MOST 3 ticks (<= 30 ms, NOT 20 ticks / 200 ms!) & falls back to Mazda Connect
+rm -f "${W25C_CP}/etc/mzd/guest.toml" "${W25C_CP}/etc/mzd/bt-name" "${W25C_CP}/tmp/mzd-wifi-ssid" "${W25C_CP}/captured.env"
+: > "$W25C_SPY_LOG"
+W25C_C_RC=0
+PATH="${W25C_SPY_BIN}:${PATH}" \
+MZD_INIT_DIR="$W25C_CP_INIT" \
+CPRX_ROOT="$W25C_CP" \
+MZD_BT_NAME="" \
+MZD_INSTALLED_OS_NAME="" \
+sh "$CPRXD_HOOK" >/dev/null 2>&1 || W25C_C_RC=$?
+W25C_C_TICKS=$(grep -c '^usleep 10000$' "$W25C_SPY_LOG" 2>/dev/null || true)
+W25C_C_NONUSLEEP=$(grep -cv '^usleep 10000$' "$W25C_SPY_LOG" 2>/dev/null || true)
+[ -n "$W25C_C_TICKS" ] || W25C_C_TICKS=0
+[ -n "$W25C_C_NONUSLEEP" ] || W25C_C_NONUSLEEP=0
+W25C_C_ENV=$(cat "${W25C_CP}/captured.env" 2>/dev/null || true)
+
+if [ "$W25C_A_RC" -eq 0 ] && [ -z "$W25C_A_SPY" ] \
+    && printf '%s\n' "$W25C_A_ENV" | grep -Fxq 'CPRX_SSID=Mazda Greenlight' \
+    && printf '%s\n' "$W25C_A_ENV" | grep -Fxq 'CPRX_NAME=Mazda Greenlight' \
+    && printf '%s\n' "$W25C_A_ENV" | grep -Fxq 'CPRX_BT_ALIAS=Mazda Greenlight' \
+    && [ "$W25C_B_RC" -eq 0 ] && [ -z "$W25C_B_SPY" ] \
+    && printf '%s\n' "$W25C_B_ENV" | grep -Fxq 'CPRX_SSID=Mazda Greenlight' \
+    && printf '%s\n' "$W25C_B_ENV" | grep -Fxq 'CPRX_NAME=My Custom Mazda' \
+    && [ "$W25C_C_RC" -eq 0 ] && [ "$W25C_C_TICKS" -eq 3 ] && [ "$W25C_C_NONUSLEEP" -eq 0 ] \
+    && printf '%s\n' "$W25C_C_ENV" | grep -Fxq 'CPRX_SSID=Mazda Connect' \
+    && printf '%s\n' "$W25C_C_ENV" | grep -Fxq 'CPRX_NAME=Mazda Connect'; then
+    pass "Wave 25C cprxd.sh zero-fork/zero-sleep fast path (21u-2): 0 tr/awk/usleep calls with guest.toml or bt-name/mzd-wifi-ssid, and <=30 ms (3-tick) bounded wait when all local alias sources are absent"
+else
+    fail "Wave 25C cprxd.sh zero-fork/zero-sleep fast path (21u-2): failed (a_rc=${W25C_A_RC} a_spy='${W25C_A_SPY}' a_env='${W25C_A_ENV}' b_rc=${W25C_B_RC} b_spy='${W25C_B_SPY}' c_rc=${W25C_C_RC} c_ticks=${W25C_C_TICKS} c_non=${W25C_C_NONUSLEEP} c_env='${W25C_C_ENV}')"
+fi
+
+# 21u-3: `cprxd.sh` pure-shell `guest.toml` / `os-name` / `_cprx_derive_mazda_name` edge-case & symlink matrix
+W25C_MAT="${W25C_DIR}/matrix"
+mkdir -p "${W25C_MAT}/sq" "${W25C_MAT}/crlf" "${W25C_MAT}/osname" "${W25C_MAT}/os-sym" "${W25C_MAT}/long" "${W25C_MAT}/run-sym"
+printf "[guest]\nname = 'Hello CMU OS v1.4.2'\n" > "${W25C_MAT}/sq/guest.toml"
+printf '[guest]\r\nname = "Greenlight 2.0.0"\r\n' > "${W25C_MAT}/crlf/guest.toml"
+printf 'Greenlight OS\n' > "${W25C_MAT}/osname/os-name"
+printf '[guest]\nname = "Ignored Toml"\n' > "${W25C_MAT}/osname/guest.toml"
+printf 'Evil OS\n' > "${W25C_MAT}/evil-os"
+ln -s "${W25C_MAT}/evil-os" "${W25C_MAT}/os-sym/os-name"
+printf '[guest]\nname = "Fallback OS 1.2"\n' > "${W25C_MAT}/os-sym/guest.toml"
+printf '[guest]\nname = "Supercalifragilisticexpialidocious Dashboard"\n' > "${W25C_MAT}/long/guest.toml"
+ln -s "${W25C_MAT}/evil-os" "${W25C_MAT}/run-sym/bt-name"
+
+W25C_SQ=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; resolve_cprx_bt_alias '${W25C_MAT}/empty-run' '${W25C_MAT}/sq'")
+W25C_CRLF=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; resolve_cprx_bt_alias '${W25C_MAT}/empty-run' '${W25C_MAT}/crlf'")
+W25C_OSN=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; resolve_cprx_bt_alias '${W25C_MAT}/empty-run' '${W25C_MAT}/osname'")
+W25C_OSSYM=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; resolve_cprx_bt_alias '${W25C_MAT}/empty-run' '${W25C_MAT}/os-sym'")
+W25C_LONG_BT=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; resolve_cprx_bt_alias '${W25C_MAT}/empty-run' '${W25C_MAT}/long'")
+W25C_LONG_SSID=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_resolve_wifi_ssid '${W25C_MAT}/no-tmp' '${W25C_MAT}/long'")
+W25C_RUNSYM=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; resolve_cprx_bt_alias '${W25C_MAT}/run-sym' '${W25C_MAT}/crlf'")
+
+if [ "$W25C_SQ" = "Mazda Hello CMU" ] \
+    && [ "$W25C_CRLF" = "Mazda Greenlight" ] \
+    && [ "$W25C_OSN" = "Mazda Greenlight" ] \
+    && [ "$W25C_OSSYM" = "Mazda Fallback" ] \
+    && [ "$W25C_LONG_BT" = "Mazda Supercalifragilisticexpialidocious Dashboard" ] \
+    && [ "$W25C_LONG_SSID" = "Mazda Supercalifragilisticexpial" ] \
+    && [ "$W25C_RUNSYM" = "Mazda Greenlight" ]; then
+    pass "Wave 25C cprxd.sh alias & guest.toml parity matrix (21u-3): single-quote, CRLF, os-name precedence, symlink rejection, and 64B BT vs 32B SSID cap verified"
+else
+    fail "Wave 25C cprxd.sh alias & guest.toml parity matrix (21u-3): failed (sq='${W25C_SQ}' crlf='${W25C_CRLF}' osn='${W25C_OSN}' ossym='${W25C_OSSYM}' long_bt='${W25C_LONG_BT}' long_ssid='${W25C_LONG_SSID}' runsym='${W25C_RUNSYM}')"
 fi
 
 echo ""

@@ -394,6 +394,15 @@ promote_early_radio_nice0() {
 start_wifi_ap_stack() {
     _wap_nice="${1:-0}"
     mkdir /run/mzd-init/wifi-ap.lock 2>/dev/null || return 0
+    # Resolve & publish AP SSID immediately (depends only on RO `/etc/mzd/{wifi-ssid,guest.toml}`,
+    # zero `wlan0`/`persist-ready` dependency) so parallel `cprxd.sh` reads `/tmp/mzd-wifi-ssid`
+    # directly with zero `guest.toml` re-parse!
+    WIFI_SSID=$(resolve_wifi_ssid /etc/mzd)
+    [ -n "$WIFI_SSID" ] || WIFI_SSID="Mazda Connect"
+    if [ ! -L /tmp/mzd-wifi-ssid ] && [ ! -L /tmp/mzd-wifi-ssid.tmp ]; then
+        printf '%s\n' "$WIFI_SSID" > /tmp/mzd-wifi-ssid.tmp 2>/dev/null \
+            && mv -f /tmp/mzd-wifi-ssid.tmp /tmp/mzd-wifi-ssid 2>/dev/null || true
+    fi
     i=0
     while [ "$i" -lt 500 ]; do
         [ -d /sys/class/net/wlan0 ] && break
@@ -480,8 +489,6 @@ start_wifi_ap_stack() {
         fi
 
         if [ -x /usr/sbin/hostapd ]; then
-            WIFI_SSID=$(resolve_wifi_ssid /etc/mzd)
-            [ -n "$WIFI_SSID" ] || WIFI_SSID="Mazda Connect"
             init_log "WIFI_SSID_RESOLVED: ssid=${WIFI_SSID}"
             WIFI_PSK=$(ensure_shared_wifi_psk || true)
 
@@ -589,8 +596,6 @@ HEOF
                     fi
                 )
                 mv -f /tmp/hostapd.conf.tmp /tmp/hostapd.conf
-                printf '%s\n' "$WIFI_SSID" > /tmp/mzd-wifi-ssid.tmp 2>/dev/null \
-                    && mv -f /tmp/mzd-wifi-ssid.tmp /tmp/mzd-wifi-ssid 2>/dev/null || true
                 for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
                     [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
                 done
@@ -650,9 +655,11 @@ HEOF
 }
 
 # Idempotent async `p4` RO -> RW promotion (`promote_p3_persist_rw_async` lives in `lib-boot-fast.sh`!).
-# Called with `0` us delay at `guest-ready` on paired `MZD_EARLY_RADIO=1` boots (overlapping
-# Toshiba eMMC's cold first-write FTL stall with `guest-ready -> guest-warmed`), `150000` us on
-# `reverse-early`, or `150000` us post-`guest-warmed` fallback for unpaired/timeout boots.
+# Called strictly AFTER `wait_for_guest_first_frame` (`guest-warmed` / `reverse-early`) so Toshiba
+# eMMC's cold `remount,rw` first-write FTL freeze (~1.1 s) NEVER stalls `mzd-guest` asset reads or
+# the 60 fps reveal window (`0 ms` delay on paired `MZD_EARLY_RADIO=1` where `hostapd` + `cprxd`
+# are already faulted in RAM and RO `dbus` started at `guest-ready`; `150 ms` stagger on
+# `MZD_EARLY_RADIO=0` so unpaired `hostapd`/`udhcpd`/`bt-addr` fault in RO first!).
 launch_p4_rw_promotion() {
     _p4_delay_us="${1:-150000}"
     if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "${MZD_P3_PERSIST_DEFERRED_RW:-0}" -eq 1 ] \
@@ -664,9 +671,8 @@ launch_p4_rw_promotion() {
 }
 
 # Idempotent BlueZ + post-`p4-rw-ready` lease-sync / unpaired-sidecar bring-up subshell.
-# Uses strictly `lib-boot-fast.sh` helpers (`wait_for_p4_rw_ready`, `trigger_udhcpd_lease_sync`,
-# `sync_bt_public_addr`, `boot_stage`) so on `MZD_EARLY_RADIO=1` it launches `bluetoothd` the
-# instant `p4-rw-ready` + `dbus` + `bt-addr-ready` complete during `guest-ready -> guest-warmed`!
+# Launched strictly AFTER `wait_for_guest_first_frame` alongside `launch_p4_rw_promotion` (with
+# RO `dbus-daemon` already pre-warmed at `guest-ready` on paired `MZD_EARLY_RADIO=1` boots!).
 launch_bluetooth_stack_async() {
     mkdir /run/mzd-init/bt-stack.lock 2>/dev/null || return 0
     (
@@ -738,9 +744,10 @@ launch_bluetooth_stack_async() {
 # Callback invoked by `wait_for_guest_first_frame` the instant Frame 1 (`guest_ready`) or
 # Reverse (`reverse_early` / `reverse_during_reveal`) fires:
 # - Promotes `mzd-cam` to `nice 0` immediately on Reverse (FMVSS 111).
-# - On paired `MZD_EARLY_RADIO=1` + `MZD_P3_PERSIST_ACTIVE=1`, starts RO `dbus-daemon`,
-#   `p4 remount,rw` (`0 ms` delay on `guest_ready`, `150 ms` on `reverse_early`), and
-#   `bluetoothd` wait-chain immediately — overlapping Toshiba eMMC FTL with `guest-ready -> guest-warmed`!
+# - On paired `MZD_EARLY_RADIO=1` + `MZD_P3_PERSIST_ACTIVE=1`, starts ONLY 100% read-only
+#   `dbus-daemon` at `guest_ready` / `reverse_early` — NEVER `p4 remount,rw`! Keeping `p4` RO
+#   until strictly AFTER `guest-warmed` eliminates the ~744 ms eMMC freeze on `mzd-guest` asset
+#   reads while keeping `/run/dbus/system_bus_socket` pre-warmed for BlueZ.
 on_guest_first_frame_ready() {
     _gfr_reason="$1"
     case "$_gfr_reason" in
@@ -750,15 +757,8 @@ on_guest_first_frame_ready() {
     esac
     if [ "$MZD_EARLY_RADIO" -eq 1 ] && [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ]; then
         case "$_gfr_reason" in
-            guest_ready)
+            guest_ready|reverse_early)
                 launch_dbus
-                launch_p4_rw_promotion 0
-                launch_bluetooth_stack_async
-                ;;
-            reverse_early)
-                launch_dbus
-                launch_p4_rw_promotion 150000
-                launch_bluetooth_stack_async
                 ;;
         esac
     fi
@@ -985,9 +985,10 @@ fi
 
 # 1c. Uncontested Guest Frame-1 & `/run/mzd/guest-warmed` gate (`<= 1.2 s` Frame 1 + bounded
 #     `<= 1,100 ms` warm hold, aborting within `<= 25 ms` on `/run/mzd/reverse-early` for FMVSS 111):
-#     `on_guest_first_frame_ready` overlaps RO `dbus-daemon` + `0 ms` `p4 remount,rw` + `bluetoothd`
-#     with `guest-ready -> guest-warmed` on paired `MZD_EARLY_RADIO=1` boots (and promotes `mzd-cam`
-#     on Reverse), while heavy Step 4e–5 jobs stay strictly post-`guest-warmed`!
+#     `on_guest_first_frame_ready` pre-warms ONLY 100% RO `dbus-daemon` at `guest-ready` on paired
+#     `MZD_EARLY_RADIO=1` boots (and promotes `mzd-cam` on Reverse), while `p4 remount,rw`,
+#     `bluetoothd`, and heavy Step 4e–5 jobs stay strictly post-`guest-warmed` (ZERO eMMC freeze
+#     during `mzd-guest` asset reads / 60 fps reveal!).
 if [ "$MZD_GUEST_LAUNCHED" -eq 1 ]; then
     wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed on_guest_first_frame_ready || true
 fi
@@ -1006,7 +1007,8 @@ else
     ( usleep 300000 2>/dev/null || true; promote_camera_nice0; usleep 700000 2>/dev/null || true; promote_camera_nice0 ) &
 fi
 
-# Lazy-load deferred/Step-5 helpers from full `lib-runtime.sh` strictly AFTER `guest_warmed`.
+# Lazy-load deferred/Step-5 helpers from full `lib-runtime.sh` strictly AFTER `guest_warmed`
+# (and strictly BEFORE `launch_p4_rw_promotion` so PID 1 reads `lib-runtime.sh` from fast RO `p4`!).
 ensure_full_runtime_lib
 
 # 2. Unpack & scrub pre-staged Stage-1 RAM vault (0x37ff2000) if handed off by carrier (0 ms no-op on Path A).
@@ -1038,8 +1040,9 @@ fi
 #         `hostapd`+`udhcpd`, and `bt-addr` BEFORE 150 ms-staggered `p4 remount,rw`, then gate
 #         `bluetoothd` + `cprxd` strictly behind `p4-rw-ready`.
 #       - Steady-state paired boot (`MZD_EARLY_RADIO=1`): Wi-Fi AP + direct-MGMT `cprxd` are
-#         already live at `nice 0`, and `dbus` + `0 ms` `p4 remount,rw` + `bluetoothd` already
-#         started at `guest-ready` (idempotent locks below act as fallback on timeout/no-guest!).
+#         already live at `nice 0`, RO `dbus` was pre-warmed at `guest-ready`, and `p4 remount,rw`
+#         fires right here at `0 ms` delay (post-`guest-warmed`, zero reveal stall!) alongside
+#         `bluetoothd`.
 if [ "$MZD_EARLY_RADIO" -eq 0 ]; then
     mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
     launch_dbus
@@ -1048,9 +1051,14 @@ fi
 
 launch_bluetooth_stack_async
 
-# 4c. Staggered background `p4` RO -> RW promotion (`150 ms` fallback for unpaired/timeout boots;
-#     idempotent no-op when paired `on_guest_first_frame_ready` already launched at `guest-ready`!).
-launch_p4_rw_promotion 150000
+# 4c. Async `p4` RO -> RW promotion strictly AFTER `guest-warmed` (zero `mzd-guest` reveal stall!):
+#     `0 ms` delay on paired `MZD_EARLY_RADIO=1` (since `hostapd` + `cprxd` already faulted in RAM),
+#     and `150 ms` stagger on `MZD_EARLY_RADIO=0` so unpaired radio/bt-addr fault in RO first!
+if [ "$MZD_EARLY_RADIO" -eq 1 ]; then
+    launch_p4_rw_promotion 0
+else
+    launch_p4_rw_promotion 150000
+fi
 
 # 4d. Zero-write steady-state Mesa shader cache sync-back (strictly internal Path A, NEVER Live-USB!).
 #     Waits for `p4-rw-ready` + post-warm settle, then atomically copies ONLY newly compiled
