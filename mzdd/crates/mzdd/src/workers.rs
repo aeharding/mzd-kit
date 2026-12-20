@@ -700,5 +700,27 @@ mod tests {
         );
         stealth.record_brightness_applied(5_000);
         assert_eq!(stealth.next_action(5_000, 2, false), LvdsSyncAction::None);
+
+        // Wave 22C Cold-Boot Zero-Flash Crest Veil Ramp:
+        // CmdGuestReady bumps wake_gen 0 -> 1 while target_pwm == 0 (deferred cold scale armed).
+        // Panel stays LED-off (None) at t=0, then runs ColdWakeAndSetBrightness(108) on the first
+        // non-zero 10 ms ramp step, followed by smooth SetBrightness steps up to 1400!
+        let mut veil = LvdsSyncState::default();
+        assert_eq!(veil.next_action(0, 1, false), LvdsSyncAction::None);
+        assert_eq!(
+            veil.next_action(108, 1, false),
+            LvdsSyncAction::ColdWakeAndSetBrightness(108)
+        );
+        veil.record_brightness_applied(108);
+        assert_eq!(
+            veil.next_action(215, 1, false),
+            LvdsSyncAction::SetBrightness(215)
+        );
+        veil.record_brightness_applied(215);
+        assert_eq!(
+            veil.next_action(1_400, 1, false),
+            LvdsSyncAction::SetBrightness(1_400)
+        );
+        veil.record_brightness_applied(1_400);
     }
 }

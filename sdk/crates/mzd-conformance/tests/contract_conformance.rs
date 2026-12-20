@@ -1359,6 +1359,73 @@ fn scenario_display_brightness_steps_night_trim_auto_mode_and_unbounded_timeout(
         AckStatus::Ok,
         ctx,
     );
+
+    // Wave 22C transient backlight scale (`0x0119`): returns Ok with `persisted = false`, leaves
+    // user `backlight_pct` (100%) untouched, emits zero `HalEvent::Display` chatter, clamps
+    // out-of-range inputs, and logs compact flight-recorder telemetry.
+    let (ack_scale, scale_events) = send_cmd_expect(
+        &mut hal,
+        13,
+        HalCommand::SetBacklightScale {
+            scale_pct: 28,
+            ramp_ms: 380,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(
+        !ack_scale.persisted,
+        "[{ctx}] transient backlight scale must never persist"
+    );
+    assert!(
+        !scale_events
+            .iter()
+            .any(|ev| matches!(ev, HalEvent::Display { .. })),
+        "[{ctx}] transient backlight scale must not emit Display event chatter"
+    );
+    assert_eq!(shm.read().backlight_pct, 100, "[{ctx}]");
+
+    let (ack_clamp, clamp_events) = send_cmd_expect(
+        &mut hal,
+        14,
+        HalCommand::SetBacklightScale {
+            scale_pct: 180,
+            ramp_ms: 9_000,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(!ack_clamp.persisted, "[{ctx}]");
+    assert!(
+        !clamp_events
+            .iter()
+            .any(|ev| matches!(ev, HalEvent::Display { .. })),
+        "[{ctx}] clamped backlight scale must not emit Display event chatter"
+    );
+    assert_eq!(shm.read().backlight_pct, 100, "[{ctx}]");
+
+    let (_ack_rec, pre_ack_events) = send_cmd_expect(
+        &mut hal,
+        15,
+        HalCommand::DumpFlightRecorder,
+        AckStatus::Ok,
+        ctx,
+    );
+    let rec: String = pre_ack_events
+        .into_iter()
+        .filter_map(|ev| match ev {
+            HalEvent::FlightRecorder { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        rec.contains("scale=28% ramp=380ms"),
+        "[{ctx}] missing 28% scale flight-recorder entry:\n{rec}"
+    );
+    assert!(
+        rec.contains("scale=100% ramp=3000ms"),
+        "[{ctx}] missing clamped 100%/3000ms flight-recorder entry:\n{rec}"
+    );
 }
 
 fn scenario_reverse_drm_handover_default_guest_cooperative_yield_and_150ms_timeout(

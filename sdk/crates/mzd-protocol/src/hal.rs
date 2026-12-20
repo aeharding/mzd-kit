@@ -189,6 +189,7 @@ pub enum HalOpcode {
     CmdClaimDrmMaster = 0x0115,
     CmdSetNightTrimStep = 0x0116,
     CmdDrmYielded = 0x0117,
+    CmdSetBacklightScale = 0x0119,
     // 0x0118 reserved (retired CmdReversePresented in v0.4.0: CAP_REVERSE_RENDER=1 Guests are trusted)
     CmdTuneRadio = 0x0120,
     CmdSeekRadio = 0x0121,
@@ -262,6 +263,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0115 => Ok(Self::CmdClaimDrmMaster),
             0x0116 => Ok(Self::CmdSetNightTrimStep),
             0x0117 => Ok(Self::CmdDrmYielded),
+            0x0119 => Ok(Self::CmdSetBacklightScale),
             0x0120 => Ok(Self::CmdTuneRadio),
             0x0121 => Ok(Self::CmdSeekRadio),
             0x0130 => Ok(Self::CmdSetHudNav),
@@ -1094,6 +1096,9 @@ pub enum VehicleSettingValue {
     Int(i32),
 }
 
+/// Maximum transient backlight PWM ramp duration (`MZD_BACKLIGHT_SCALE_MAX_RAMP_MS` in `sdk/include/mzd.h`).
+pub const BACKLIGHT_SCALE_MAX_RAMP_MS: u16 = 3_000;
+
 /// Flag bits for [`HalEvent::Bluetooth`] (`MZD_BT_FLAG_*` in `sdk/include/mzd.h`).
 pub const BT_FLAG_DISCOVERABLE: u8 = 1 << 0;
 pub const BT_FLAG_PAIRABLE: u8 = 1 << 1;
@@ -1759,6 +1764,13 @@ pub enum HalCommand {
         step: i8,
     },
     DrmYielded,
+    /// Transient hardware LVDS backlight PWM multiplier (`0..=100%`) with optional `easeOutCubic`
+    /// ramp (`0..=3000 ms`). Never mutates user Day/Night preferences or `HwPrefs`, and is
+    /// unconditionally bypassed by FMVSS 111 Reverse (`0 ms`) and reset to `100%` on disconnect.
+    SetBacklightScale {
+        scale_pct: u8,
+        ramp_ms: u16,
+    },
     TuneRadio {
         band: RadioBand,
         freq_khz: u32,
@@ -3392,6 +3404,13 @@ fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, 
             &[*step as u8, 0, 0, 0],
         ),
         HalCommand::DrmYielded => finish_frame(HalOpcode::CmdDrmYielded, flags, 0, id, &[]),
+        HalCommand::SetBacklightScale { scale_pct, ramp_ms } => {
+            let mut p = [0u8; 4];
+            p[0] = (*scale_pct).min(100);
+            p[1] = 0;
+            p[2..4].copy_from_slice(&(*ramp_ms).min(BACKLIGHT_SCALE_MAX_RAMP_MS).to_le_bytes());
+            finish_frame(HalOpcode::CmdSetBacklightScale, flags, 0, id, &p)
+        }
         HalCommand::TuneRadio { band, freq_khz } => {
             let mut p = [0u8; 8];
             p[0..4].copy_from_slice(&freq_khz.to_le_bytes());
@@ -3863,6 +3882,15 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
             })
         }
         HalOpcode::CmdDrmYielded => Ok(HalCommand::DrmYielded),
+        HalOpcode::CmdSetBacklightScale => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetBacklightScale {
+                scale_pct: payload[0].min(100),
+                ramp_ms: read_u16_le(payload, 2)?.min(BACKLIGHT_SCALE_MAX_RAMP_MS),
+            })
+        }
         HalOpcode::CmdTuneRadio => {
             if payload.len() < 8 {
                 return Err(ProtocolError::Truncated);
@@ -4255,6 +4283,23 @@ impl HalConn {
         self.send_frame(&HalFrame::Command { id, want_ack, cmd })
     }
 
+    pub fn set_backlight_scale(
+        &self,
+        id: u32,
+        want_ack: bool,
+        scale_pct: u8,
+        ramp_ms: u16,
+    ) -> Result<(), ProtocolError> {
+        self.send_cmd(
+            id,
+            want_ack,
+            HalCommand::SetBacklightScale {
+                scale_pct: scale_pct.min(100),
+                ramp_ms: ramp_ms.min(BACKLIGHT_SCALE_MAX_RAMP_MS),
+            },
+        )
+    }
+
     /// Non-blocking receive of one binary [`HalFrame`]. Returns `Ok(None)` when no complete frame
     /// is queued (`WouldBlock`), or `Err(ProtocolError::Io(UnexpectedEof))` on clean disconnect.
     pub fn try_recv(&mut self) -> Result<Option<HalFrame>, ProtocolError> {
@@ -4421,6 +4466,19 @@ impl HalClient {
 
     pub fn send_cmd(&self, id: u32, want_ack: bool, cmd: HalCommand) -> Result<(), ProtocolError> {
         self.conn.send_cmd(id, want_ack, cmd)
+    }
+
+    /// Request a transient hardware LVDS backlight PWM scale (`0..=100%`) with optional
+    /// `easeOutCubic` ramp (`0..=3000 ms`). Never mutates user Day/Night settings.
+    pub fn set_backlight_scale(
+        &self,
+        id: u32,
+        want_ack: bool,
+        scale_pct: u8,
+        ramp_ms: u16,
+    ) -> Result<(), ProtocolError> {
+        self.conn
+            .set_backlight_scale(id, want_ack, scale_pct, ramp_ms)
     }
 
     pub fn send_frame(&self, frame: &HalFrame) -> Result<(), ProtocolError> {
@@ -4860,6 +4918,14 @@ mod tests {
                 id: 113,
                 want_ack: true,
                 cmd: HalCommand::DrmYielded,
+            },
+            HalFrame::Command {
+                id: 114,
+                want_ack: true,
+                cmd: HalCommand::SetBacklightScale {
+                    scale_pct: 28,
+                    ramp_ms: 380,
+                },
             },
             HalFrame::Command {
                 id: 13,
@@ -5630,5 +5696,84 @@ mod tests {
         let encoded = ready_only.encode().unwrap();
         assert_eq!(encoded[MZD_HAL_HDR_SIZE + 2], BT_FLAG_READY);
         assert_eq!(HalFrame::decode(&encoded).unwrap(), ready_only);
+    }
+
+    #[test]
+    fn cmd_set_backlight_scale_roundtrip_clamping_and_reserved_ignored() {
+        // Out-of-range inputs clamp cleanly on encode; reserved byte is ignored on RX.
+        let raw_over = HalFrame::Command {
+            id: 77,
+            want_ack: true,
+            cmd: HalCommand::SetBacklightScale {
+                scale_pct: 250,
+                ramp_ms: 9_999,
+            },
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(raw_over.len(), MZD_HAL_HDR_SIZE + 4);
+        assert_eq!(raw_over[MZD_HAL_HDR_SIZE], 100);
+        assert_eq!(raw_over[MZD_HAL_HDR_SIZE + 1], 0);
+        assert_eq!(
+            u16::from_le_bytes([
+                raw_over[MZD_HAL_HDR_SIZE + 2],
+                raw_over[MZD_HAL_HDR_SIZE + 3]
+            ]),
+            BACKLIGHT_SCALE_MAX_RAMP_MS
+        );
+        assert_eq!(
+            HalFrame::decode(&raw_over).unwrap(),
+            HalFrame::Command {
+                id: 77,
+                want_ack: true,
+                cmd: HalCommand::SetBacklightScale {
+                    scale_pct: 100,
+                    ramp_ms: BACKLIGHT_SCALE_MAX_RAMP_MS,
+                },
+            }
+        );
+
+        // Non-zero reserved byte + unclamped wire values from a peer clamp cleanly on decode.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(
+            &MzdHalHdr::new(
+                HalOpcode::CmdSetBacklightScale as u16,
+                HalFlags::CMD | HalFlags::WANT_ACK,
+                0,
+                78,
+                4,
+            )
+            .to_le_bytes(),
+        );
+        wire.extend_from_slice(&[180, 0xAB, 0x88, 0x13]); // scale=180->100, rsv=0xAB ignored, ramp=5000->3000
+        assert_eq!(
+            HalFrame::decode(&wire).unwrap(),
+            HalFrame::Command {
+                id: 78,
+                want_ack: true,
+                cmd: HalCommand::SetBacklightScale {
+                    scale_pct: 100,
+                    ramp_ms: 3_000,
+                },
+            }
+        );
+
+        // Truncated payload fails closed.
+        let mut short = Vec::new();
+        short.extend_from_slice(
+            &MzdHalHdr::new(
+                HalOpcode::CmdSetBacklightScale as u16,
+                HalFlags::CMD,
+                0,
+                79,
+                2,
+            )
+            .to_le_bytes(),
+        );
+        short.extend_from_slice(&[28, 0]);
+        assert!(matches!(
+            HalFrame::decode(&short),
+            Err(ProtocolError::Truncated)
+        ));
     }
 }

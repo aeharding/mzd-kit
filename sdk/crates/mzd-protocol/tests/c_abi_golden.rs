@@ -24,22 +24,22 @@ use mzd_protocol::{
     VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, AMP_MAX_VOLUME_BOSE,
     AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ,
     AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ,
-    BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
-    BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE, BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG,
-    CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED,
-    CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
-    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, CRASH_LOOP_BANNER_THRESHOLD,
-    CRITICAL_BATTERY_MV, DISPLAY_PIXFMT_RGBA8888, DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE,
-    DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC, DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET,
-    DISPLAY_SHM_SLOT_STRIDE_BYTES, DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES,
-    DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH, DRM_YIELD_TIMEOUT_MS, ESCAPE_HATCH_HOLD_MS,
-    FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ, FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ,
-    FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12,
-    GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP, GNSS_VALID_HEADING, GNSS_VALID_POS,
-    GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER,
-    GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
-    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, LOW_BATTERY_CUTOFF_MV,
-    LOW_BATTERY_HYSTERESIS_MV, MAX_DMABUF_FDS, MAX_GNSS_NMEA_SENTENCES,
+    BACKLIGHT_SCALE_MAX_RAMP_MS, BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS,
+    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE,
+    BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC,
+    CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
+    CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES,
+    CRASH_LOOP_BANNER_THRESHOLD, CRITICAL_BATTERY_MV, DISPLAY_PIXFMT_RGBA8888,
+    DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
+    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
+    DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
+    DRM_YIELD_TIMEOUT_MS, ESCAPE_HATCH_HOLD_MS, FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ,
+    FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ, FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
+    FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP,
+    GNSS_VALID_HEADING, GNSS_VALID_POS, GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI,
+    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT,
+    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV, MAX_DMABUF_FDS, MAX_GNSS_NMEA_SENTENCES,
     MAX_GNSS_NMEA_SENTENCE_BYTES, MAX_HAL_PAYLOAD_BYTES, MAX_PLAUSIBLE_BATTERY_MV,
     MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV,
     MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION,
@@ -481,6 +481,8 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_CMD_CLAIM_DRM_MASTER", MZD_OP_CMD_CLAIM_DRM_MASTER);
     ADD_U64("MZD_OP_CMD_SET_NIGHT_TRIM", MZD_OP_CMD_SET_NIGHT_TRIM);
     ADD_U64("MZD_OP_CMD_DRM_YIELDED", MZD_OP_CMD_DRM_YIELDED);
+    ADD_U64("MZD_OP_CMD_SET_BACKLIGHT_SCALE", MZD_OP_CMD_SET_BACKLIGHT_SCALE);
+    ADD_U64("MZD_BACKLIGHT_SCALE_MAX_RAMP_MS", MZD_BACKLIGHT_SCALE_MAX_RAMP_MS);
     ADD_U64("MZD_OP_CMD_TUNE_RADIO", MZD_OP_CMD_TUNE_RADIO);
     ADD_U64("MZD_OP_CMD_SEEK_RADIO", MZD_OP_CMD_SEEK_RADIO);
     ADD_U64("MZD_OP_CMD_SET_HUD_NAV", MZD_OP_CMD_SET_HUD_NAV);
@@ -689,6 +691,9 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_evt_gnss_fix", sizeof(struct mzd_evt_gnss_fix));
     ADD_U64("sizeof_cmd_usb_update", sizeof(struct mzd_cmd_usb_update));
     ADD_U64("sizeof_cmd_night_trim", sizeof(struct mzd_cmd_night_trim));
+    ADD_U64("sizeof_cmd_set_backlight_scale", sizeof(mzd_cmd_set_backlight_scale_t));
+    ADD_U64("off_cmd_backlight_scale_pct", offsetof(mzd_cmd_set_backlight_scale_t, scale_pct));
+    ADD_U64("off_cmd_backlight_ramp_ms", offsetof(mzd_cmd_set_backlight_scale_t, ramp_ms));
     ADD_U64("sizeof_cmd_radio_coex", sizeof(struct mzd_cmd_radio_coex));
     ADD_U64("sizeof_cmd_guest_ready", sizeof(struct mzd_cmd_guest_ready));
     ADD_U64("sizeof_setting_payload", sizeof(struct mzd_setting_payload));
@@ -1262,6 +1267,10 @@ static void emit_hal_commands(void) {
                    (const uint8_t *)&nt, sizeof(nt));
 
     emit_hal_frame("cmd_drm_yielded", MZD_OP_CMD_DRM_YIELDED, MZD_HAL_FLAG_CMD, 0u, 14u, NULL, 0u);
+
+    mzd_cmd_set_backlight_scale_t bls = { 28u, 0u, 380u };
+    emit_hal_frame("cmd_set_backlight_scale", MZD_OP_CMD_SET_BACKLIGHT_SCALE, cack, 0u, 15u,
+                   (const uint8_t *)&bls, sizeof(bls));
 
     /* 0x0120..0x0121 Radio */
     struct mzd_cmd_tune_radio tr = { 101500u, MZD_BAND_FM, { 0u, 0u, 0u } };
@@ -1985,6 +1994,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             HalOpcode::CmdSetNightTrimStep as u64,
         ),
         ("MZD_OP_CMD_DRM_YIELDED", HalOpcode::CmdDrmYielded as u64),
+        (
+            "MZD_OP_CMD_SET_BACKLIGHT_SCALE",
+            HalOpcode::CmdSetBacklightScale as u64,
+        ),
+        (
+            "MZD_BACKLIGHT_SCALE_MAX_RAMP_MS",
+            u64::from(BACKLIGHT_SCALE_MAX_RAMP_MS),
+        ),
         ("MZD_OP_CMD_TUNE_RADIO", HalOpcode::CmdTuneRadio as u64),
         ("MZD_OP_CMD_SEEK_RADIO", HalOpcode::CmdSeekRadio as u64),
         ("MZD_OP_CMD_SET_HUD_NAV", HalOpcode::CmdSetHudNav as u64),
@@ -2383,6 +2400,9 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_evt_gnss_fix", 48),
         ("sizeof_cmd_usb_update", 1),
         ("sizeof_cmd_night_trim", 4),
+        ("sizeof_cmd_set_backlight_scale", 4),
+        ("off_cmd_backlight_scale_pct", 0),
+        ("off_cmd_backlight_ramp_ms", 2),
         ("sizeof_cmd_radio_coex", 4),
         ("sizeof_cmd_guest_ready", 4),
         ("sizeof_setting_payload", 8),
@@ -3078,6 +3098,15 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             HalCommand::SetNightTrimStep { step: -5 },
         ),
         ("cmd_drm_yielded", 14, false, HalCommand::DrmYielded),
+        (
+            "cmd_set_backlight_scale",
+            15,
+            true,
+            HalCommand::SetBacklightScale {
+                scale_pct: 28,
+                ramp_ms: 380,
+            },
+        ),
         (
             "cmd_tune_radio",
             16,

@@ -26,6 +26,10 @@ pub const REVERSE_MIN_DAY_PWM: u16 = 1_500;
 pub const PREWAKE_REVERSE_MIN_PWM: u16 = 2_500;
 /// Lowest flicker-free Mazda 7" LVDS LED duty cycle before software scrim takes over.
 pub const MIN_HW_DUTY: u16 = 10;
+/// Fixed-point unit (`100.000%`) for transient hardware backlight scale (`scale_pct * 1000`).
+pub const BACKLIGHT_SCALE_UNIT: u32 = 100_000;
+/// Maximum transient backlight PWM ramp duration (`3000 ms`, matching `MZD_BACKLIGHT_SCALE_MAX_RAMP_MS`).
+pub const BACKLIGHT_SCALE_MAX_RAMP_MS: u16 = mzd_protocol::BACKLIGHT_SCALE_MAX_RAMP_MS;
 
 /// Stock Mazda 11-step (`-5..=+5`) Day brightness PWM table.
 pub const STOCK_DAY_CURVE: [u16; 11] = [
@@ -86,6 +90,63 @@ pub const fn stock_step_to_percent(step: i8) -> u8 {
     mzd_protocol::brightness_step_to_percent(step)
 }
 
+/// Apply fixed-point transient scale (`0..=BACKLIGHT_SCALE_UNIT`, thousandths of a percent)
+/// to a base Stock PWM value, honoring true LED-off (`0`) and the flicker-free `MIN_HW_DUTY` floor.
+pub fn apply_transient_scale_to_pwm(base_pwm: u16, scale_x1000: u32) -> u16 {
+    let clamped_scale = scale_x1000.min(BACKLIGHT_SCALE_UNIT);
+    if base_pwm == 0 || clamped_scale == 0 {
+        return 0;
+    }
+    let num = u64::from(base_pwm) * u64::from(clamped_scale) + u64::from(BACKLIGHT_SCALE_UNIT / 2);
+    let scaled = (num / u64::from(BACKLIGHT_SCALE_UNIT)) as u16;
+    scaled.clamp(MIN_HW_DUTY, LVDS_BRIGHTNESS_MAX)
+}
+
+/// Pure-integer `easeOutCubic` (`1 - (1 - t)^3`) interpolation between fixed-point scales.
+fn ease_out_cubic_scale(start: u32, target: u32, elapsed_ms: u64, duration_ms: u64) -> u32 {
+    if duration_ms == 0 || elapsed_ms >= duration_ms {
+        return target;
+    }
+    if elapsed_ms == 0 || start == target {
+        return start;
+    }
+    let rem = u128::from(duration_ms - elapsed_ms);
+    let d = u128::from(duration_ms);
+    let d3 = d * d * d;
+    let r3 = rem * rem * rem;
+    let eased_num = d3 - r3;
+    if target >= start {
+        let delta = u128::from(target - start);
+        start + ((delta * eased_num + d3 / 2) / d3) as u32
+    } else {
+        let delta = u128::from(start - target);
+        start - ((delta * eased_num + d3 / 2) / d3) as u32
+    }
+}
+
+/// Outcome of a single [`BacklightController::tick_detailed`] step, distinguishing silent 100 Hz
+/// hardware PWM updates from observable `HalEvent::Display` state changes (zero Guest IPC chatter!).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BacklightTickOutcome {
+    pub pwm_changed: bool,
+    pub display_event_changed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScaleRamp {
+    start_ms: u64,
+    duration_ms: u64,
+    start_scale_x1000: u32,
+    target_scale_x1000: u32,
+}
+
+/// Deferred pre-`CmdGuestReady` cold-boot zero-flash scale ramp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredColdScale {
+    target_scale_x1000: u32,
+    ramp_ms: u16,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RampKind {
     None,
@@ -119,6 +180,10 @@ pub struct BacklightController {
     last_activity_ms: u64,
     last_wake: Option<&'static str>,
     ramp: RampKind,
+    scale_cur_x1000: u32,
+    scale_target_x1000: u32,
+    scale_ramp: Option<ScaleRamp>,
+    deferred_cold_scale: Option<DeferredColdScale>,
     current_pwm: u16,
     current_pct: u8,
     scrim_alpha: u8,
@@ -147,6 +212,10 @@ impl BacklightController {
             last_activity_ms: 0,
             last_wake: None,
             ramp: RampKind::None,
+            scale_cur_x1000: BACKLIGHT_SCALE_UNIT,
+            scale_target_x1000: BACKLIGHT_SCALE_UNIT,
+            scale_ramp: None,
+            deferred_cold_scale: None,
             current_pwm: 0,
             current_pct: 0,
             scrim_alpha: if stealth_dark { 255 } else { 0 },
@@ -210,7 +279,7 @@ impl BacklightController {
         }
     }
 
-    fn target_awake_pwm(&self) -> u16 {
+    fn base_awake_pwm(&self) -> u16 {
         let is_night = self.effective_night_mode();
         let pwm = if is_night {
             if let Some(step) = self.night_trim_step {
@@ -230,6 +299,42 @@ impl BacklightController {
             pwm.max(PREWAKE_REVERSE_MIN_PWM)
         } else {
             pwm
+        }
+    }
+
+    fn target_awake_pwm(&self) -> u16 {
+        let base = self.base_awake_pwm();
+        if self.reverse_active {
+            // FMVSS 111: Reverse unconditionally bypasses transient scale (100% + Reverse floor).
+            base
+        } else {
+            apply_transient_scale_to_pwm(base, self.scale_cur_x1000)
+        }
+    }
+
+    fn refresh_awake_pwm_if_idle(&mut self) {
+        if !self.screen_off
+            && (!self.stealth_dark || self.reverse_active)
+            && matches!(self.ramp, RampKind::None)
+        {
+            self.current_pwm = self.target_awake_pwm();
+        }
+    }
+
+    fn advance_scale_ramp(&mut self, now_ms: u64) {
+        if let Some(sr) = self.scale_ramp {
+            let elapsed = now_ms.saturating_sub(sr.start_ms);
+            if elapsed >= sr.duration_ms {
+                self.scale_cur_x1000 = sr.target_scale_x1000;
+                self.scale_ramp = None;
+            } else {
+                self.scale_cur_x1000 = ease_out_cubic_scale(
+                    sr.start_scale_x1000,
+                    sr.target_scale_x1000,
+                    elapsed,
+                    sr.duration_ms,
+                );
+            }
         }
     }
 
@@ -271,6 +376,101 @@ impl BacklightController {
 
     pub fn dimmer_level(&self) -> u8 {
         self.dimmer_level
+    }
+
+    /// Instantaneous transient backlight scale in thousandths of a percent (`0..=100_000`).
+    pub fn transient_scale_x1000(&self) -> u32 {
+        self.scale_cur_x1000
+    }
+
+    /// Target transient backlight scale percentage (`0..=100`).
+    pub fn transient_scale_target_pct(&self) -> u8 {
+        (self.scale_target_x1000 / 1_000) as u8
+    }
+
+    /// Apply a strictly transient hardware backlight PWM multiplier (`0..=100%`) with optional
+    /// `easeOutCubic` ramp (`0..=3000 ms`). Never mutates user Day/Night settings or `HwPrefs`.
+    ///
+    /// When invoked BEFORE `CmdGuestReady` (`modeset_ready == false`), holds `scale_cur = 0`
+    /// (true LED off) and defers the ramp until [`Self::on_display_modeset_ready`] so cold-boot
+    /// reveal ramps smoothly `0 -> target` without ever flashing full Day PWM!
+    pub fn set_transient_scale(
+        &mut self,
+        scale_pct: u8,
+        ramp_ms: u16,
+        now_ms: u64,
+        modeset_ready: bool,
+    ) {
+        let target_x1000 = u32::from(scale_pct.min(100)) * 1_000;
+        let ramp_ms = ramp_ms.min(BACKLIGHT_SCALE_MAX_RAMP_MS);
+
+        if !modeset_ready {
+            self.scale_cur_x1000 = 0;
+            self.scale_target_x1000 = target_x1000;
+            self.scale_ramp = None;
+            self.deferred_cold_scale = Some(DeferredColdScale {
+                target_scale_x1000: target_x1000,
+                ramp_ms,
+            });
+            self.refresh_awake_pwm_if_idle();
+            return;
+        }
+
+        self.deferred_cold_scale = None;
+        self.advance_scale_ramp(now_ms);
+        self.scale_target_x1000 = target_x1000;
+        if ramp_ms == 0 || target_x1000 == self.scale_cur_x1000 {
+            self.scale_cur_x1000 = target_x1000;
+            self.scale_ramp = None;
+        } else {
+            self.scale_ramp = Some(ScaleRamp {
+                start_ms: now_ms,
+                duration_ms: u64::from(ramp_ms),
+                start_scale_x1000: self.scale_cur_x1000,
+                target_scale_x1000: target_x1000,
+            });
+        }
+        self.refresh_awake_pwm_if_idle();
+    }
+
+    /// Called strictly when `CmdGuestReady` unlocks DRM/LVDS modeset so any pre-ready
+    /// `CmdSetBacklightScale` starts its smooth `0 -> target` ramp right at Frame 0 reveal.
+    pub fn on_display_modeset_ready(&mut self, now_ms: u64) {
+        let Some(deferred) = self.deferred_cold_scale.take() else {
+            return;
+        };
+        if self.reverse_active || deferred.ramp_ms == 0 || deferred.target_scale_x1000 == 0 {
+            self.scale_cur_x1000 = deferred.target_scale_x1000;
+            self.scale_target_x1000 = deferred.target_scale_x1000;
+            self.scale_ramp = None;
+        } else {
+            self.scale_cur_x1000 = 0;
+            self.scale_target_x1000 = deferred.target_scale_x1000;
+            self.scale_ramp = Some(ScaleRamp {
+                start_ms: now_ms,
+                duration_ms: u64::from(deferred.ramp_ms),
+                start_scale_x1000: 0,
+                target_scale_x1000: deferred.target_scale_x1000,
+            });
+        }
+        self.refresh_awake_pwm_if_idle();
+    }
+
+    /// Unconditionally reset transient scale back to `100%` (`ramp_ms = 0`, immediate) so Guest
+    /// crash/disconnect or DRM failover can NEVER strand the LCD dim or dark.
+    /// Returns `true` if scale/ramp/deferred state or `current_pwm` changed.
+    pub fn reset_transient_scale(&mut self) -> bool {
+        let prev_pwm = self.current_pwm;
+        let had_non_default = self.scale_cur_x1000 != BACKLIGHT_SCALE_UNIT
+            || self.scale_target_x1000 != BACKLIGHT_SCALE_UNIT
+            || self.scale_ramp.is_some()
+            || self.deferred_cold_scale.is_some();
+        self.scale_cur_x1000 = BACKLIGHT_SCALE_UNIT;
+        self.scale_target_x1000 = BACKLIGHT_SCALE_UNIT;
+        self.scale_ramp = None;
+        self.deferred_cold_scale = None;
+        self.refresh_awake_pwm_if_idle();
+        had_non_default || prev_pwm != self.current_pwm
     }
 
     pub fn set_stealth_dark(&mut self, dark: bool) {
@@ -466,14 +666,31 @@ impl BacklightController {
         };
     }
 
-    /// Returns `true` while an active smooth ramp requires a ~16 ms reactor tick.
-    pub fn is_ramping(&self) -> bool {
-        !matches!(self.ramp, RampKind::None)
+    /// Returns `true` while an active smooth ramp (screen-off dim, wake, or transient scale)
+    /// requires a 100 Hz (`10 ms`) reactor tick.
+    pub fn has_active_ramp(&self) -> bool {
+        !matches!(self.ramp, RampKind::None) || self.scale_ramp.is_some()
     }
 
-    /// Advance auto-screen-off timer and smooth 800 ms / 25 ms ramps. Returns `true` if outputs changed.
+    /// Backwards-compatible alias for [`Self::has_active_ramp`].
+    pub fn is_ramping(&self) -> bool {
+        self.has_active_ramp()
+    }
+
+    /// Advance auto-screen-off timer, 100 Hz transient scale ramp, and smooth 800 ms / 25 ms ramps.
+    /// Returns `true` if hardware PWM or `HalEvent::Display` outputs changed.
     pub fn tick(&mut self, now_ms: u64) -> bool {
-        let prev = (self.current_pwm, self.current_pct, self.scrim_alpha);
+        let o = self.tick_detailed(now_ms);
+        o.pwm_changed || o.display_event_changed
+    }
+
+    /// Detailed tick separating silent 100 Hz hardware PWM updates from `HalEvent::Display` changes.
+    pub fn tick_detailed(&mut self, now_ms: u64) -> BacklightTickOutcome {
+        let prev_pwm = self.current_pwm;
+        let prev_display = (self.current_pct, self.scrim_alpha, self.screen_off);
+
+        self.advance_scale_ramp(now_ms);
+        self.refresh_awake_pwm_if_idle();
 
         if !self.reverse_active
             && !self.stealth_dark
@@ -551,7 +768,11 @@ impl BacklightController {
             }
         }
 
-        prev != (self.current_pwm, self.current_pct, self.scrim_alpha)
+        BacklightTickOutcome {
+            pwm_changed: prev_pwm != self.current_pwm,
+            display_event_changed: prev_display
+                != (self.current_pct, self.scrim_alpha, self.screen_off),
+        }
     }
 
     pub fn to_hal_event(&self, drm_failover: bool) -> HalEvent {
@@ -612,5 +833,117 @@ mod tests {
         assert!(bl.hardware_pwm() >= PREWAKE_REVERSE_MIN_PWM);
         assert_eq!(bl.scrim_alpha(), 0);
         assert!(!bl.on_user_input("touch", 3_010));
+    }
+
+    #[test]
+    fn transient_scale_day_night_zero_floor_ease_out_cubic_and_safety_invariants() {
+        // 1. Day 28% @ 380 ms (`5000 -> 1400`) with exact easeOutCubic midpoint (`t=0.5 -> 0.875`).
+        let mut bl = BacklightController::new(false);
+        assert_eq!(bl.hardware_pwm(), 5_000);
+        assert!(!bl.has_active_ramp());
+        bl.set_transient_scale(28, 380, 1_000, true);
+        assert!(bl.has_active_ramp());
+        assert_eq!(bl.hardware_pwm(), 5_000); // starts from current 100% at t=0
+        let mid = bl.tick_detailed(1_190); // elapsed=190ms (t=0.5): 100% - (72% * 0.875) = 37.0% -> 1850
+        assert!(mid.pwm_changed);
+        assert!(
+            !mid.display_event_changed,
+            "100 Hz scale ramp must emit zero HalEvent::Display IPC chatter"
+        );
+        assert_eq!(bl.hardware_pwm(), 1_850);
+        assert!(bl.has_active_ramp());
+
+        // Ramp completes cleanly at 1380 ms -> exact 1400 PWM, user day_percent stays 50%.
+        let done = bl.tick_detailed(1_380);
+        assert!(done.pwm_changed);
+        assert!(!done.display_event_changed);
+        assert_eq!(bl.hardware_pwm(), 1_400);
+        assert_eq!(bl.day_percent(), 50);
+        assert!(!bl.has_active_ramp());
+
+        // 2. Ramp back up 28% -> 100% over 320 ms (monotonically non-decreasing easeOutCubic).
+        bl.set_transient_scale(100, 320, 2_000, true);
+        assert!(bl.has_active_ramp());
+        let mut prev_pwm = bl.hardware_pwm();
+        for step_ms in (10..=320).step_by(10) {
+            let _ = bl.tick_detailed(2_000 + step_ms);
+            let cur = bl.hardware_pwm();
+            assert!(cur >= prev_pwm, "ramp-up must be monotonic at +{step_ms}ms");
+            prev_pwm = cur;
+        }
+        assert_eq!(bl.hardware_pwm(), 5_000);
+        assert!(!bl.has_active_ramp());
+
+        // 3. Night 65% @ 380 ms (`150 -> 98`) and dimmest Night step -5 (`10`) floored at MIN_HW_DUTY.
+        bl.set_night_policy(NightModePolicy::Night, 3_000);
+        assert_eq!(bl.hardware_pwm(), 150);
+        bl.set_transient_scale(65, 380, 3_000, true);
+        let _ = bl.tick_detailed(3_380);
+        assert_eq!(bl.hardware_pwm(), 98);
+        assert_eq!(bl.night_percent(), 50);
+        assert_eq!(bl.night_trim_step(), Some(0));
+
+        bl.set_night_trim_step(-5, 3_400); // base=10, scaled 65% -> 7 -> clamped to MIN_HW_DUTY=10
+        assert_eq!(bl.hardware_pwm(), MIN_HW_DUTY);
+
+        // 4. scale=0 -> true LED-off 0 (even when base_pwm > 0!).
+        bl.set_night_policy(NightModePolicy::Day, 3_500);
+        bl.set_transient_scale(0, 0, 3_500, true);
+        assert_eq!(bl.hardware_pwm(), 0);
+        assert!(!bl.has_active_ramp());
+
+        // 5. FMVSS 111 Reverse 0 ms unconditional bypass while scaled to 0%!
+        assert!(bl.set_reverse(true, 3_600));
+        assert_eq!(bl.hardware_pwm(), 5_000);
+        assert!(bl.set_reverse(false, 3_700));
+        assert_eq!(bl.hardware_pwm(), 0);
+
+        // 6. Screen-off and stealth-dark always win (scale=100% NEVER lights a blanked screen).
+        bl.set_screen_off(true, 3_800);
+        let _ = bl.tick_detailed(4_600);
+        assert_eq!(bl.hardware_pwm(), 0);
+        bl.set_transient_scale(100, 0, 4_700, true);
+        assert_eq!(bl.hardware_pwm(), 0);
+        assert!(bl.is_screen_off());
+    }
+
+    #[test]
+    fn pre_guest_ready_zero_flash_ramp_and_mid_ramp_interruption() {
+        let mut bl = BacklightController::new(false);
+        // Pre-CmdGuestReady: CmdSetBacklightScale(28%, 380ms) holds PWM=0 without flashing 5000!
+        bl.set_transient_scale(28, 380, 500, false);
+        assert_eq!(bl.hardware_pwm(), 0);
+        assert_eq!(bl.transient_scale_x1000(), 0);
+        assert!(!bl.has_active_ramp());
+
+        // CmdGuestReady unlocks modeset at t=1000ms: starts strictly at PWM=0, arms 0->28% ramp.
+        bl.on_display_modeset_ready(1_000);
+        assert_eq!(bl.hardware_pwm(), 0);
+        assert!(bl.has_active_ramp());
+
+        // First 10 ms tick climbs gently off 0 (never flashing full 5000 PWM!).
+        let t1 = bl.tick_detailed(1_010);
+        assert!(t1.pwm_changed);
+        assert!(!t1.display_event_changed);
+        let pwm_10ms = bl.hardware_pwm();
+        assert!((MIN_HW_DUTY..200).contains(&pwm_10ms));
+
+        // Mid-ramp interruption at t=1150ms -> ramp up to 100% over 320ms with zero backward snap!
+        let _ = bl.tick_detailed(1_150);
+        let pwm_before_interrupt = bl.hardware_pwm();
+        bl.set_transient_scale(100, 320, 1_150, true);
+        assert_eq!(bl.hardware_pwm(), pwm_before_interrupt);
+        let _ = bl.tick_detailed(1_160);
+        assert!(bl.hardware_pwm() >= pwm_before_interrupt);
+        let _ = bl.tick_detailed(1_470);
+        assert_eq!(bl.hardware_pwm(), 5_000);
+        assert!(!bl.has_active_ramp());
+
+        // reset_transient_scale immediately recovers 100% from 0%.
+        bl.set_transient_scale(0, 0, 2_000, true);
+        assert_eq!(bl.hardware_pwm(), 0);
+        assert!(bl.reset_transient_scale());
+        assert_eq!(bl.hardware_pwm(), 5_000);
+        assert!(!bl.has_active_ramp());
     }
 }

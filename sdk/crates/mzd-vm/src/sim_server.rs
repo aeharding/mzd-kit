@@ -182,6 +182,8 @@ struct ApiMockState {
     // Display
     day_pct: u8,
     night_pct: u8,
+    backlight_scale_pct: u8,
+    backlight_scale_owner_id: Option<u64>,
     night_policy: NightModePolicy,
     can_night_mode: bool,
     dimmer_level: u8,
@@ -278,6 +280,8 @@ impl ApiMockState {
             cam_power_good: true,
             day_pct: 50,
             night_pct: 50,
+            backlight_scale_pct: 100,
+            backlight_scale_owner_id: None,
             night_policy: NightModePolicy::Auto,
             can_night_mode: false,
             dimmer_level: 7,
@@ -800,6 +804,8 @@ impl ApiMockState {
         }
         self.primary_guest_id = None;
         self.primary_guest_pid = None;
+        self.backlight_scale_pct = 100;
+        self.backlight_scale_owner_id = None;
         self.guest_drm_yielded = false;
         self.guest_last_heartbeat_ms = None;
         self.drm_yield_deadline_ms = None;
@@ -809,6 +815,10 @@ impl ApiMockState {
     fn set_drm_mode(&mut self, mode: SimDrmMode, now_ms: u64, out: &mut StepEvents) {
         if self.drm_mode != mode {
             self.drm_mode = mode;
+            if self.is_drm_failover() {
+                self.backlight_scale_pct = 100;
+                self.backlight_scale_owner_id = None;
+            }
             self.log(
                 now_ms,
                 "drm",
@@ -957,6 +967,10 @@ impl ApiMockState {
 
     fn on_peer_disconnected(&mut self, cid: u64, now_ms: u64) -> StepEvents {
         let mut out = StepEvents::new();
+        if self.backlight_scale_owner_id == Some(cid) {
+            self.backlight_scale_pct = 100;
+            self.backlight_scale_owner_id = None;
+        }
         if self.primary_guest_id == Some(cid) {
             self.evict_primary_guest("primary_guest_disconnected", now_ms, &mut out);
             self.evaluate_drm_failover(now_ms, &mut out);
@@ -1228,6 +1242,22 @@ impl ApiMockState {
                     out.broadcast.push(self.display_event());
                     ok_ack("night trim step updated", true)
                 }
+            }
+            HalCommand::SetBacklightScale { scale_pct, ramp_ms } => {
+                let clamped_pct = scale_pct.min(100);
+                let clamped_ramp = ramp_ms.min(mzd_protocol::BACKLIGHT_SCALE_MAX_RAMP_MS);
+                self.backlight_scale_pct = clamped_pct;
+                if clamped_pct < 100 || clamped_ramp > 0 {
+                    self.backlight_scale_owner_id = Some(cid);
+                } else if self.backlight_scale_owner_id == Some(cid) {
+                    self.backlight_scale_owner_id = None;
+                }
+                self.log(
+                    now_ms,
+                    "display",
+                    &format!("scale={clamped_pct}% ramp={clamped_ramp}ms"),
+                );
+                ok_ack("backlight scale updated", false)
             }
             HalCommand::SetNightMode { mode } => {
                 let was_night = self.effective_night_mode();

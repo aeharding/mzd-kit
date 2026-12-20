@@ -329,6 +329,7 @@ pub struct MzdCoreEngine {
     first_commander_rx: Option<FirstCommanderRx>,
     primary_guest_id: Option<u64>,
     primary_guest_pid: Option<libc::pid_t>,
+    backlight_scale_owner_id: Option<u64>,
     guest_ready: bool,
     /// Persistent `CAP_REVERSE_RENDER = 1` opt-out: once set by `CmdGuestReady`, survives Guest
     /// crash/disconnect for true zero DRM interference until an explicit `CmdGuestReady` clears it.
@@ -438,6 +439,7 @@ impl MzdCoreEngine {
             first_commander_rx: None,
             primary_guest_id: None,
             primary_guest_pid: None,
+            backlight_scale_owner_id: None,
             guest_ready: false,
             reverse_render_opt_out: false,
             boot_ui_opt_out: false,
@@ -637,11 +639,11 @@ impl MzdCoreEngine {
         self.backlight.hardware_pwm()
     }
 
-    /// Recommended reactor `epoll`/`poll` sleep timeout (ms): `<= 16 ms` while ramping,
+    /// Recommended reactor `epoll`/`poll` sleep timeout (ms): `10 ms` (100 Hz) while ramping,
     /// `<= 20 ms` while a cooperative `EvtYieldDrmMaster` deadline is armed, `100 ms` when idle.
     pub fn next_poll_timeout_ms(&self, now_ms: u64) -> i32 {
-        if self.backlight.is_ramping() {
-            return 16;
+        if self.backlight.has_active_ramp() {
+            return 10;
         }
         let mut earliest: Option<u64> = None;
         for cand in [
@@ -688,10 +690,20 @@ impl MzdCoreEngine {
             }
             self.primary_guest_id = None;
             self.primary_guest_pid = None;
+            self.backlight_scale_owner_id = None;
             self.guest_drm_yielded = false;
             self.drm_yield_deadline_ms = None;
             self.boot_prompt_yield_deadline_ms = None;
             self.guest_last_heartbeat_ms = None;
+            if self.backlight.reset_transient_scale() {
+                let eff_pwm = self.effective_lvds_pwm();
+                out.desired_pwm = Some(eff_pwm);
+                self.flight.record(
+                    now_ms,
+                    "display",
+                    &format!("scale=100% ramp=0ms pwm={eff_pwm} (guest disconnect)"),
+                );
+            }
             if self.boot_menu_yield_deadline_ms.take().is_some()
                 && !self.dual_rev.is_effective_reverse()
             {
@@ -755,6 +767,20 @@ impl MzdCoreEngine {
                     self.consec_crashes_without_ready
                 ),
             );
+        }
+
+        if is_primary || remaining_clients == 0 || self.backlight_scale_owner_id == Some(client_id)
+        {
+            self.backlight_scale_owner_id = None;
+            if self.backlight.reset_transient_scale() {
+                let eff_pwm = self.effective_lvds_pwm();
+                out.desired_pwm = Some(eff_pwm);
+                self.flight.record(
+                    now_ms,
+                    "display",
+                    &format!("scale=100% ramp=0ms pwm={eff_pwm} (guest disconnect)"),
+                );
+            }
         }
 
         if self.boot_menu_yield_deadline_ms.is_some()
@@ -1079,6 +1105,9 @@ impl MzdCoreEngine {
         if was_active != now_active {
             out.drm_failover_changed = Some(now_active);
         }
+        if now_active && self.backlight.reset_transient_scale() {
+            self.backlight_scale_owner_id = None;
+        }
         out.drm_failover_mode = Some(mode);
         out.desired_pwm = Some(self.effective_lvds_pwm());
         out.hal_events.push(self.backlight.to_hal_event(now_active));
@@ -1130,6 +1159,9 @@ impl MzdCoreEngine {
             self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
         }
         self.boot_menu_drm_active = true;
+        if self.backlight.reset_transient_scale() {
+            self.backlight_scale_owner_id = None;
+        }
         out.drm_failover_changed = Some(true);
         out.desired_pwm = Some(self.effective_lvds_pwm());
         out.hal_events.push(self.backlight.to_hal_event(true));
@@ -2163,8 +2195,11 @@ impl MzdCoreEngine {
             self.sync_reverse_change(now_ms, &mut out);
         }
 
-        if self.backlight.tick(now_ms) {
+        let bl_tick = self.backlight.tick_detailed(now_ms);
+        if bl_tick.pwm_changed {
             out.desired_pwm = Some(self.effective_lvds_pwm());
+        }
+        if bl_tick.display_event_changed {
             out.hal_events
                 .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
         }
@@ -2615,6 +2650,32 @@ impl MzdCoreEngine {
                     ok_ack("night trim step updated", true)
                 }
             }
+            HalCommand::SetBacklightScale { scale_pct, ramp_ms } => {
+                let clamped_pct = scale_pct.min(100);
+                let clamped_ramp = ramp_ms.min(mzd_protocol::BACKLIGHT_SCALE_MAX_RAMP_MS);
+                let modeset_ready = self.is_display_modeset_ready();
+                if client_id != 0 {
+                    if clamped_pct < 100 || clamped_ramp > 0 {
+                        self.backlight_scale_owner_id = Some(client_id);
+                    } else if self.backlight_scale_owner_id == Some(client_id) {
+                        self.backlight_scale_owner_id = None;
+                    }
+                }
+                self.backlight.set_transient_scale(
+                    clamped_pct,
+                    clamped_ramp,
+                    now_ms,
+                    modeset_ready,
+                );
+                let eff_pwm = self.effective_lvds_pwm();
+                out.desired_pwm = Some(eff_pwm);
+                self.flight.record(
+                    now_ms,
+                    "display",
+                    &format!("scale={clamped_pct}% ramp={clamped_ramp}ms pwm={eff_pwm}"),
+                );
+                ok_ack("backlight scale updated", false)
+            }
             HalCommand::SetNightMode { mode } => {
                 self.backlight.set_night_policy(mode, now_ms);
                 out.desired_pwm = Some(self.effective_lvds_pwm());
@@ -2902,7 +2963,9 @@ impl MzdCoreEngine {
                 ) {
                     self.set_failover_mode(DrmFailoverMode::Off, now_ms, &mut out);
                 }
-                // Guest has completed DRM modeset + Frame 0 flip -> wake LVDS panel & apply PWM!
+                // Arm any pre-ready zero-flash transient scale ramp strictly at Frame 0 reveal,
+                // then wake LVDS panel & apply PWM!
+                self.backlight.on_display_modeset_ready(now_ms);
                 out.lvds_wake_requested = true;
                 out.desired_pwm = Some(self.effective_lvds_pwm());
                 self.flight.record(
@@ -5105,5 +5168,99 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn cmd_set_backlight_scale_zero_flash_cold_reveal_reverse_bypass_and_disconnect_reset() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let prefs_before = eng.export_hw_prefs();
+
+        // 1. Pre-CmdGuestReady `SetBacklightScale(28%, 380ms)`: zero persistence, PWM stays 0!
+        let (ack_pre, out_pre) = eng.handle_command_from_peer(
+            HalCommand::SetBacklightScale {
+                scale_pct: 28,
+                ramp_ms: 380,
+            },
+            Some(1001),
+            1,
+            500,
+        );
+        assert_eq!(ack_pre.status, AckStatus::Ok);
+        assert!(!ack_pre.persisted);
+        assert!(!out_pre.persist_hw_prefs);
+        assert_eq!(eng.effective_lvds_pwm(), 0);
+        assert_eq!(eng.export_hw_prefs(), prefs_before);
+
+        // 2. `CmdGuestReady` at t=1000ms unlocks modeset with `effective_lvds_pwm == 0` (ZERO
+        //    5000-PWM flash!) and drops reactor poll cadence to 10 ms (100 Hz) for the ramp!
+        let (ack_rdy, out_rdy) =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(1001), 1, 1_000);
+        assert_eq!(ack_rdy.status, AckStatus::Ok);
+        assert!(out_rdy.lvds_wake_requested);
+        assert_eq!(out_rdy.desired_pwm, Some(0));
+        assert_eq!(eng.effective_lvds_pwm(), 0);
+        assert_eq!(eng.next_poll_timeout_ms(1_000), 10);
+
+        // 3. 100 Hz ticks ramp smoothly 0 -> 1400 with ZERO HalEvent::Display IPC chatter!
+        let mut saw_mid = false;
+        for step in (10..=380).step_by(10) {
+            let t_out = eng.tick(1_000 + step);
+            assert!(
+                !t_out
+                    .hal_events
+                    .iter()
+                    .any(|e| matches!(e, HalEvent::Display { .. })),
+                "100 Hz transient scale tick must not spam HalEvent::Display"
+            );
+            let pwm = eng.effective_lvds_pwm();
+            assert!(pwm <= 1_400);
+            if step == 190 {
+                assert!(pwm > 1_000 && pwm < 1_400);
+                saw_mid = true;
+            }
+        }
+        assert!(saw_mid);
+        assert_eq!(eng.effective_lvds_pwm(), 1_400);
+        assert_eq!(eng.next_poll_timeout_ms(1_380), 100);
+
+        // 4. Secondary utility client (mzdctl, client_id=2) disconnecting MUST NOT reset Guest's scale!
+        let util_disc = eng.on_peer_disconnected(2, false, true, 1, 1_400);
+        assert_eq!(util_disc.desired_pwm, None);
+        assert_eq!(eng.effective_lvds_pwm(), 1_400);
+
+        // 5. FMVSS 111 Reverse 0 ms bypass snaps immediately to full 5000 PWM and restores 1400 on exit!
+        let rev_in = eng.on_gpio43_edge(true, 1_500);
+        assert_eq!(rev_in.desired_pwm, Some(5_000));
+        assert_eq!(eng.effective_lvds_pwm(), 5_000);
+        let rev_out = eng.on_gpio43_edge(false, 1_600);
+        assert_eq!(rev_out.desired_pwm, Some(1_400));
+        assert_eq!(eng.effective_lvds_pwm(), 1_400);
+
+        // 6. Primary Guest crash/disconnect resets scale unconditionally to 100% (5000 PWM)!
+        let disc = eng.on_peer_disconnected(1, true, false, 0, 1_700);
+        assert_eq!(disc.desired_pwm, Some(5_000));
+        assert_eq!(eng.effective_lvds_pwm(), 5_000);
+
+        // 7. HwPrefs remained 100% untouched; flight recorder captured compact telemetry lines!
+        assert_eq!(eng.export_hw_prefs(), prefs_before);
+        let rec = eng.flight.dump_text();
+        assert!(rec.contains("scale=28% ramp=380ms pwm=0"), "log:\n{rec}");
+        assert!(
+            rec.contains("scale=100% ramp=0ms pwm=5000 (guest disconnect)"),
+            "log:\n{rec}"
+        );
+    }
+
+    #[test]
+    fn legacy_guest_without_backlight_scale_wakes_immediately_at_full_pwm() {
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let (_, out) =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(2002), 1, 200);
+        assert!(out.lvds_wake_requested);
+        assert_eq!(out.desired_pwm, Some(5_000));
+        assert_eq!(eng.effective_lvds_pwm(), 5_000);
+        assert!(!eng.backlight.has_active_ramp());
     }
 }

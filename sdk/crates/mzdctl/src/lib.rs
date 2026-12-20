@@ -580,6 +580,23 @@ mod tests {
             Action::Commands(vec![HalCommand::SetNightTrimStep { step: -4 }])
         );
 
+        let p = parse_args(&svec(&["backlight-scale", "28", "380"])).unwrap();
+        assert_eq!(
+            p.action,
+            Action::Commands(vec![HalCommand::SetBacklightScale {
+                scale_pct: 28,
+                ramp_ms: 380,
+            }])
+        );
+        let p = parse_args(&svec(&["backlight-scale", "100"])).unwrap();
+        assert_eq!(
+            p.action,
+            Action::Commands(vec![HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 0,
+            }])
+        );
+
         let p = parse_args(&svec(&["coex", "wifi"])).unwrap();
         assert_eq!(
             p.action,

@@ -226,6 +226,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0115` | `CmdClaimDrmMaster` | `0 B` | Atomically yields `mzdd` DRM Reverse failover (`DRM_FAILOVER -> 0`) before Guest `drmSetMaster` |
 | `0x0116` | `CmdSetNightTrimStep` | `4 B`: `[step:i8]` | Direct Stock `74.00.324A` Night curve trim step (`-5..=+5`) |
 | `0x0117` | `CmdDrmYielded` | `0 B` | Default (`caps=0`) Guest confirms DRM master dropped after `EvtYieldDrmMaster` (`SO_PEERCRED` verified) |
+| `0x0119` | `CmdSetBacklightScale` | `4 B`: `[scale_pct:u8, rsv:u8, ramp_ms:u16]` | Transient LVDS PWM multiplier (`0..=100%`, `0..=3000 ms` `easeOutCubic`, `0`=LED off; never persists, `0 ms` Reverse bypass & auto-reset on Guest disconnect) |
 | `0x0120` | `CmdTuneRadio` | `8 B`: `[freq_khz:u32, band:u8]` | NA FM `87700..=107900` (200 kHz), AM `530..=1710` (10 kHz) |
 | `0x0121` | `CmdSeekRadio` | `4 B`: `[up:u8]` | Hardware TAU seek up/down |
 | `0x0130` | `CmdSetHudNav` | `8 B` + TLVs | `[dist_m:u32, speed_lim:u16, src:u8]` + `HUD_MANEUVER`, opt `HUD_ROAD`; enforces TBT exclusivity & verified-HUD gate |

@@ -316,6 +316,7 @@ struct mzd_input_event {
 #define MZD_OP_CMD_SET_NIGHT_TRIM     0x0116u
 #define MZD_OP_CMD_DRM_YIELDED        0x0117u
 /* 0x0118 reserved (retired MZD_OP_CMD_REVERSE_PRESENTED in v0.4.0) */
+#define MZD_OP_CMD_SET_BACKLIGHT_SCALE 0x0119u
 #define MZD_OP_CMD_TUNE_RADIO         0x0120u
 #define MZD_OP_CMD_SEEK_RADIO         0x0121u
 #define MZD_OP_CMD_SET_HUD_NAV        0x0130u
@@ -790,10 +791,19 @@ struct mzd_cmd_screen_off_timeout {
     uint8_t  _pad;         /* 3    0 */
 };
 
+#define MZD_BACKLIGHT_SCALE_MAX_RAMP_MS 3000u
+
 struct mzd_cmd_night_trim {
     int8_t  step;    /* 0    -5..=+5 Stock 74.00.324A night curve */
     uint8_t _pad[3]; /* 1..4 0 */
 };
+
+struct mzd_cmd_set_backlight_scale {
+    uint8_t  scale_pct; /* 0    0..=100 (clamped to 100; 100=normal, 0=LED off) */
+    uint8_t  _reserved; /* 1    0 (ignored on RX) */
+    uint16_t ramp_ms;   /* 2..4 0..=3000 ms easeOutCubic ramp (clamped to 3000; 0=immediate) */
+};
+typedef struct mzd_cmd_set_backlight_scale mzd_cmd_set_backlight_scale_t;
 
 struct mzd_cmd_radio_coex {
     uint8_t wifi_priority; /* 0    1=bt_coex_state=0, 0=bt_coex_state=1 */
@@ -1032,6 +1042,9 @@ MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_usb_update) == 1, "mzd_cmd_usb_update mu
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_set_volume) == 4, "mzd_cmd_set_volume must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_screen_off_timeout) == 4, "mzd_cmd_screen_off_timeout must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_night_trim) == 4, "mzd_cmd_night_trim must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_set_backlight_scale) == 4, "mzd_cmd_set_backlight_scale must be 4 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_cmd_set_backlight_scale, scale_pct) == 0, "scale_pct offset must be 0");
+MZD_STATIC_ASSERT(offsetof(struct mzd_cmd_set_backlight_scale, ramp_ms) == 2, "ramp_ms offset must be 2");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_radio_coex) == 4, "mzd_cmd_radio_coex must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_guest_ready) == 4, "mzd_cmd_guest_ready must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_tune_radio) == 8, "mzd_cmd_tune_radio must be 8 bytes");

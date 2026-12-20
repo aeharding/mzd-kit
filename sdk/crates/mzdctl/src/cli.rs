@@ -77,6 +77,7 @@ COMMANDS:
   mute <on|off>                       Set music mute (alias: set-mute)
   brightness <0..100>                 Set backlight % (alias: set-brightness)
   night-trim <-5..=5>                 Set Stock 74.00.324A night trim step
+  backlight-scale <0..100> [ramp_ms]  Transient LVDS PWM scale & ramp (0..=3000 ms)
   theme <day|night|auto>              Set night mode (alias: set-night-mode)
   eq <param> <val>                    Set EQ (bass|treble|fade|balance|
                                       speed_volume|centerpoint|audiopilot)
@@ -193,6 +194,9 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, ParseError> {
         "mute" | "set-mute" => Action::Commands(vec![parse_mute(sub)?]),
         "brightness" | "set-brightness" => Action::Commands(vec![parse_brightness(sub)?]),
         "night-trim" | "set-night-trim" => Action::Commands(vec![parse_night_trim(sub)?]),
+        "backlight-scale" | "set-backlight-scale" => {
+            Action::Commands(vec![parse_backlight_scale(sub)?])
+        }
         "theme" | "set-night-mode" => Action::Commands(vec![parse_theme(sub)?]),
         "eq" | "set-eq" => Action::Commands(vec![parse_eq(sub)?]),
         "tune" | "tune-radio" => Action::Commands(vec![parse_tune(sub)?]),
@@ -357,6 +361,42 @@ fn parse_night_trim(args: &[&str]) -> Result<HalCommand, ParseError> {
         return Err(err(format!("night-trim step {step} out of range (-5..=5)")));
     }
     Ok(HalCommand::SetNightTrimStep { step })
+}
+
+fn parse_backlight_scale(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(err("usage: mzdctl backlight-scale <0..100> [ramp_ms]"));
+    }
+    let scale_pct: u8 = args[0].parse().map_err(|_| {
+        err(format!(
+            "invalid backlight-scale '{}' (expected 0..=100)",
+            args[0]
+        ))
+    })?;
+    if scale_pct > 100 {
+        return Err(err(format!(
+            "backlight-scale {scale_pct} out of range (0..=100)"
+        )));
+    }
+    let ramp_ms: u16 = if args.len() == 2 {
+        let parsed: u16 = args[1].parse().map_err(|_| {
+            err(format!(
+                "invalid ramp_ms '{}' (expected 0..={})",
+                args[1],
+                mzd_protocol::BACKLIGHT_SCALE_MAX_RAMP_MS
+            ))
+        })?;
+        if parsed > mzd_protocol::BACKLIGHT_SCALE_MAX_RAMP_MS {
+            return Err(err(format!(
+                "ramp_ms {parsed} out of range (0..={})",
+                mzd_protocol::BACKLIGHT_SCALE_MAX_RAMP_MS
+            )));
+        }
+        parsed
+    } else {
+        0
+    };
+    Ok(HalCommand::SetBacklightScale { scale_pct, ramp_ms })
 }
 
 fn parse_coex(args: &[&str]) -> Result<HalCommand, ParseError> {
