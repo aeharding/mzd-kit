@@ -641,6 +641,17 @@ impl MzdCoreEngine {
         self.backlight.hardware_pwm()
     }
 
+    /// Returns `true` when external TAU/Bose audio routing and post-ACC profile expiry timers are
+    /// permitted (ACC is ON, display/audio are not in stealth pre-wake, and shutdown quiesce /
+    /// powerdown has not started).
+    #[inline]
+    fn is_tau_audio_allowed(&self) -> bool {
+        !self.power.stealth_dark
+            && self.power.acc_on
+            && !self.power.quiescing
+            && self.power.power_phase() != crate::power::PowerPhase::PoweringDown
+    }
+
     /// Recommended reactor `epoll`/`poll` sleep timeout (ms): `<= 10 ms` (100 Hz) while ramping,
     /// `<= 20 ms` while a cooperative `EvtYieldDrmMaster` / post-ACC TAU wake / deadline is armed
     /// (clamped to the shorter of ramp cadence and earliest deadline), `100 ms` when idle.
@@ -650,7 +661,7 @@ impl MzdCoreEngine {
         } else {
             100
         };
-        let audio_allowed = !self.power.stealth_dark && self.power.acc_on;
+        let audio_allowed = self.is_tau_audio_allowed();
         let mut earliest: Option<u64> = None;
         for cand in [
             self.drm_yield_deadline_ms,
@@ -1061,6 +1072,7 @@ impl MzdCoreEngine {
                     out.sync_guest_storage = true;
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     if !self.dual_rev.is_effective_reverse() {
+                        self.audio.tau_gate.on_acc_off();
                         self.audio.set_stealth_muted(true);
                         out.audio_hw = Some(self.audio.hw_target());
                         if self.audio.is_bose() {
@@ -2007,7 +2019,7 @@ impl MzdCoreEngine {
                     }
                 }
                 HwBusEvent::AmpTrim { bose_amp } => {
-                    let audio_allowed = !self.power.stealth_dark && self.power.acc_on;
+                    let audio_allowed = self.is_tau_audio_allowed();
                     let prev_bose = self.audio.is_bose();
                     match self.audio.tau_gate.on_amp_trim(
                         *bose_amp,
@@ -2287,7 +2299,7 @@ impl MzdCoreEngine {
             out.hal_events.push(self.power.to_hal_event(now_ms));
         }
 
-        let audio_allowed = !self.power.stealth_dark && self.power.acc_on;
+        let audio_allowed = self.is_tau_audio_allowed();
         if self
             .audio
             .tau_gate
@@ -5906,5 +5918,194 @@ mod tests {
             eng.audio.is_bose(),
             "aborted ACC-ON pulse must cancel deferred bose=false drop"
         );
+    }
+
+    #[test]
+    fn post_acc_settle_suppresses_pre_route_bose_sync_and_quiesce_placeholder_hud_flashes() {
+        let vol_frame = |vol| {
+            HwBusEvent::AmpStatus2(crate::bus::AmpStatus2Snapshot {
+                event_mute: Some(false),
+                sw_mute: Some(false),
+                system_mute: Some(false),
+                bthf_vol_active: Some(false),
+                ringtone_vol_active: Some(false),
+                navi_vol_active: Some(false),
+                volume: Some(vol),
+                ..crate::bus::AmpStatus2Snapshot::default()
+            })
+        };
+        let find_ui = |out: &EngineStepOutput| {
+            out.hal_events
+                .iter()
+                .find_map(|e| match e {
+                    HalEvent::VolumeUi(u) => Some(*u),
+                    _ => None,
+                })
+                .expect("expected VolumeUi")
+        };
+
+        // (a) Door-Open Pre-Wake: Bose sends initial `0x019b vol=11` at T_acc + 830 ms (> 500 ms
+        //     after TAU's T_acc + 228 ms placeholder, and BEFORE T_route = T_acc + 924 ms while
+        //     `routed_at_ms == None`): MUST stay `user_initiated == false`!
+        let mut pw = MzdCoreEngine::new(
+            EngineConfig {
+                bose_amp: true,
+                power: crate::power::PowerConfig {
+                    prewake_enabled: true,
+                    prewake_timeout_ms: crate::power::PREWAKE_DEFAULT_HOLD_MS,
+                    init_acc_on: false,
+                },
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let _ = pw.on_bus_events(&[HwBusEvent::VbsReady], 737);
+        let _ = pw.on_bus_events(
+            &[HwBusEvent::LastMode {
+                ent_muted: false,
+                active_src: 0x23,
+                prev_src: 0x03,
+                broadcast_src: 0x03,
+                current_src: 0x00,
+            }],
+            739,
+        );
+        let _ = pw.on_gpio106_acc(true, 23_496);
+        let ph = pw.on_bus_events(&[vol_frame(0)], 23_724);
+        assert!(!find_ui(&ph).user_initiated);
+        let _ = pw.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: false }], 23_725);
+        let _ = pw.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: true }], 24_320);
+        assert!(!pw.audio.tau_gate.routed);
+
+        // Pre-route Bose sync at T_acc + 830 ms (`24_326 ms`, `602 ms` after `first_amp_rx_ms`!):
+        let early_sync = pw.on_bus_events(&[vol_frame(11)], 24_326);
+        assert_eq!(pw.audio.media_volume(), 11);
+        assert!(
+            !find_ui(&early_sync).user_initiated,
+            "pre-route Bose 0x019b vol=11 at T_acc + 830 ms must NOT flash Volume HUD"
+        );
+        // Pre-route `0x01aa` mute echo must likewise stay silent.
+        let early_mute = pw.on_bus_events(&[HwBusEvent::EntertainmentMute(true)], 24_327);
+        assert!(!find_ui(&early_mute).user_initiated);
+        let _ = pw.on_bus_events(&[HwBusEvent::EntertainmentMute(false)], 24_328);
+
+        // Routes cleanly at 24_420, and post-settle knob turn at 25_000 pops HUD immediately!
+        assert!(has_tau_route_cmd(&pw.tick(24_420).bus_tx));
+        let user_turn = pw.on_bus_events(&[vol_frame(12)], 25_000);
+        assert!(find_ui(&user_turn).user_initiated);
+        assert_eq!(find_ui(&user_turn).level, 12);
+
+        // (b) Quiesce / starter-crank recovery: `first_amp_rx_ms` was already established during
+        //     earlier driving (`vol=11`). On ACC recovery, TAU's booting placeholder `vol=0` at
+        //     T_acc + 228 ms AND Bose's real `vol=11` at T_route + 53 ms MUST BOTH stay silent!
+        let mut q = MzdCoreEngine::new(
+            EngineConfig {
+                bose_amp: true,
+                power: crate::power::PowerConfig {
+                    prewake_enabled: true,
+                    prewake_timeout_ms: crate::power::PREWAKE_DEFAULT_HOLD_MS,
+                    init_acc_on: true,
+                },
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let _ = q.on_bus_events(&[HwBusEvent::VbsReady], 800);
+        let _ = q.on_bus_events(
+            &[HwBusEvent::LastMode {
+                ent_muted: false,
+                active_src: 0x23,
+                prev_src: 0x03,
+                broadcast_src: 0x03,
+                current_src: 0x00,
+            }],
+            802,
+        );
+        let _ = q.tick(803);
+        let _ = q.on_bus_events(&[vol_frame(11)], 900);
+        assert_eq!(q.audio.media_volume(), 11);
+
+        // ACC OFF -> Quiescing -> ACC ON at 10_600:
+        let _ = q.on_gpio106_acc(false, 10_000);
+        let _ = q.tick(10_550);
+        assert!(q.power.quiescing);
+        let _ = q.on_gpio106_acc(true, 10_600);
+        assert!(!q.audio.tau_gate.routed);
+
+        let q_placeholder = q.on_bus_events(&[vol_frame(0)], 10_828);
+        assert!(
+            !find_ui(&q_placeholder).user_initiated,
+            "quiesce recovery placeholder vol=0 at T_acc + 228 ms must NOT flash Volume HUD"
+        );
+        let _ = q.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: false }], 10_829);
+        let _ = q.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: true }], 11_425);
+        assert!(has_tau_route_cmd(&q.tick(11_525).bus_tx));
+
+        let q_restore = q.on_bus_events(&[vol_frame(11)], 11_578);
+        assert_eq!(q.audio.media_volume(), 11);
+        assert!(
+            !find_ui(&q_restore).user_initiated,
+            "post-route Bose vol=11 sync at T_route + 53 ms must NOT flash Volume HUD"
+        );
+
+        let q_knob = q.on_bus_events(&[vol_frame(12)], 12_100);
+        assert!(find_ui(&q_knob).user_initiated);
+        assert_eq!(find_ui(&q_knob).level, 12);
+    }
+
+    #[test]
+    fn safe_shutdown_during_post_acc_wake_blocks_cmumedia_unmute_and_cancels_bose_drop() {
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bose_amp: true,
+                power: crate::power::PowerConfig {
+                    prewake_enabled: true,
+                    prewake_timeout_ms: crate::power::PREWAKE_DEFAULT_HOLD_MS,
+                    init_acc_on: false,
+                },
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let _ = eng.on_bus_events(&[HwBusEvent::VbsReady], 700);
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::LastMode {
+                ent_muted: false,
+                active_src: 0x23,
+                prev_src: 0x03,
+                broadcast_src: 0x03,
+                current_src: 0x00,
+            }],
+            702,
+        );
+        let _ = eng.on_gpio106_acc(true, 10_000);
+        let _ = eng.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: false }], 10_225);
+        assert!(eng.audio.is_bose());
+
+        // SafeShutdown arrives mid-wake while `power.acc_on` is STILL `true`: EmitShutdown mutes
+        // Bose (`TauMute(true, EVENT)`), sets `quiescing = true`, and cancels pending wake drops.
+        let ss = eng.on_bus_events(&[HwBusEvent::SafeShutdown], 10_400);
+        assert!(eng.power.acc_on);
+        assert!(eng.power.quiescing);
+        assert!(ss.bus_tx.contains(&HwBusCommand::TauMute {
+            muted: true,
+            mute_type: crate::audio::MUTE_TYPE_EVENT,
+        }));
+        assert_eq!(eng.next_poll_timeout_ms(10_400), 100);
+
+        // Even if `AmpTrim(bose=true)` arrives and time advances past both 1,200 ms fallback and
+        // 2,000 ms transient expiry (and into `powerdown_sent`), TauRouteGate MUST emit ZERO
+        // CMUMEDIA / TauMute(false) commands and MUST NOT flip `bose_amp = false`!
+        let _ = eng.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: true }], 10_825);
+        for t in [10_925u64, 11_200, 12_000, 12_500] {
+            let step = eng.tick(t);
+            assert!(
+                !has_tau_route_cmd(&step.bus_tx),
+                "SafeShutdown/quiescing must NEVER unmute or route TAU at t={t}: {:?}",
+                step.bus_tx
+            );
+        }
+        assert!(!eng.audio.tau_gate.routed);
+        assert!(eng.audio.is_bose());
     }
 }

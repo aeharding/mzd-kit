@@ -300,6 +300,21 @@ impl TauRouteGate {
         self.routed_at_ms
     }
 
+    /// Returns `true` during the post-ACC TAU/Bose wake settle window before `CMUMEDIA` routing
+    /// completes (bounded by `TAU_BOSE_TRANSIENT_SUPPRESS_MS` = `2,000 ms`) OR during the
+    /// `AMP_BOOT_SETTLE_MS` (`500 ms`) window immediately following `CMUMEDIA` routing.
+    /// Suppresses unsolicited Volume HUD popups from booting placeholder (`vol=0`) or initial
+    /// Bose sync (`vol=11`) `0x019b` / `0x01aa` echoes.
+    pub fn in_post_acc_settle(&self, now_ms: u64) -> bool {
+        (!self.routed
+            && self.acc_wake.is_some_and(|w| {
+                now_ms.saturating_sub(w.started_ms) < TAU_BOSE_TRANSIENT_SUPPRESS_MS
+            }))
+            || self
+                .routed_at_ms
+                .is_some_and(|t0| now_ms.saturating_sub(t0) < AMP_BOOT_SETTLE_MS)
+    }
+
     fn build_route_cmds(&self) -> Vec<HwBusCommand> {
         let mut cmds = Vec::with_capacity(5);
         let (off_src, ent_muted, set_last_mode) = match self.cached_last_mode {
@@ -1069,10 +1084,7 @@ impl AudioController {
 
         let first_rx = *self.first_amp_rx_ms.get_or_insert(now_ms);
         let in_boot_burst = now_ms.saturating_sub(first_rx) < AMP_BOOT_SETTLE_MS
-            || self
-                .tau_gate
-                .routed_at_ms()
-                .is_some_and(|t0| now_ms.saturating_sub(t0) < AMP_BOOT_SETTLE_MS);
+            || self.tau_gate.in_post_acc_settle(now_ms);
         let stream = self.resolve_amp_stream();
         let stream_switched = self.last_external_amp_stream != Some(stream);
         let prev_vol = self.stream_volume(stream);
@@ -1171,10 +1183,7 @@ impl AudioController {
             .map_or(now_ms < AMP_BOOT_SETTLE_MS, |t0| {
                 now_ms.saturating_sub(t0) < AMP_BOOT_SETTLE_MS
             })
-            || self
-                .tau_gate
-                .routed_at_ms()
-                .is_some_and(|t0| now_ms.saturating_sub(t0) < AMP_BOOT_SETTLE_MS);
+            || self.tau_gate.in_post_acc_settle(now_ms);
         let (user_initiated, origin) = if changed && !in_boot_settle {
             self.touch_sticky_latch(now_ms);
             (true, VolumeEventOrigin::UserMute)
