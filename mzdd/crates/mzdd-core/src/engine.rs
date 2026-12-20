@@ -114,6 +114,11 @@ pub enum BtBackendUpdate {
     },
     SspCancelled,
     Fault(Option<String>),
+    /// Authoritative BlueZ D-Bus readiness transition emitted by the host Bluetooth worker:
+    /// `true` strictly AFTER `bluetoothd` is online, initial `GetManagedObjects` succeeded,
+    /// and the initial `Devices`/`AdapterState` snapshot has been delivered; `false` before
+    /// bootstrap completes or whenever BlueZ/adapter/D-Bus disconnects.
+    Ready(bool),
 }
 
 /// Side effects requested by [`MzdCoreEngine`] for the host server & Linux I/O workers.
@@ -306,6 +311,7 @@ pub struct MzdCoreEngine {
     bt_adapter_name: String,
     bt_discoverable: bool,
     bt_pairable: bool,
+    bt_bluez_ready: bool,
     bt_remaining_s: u16,
     bt_pairing_deadline_ms: Option<u64>,
     bt_pairing_pending_deadline_ms: Option<u64>,
@@ -388,6 +394,7 @@ impl MzdCoreEngine {
                 trimmed.to_string()
             }
         };
+        let bt_bluez_ready = cfg.allow_sim_inject;
         Self {
             cfg,
             dual_rev,
@@ -417,6 +424,7 @@ impl MzdCoreEngine {
             bt_adapter_name,
             bt_discoverable: false,
             bt_pairable: false,
+            bt_bluez_ready,
             bt_remaining_s: 0,
             bt_pairing_deadline_ms: None,
             bt_pairing_pending_deadline_ms: None,
@@ -937,12 +945,17 @@ impl MzdCoreEngine {
         }
     }
 
+    pub fn bt_ready(&self) -> bool {
+        self.bt_bluez_ready && self.bt_fault.is_none()
+    }
+
     fn bluetooth_event(&self) -> HalEvent {
         HalEvent::Bluetooth {
             adapter_name: self.bt_adapter_name.clone(),
             discoverable: self.bt_discoverable,
             remaining_s: self.bt_remaining_s,
             pairable: self.bt_pairable,
+            bt_ready: self.bt_ready(),
             devices: self.bt_devices.clone(),
             fault: self.bt_fault.clone(),
         }
@@ -2442,6 +2455,18 @@ impl MzdCoreEngine {
                 }
                 self.bt_fault = fault;
                 if changed {
+                    out.hal_events.push(self.bluetooth_event());
+                }
+            }
+            BtBackendUpdate::Ready(ready) => {
+                let prev_effective = self.bt_ready();
+                self.bt_bluez_ready = ready;
+                if self.bt_ready() != prev_effective {
+                    self.flight.record(
+                        now_ms,
+                        "bt",
+                        &format!("bluez ready={ready} effective_bt_ready={}", self.bt_ready()),
+                    );
                     out.hal_events.push(self.bluetooth_event());
                 }
             }
@@ -4939,5 +4964,146 @@ mod tests {
         );
         assert!(later.first_commander_rx.is_none());
         assert_eq!(eng.first_commander_rx(), Some(expected));
+    }
+
+    #[test]
+    fn bt_ready_tracks_bluez_bootstrap_fault_and_disconnect_deterministically() {
+        // Hardware mode (`allow_sim_inject = false`) MUST boot with `bt_ready = false` until
+        // BlueZ finishes initial `GetManagedObjects` bootstrap + `Ready(true)` with zero fault.
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bt_adapter_name: "Mazda Greenlight".to_string(),
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        assert!(!eng.bt_ready());
+        assert!(eng.initial_events(100).iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                bt_ready: false,
+                devices,
+                fault: None,
+                ..
+            } if devices.is_empty()
+        )));
+
+        // Pre-bootstrap paired device delivery keeps `bt_ready = false` until `Ready(true)`.
+        let phone = BluetoothDevice {
+            address: "02:00:00:00:00:42".to_string(),
+            name: "Driver iPhone".to_string(),
+            connected: false,
+            connecting: false,
+        };
+        let out_devs = eng.on_bt_backend_update(BtBackendUpdate::Devices(vec![phone.clone()]), 500);
+        assert!(out_devs.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                bt_ready: false,
+                devices,
+                ..
+            } if devices == &vec![phone.clone()]
+        )));
+
+        // Clearing a pre-bootstrap fault MUST NOT flip `bt_ready` to true before `Ready(true)`.
+        let _ = eng.on_bt_backend_update(
+            BtBackendUpdate::Fault(Some("Bluetooth D-Bus service unavailable".into())),
+            600,
+        );
+        let out_clr_early = eng.on_bt_backend_update(BtBackendUpdate::Fault(None), 700);
+        assert!(!eng.bt_ready());
+        assert!(out_clr_early.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                bt_ready: false,
+                fault: None,
+                ..
+            }
+        )));
+
+        // Bootstrap completion emits `bt_ready = true` alongside the authoritative device list!
+        let out_ready = eng.on_bt_backend_update(BtBackendUpdate::Ready(true), 1_000);
+        assert!(eng.bt_ready());
+        assert!(out_ready.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                bt_ready: true,
+                devices,
+                fault: None,
+                ..
+            } if devices == &vec![phone.clone()]
+        )));
+
+        // Duplicate `Ready(true)` is a clean no-op (no event churn).
+        assert!(eng
+            .on_bt_backend_update(BtBackendUpdate::Ready(true), 1_050)
+            .hal_events
+            .is_empty());
+
+        // Any active fault forces `bt_ready = false` immediately; clearing restores `bt_ready = true`.
+        let out_fault = eng.on_bt_backend_update(
+            BtBackendUpdate::Fault(Some("Bluetooth adapter not ready".into())),
+            1_200,
+        );
+        assert!(!eng.bt_ready());
+        assert!(out_fault.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                bt_ready: false,
+                fault: Some(_),
+                ..
+            }
+        )));
+        let out_unfault = eng.on_bt_backend_update(BtBackendUpdate::Fault(None), 1_300);
+        assert!(eng.bt_ready());
+        assert!(out_unfault.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                bt_ready: true,
+                fault: None,
+                ..
+            }
+        )));
+
+        // BlueZ restart / D-Bus drop (`Ready(false)`) immediately drops `bt_ready = false` even
+        // while `fault` stays `None`, and subsequent `Ready(true)` restores it cleanly.
+        let out_drop = eng.on_bt_backend_update(BtBackendUpdate::Ready(false), 1_500);
+        assert!(!eng.bt_ready());
+        assert!(out_drop.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                bt_ready: false,
+                fault: None,
+                ..
+            }
+        )));
+        let out_recover = eng.on_bt_backend_update(BtBackendUpdate::Ready(true), 1_800);
+        assert!(eng.bt_ready());
+        assert!(out_recover.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                bt_ready: true,
+                fault: None,
+                ..
+            }
+        )));
+
+        // Simulator mode (`allow_sim_inject = true`) starts immediately `bt_ready = true`.
+        let sim_eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        assert!(sim_eng.bt_ready());
+        assert!(sim_eng.initial_events(100).iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                bt_ready: true,
+                fault: None,
+                ..
+            }
+        )));
     }
 }

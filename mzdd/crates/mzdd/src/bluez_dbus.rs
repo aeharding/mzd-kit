@@ -920,6 +920,8 @@ pub enum BluezDbusEvent {
     BluezOwnerChanged {
         online: bool,
     },
+    /// Active `org.bluez.Adapter1` disappeared (`InterfacesRemoved`) while `bluetoothd` stayed up.
+    AdapterRemoved,
 }
 
 struct PendingAsyncCall {
@@ -1924,6 +1926,7 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                     msg.body.get(1).and_then(DbusValue::as_array),
                 ) {
                     if p.starts_with("/org/bluez") {
+                        let mut adapter_removed = false;
                         for iv in rem {
                             if iv.as_str() == Some(BLUEZ_IFACE_DEVICE) {
                                 self.devices.remove(p);
@@ -1932,9 +1935,16 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                             {
                                 self.adapter = None;
                                 self.devices.clear();
+                                self.last_emitted_paired = None;
+                                adapter_removed = true;
                             }
                         }
-                        self.emit_snapshot_diffs();
+                        if adapter_removed {
+                            self.pending_events
+                                .push_back(BluezDbusEvent::AdapterRemoved);
+                        } else {
+                            self.emit_snapshot_diffs();
+                        }
                     }
                 }
             }
@@ -1997,6 +2007,7 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                 if !online {
                     self.adapter = None;
                     self.devices.clear();
+                    self.last_emitted_paired = None;
                 }
                 self.pending_events
                     .push_back(BluezDbusEvent::BluezOwnerChanged { online });
@@ -2232,7 +2243,7 @@ impl<T: DbusTransport> BluezDbusClient<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn pv(k: &str, v: DbusValue) -> (DbusValue, DbusValue) {
@@ -2270,7 +2281,7 @@ mod tests {
         }
     }
 
-    struct MockDbusTransport {
+    pub(crate) struct MockDbusTransport {
         sasl_done: bool,
         in_buf: Vec<u8>,
         out_buf: VecDeque<u8>,
@@ -2287,7 +2298,7 @@ mod tests {
         default_agent: Option<String>,
         devices: BTreeMap<String, BluezDeviceInfo>,
         no_adapter: bool,
-        bluez_absent: bool,
+        pub(crate) bluez_absent: bool,
         get_managed_objects_calls: u32,
         fail_powered_busy_times: u32,
         fail_pairable_times: u32,
@@ -3850,5 +3861,93 @@ mod tests {
         assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap());
         assert_eq!(client.transport_mut().get_managed_objects_calls, 1);
         assert!(client.agent_registered());
+    }
+
+    #[test]
+    fn dbus_adapter_removed_and_owner_offline_do_not_emit_bogus_empty_devices_and_resync_on_return()
+    {
+        let phone = dev_info("02:00:00:00:00:99", "Driver Phone", true, true);
+        let mock = MockDbusTransport::new(vec![phone]);
+        let mut client = BluezDbusClient::from_transport(mock, 0).unwrap();
+        assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap());
+        let boot_evs = client.poll().unwrap();
+        assert!(boot_evs.iter().any(|e| matches!(
+            e,
+            BluezDbusEvent::PairedDevicesChanged(devs)
+                if devs.len() == 1 && devs[0].address == "02:00:00:00:00:99"
+        )));
+
+        // Removing `org.bluez.Adapter1` emits `AdapterRemoved` and MUST NOT emit a bogus empty
+        // `PairedDevicesChanged([])` that could wipe guest paired-phone caches!
+        client.transport_mut().emit_signal(
+            "/",
+            DBUS_IFACE_OBJMGR,
+            "InterfacesRemoved",
+            vec![
+                DbusValue::ObjectPath("/org/bluez/hci0".into()),
+                DbusValue::Array(
+                    "s".into(),
+                    vec![DbusValue::String(BLUEZ_IFACE_ADAPTER.into())],
+                ),
+            ],
+        );
+        let rem_evs = client.poll().unwrap();
+        assert!(rem_evs.contains(&BluezDbusEvent::AdapterRemoved));
+        assert!(
+            !rem_evs
+                .iter()
+                .any(|e| matches!(e, BluezDbusEvent::PairedDevicesChanged(_))),
+            "AdapterRemoved must not emit bogus PairedDevicesChanged([]): {rem_evs:?}"
+        );
+        assert!(client.adapter().is_none());
+
+        // Re-bootstrapping after adapter return MUST re-emit `PairedDevicesChanged` even though the
+        // paired device list matches what was emitted prior to removal.
+        assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap());
+        let re_evs = client.poll().unwrap();
+        assert!(re_evs.iter().any(|e| matches!(
+            e,
+            BluezDbusEvent::PairedDevicesChanged(devs)
+                if devs.len() == 1 && devs[0].address == "02:00:00:00:00:99"
+        )));
+
+        // Same guarantee across `BluezOwnerChanged { online: false -> true }`:
+        client.transport_mut().emit_signal(
+            DBUS_PATH,
+            DBUS_SERVICE,
+            "NameOwnerChanged",
+            vec![
+                DbusValue::String(BLUEZ_SERVICE.into()),
+                DbusValue::String(":1.9".into()),
+                DbusValue::String("".into()),
+            ],
+        );
+        let off_evs = client.poll().unwrap();
+        assert!(off_evs.contains(&BluezDbusEvent::BluezOwnerChanged { online: false }));
+        assert!(!off_evs
+            .iter()
+            .any(|e| matches!(e, BluezDbusEvent::PairedDevicesChanged(_))));
+
+        assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap());
+        let re2_evs = client.poll().unwrap();
+        assert!(re2_evs.iter().any(|e| matches!(
+            e,
+            BluezDbusEvent::PairedDevicesChanged(devs)
+                if devs.len() == 1 && devs[0].address == "02:00:00:00:00:99"
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mock_client_for_worker_test(
+        paired: &[(&str, &str)],
+        bluez_absent: bool,
+    ) -> BluezDbusClient<MockDbusTransport> {
+        let initial = paired
+            .iter()
+            .map(|(mac, name)| dev_info(mac, name, true, true))
+            .collect();
+        let mut mock = MockDbusTransport::new(initial);
+        mock.bluez_absent = bluez_absent;
+        BluezDbusClient::from_transport(mock, 0).unwrap()
     }
 }

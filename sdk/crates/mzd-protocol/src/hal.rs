@@ -1094,6 +1094,12 @@ pub enum VehicleSettingValue {
     Int(i32),
 }
 
+/// Flag bits for [`HalEvent::Bluetooth`] (`MZD_BT_FLAG_*` in `sdk/include/mzd.h`).
+pub const BT_FLAG_DISCOVERABLE: u8 = 1 << 0;
+pub const BT_FLAG_PAIRABLE: u8 = 1 << 1;
+/// Set once `bluetoothd` is online, initial `GetManagedObjects` bootstrap succeeded, and no fault is active.
+pub const BT_FLAG_READY: u8 = 1 << 2;
+
 /// Flag bits for [`TimeObservation`] (`MZD_TIME_FLAG_*` in `sdk/include/mzd.h`).
 pub const TIME_FLAG_VALID: u8 = 1 << 0;
 pub const TIME_FLAG_HAS_UTC_OFFSET: u8 = 1 << 1;
@@ -1614,6 +1620,10 @@ pub enum HalEvent {
         discoverable: bool,
         remaining_s: u16,
         pairable: bool,
+        /// `true` strictly once `bluetoothd` is online, initial `GetManagedObjects` succeeded,
+        /// and `fault.is_none()`. Allows Layer-2 guests to reconcile persisted paired-phone lists
+        /// deterministically without wall-clock grace heuristics.
+        bt_ready: bool,
         devices: Vec<BluetoothDevice>,
         fault: Option<String>,
     },
@@ -2815,15 +2825,19 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             discoverable,
             remaining_s,
             pairable,
+            bt_ready,
             devices,
             fault,
         } => {
             let mut flags = 0u8;
             if *discoverable {
-                flags |= 1 << 0;
+                flags |= BT_FLAG_DISCOVERABLE;
             }
             if *pairable {
-                flags |= 1 << 1;
+                flags |= BT_FLAG_PAIRABLE;
+            }
+            if *bt_ready {
+                flags |= BT_FLAG_READY;
             }
             let mut p = Vec::with_capacity(64);
             p.extend_from_slice(&remaining_s.to_le_bytes());
@@ -3169,9 +3183,10 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
             }
             Ok(HalEvent::Bluetooth {
                 adapter_name,
-                discoverable: (flags & (1 << 0)) != 0,
+                discoverable: (flags & BT_FLAG_DISCOVERABLE) != 0,
                 remaining_s,
-                pairable: (flags & (1 << 1)) != 0,
+                pairable: (flags & BT_FLAG_PAIRABLE) != 0,
+                bt_ready: (flags & BT_FLAG_READY) != 0,
                 devices,
                 fault,
             })
@@ -4676,6 +4691,7 @@ mod tests {
                 discoverable: true,
                 remaining_s: 118,
                 pairable: true,
+                bt_ready: true,
                 devices: vec![BluetoothDevice {
                     address: "AA:BB:CC:DD:EE:FF".into(),
                     name: "Phone".into(),
@@ -5569,5 +5585,50 @@ mod tests {
             HalFrame::decode(&bad_len),
             Err(ProtocolError::InvalidField("usb_update.len"))
         ));
+    }
+
+    #[test]
+    fn evt_bluetooth_bt_ready_flag_roundtrip_and_legacy_backcompat() {
+        // Legacy wire payload with bit 2 unset (`flags = 0x03`) MUST decode `bt_ready = false`.
+        let mut legacy_payload = Vec::new();
+        legacy_payload.extend_from_slice(&120u16.to_le_bytes());
+        legacy_payload.push(BT_FLAG_DISCOVERABLE | BT_FLAG_PAIRABLE);
+        legacy_payload.push(0);
+        legacy_payload.extend_from_slice(&[0; 4]);
+        push_tlv_str(&mut legacy_payload, tlv_tags::BT_ADAPTER_NAME, "Mazda").unwrap();
+        let legacy_frame = finish_frame(
+            HalOpcode::EvtBluetooth,
+            HalFlags::EVENT,
+            0,
+            0,
+            &legacy_payload,
+        )
+        .unwrap();
+        assert_eq!(
+            HalFrame::decode(&legacy_frame).unwrap(),
+            HalFrame::Event(HalEvent::Bluetooth {
+                adapter_name: "Mazda".into(),
+                discoverable: true,
+                remaining_s: 120,
+                pairable: true,
+                bt_ready: false,
+                devices: Vec::new(),
+                fault: None,
+            })
+        );
+
+        // Ready-only (`flags = BT_FLAG_READY = 1 << 2`) roundtrips cleanly without discoverable/pairable.
+        let ready_only = HalFrame::Event(HalEvent::Bluetooth {
+            adapter_name: "Mazda Connect".into(),
+            discoverable: false,
+            remaining_s: 0,
+            pairable: false,
+            bt_ready: true,
+            devices: Vec::new(),
+            fault: None,
+        });
+        let encoded = ready_only.encode().unwrap();
+        assert_eq!(encoded[MZD_HAL_HDR_SIZE + 2], BT_FLAG_READY);
+        assert_eq!(HalFrame::decode(&encoded).unwrap(), ready_only);
     }
 }

@@ -123,13 +123,9 @@ PCM_STATUS_FILE="${MZD_DIAG_PCM_STATUS_FILE:-/proc/asound/card0/pcm0p/sub0/statu
 PROC_UPTIME_FILE="${MZD_DIAG_PROC_UPTIME:-/proc/uptime}"
 PROC_CMDLINE_FILE="${MZD_DIAG_PROC_CMDLINE:-/proc/cmdline}"
 PROC_INTERRUPTS_FILE="${MZD_DIAG_PROC_INTERRUPTS:-/proc/interrupts}"
+PROC_MOUNTS_FILE="${MZD_DIAG_PROC_MOUNTS:-/proc/mounts}"
 PID_FILE="${MZD_DIAG_PID_FILE:-${RUN_DIR}/drive-diag.pid}"
 FLUSHED_MARKER="${MZD_DIAG_FLUSHED_MARKER:-${RUN_DIR}/drive-diag-flushed}"
-CPRXD_CHECK_TICKS="${MZD_DIAG_CPRXD_CHECK_TICKS:-4}"
-case "$CPRXD_CHECK_TICKS" in
-    ''|*[!0-9]*) CPRXD_CHECK_TICKS=4 ;;
-esac
-[ "$CPRXD_CHECK_TICKS" -lt 1 ] && CPRXD_CHECK_TICKS=1
 STARTUP_HEAVY_MIN_UPTIME_S="${MZD_DIAG_STARTUP_HEAVY_MIN_UPTIME_S:-15}"
 case "$STARTUP_HEAVY_MIN_UPTIME_S" in
     ''|*[!0-9]*) STARTUP_HEAVY_MIN_UPTIME_S=15 ;;
@@ -168,27 +164,64 @@ fi
 POLL_INTERVAL_US="${MZD_DIAG_POLL_US:-500000}"
 DORMANT_SLEEP_S="${MZD_DIAG_DORMANT_SLEEP_S:-5}"
 DORMANT_POLL_US="${MZD_DIAG_DORMANT_POLL_US:-}"
-TELEM_TICKS="${MZD_DIAG_TELEM_TICKS:-20}"   # 20 * 500ms = 10s
-if [ -n "${MZD_DIAG_FLUSH_TICKS:-}" ]; then
-    FLUSH_TICKS="$MZD_DIAG_FLUSH_TICKS"
-    ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-$FLUSH_TICKS}"
-else
-    FLUSH_TICKS=10                                            # 10 * 500ms = 5s (idle)
-    ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-10}"   # 10 * 500ms = 5s (active audio)
-fi
-REV_EXIT_HEAVY_DELAY_TICKS="${MZD_DIAG_REV_EXIT_DELAY_TICKS:-4}"  # 4 * 500ms = 2s post-Reverse calm
 case "$POLL_INTERVAL_US" in ''|*[!0-9]*) POLL_INTERVAL_US=500000 ;; esac
+[ "$POLL_INTERVAL_US" -lt 1000 ] && POLL_INTERVAL_US=1000
+[ "$POLL_INTERVAL_US" -gt 60000000 ] && POLL_INTERVAL_US=60000000
 case "$DORMANT_SLEEP_S" in ''|*[!0-9]*) DORMANT_SLEEP_S=5 ;; esac
 case "$DORMANT_POLL_US" in ''|*[!0-9]*) DORMANT_POLL_US="" ;; esac
-case "$TELEM_TICKS" in ''|*[!0-9]*) TELEM_TICKS=20 ;; esac
-case "$FLUSH_TICKS" in ''|*[!0-9]*) FLUSH_TICKS=10 ;; esac
-case "$ACTIVE_FLUSH_TICKS" in ''|*[!0-9]*) ACTIVE_FLUSH_TICKS="$FLUSH_TICKS" ;; esac
-case "$REV_EXIT_HEAVY_DELAY_TICKS" in ''|*[!0-9]*) REV_EXIT_HEAVY_DELAY_TICKS=4 ;; esac
 [ "$DORMANT_SLEEP_S" -lt 1 ] && DORMANT_SLEEP_S=1
-[ "$TELEM_TICKS" -lt 1 ] && TELEM_TICKS=1
-[ "$FLUSH_TICKS" -lt 1 ] && FLUSH_TICKS=1
-[ "$ACTIVE_FLUSH_TICKS" -lt 1 ] && ACTIVE_FLUSH_TICKS=1
-[ "$REV_EXIT_HEAVY_DELAY_TICKS" -lt 1 ] && REV_EXIT_HEAVY_DELAY_TICKS=1
+
+# Single wall-clock timebase (ms): derive all loop tick counts from POLL_INTERVAL_US
+# so tuning poll cadence never silently drifts intervals (while preserving explicit
+# MZD_DIAG_*_TICKS test overrides).
+TELEM_INTERVAL_MS=10000          # 10 s telemetry JSONL sample
+FLUSH_INTERVAL_MS=5000           # 5 s periodic USB flush (idle)
+ACTIVE_FLUSH_INTERVAL_MS=5000    # 5 s periodic USB flush (active audio)
+CPRXD_CHECK_INTERVAL_MS=1000     # 1 s cprxd audio open/error check
+REV_EXIT_DELAY_MS=2000           # 2 s post-Reverse calm before 1-shot heavy snapshot
+
+TICKS_OUT=1
+_ms_to_poll_ticks() {
+    _mtp_ms="$1"
+    _mtp_ticks=$(( (_mtp_ms * 1000 + POLL_INTERVAL_US - 1) / POLL_INTERVAL_US ))
+    [ "$_mtp_ticks" -lt 1 ] && _mtp_ticks=1
+    TICKS_OUT="$_mtp_ticks"
+}
+
+_resolve_poll_ticks() {
+    _rpt_override="$1"
+    _rpt_ms="$2"
+    case "$_rpt_override" in
+        ''|*[!0-9]*)
+            _ms_to_poll_ticks "$_rpt_ms"
+            ;;
+        *)
+            if [ "$_rpt_override" -lt 1 ]; then
+                TICKS_OUT=1
+            else
+                TICKS_OUT="$_rpt_override"
+            fi
+            ;;
+    esac
+}
+
+_resolve_poll_ticks "${MZD_DIAG_TELEM_TICKS:-}" "$TELEM_INTERVAL_MS"
+TELEM_TICKS="$TICKS_OUT"
+_resolve_poll_ticks "${MZD_DIAG_FLUSH_TICKS:-}" "$FLUSH_INTERVAL_MS"
+FLUSH_TICKS="$TICKS_OUT"
+if [ -n "${MZD_DIAG_ACTIVE_FLUSH_TICKS:-}" ]; then
+    _resolve_poll_ticks "$MZD_DIAG_ACTIVE_FLUSH_TICKS" "$ACTIVE_FLUSH_INTERVAL_MS"
+    ACTIVE_FLUSH_TICKS="$TICKS_OUT"
+elif [ -n "${MZD_DIAG_FLUSH_TICKS:-}" ]; then
+    ACTIVE_FLUSH_TICKS="$FLUSH_TICKS"
+else
+    _ms_to_poll_ticks "$ACTIVE_FLUSH_INTERVAL_MS"
+    ACTIVE_FLUSH_TICKS="$TICKS_OUT"
+fi
+_resolve_poll_ticks "${MZD_DIAG_CPRXD_CHECK_TICKS:-}" "$CPRXD_CHECK_INTERVAL_MS"
+CPRXD_CHECK_TICKS="$TICKS_OUT"
+_resolve_poll_ticks "${MZD_DIAG_REV_EXIT_DELAY_TICKS:-}" "$REV_EXIT_DELAY_MS"
+REV_EXIT_HEAVY_DELAY_TICKS="$TICKS_OUT"
 CR=$(printf '\r')
 
 MAX_BOOT_DIRS="${MZD_DIAG_MAX_BOOTS:-50}"
@@ -240,16 +273,80 @@ cleanup_stage_dir() {
 }
 
 is_mountpoint_active() {
-    mp="$1"
-    [ -r /proc/mounts ] || return 1
-    awk -v tgt="$mp" '$2 == tgt { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/mounts 2>/dev/null
+    _ima_mp="$1"
+    [ -n "$_ima_mp" ] && [ -r "$PROC_MOUNTS_FILE" ] || return 1
+    while read -r _ima_src _ima_tgt _ima_rest; do
+        if [ "$_ima_tgt" = "$_ima_mp" ]; then
+            return 0
+        fi
+    done < "$PROC_MOUNTS_FILE" 2>/dev/null
+    return 1
+}
+
+# Zero-fork `/proc/mounts` check: returns 0 iff `$1` is already mounted `ro` elsewhere
+# (e.g. `mzdd`'s `/run/mzd/usb-bundle/sdXN` RO bundle mount). Allows `--locked-flush`
+# to skip the doomed initial `mount -o rw` (eliminating Linux 7 VFS
+# `Can't mount, would change RO state` dmesg spam on every flush) and cleanly
+# mount `ro` -> `remount,rw` -> flush -> `sync` -> `remount,ro` -> `umount`.
+is_dev_mounted_ro() {
+    _imr_dev="$1"
+    [ -n "$_imr_dev" ] && [ -r "$PROC_MOUNTS_FILE" ] || return 1
+    while read -r _imr_src _imr_tgt _imr_fs _imr_opts _imr_rest; do
+        if [ "$_imr_src" = "$_imr_dev" ]; then
+            case ",${_imr_opts}," in
+                *,ro,*) return 0 ;;
+            esac
+        fi
+    done < "$PROC_MOUNTS_FILE" 2>/dev/null
+    return 1
+}
+
+mount_diag_dev_rw() {
+    _mdd_dev="$1"
+    MOUNTED_BY_US=0
+    MOUNTED_RW=0
+    if is_dev_mounted_ro "$_mdd_dev"; then
+        if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$_mdd_dev" "$MNT_DIR" 2>/dev/null; then
+            MOUNTED_BY_US=1
+            if mount -o remount,rw,noatime,sync,nosuid,nodev,noexec "$MNT_DIR" 2>/dev/null; then
+                MOUNTED_RW=1
+                return 0
+            fi
+        fi
+        return 1
+    fi
+    if mount -t vfat -o rw,noatime,sync,nosuid,nodev,noexec "$_mdd_dev" "$MNT_DIR" 2>/dev/null; then
+        MOUNTED_BY_US=1
+        MOUNTED_RW=1
+        return 0
+    elif mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$_mdd_dev" "$MNT_DIR" 2>/dev/null; then
+        # Fallback for races where another consumer mounted `$_mdd_dev` RO between our
+        # `/proc/mounts` check and `mount -o rw` (e.g. concurrent `mzdd` bundle attach).
+        MOUNTED_BY_US=1
+        if mount -o remount,rw,noatime,sync,nosuid,nodev,noexec "$MNT_DIR" 2>/dev/null; then
+            MOUNTED_RW=1
+            return 0
+        fi
+    fi
+    return 1
 }
 
 cleanup_mount() {
     if [ "$MOUNTED_BY_US" -eq 1 ]; then
         if [ "$MOUNTED_RW" -eq 1 ]; then
-            sync
-            mount -o remount,ro "$MNT_DIR" 2>/dev/null || true
+            remount_ro_ok=0
+            for _r in 1 2 3; do
+                sync
+                if mount -o remount,ro,noatime,nosuid,nodev,noexec "$MNT_DIR" 2>/dev/null \
+                    || mount -o remount,ro "$MNT_DIR" 2>/dev/null; then
+                    remount_ro_ok=1
+                    break
+                fi
+                usleep 50000 2>/dev/null || sleep 1
+            done
+            if [ "$remount_ro_ok" -ne 1 ]; then
+                echo "DRIVE_DIAG_WARN: remount,ro failed for $MNT_DIR after 3 retries" >&2
+            fi
             sync
         fi
         umount_ok=0
@@ -473,32 +570,6 @@ read_shm_demand() {
         esac
     fi
     echo "absent"
-}
-
-read_reverse_state() {
-    if [ -f "$REV_FILE" ] && [ ! -L "$REV_FILE" ] && [ -r "$REV_FILE" ]; then
-        v=""
-        read -r v < "$REV_FILE" 2>/dev/null || v=""
-        v="${v%"$CR"}"
-        case "$v" in
-            1|true|TRUE|on|ON) echo "1"; return 0 ;;
-            *) echo "0"; return 0 ;;
-        esac
-    fi
-    # Secondary Reverse signal: mzdd sets CamShmHeader demand word (offset 28) = 1
-    # whenever BackupCamera is active (covers GPIO43, VIP Reverse, AND mzdctl reverse override).
-    if [ "$(read_shm_demand)" = "1" ]; then
-        echo "1"
-        return 0
-    fi
-    # Tertiary Reverse signal: Mainline Linux 7 raw GPIO43 (DI_VIP_SHIFTR, raw active-HIGH: 1=Reverse)
-    if [ -f "$GPIO43_FILE" ] && [ ! -L "$GPIO43_FILE" ] && [ -r "$GPIO43_FILE" ]; then
-        v=""
-        read -r v < "$GPIO43_FILE" 2>/dev/null || v=""
-        v="${v%"$CR"}"
-        [ "$v" = "1" ] && { echo "1"; return 0; }
-    fi
-    echo "0"
 }
 
 is_pcm_audio_running() {
@@ -1786,22 +1857,7 @@ elif [ "$LOCKED_ACTION" = "flush" ]; then
         umount "$MNT_DIR" 2>/dev/null || exit 1
     fi
     flush_rc=1
-    mount_rw_ok=0
-    if mount -t vfat -o rw,noatime,sync,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
-        MOUNTED_BY_US=1
-        MOUNTED_RW=1
-        mount_rw_ok=1
-    elif mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
-        # Handle `-EBUSY` (`SB_RDONLY`) when BOOT_DEV is already mounted RO elsewhere (e.g. /mnt/usb):
-        # mount RO, briefly remount RW+sync for the <100 ms copy, then restore RO in cleanup_mount.
-        MOUNTED_BY_US=1
-        MOUNTED_RW=0
-        if mount -o remount,rw,noatime,sync,nosuid,nodev,noexec "$MNT_DIR" 2>/dev/null; then
-            MOUNTED_RW=1
-            mount_rw_ok=1
-        fi
-    fi
-    if [ "$mount_rw_ok" -eq 1 ]; then
+    if mount_diag_dev_rw "$BOOT_DEV"; then
         # Re-verify regular marker before writing (fail-closed if drive swapped!)
         if has_diag_marker "$MNT_DIR"; then
             if flush_snapshot_to_dir "$MNT_DIR"; then
@@ -1858,9 +1914,9 @@ if [ "$AUTO_SCAN" -eq 0 ]; then
         fi
     fi
     DIAG_ATTACHED=1
-    echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS max_boots=$MAX_BOOT_DIRS"
+    echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS cprxd_check_ticks=$CPRXD_CHECK_TICKS rev_exit_delay_ticks=$REV_EXIT_HEAVY_DELAY_TICKS max_boots=$MAX_BOOT_DIRS"
 else
-    echo "DRIVE_DIAG_AUTOSCAN_START: mode=dormant dormant_sleep_s=$DORMANT_SLEEP_S poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS max_boots=$MAX_BOOT_DIRS"
+    echo "DRIVE_DIAG_AUTOSCAN_START: mode=dormant dormant_sleep_s=$DORMANT_SLEEP_S poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS cprxd_check_ticks=$CPRXD_CHECK_TICKS rev_exit_delay_ticks=$REV_EXIT_HEAVY_DELAY_TICKS max_boots=$MAX_BOOT_DIRS"
     if ! is_reverse_fast_active && try_attach_diag_target; then
         DIAG_ATTACHED=1
         echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} mode=auto-scan"
@@ -2003,8 +2059,7 @@ while [ "$STOP_REQ" -eq 0 ]; do
             fi
         fi
         prev_rev="$cur_rev"
-    fi
-    if [ "$cur_rev" -eq 0 ] && [ "$rev_exit_heavy_countdown" -gt 0 ]; then
+    elif [ "$cur_rev" -eq 0 ] && [ "$rev_exit_heavy_countdown" -gt 0 ]; then
         rev_exit_heavy_countdown=$((rev_exit_heavy_countdown - 1))
         if [ "$rev_exit_heavy_countdown" -eq 0 ] && [ "$rev_exit_heavy_done" -eq 0 ]; then
             rev_exit_heavy_done=1

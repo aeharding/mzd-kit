@@ -192,7 +192,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0009` | `EvtWatchdogHeartbeat` | `16 B` | `seq:u32`, `uptime_ms:u64` (offset 8) |
 | `0x000A` | `EvtVehicle` | `12 B` | `speed_kph_x10:u16`, `steering_deg_x10:i16`, `gear`, `dimmer_level`, `flags` (`parking_brake/night_mode`) |
 | `0x000B` | `EvtTuner` | `12 B` | `freq_khz:u32`, `band`, `signal:0..=100`, `hd_subchannel` (`0xFF`=none), `flags` (`stereo`) + opt `STATION_NAME`, `RADIO_TEXT`, `PTY_TEXT` |
-| `0x000C` | `EvtBluetooth` | `8 B` | `remaining_s:u16`, `flags` (`discoverable/pairable`) + `BT_ADAPTER_NAME`, `BT_DEVICE`*, opt `BT_FAULT` |
+| `0x000C` | `EvtBluetooth` | `8 B` | `remaining_s:u16`, `flags` (`discoverable/pairable/bt_ready`) + `BT_ADAPTER_NAME`, `BT_DEVICE`*, opt `BT_FAULT` |
 | `0x000D` | `EvtBtSspRequest` | `4 B` | `passkey:u32` (`0..=999999`) + `BT_ADDRESS`, `BT_NAME` |
 | `0x000E` | `EvtBtSspCleared` | `0 B` | Dismiss SSP confirmation |
 | `0x000F` | `EvtVehicleSetting` | `8 B` | `value_kind:u8` (`0`=bool, `1`=i32), `key_id:u16` (`MZD_VEH_SETTING_*`, `0`=custom TLV), `value_i32:i32` + opt `SETTING_KEY` |

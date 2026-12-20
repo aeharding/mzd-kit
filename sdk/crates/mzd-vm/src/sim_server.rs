@@ -750,6 +750,7 @@ impl ApiMockState {
             discoverable: self.bt_discoverable,
             remaining_s: self.bt_remaining_s,
             pairable: self.bt_pairable,
+            bt_ready: true,
             devices: self.bt_devices.clone(),
             fault: None,
         }

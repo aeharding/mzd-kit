@@ -2039,7 +2039,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "EvtBluetooth",
             is_command: false,
             payload_spec: "`8 B`",
-            wire_details: "`remaining_s:u16`, `flags` (`discoverable/pairable`) + `BT_ADAPTER_NAME`, `BT_DEVICE`*, opt `BT_FAULT`",
+            wire_details: "`remaining_s:u16`, `flags` (`discoverable/pairable/bt_ready`) + `BT_ADAPTER_NAME`, `BT_DEVICE`*, opt `BT_FAULT`",
             site_brief: "adapter state, bonded devices & fault TLV",
             capability: CapabilityId::BluetoothPairingAndDevices,
         },

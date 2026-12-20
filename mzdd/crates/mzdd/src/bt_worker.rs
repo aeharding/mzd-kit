@@ -295,7 +295,7 @@ pub fn export_bt_adapter_name_atomic(path: &Path, adapter_name: &str) -> std::io
 pub mod linux {
     use crate::bluez_dbus::{
         is_valid_bt_mac, mac_from_device_path, BluezDbusClient, BluezDbusEvent, DbusError,
-        UnixDbusTransport, DBUS_SYSTEM_SOCKET_PATHS,
+        DbusTransport, UnixDbusTransport, DBUS_SYSTEM_SOCKET_PATHS,
     };
     use mzdd_core::engine::{BtBackendUpdate, BtHwCommand};
     use std::io;
@@ -359,13 +359,14 @@ pub mod linux {
             .any(|p| Path::new(p).exists())
     }
 
-    struct DbusWorker<F: Fn(BtBackendUpdate)> {
+    struct DbusWorker<F: Fn(BtBackendUpdate), T: DbusTransport = UnixDbusTransport> {
         adapter_name: String,
         sync_on_pair_change: bool,
+        apply_mgmt_cod: bool,
         cmd_rx: Receiver<BtHwCommand>,
         stop: Arc<AtomicBool>,
         on_update: F,
-        client: Option<BluezDbusClient<UnixDbusTransport>>,
+        client: Option<BluezDbusClient<T>>,
         bootstrapped: bool,
         next_connect_at: Instant,
         next_bootstrap_at: Instant,
@@ -379,7 +380,7 @@ pub mod linux {
         last_bootstrap_warn_at: Option<Instant>,
     }
 
-    impl<F: Fn(BtBackendUpdate)> DbusWorker<F> {
+    impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
         fn new(
             adapter_name: String,
             sync_on_pair_change: bool,
@@ -391,6 +392,7 @@ pub mod linux {
             Self {
                 adapter_name,
                 sync_on_pair_change,
+                apply_mgmt_cod: true,
                 cmd_rx,
                 stop,
                 on_update,
@@ -434,11 +436,19 @@ pub mod linux {
             self.backoff_ms = (self.backoff_ms * 2).min(2_000);
         }
 
+        fn mark_not_bootstrapped(&mut self) {
+            let was_bootstrapped = self.bootstrapped;
+            self.bootstrapped = false;
+            if was_bootstrapped {
+                self.emit(BtBackendUpdate::Ready(false));
+            }
+        }
+
         fn on_err(&mut self, ctx: &str, err: DbusError) {
             if err.is_transport_fatal() {
                 eprintln!("mzdd: bluez dbus disconnected ({ctx}): {err}");
                 self.client = None;
-                self.bootstrapped = false;
+                self.mark_not_bootstrapped();
                 self.bump_connect_backoff(Instant::now());
             } else {
                 eprintln!("mzdd: bluez dbus warn ({ctx}): {err}");
@@ -448,7 +458,7 @@ pub mod linux {
         fn call_client<R>(
             &mut self,
             ctx: &str,
-            f: impl FnOnce(&mut BluezDbusClient<UnixDbusTransport>) -> Result<R, DbusError>,
+            f: impl FnOnce(&mut BluezDbusClient<T>) -> Result<R, DbusError>,
         ) {
             if !self.bootstrapped {
                 return;
@@ -551,35 +561,21 @@ pub mod linux {
                     }
                     BluezDbusEvent::BluezOwnerChanged { online } => {
                         eprintln!("mzdd: bluez owner changed online={online}");
-                        self.bootstrapped = false;
+                        self.mark_not_bootstrapped();
                         if online {
                             self.next_bootstrap_at = Instant::now();
                         }
+                    }
+                    BluezDbusEvent::AdapterRemoved => {
+                        eprintln!("mzdd: bluez adapter removed; marking bt_ready=false");
+                        self.mark_not_bootstrapped();
+                        self.next_bootstrap_at = Instant::now() + Duration::from_millis(250);
                     }
                 }
             }
         }
 
-        fn connect_and_bootstrap(&mut self, now: Instant) {
-            if self.client.is_none() && now >= self.next_connect_at {
-                if dbus_socket_present() {
-                    match BluezDbusClient::connect_system_bus() {
-                        Ok(c) => {
-                            eprintln!("mzdd: bluez dbus connected unique={}", c.unique_name());
-                            self.client = Some(c);
-                            self.bootstrapped = false;
-                            self.backoff_ms = 250;
-                            self.next_bootstrap_at = now;
-                        }
-                        Err(e) => {
-                            eprintln!("mzdd: bluez dbus connect warn: {e}");
-                            self.bump_connect_backoff(now);
-                        }
-                    }
-                } else {
-                    self.bump_connect_backoff(now);
-                }
-            }
+        fn try_bootstrap_connected(&mut self, now: Instant) {
             if !self.bootstrapped && now >= self.next_bootstrap_at {
                 let alias = self.adapter_name.clone();
                 let res = match self.client.as_mut() {
@@ -615,26 +611,37 @@ pub mod linux {
                         // unless a registered UUID carries `svc_hint = 0x20`. Re-register BlueZ's
                         // own PnP UUID (`0x1200`) with `svc_hint = 0x20` right after adapter bootstrap
                         // so iOS BT Settings discovers `Class: 0x00200408` immediately (0 fake audio UUIDs!).
-                        let hci_index = mzd_hal_mazda_gen1::linux_hw::hci_index_from_adapter_path(
-                            &adapter_path,
-                        );
-                        match mzd_hal_mazda_gen1::linux_hw::ensure_bt_audio_service_class(hci_index)
-                        {
-                            Ok(cod) => eprintln!(
-                                "mzdd: bluez MGMT Audio service class applied hci{hci_index} cod=0x{cod:06x}"
-                            ),
-                            Err(err) => eprintln!(
-                                "mzdd: bluez MGMT Audio service class WARN hci{hci_index}: {err}"
-                            ),
+                        if self.apply_mgmt_cod {
+                            let hci_index =
+                                mzd_hal_mazda_gen1::linux_hw::hci_index_from_adapter_path(
+                                    &adapter_path,
+                                );
+                            match mzd_hal_mazda_gen1::linux_hw::ensure_bt_audio_service_class(
+                                hci_index,
+                            ) {
+                                Ok(cod) => eprintln!(
+                                    "mzdd: bluez MGMT Audio service class applied hci{hci_index} cod=0x{cod:06x}"
+                                ),
+                                Err(err) => eprintln!(
+                                    "mzdd: bluez MGMT Audio service class WARN hci{hci_index}: {err}"
+                                ),
+                            }
                         }
                         if self.desired_discoverable {
                             let timeout_s = self.desired_timeout_s;
                             self.call_client("bootstrap_start_pairing", |c| {
                                 c.set_discoverable(true, timeout_s)
                             });
-                            self.poll_bus();
                         } else if self.desired_pairable {
                             self.call_client("bootstrap_pairable", |c| c.set_pairable(true));
+                        }
+                        // Drain `bootstrap_bluez()`'s initial `AdapterAliasChanged`,
+                        // `PairedDevicesChanged`, and `AdapterStateChanged` snapshot STRICTLY
+                        // BEFORE emitting `BtBackendUpdate::Ready(true)` so guests NEVER observe
+                        // `bt_ready=true` with a stale empty `devices=[]` list!
+                        self.poll_bus();
+                        if self.bootstrapped {
+                            self.emit(BtBackendUpdate::Ready(true));
                         }
                         if let Some(addr) = self.pending_connect_addr.take() {
                             self.handle_connect_cmd(addr);
@@ -823,6 +830,31 @@ pub mod linux {
                 }
             }
         }
+    }
+
+    impl<F: Fn(BtBackendUpdate)> DbusWorker<F, UnixDbusTransport> {
+        fn connect_and_bootstrap(&mut self, now: Instant) {
+            if self.client.is_none() && now >= self.next_connect_at {
+                if dbus_socket_present() {
+                    match BluezDbusClient::connect_system_bus() {
+                        Ok(c) => {
+                            eprintln!("mzdd: bluez dbus connected unique={}", c.unique_name());
+                            self.client = Some(c);
+                            self.bootstrapped = false;
+                            self.backoff_ms = 250;
+                            self.next_bootstrap_at = now;
+                        }
+                        Err(e) => {
+                            eprintln!("mzdd: bluez dbus connect warn: {e}");
+                            self.bump_connect_backoff(now);
+                        }
+                    }
+                } else {
+                    self.bump_connect_backoff(now);
+                }
+            }
+            self.try_bootstrap_connected(now);
+        }
 
         fn run(mut self) {
             while !self.stop.load(Ordering::Relaxed) {
@@ -847,6 +879,141 @@ pub mod linux {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Mutex;
+
+        #[test]
+        fn worker_emits_ready_false_on_owner_lost_adapter_removed_and_fatal_disconnect() {
+            let (_tx, rx) = mpsc::sync_channel::<BtHwCommand>(8);
+            let stop = Arc::new(AtomicBool::new(false));
+            let updates: Arc<Mutex<Vec<BtBackendUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+            let updates_cb = Arc::clone(&updates);
+            let mut worker: DbusWorker<_, UnixDbusTransport> =
+                DbusWorker::new("Mazda Greenlight".to_string(), false, rx, stop, move |u| {
+                    updates_cb.lock().unwrap().push(u)
+                });
+            worker.apply_mgmt_cod = false;
+
+            // Pre-bootstrap owner/adapter transitions must NOT spam redundant `Ready(false)`.
+            worker.forward_events(vec![BluezDbusEvent::BluezOwnerChanged { online: false }]);
+            worker.forward_events(vec![BluezDbusEvent::AdapterRemoved]);
+            assert!(updates.lock().unwrap().is_empty());
+
+            // Once bootstrapped, `BluezOwnerChanged { online: false }` MUST clear `bootstrapped`
+            // and emit `Ready(false)`.
+            worker.bootstrapped = true;
+            worker.forward_events(vec![BluezDbusEvent::BluezOwnerChanged { online: false }]);
+            assert!(!worker.bootstrapped);
+            assert_eq!(
+                *updates.lock().unwrap(),
+                vec![BtBackendUpdate::Ready(false)]
+            );
+            updates.lock().unwrap().clear();
+
+            // `AdapterRemoved` while bootstrapped MUST emit `Ready(false)`.
+            worker.bootstrapped = true;
+            worker.forward_events(vec![BluezDbusEvent::AdapterRemoved]);
+            assert!(!worker.bootstrapped);
+            assert_eq!(
+                *updates.lock().unwrap(),
+                vec![BtBackendUpdate::Ready(false)]
+            );
+            updates.lock().unwrap().clear();
+
+            // Fatal transport error while bootstrapped MUST emit `Ready(false)`.
+            worker.bootstrapped = true;
+            worker.on_err("poll", DbusError::Disconnected);
+            assert!(!worker.bootstrapped);
+            assert_eq!(
+                *updates.lock().unwrap(),
+                vec![BtBackendUpdate::Ready(false)]
+            );
+        }
+
+        #[test]
+        fn worker_bootstrap_delivers_paired_devices_strictly_before_ready_true() {
+            let (_tx, rx) = mpsc::sync_channel::<BtHwCommand>(8);
+            let stop = Arc::new(AtomicBool::new(false));
+            let updates: Arc<Mutex<Vec<BtBackendUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+            let updates_cb = Arc::clone(&updates);
+            let mut worker =
+                DbusWorker::new("Mazda Greenlight".to_string(), false, rx, stop, move |u| {
+                    updates_cb.lock().unwrap().push(u)
+                });
+            worker.apply_mgmt_cod = false;
+            worker.client = Some(crate::bluez_dbus::tests::mock_client_for_worker_test(
+                &[("02:00:00:00:00:77", "Driver iPhone")],
+                true,
+            ));
+
+            // While `org.bluez` has no owner (`bluetoothd` not up yet), bootstrap returns Ok(false)
+            // and MUST NOT emit `Ready(true)`.
+            let t0 = Instant::now();
+            worker.try_bootstrap_connected(t0);
+            assert!(!worker.bootstrapped);
+            assert!(updates.lock().unwrap().is_empty());
+
+            // Once `bluetoothd` claims `org.bluez`, bootstrap MUST emit `Devices([Driver iPhone])`
+            // strictly BEFORE `Ready(true)` so `MzdCoreEngine` NEVER emits `bt_ready=true, devices=[]`!
+            worker.client.as_mut().unwrap().transport_mut().bluez_absent = false;
+            worker.next_bootstrap_at = t0;
+            worker.try_bootstrap_connected(t0);
+            assert!(worker.bootstrapped);
+
+            let seq = updates.lock().unwrap().clone();
+            let dev_idx = seq
+                .iter()
+                .position(|u| {
+                    matches!(
+                        u,
+                        BtBackendUpdate::Devices(devs)
+                            if devs.len() == 1 && devs[0].address == "02:00:00:00:00:77"
+                    )
+                })
+                .expect("expected paired Devices snapshot during bootstrap");
+            let ready_idx = seq
+                .iter()
+                .position(|u| matches!(u, BtBackendUpdate::Ready(true)))
+                .expect("expected Ready(true) after bootstrap");
+            assert!(
+                dev_idx < ready_idx,
+                "Devices must be emitted strictly before Ready(true): seq={seq:?}"
+            );
+
+            // Feed exact worker sequence into hardware-mode `MzdCoreEngine` and verify ZERO
+            // intermediate `HalEvent::Bluetooth { bt_ready: true, devices: [] }` events!
+            let mut eng = mzdd_core::engine::MzdCoreEngine::new(
+                mzdd_core::engine::EngineConfig {
+                    bt_adapter_name: "Mazda Greenlight".to_string(),
+                    ..Default::default()
+                },
+                Arc::new(mzdd_core::reverse::DualSourceReverse::new()),
+            );
+            let mut saw_ready_with_phone = false;
+            for (idx, upd) in seq.into_iter().enumerate() {
+                let out = eng.on_bt_backend_update(upd, 1_000 + idx as u64);
+                for ev in out.hal_events {
+                    if let mzd_protocol::HalEvent::Bluetooth {
+                        bt_ready, devices, ..
+                    } = ev
+                    {
+                        if bt_ready {
+                            assert_eq!(
+                                devices.len(),
+                                1,
+                                "NEVER emit bt_ready=true with empty devices while phone is paired!"
+                            );
+                            saw_ready_with_phone = true;
+                        }
+                    }
+                }
+            }
+            assert!(saw_ready_with_phone);
         }
     }
 }

@@ -1132,6 +1132,7 @@ mod tests {
                 discoverable: true,
                 remaining_s: 120,
                 pairable: true,
+                bt_ready: true,
                 devices: vec![mzd_protocol::BluetoothDevice {
                     address: "AA:BB:CC:DD:EE:FF".into(),
                     name: "Phone".into(),

@@ -667,9 +667,13 @@ struct mzd_evt_tuner {
     uint8_t  _reserved[4];  /* 8..12 0 */
 };
 
+#define MZD_BT_FLAG_DISCOVERABLE (1u << 0)
+#define MZD_BT_FLAG_PAIRABLE     (1u << 1)
+#define MZD_BT_FLAG_READY        (1u << 2) /* 1 once bluetoothd is online, bootstrapped, and fault-free */
+
 struct mzd_evt_bluetooth {
     uint16_t remaining_s;  /* 0..2 */
-    uint8_t  flags;        /* 2 bit0=discoverable, bit1=pairable */
+    uint8_t  flags;        /* 2 MZD_BT_FLAG_* (bit0=discoverable, bit1=pairable, bit2=bt_ready) */
     uint8_t  _pad;         /* 3 0 */
     uint8_t  _reserved[4]; /* 4..8 0 */
 };

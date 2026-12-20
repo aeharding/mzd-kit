@@ -719,11 +719,13 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             discoverable,
             remaining_s,
             pairable,
+            bt_ready,
             devices,
             fault,
         } => format!(
-            "[hal]   bluetooth adapter={} disc={}({}s) pair={} devices={} fault={}",
+            "[hal]   bluetooth adapter={} ready={} disc={}({}s) pair={} devices={} fault={}",
             adapter_name,
+            bt_ready,
             discoverable,
             remaining_s,
             pairable,
@@ -1068,6 +1070,7 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             discoverable,
             remaining_s,
             pairable,
+            bt_ready,
             devices,
             fault,
         } => {
@@ -1087,7 +1090,7 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             }
             devs.push(']');
             format!(
-                "{{\"source\":\"hal\",\"type\":\"bluetooth\",\"adapter_name\":{},\"discoverable\":{discoverable},\"remaining_s\":{remaining_s},\"pairable\":{pairable},\"devices\":{devs},\"fault\":{}}}",
+                "{{\"source\":\"hal\",\"type\":\"bluetooth\",\"adapter_name\":{},\"bt_ready\":{bt_ready},\"discoverable\":{discoverable},\"remaining_s\":{remaining_s},\"pairable\":{pairable},\"devices\":{devs},\"fault\":{}}}",
                 json_escape(adapter_name),
                 opt_json_str(fault)
             )

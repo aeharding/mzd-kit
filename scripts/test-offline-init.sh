@@ -5987,7 +5987,7 @@ wait "$W17_DIAG_PID" 2>/dev/null || true
 W17_HAS_SHUTDOWN_HEAVY=0
 grep -Fq 'heavy_probe reason=shutdown' "${W17_DIAG}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null && W17_HAS_SHUTDOWN_HEAVY=1
 
-if grep -Fq 'telem_ticks=20 flush_ticks=10 active_flush_ticks=10' "$W17_DIAG_OUT" \
+if grep -Fq 'telem_ticks=334 flush_ticks=167 active_flush_ticks=167' "$W17_DIAG_OUT" \
     && [ "$W17_PID_VAL" = "$W17_DIAG_PID" ] \
     && [ "$W17_USR1_OK" -eq 1 ] \
     && [ "$W17_ALIVE_AFTER_USR1" -eq 1 ] \
@@ -6295,6 +6295,207 @@ if [ -f "$P0025" ] \
     pass "Wave 20A fast BT.656 VIDIOC_STREAMON (21p-1): kernel 0025 registered in build-base-image.sh + mzd-cam ioctl_ms telemetry & 10 ms idle poll verified"
 else
     fail "Wave 20A fast BT.656 VIDIOC_STREAMON (21p-1): patch 0025 (${p25_hits} refs) or mzd-cam markers missing!"
+fi
+
+# ---------------------------------------------------------------------------
+# 21q (Wave 21A): drive-diag.sh RO-mount dmesg-spam elimination, single ms
+#                 timebase derivation, dead read_reverse_state removal, and
+#                 rev_exit_heavy_countdown off-by-1 fix
+# ---------------------------------------------------------------------------
+W21_DIR="${TMP_ROOT}/w21a"
+mkdir -p "${W21_DIR}/bin" "${W21_DIR}/usb" "${W21_DIR}/logs" "${W21_DIR}/run" "${W21_DIR}/stage"
+: > "${W21_DIR}/usb/MZD_DRIVE_DIAG"
+printf '25.00 50.00\n' > "${W21_DIR}/proc-uptime"
+printf '0\n' > "${W21_DIR}/rev"
+printf '0\n' > "${W21_DIR}/gpio43"
+
+# 21q-1: Zero-fork `is_dev_mounted_ro` + `mount_diag_dev_rw` + `cleanup_mount`
+#        skips doomed `mount -o rw` when USB is already mounted RO (e.g. /run/mzd/usb-bundle/sda1),
+#        does not false-positive on `errors=remount-ro`, and runs `remount,ro` strictly BEFORE `umount`!
+cat > "${W21_DIR}/proc-mounts" << 'W21_PM_EOF'
+/dev/root / ext4 ro,noatime 0 0
+/dev/sda1 /run/mzd/usb-bundle/sda1 vfat ro,nosuid,nodev,noexec,relatime 0 0
+/dev/sdb1 /mnt/other ext4 rw,errors=remount-ro,noatime 0 0
+W21_PM_EOF
+
+awk '
+    /^is_mountpoint_active\(\)/ { p = 1 }
+    p { print }
+    p && /^    if \[ "\$LOCK_HELD" -eq 1 \]; then/ { print "        :"; print "    fi"; print "}"; exit }
+' "${INIT_DIR}/drive-diag.sh" > "${W21_DIR}/mount-fns.sh"
+
+cat > "${W21_DIR}/bin/mount" << 'W21_MNT_EOF'
+#!/bin/sh
+printf 'MOUNT %s\n' "$*" >> "$W21_MNT_LOG"
+case "${W21_FAIL_PATTERN:-}" in
+    '') exit 0 ;;
+    *)
+        case "$*" in
+            *$W21_FAIL_PATTERN*) exit 32 ;;
+        esac
+        exit 0
+        ;;
+esac
+W21_MNT_EOF
+cat > "${W21_DIR}/bin/umount" << 'W21_UMNT_EOF'
+#!/bin/sh
+printf 'UMOUNT %s\n' "$*" >> "$W21_MNT_LOG"
+exit 0
+W21_UMNT_EOF
+cat > "${W21_DIR}/bin/sync" << 'W21_SYNC_EOF'
+#!/bin/sh
+printf 'SYNC\n' >> "$W21_MNT_LOG"
+exit 0
+W21_SYNC_EOF
+chmod +x "${W21_DIR}/bin/mount" "${W21_DIR}/bin/umount" "${W21_DIR}/bin/sync"
+
+# Case A: /dev/sda1 already mounted RO at /run/mzd/usb-bundle/sda1 -> ZERO `mount -t vfat -o rw` calls!
+W21_LOG_A="${W21_DIR}/mnt-a.log"
+: > "$W21_LOG_A"
+W21_CASE_A_RC=0
+PATH="${W21_DIR}/bin:${PATH}" W21_MNT_LOG="$W21_LOG_A" sh -c '
+    PROC_MOUNTS_FILE="'"${W21_DIR}/proc-mounts"'"
+    MNT_DIR="/tmp/w21-mnt"
+    MOUNTED_BY_US=0
+    MOUNTED_RW=0
+    LOCK_HELD=0
+    . "'"${W21_DIR}/mount-fns.sh"'"
+    is_dev_mounted_ro /dev/sda1 || exit 10
+    ! is_dev_mounted_ro /dev/sdb1 || exit 11
+    ! is_dev_mounted_ro /dev/sdc1 || exit 12
+    is_mountpoint_active /run/mzd/usb-bundle/sda1 || exit 13
+    ! is_mountpoint_active /tmp/w21-mnt || exit 14
+    mount_diag_dev_rw /dev/sda1 || exit 15
+    [ "$MOUNTED_BY_US" -eq 1 ] && [ "$MOUNTED_RW" -eq 1 ] || exit 16
+    cleanup_mount
+    [ "$MOUNTED_BY_US" -eq 0 ] && [ "$MOUNTED_RW" -eq 0 ] || exit 17
+' || W21_CASE_A_RC=$?
+W21_A_REMOUNT_RO_LN=$(grep -n '^MOUNT -o remount,ro,' "$W21_LOG_A" | head -n 1 | cut -d: -f1)
+W21_A_UMOUNT_LN=$(grep -n '^UMOUNT /tmp/w21-mnt' "$W21_LOG_A" | head -n 1 | cut -d: -f1)
+
+# Case B: /dev/sdc1 NOT mounted elsewhere -> direct `mount -t vfat -o rw` then `remount,ro` before `umount`
+W21_LOG_B="${W21_DIR}/mnt-b.log"
+: > "$W21_LOG_B"
+W21_CASE_B_RC=0
+PATH="${W21_DIR}/bin:${PATH}" W21_MNT_LOG="$W21_LOG_B" sh -c '
+    PROC_MOUNTS_FILE="'"${W21_DIR}/proc-mounts"'"
+    MNT_DIR="/tmp/w21-mnt"
+    MOUNTED_BY_US=0
+    MOUNTED_RW=0
+    LOCK_HELD=0
+    . "'"${W21_DIR}/mount-fns.sh"'"
+    mount_diag_dev_rw /dev/sdc1 || exit 20
+    cleanup_mount
+' || W21_CASE_B_RC=$?
+
+# Case C: Concurrent RO mount race (`/dev/sdd1` absent from proc-mounts, `mount -o rw` fails) ->
+#         clean fallback to `mount -o ro` -> `remount,rw` -> `remount,ro` -> `umount`!
+W21_LOG_C="${W21_DIR}/mnt-c.log"
+: > "$W21_LOG_C"
+W21_CASE_C_RC=0
+PATH="${W21_DIR}/bin:${PATH}" W21_MNT_LOG="$W21_LOG_C" W21_FAIL_PATTERN="-o rw," sh -c '
+    PROC_MOUNTS_FILE="'"${W21_DIR}/proc-mounts"'"
+    MNT_DIR="/tmp/w21-mnt"
+    MOUNTED_BY_US=0
+    MOUNTED_RW=0
+    LOCK_HELD=0
+    . "'"${W21_DIR}/mount-fns.sh"'"
+    mount_diag_dev_rw /dev/sdd1 || exit 30
+    cleanup_mount
+' || W21_CASE_C_RC=$?
+
+if [ "$W21_CASE_A_RC" -eq 0 ] \
+    && [ "$W21_CASE_B_RC" -eq 0 ] \
+    && [ "$W21_CASE_C_RC" -eq 0 ] \
+    && ! grep -Fq 'MOUNT -t vfat -o rw,' "$W21_LOG_A" \
+    && grep -Fq 'MOUNT -t vfat -o ro,noatime,nosuid,nodev,noexec /dev/sda1 /tmp/w21-mnt' "$W21_LOG_A" \
+    && grep -Fq 'MOUNT -o remount,rw,noatime,sync,nosuid,nodev,noexec /tmp/w21-mnt' "$W21_LOG_A" \
+    && [ -n "$W21_A_REMOUNT_RO_LN" ] && [ -n "$W21_A_UMOUNT_LN" ] && [ "$W21_A_REMOUNT_RO_LN" -lt "$W21_A_UMOUNT_LN" ] \
+    && grep -Fq 'MOUNT -t vfat -o rw,noatime,sync,nosuid,nodev,noexec /dev/sdc1 /tmp/w21-mnt' "$W21_LOG_B" \
+    && grep -Fq 'MOUNT -t vfat -o ro,noatime,nosuid,nodev,noexec /dev/sdd1 /tmp/w21-mnt' "$W21_LOG_C" \
+    && grep -Fq 'MOUNT -o remount,rw,noatime,sync,nosuid,nodev,noexec /tmp/w21-mnt' "$W21_LOG_C" \
+    && grep -Fq 'if mount_diag_dev_rw "$BOOT_DEV"; then' "${INIT_DIR}/drive-diag.sh"; then
+    pass "Wave 21A RO-mount dmesg-spam fix (21q-1): zero-fork /proc/mounts RO detection skips doomed mount -o rw, ignores errors=remount-ro, and restores remount,ro strictly before umount"
+else
+    fail "Wave 21A RO-mount dmesg-spam fix (21q-1): failed (rcA=${W21_CASE_A_RC} rcB=${W21_CASE_B_RC} rcC=${W21_CASE_C_RC} ro_ln=${W21_A_REMOUNT_RO_LN:-?} umnt_ln=${W21_A_UMOUNT_LN:-?})"
+fi
+
+# 21q-2: Single integer ms/s timebase derivation across POLL_INTERVAL_US + explicit override
+#        preservation + dead read_reverse_state() removed!
+_w21_armed_line() {
+    MZD_CMUBOOT_LOCK_DIR="${W21_DIR}/lock" \
+    MZD_USB_FAT32_LOCK="${W21_DIR}/usb.lock" \
+    MZD_DIAG_STAGE_DIR="${W21_DIR}/stage" \
+    MZD_DIAG_RUN_DIR="${W21_DIR}/run" \
+    MZD_DIAG_LOG_SRC_DIR="${W21_DIR}/logs" \
+    MZD_DIAG_ADV_LOG="${W21_DIR}/adv.log" \
+    MZD_DIAG_HEAVY_CAM="${W21_DIR}/hcam.txt" \
+    MZD_DIAG_HEAVY_HW="${W21_DIR}/hhw.txt" \
+    MZD_DIAG_TELEM_LOG="${W21_DIR}/telem.jsonl" \
+    MZD_DIAG_REVERSE_FILE="${W21_DIR}/rev" \
+    MZD_DIAG_GPIO43_FILE="${W21_DIR}/gpio43" \
+    MZD_DIAG_SHM_CAM="${W21_DIR}/no-shm" \
+    MZD_DIAG_PROC_UPTIME="${W21_DIR}/proc-uptime" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "${W21_DIR}/usb" --once 2>&1 | grep 'DRIVE_DIAG_ARMED:' | head -n 1
+}
+W21_T_DEF=$(_w21_armed_line)
+W21_T_250=$(MZD_DIAG_POLL_US=250000 _w21_armed_line)
+W21_T_1000=$(MZD_DIAG_POLL_US=1000000 _w21_armed_line)
+W21_T_OVR=$(MZD_DIAG_POLL_US=500000 MZD_DIAG_TELEM_TICKS=3 MZD_DIAG_FLUSH_TICKS=7 MZD_DIAG_CPRXD_CHECK_TICKS=5 MZD_DIAG_REV_EXIT_DELAY_TICKS=6 _w21_armed_line)
+
+if printf '%s\n' "$W21_T_DEF" | grep -Fq 'poll_us=500000 telem_ticks=20 flush_ticks=10 active_flush_ticks=10 cprxd_check_ticks=2 rev_exit_delay_ticks=4' \
+    && printf '%s\n' "$W21_T_250" | grep -Fq 'poll_us=250000 telem_ticks=40 flush_ticks=20 active_flush_ticks=20 cprxd_check_ticks=4 rev_exit_delay_ticks=8' \
+    && printf '%s\n' "$W21_T_1000" | grep -Fq 'poll_us=1000000 telem_ticks=10 flush_ticks=5 active_flush_ticks=5 cprxd_check_ticks=1 rev_exit_delay_ticks=2' \
+    && printf '%s\n' "$W21_T_OVR" | grep -Fq 'poll_us=500000 telem_ticks=3 flush_ticks=7 active_flush_ticks=7 cprxd_check_ticks=5 rev_exit_delay_ticks=6' \
+    && ! grep -Fq 'read_reverse_state()' "${INIT_DIR}/drive-diag.sh"; then
+    pass "Wave 21A single timebase & dead-code cleanup (21q-2): all tick cadences scale cleanly from POLL_INTERVAL_US, explicit overrides work, and dead read_reverse_state() removed"
+else
+    fail "Wave 21A single timebase & dead-code cleanup (21q-2): failed (def='${W21_T_DEF}' 250='${W21_T_250}' 1000='${W21_T_1000}' ovr='${W21_T_OVR}')"
+fi
+
+# 21q-3: `rev_exit_heavy_countdown` off-by-1 fix — exact production block extracted from
+#        `drive-diag.sh` MUST NOT decrement/fire on the Reverse-exit tick itself!
+awk '
+    /^    if \[ "\$cur_rev" != "\$prev_rev" \]; then$/ { p = 1 }
+    p { print }
+    p && /^    fi$/ { exit }
+' "${INIT_DIR}/drive-diag.sh" > "${W21_DIR}/rev-block.sh"
+
+W21_REV_OUT=$(sh -c '
+    step_rev() {
+        cur_rev="$1"
+        force_flush=0
+        . "'"${W21_DIR}/rev-block.sh"'"
+    }
+    capture_heavy_snapshot() { fired=$((fired + 1)); }
+
+    # Sub-case 1: DELAY=1 -> exit tick arms countdown=1 (fired=0); next calm tick fires (fired=1)!
+    REV_EXIT_HEAVY_DELAY_TICKS=1
+    prev_rev=1; rev_exit_heavy_done=0; rev_exit_heavy_countdown=0; fired=0
+    step_rev 0; c1_t0="$rev_exit_heavy_countdown:$fired"
+    step_rev 0; c1_t1="$rev_exit_heavy_countdown:$fired"
+    # Second Reverse cycle must stay strictly 1-shot (fired stays 1)
+    step_rev 1; step_rev 0; step_rev 0; c1_t2="$rev_exit_heavy_countdown:$fired"
+
+    # Sub-case 2: DELAY=2 -> exit tick=2/0, +1 tick=1/0, +2 ticks=0/1
+    REV_EXIT_HEAVY_DELAY_TICKS=2
+    prev_rev=1; rev_exit_heavy_done=0; rev_exit_heavy_countdown=0; fired=0
+    step_rev 0; c2_t0="$rev_exit_heavy_countdown:$fired"
+    step_rev 0; c2_t1="$rev_exit_heavy_countdown:$fired"
+    step_rev 0; c2_t2="$rev_exit_heavy_countdown:$fired"
+
+    # Sub-case 3: Re-entering Reverse mid-countdown cancels cleanly without firing
+    REV_EXIT_HEAVY_DELAY_TICKS=2
+    prev_rev=1; rev_exit_heavy_done=0; rev_exit_heavy_countdown=0; fired=0
+    step_rev 0; step_rev 0; step_rev 1; c3="$rev_exit_heavy_countdown:$fired"
+
+    printf "%s %s %s | %s %s %s | %s\n" "$c1_t0" "$c1_t1" "$c1_t2" "$c2_t0" "$c2_t1" "$c2_t2" "$c3"
+')
+if [ "$W21_REV_OUT" = "1:0 0:1 0:1 | 2:0 1:0 0:1 | 0:0" ] \
+    && grep -Fq 'elif [ "$cur_rev" -eq 0 ] && [ "$rev_exit_heavy_countdown" -gt 0 ]; then' "${INIT_DIR}/drive-diag.sh"; then
+    pass "Wave 21A rev_exit_heavy_countdown off-by-1 fix (21q-3): DELAY=1/2 waits full ticks after exit, cancels on Reverse re-entry, and stays 1-shot"
+else
+    fail "Wave 21A rev_exit_heavy_countdown off-by-1 fix (21q-3): unexpected sequence '${W21_REV_OUT}'"
 fi
 
 echo ""

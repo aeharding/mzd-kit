@@ -25,8 +25,9 @@ use mzd_protocol::{
     AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ,
     AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ,
     BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
-    CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM,
-    CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
+    BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE, BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG,
+    CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED,
+    CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
     CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, CRASH_LOOP_BANNER_THRESHOLD,
     CRITICAL_BATTERY_MV, DISPLAY_PIXFMT_RGBA8888, DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE,
     DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC, DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET,
@@ -557,6 +558,9 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_DRM_YIELD_REVERSE", MZD_DRM_YIELD_REVERSE);
     ADD_U64("MZD_DRM_YIELD_RECOVERY", MZD_DRM_YIELD_RECOVERY);
     ADD_U64("MZD_DRM_YIELD_BOOT_PROMPT", MZD_DRM_YIELD_BOOT_PROMPT);
+    ADD_U64("MZD_BT_FLAG_DISCOVERABLE", MZD_BT_FLAG_DISCOVERABLE);
+    ADD_U64("MZD_BT_FLAG_PAIRABLE", MZD_BT_FLAG_PAIRABLE);
+    ADD_U64("MZD_BT_FLAG_READY", MZD_BT_FLAG_READY);
     ADD_U64("MZD_USB_BUNDLE_FLAG_PRESENT", MZD_USB_BUNDLE_FLAG_PRESENT);
     ADD_U64("MZD_USB_BUNDLE_FLAG_CAN_INSTALL", MZD_USB_BUNDLE_FLAG_CAN_INSTALL);
     ADD_U64("MZD_USB_BUNDLE_FLAG_HAS_INITRAMFS", MZD_USB_BUNDLE_FLAG_HAS_INITRAMFS);
@@ -1020,7 +1024,7 @@ static void emit_hal_events(void) {
     struct mzd_evt_bluetooth bt;
     memset(&bt, 0, sizeof(bt));
     bt.remaining_s = 120u;
-    bt.flags = (1u << 0) | (1u << 1);
+    bt.flags = (uint8_t)(MZD_BT_FLAG_DISCOVERABLE | MZD_BT_FLAG_PAIRABLE | MZD_BT_FLAG_READY);
     buf_append(p, sizeof(p), &pos, &bt, sizeof(bt));
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BT_ADAPTER_NAME, "Mazda");
     const char *addr = "AA:BB:CC:DD:EE:FF";
@@ -2142,6 +2146,9 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_DRM_YIELD_BOOT_PROMPT",
             DrmYieldReason::BootPrompt as u64,
         ),
+        ("MZD_BT_FLAG_DISCOVERABLE", u64::from(BT_FLAG_DISCOVERABLE)),
+        ("MZD_BT_FLAG_PAIRABLE", u64::from(BT_FLAG_PAIRABLE)),
+        ("MZD_BT_FLAG_READY", u64::from(BT_FLAG_READY)),
         (
             "MZD_USB_BUNDLE_FLAG_PRESENT",
             u64::from(USB_BUNDLE_FLAG_PRESENT),
@@ -2811,6 +2818,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             discoverable: true,
             remaining_s: 120,
             pairable: true,
+            bt_ready: true,
             devices: vec![BluetoothDevice {
                 address: "AA:BB:CC:DD:EE:FF".to_owned(),
                 name: "Phone".to_owned(),
