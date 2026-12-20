@@ -4708,6 +4708,27 @@ mod tests {
             .audio
             .eq_values()
             .contains_key(&AudioEqParam::Audiopilot));
+
+        // P1-1: Standard (Non-Bose) trim MUST emit live 0x0189 TX for SpeedVolume (ALC 0x34)!
+        let (alc_ack, alc_out) = eng.handle_command(
+            mzd_protocol::HalCommand::SetEq {
+                param: AudioEqParam::SpeedVolume,
+                value: 5,
+            },
+            1_600,
+        );
+        assert_eq!(alc_ack.status, mzd_protocol::AckStatus::Ok);
+        assert_eq!(
+            alc_out.bus_tx,
+            vec![HwBusCommand::TauEq {
+                param: AudioEqParam::SpeedVolume,
+                value: 5,
+            }]
+        );
+        assert_eq!(
+            encode_hw_command(alc_out.bus_tx[0]),
+            VipMessage::new(MSG_AM_AUDIO_SETTINGS, &[0xa0, 0x34, 0x05])
+        );
     }
 
     #[test]
@@ -4799,7 +4820,33 @@ mod tests {
         assert!(!hyd_dup.persist_hw_prefs);
         assert!(hyd_dup.bus_tx.is_empty());
 
-        // 3. Hardware knob via `0x019B` changing Nav `17 -> 19` persists exact `0x0243 [22, 16, 19]`!
+        // P1-2: Initial cold-boot 0x019B settles at t=950ms (`in_boot_burst` for <1_450ms).
+        // A booting placeholder `0x019B` (`Nav vol=0`) at t=1_050ms MUST NOT clobber hydrated
+        // `nav_vol=17` and MUST NOT transmit `0x0243`!
+        let boot_media = VipMessage::new(
+            MSG_AMP_STATUS_2,
+            &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12],
+        );
+        let boot_step = eng.on_bus_events(&link.handle_rx(boot_media, 950), 950);
+        assert!(boot_step.bus_tx.is_empty());
+
+        let boot_nav_zero = VipMessage::new(
+            MSG_AMP_STATUS_2,
+            &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+        );
+        let boot_nav_step = eng.on_bus_events(&link.handle_rx(boot_nav_zero, 1_050), 1_050);
+        assert!(
+            boot_nav_step.bus_tx.is_empty(),
+            "boot-burst 0x019B must NEVER emit 0x0243: {:?}",
+            boot_nav_step.bus_tx
+        );
+        assert_eq!(
+            eng.audio.nav_volume(),
+            17,
+            "boot-burst 0x019B vol=0 placeholder must NOT clobber hydrated 0x0245 nav_vol"
+        );
+
+        // 3. Post-settle (`t=2_000ms`) hardware knob via `0x019B` changing Nav `17 -> 19` persists exact `0x0243 [22, 16, 19]`!
         let nav_19 = VipMessage::new(
             MSG_AMP_STATUS_2,
             &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 19],

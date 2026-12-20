@@ -574,6 +574,7 @@ pub struct AmpStatus2Outcome {
     pub vol_changed: bool,
     pub mute_changed: bool,
     pub stream_switched: bool,
+    pub in_boot_burst: bool,
     pub ui_event: VolumeUiEvent,
 }
 
@@ -1192,7 +1193,11 @@ impl AudioController {
             }
         }
         if let Some(v) = st.volume {
-            self.set_stream_vol_from_hw(stream, v);
+            // Never let a booting placeholder `0x019b` (`vol == 0`) during boot burst / post-ACC
+            // settle clobber a prompt volume already hydrated from VIP VolMgr (`0x0245`).
+            if !(stream != AudioStream::Media && v == 0 && in_boot_burst && self.vol_mgr_hydrated) {
+                self.set_stream_vol_from_hw(stream, v);
+            }
         }
         let cur_vol = self.stream_volume(stream);
         let vol_changed = cur_vol != prev_vol;
@@ -1250,6 +1255,7 @@ impl AudioController {
             vol_changed,
             mute_changed,
             stream_switched,
+            in_boot_burst,
             ui_event,
         })
     }
@@ -1305,7 +1311,7 @@ impl AudioController {
             return Err(AckStatus::InvalidValue);
         }
         self.eq.insert(param, value);
-        if self.eq_live_tx_enabled && self.bose_amp && !self.stealth_muted {
+        if self.eq_live_tx_enabled && !self.stealth_muted {
             Ok(Some(HwBusCommand::TauEq { param, value }))
         } else {
             Ok(None)
@@ -2108,12 +2114,22 @@ mod tests {
             .contains_key(&AudioEqParam::Audiopilot));
         assert_eq!(
             std_audio.set_eq(AudioEqParam::SpeedVolume, 5, false),
-            Ok(None)
+            Ok(Some(HwBusCommand::TauEq {
+                param: AudioEqParam::SpeedVolume,
+                value: 5,
+            }))
         );
         assert_eq!(
             std_audio.eq_values().get(&AudioEqParam::SpeedVolume),
             Some(&5)
         );
+        // Stealth-muted pre-wake suppresses live 0x0189 TX on Standard trim too.
+        std_audio.set_stealth_muted(true);
+        assert_eq!(
+            std_audio.set_eq(AudioEqParam::SpeedVolume, 4, false),
+            Ok(None)
+        );
+        std_audio.set_stealth_muted(false);
         assert_eq!(
             std_audio.set_eq(AudioEqParam::Centerpoint, 1, false),
             Err(AckStatus::Unsupported)

@@ -118,7 +118,7 @@ impl Default for MzdStateShm {
             backlight_pct: 0,
             scrim_alpha: 0,
             volume: 0,
-            max_volume: 100,
+            max_volume: crate::AMP_MAX_VOLUME_STANDARD,
             active_stream: 0,
             gear: 0,
             ignition: 0,

@@ -352,6 +352,7 @@ pub struct MzdCoreEngine {
     drm_failover_mode: DrmFailoverMode,
     last_effective_reverse: bool,
     amp_trim_logged: bool,
+    deferred_amp_status1: Option<AmpStatus1Snapshot>,
     sim_input_seq: u32,
 }
 
@@ -459,6 +460,7 @@ impl MzdCoreEngine {
             drm_failover_mode: DrmFailoverMode::Off,
             last_effective_reverse: init_rev,
             amp_trim_logged: false,
+            deferred_amp_status1: None,
             sim_input_seq: 0,
         }
     }
@@ -1999,7 +2001,10 @@ impl MzdCoreEngine {
                         if new_hw != prev_hw || cur_mute != prev_mute {
                             out.audio_hw = Some(new_hw);
                         }
-                        self.sync_prompt_volumes_to_bus(now_ms, &mut out);
+                        if !outcome.in_boot_burst && !self.audio.tau_gate.in_post_acc_settle(now_ms)
+                        {
+                            self.sync_prompt_volumes_to_bus(now_ms, &mut out);
+                        }
                         if first_amp
                             || outcome.vol_changed
                             || outcome.mute_changed
@@ -2207,6 +2212,7 @@ impl MzdCoreEngine {
                 .on_amp_trim(bose_amp, prev_bose, audio_allowed, now_ms)
             {
                 AmpTrimDecision::DeferredPrewakeBoot { first_deferred } => {
+                    self.deferred_amp_status1 = Some(snap);
                     if first_deferred {
                         self.flight.record(
                             now_ms,
@@ -2216,6 +2222,7 @@ impl MzdCoreEngine {
                     }
                 }
                 AmpTrimDecision::Apply => {
+                    self.deferred_amp_status1 = None;
                     let prev_prefs = self.export_hw_prefs();
                     let prev_hw = self.audio.hw_target();
                     self.audio.set_bose_amp(bose_amp);
@@ -2253,6 +2260,29 @@ impl MzdCoreEngine {
             }
         } else {
             if self.audio.tau_gate.has_pending_bose_transient() {
+                if let Some(deferred) = self.deferred_amp_status1.as_mut() {
+                    if snap.audiopilot.is_some() {
+                        deferred.audiopilot = snap.audiopilot;
+                    }
+                    if snap.centerpoint.is_some() {
+                        deferred.centerpoint = snap.centerpoint;
+                    }
+                    if snap.bass.is_some() {
+                        deferred.bass = snap.bass;
+                    }
+                    if snap.treble.is_some() {
+                        deferred.treble = snap.treble;
+                    }
+                    if snap.balance.is_some() {
+                        deferred.balance = snap.balance;
+                    }
+                    if snap.fade.is_some() {
+                        deferred.fade = snap.fade;
+                    }
+                    if snap.speed_volume.is_some() {
+                        deferred.speed_volume = snap.speed_volume;
+                    }
+                }
                 return;
             }
             let prev_prefs = self.export_hw_prefs();
@@ -2303,6 +2333,7 @@ impl MzdCoreEngine {
             // firing CMUMEDIA at `T_acc + 0 ms` while the amp is still powered off.
             self.audio.on_acc_wake(now_ms);
             self.amp_trim_logged = false;
+            self.deferred_amp_status1 = None;
             if self.is_tau_audio_allowed() {
                 out.bus_tx.push(HwBusCommand::TauGetPromptVolumes);
             }
@@ -2313,6 +2344,7 @@ impl MzdCoreEngine {
             }
         } else if was_acc && !self.power.acc_on {
             self.audio.tau_gate.on_acc_off();
+            self.deferred_amp_status1 = None;
         }
     }
 
@@ -2454,12 +2486,20 @@ impl MzdCoreEngine {
             .tau_gate
             .poll_bose_transient_expiry(now_ms, audio_allowed)
         {
+            let prev_prefs = self.export_hw_prefs();
             let prev_bose = self.audio.is_bose();
             let prev_hw = self.audio.hw_target();
             self.audio.set_bose_amp(false);
+            let eq_changed = self
+                .deferred_amp_status1
+                .take()
+                .is_some_and(|snap| self.audio.apply_amp_status1_eq(&snap));
             let new_hw = self.audio.hw_target();
             if new_hw != prev_hw || prev_bose {
                 out.audio_hw = Some(new_hw);
+            }
+            if eq_changed && self.export_hw_prefs() != prev_prefs {
+                out.persist_hw_prefs = true;
             }
             self.amp_trim_logged = true;
             self.flight.record(
@@ -6323,6 +6363,34 @@ mod tests {
         assert!(acc_out.bus_tx.contains(&HwBusCommand::TauGetPromptVolumes));
         assert!(!has_tau_route_cmd(&acc_out.bus_tx));
 
+        // Re-hydrate 0x0245 response right after ACC-ON wake poll (`nav=18`).
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::PromptVolumes {
+                bthf_vol: 20,
+                ringtone_vol: 15,
+                navi_vol: 18,
+            }],
+            10_020,
+        );
+
+        // P1-2: At T_acc + 100 ms (`10_100 ms`, BEFORE 0x019C bose=false arrives at 10_225 ms so
+        // `has_pending_bose_transient()` is still false!), a booting TAU placeholder `0x019B`
+        // (`Nav vol=0`) during `in_post_acc_settle` MUST NOT clobber `nav_vol=18` or emit `0x0243`!
+        let early_019b = eng.on_bus_events(
+            &[HwBusEvent::AmpStatus2(crate::bus::AmpStatus2Snapshot {
+                navi_vol_active: Some(true),
+                volume: Some(0),
+                ..crate::bus::AmpStatus2Snapshot::default()
+            })],
+            10_100,
+        );
+        assert!(
+            early_019b.bus_tx.is_empty(),
+            "post-ACC pre-route 0x019B must NEVER emit 0x0243: {:?}",
+            early_019b.bus_tx
+        );
+        assert_eq!(eng.audio.nav_volume(), 18);
+
         // 3. T_acc + 225 ms: transient `0x019c` with `bose_amp=false` + bogus EQ MUST be deferred
         //    without mutating `bose_amp` OR `AudioController::eq`!
         let blip = eng.on_bus_events(
@@ -6396,5 +6464,81 @@ mod tests {
         let route_tick = eng.tick(10_924);
         assert!(eng.audio.tau_gate.routed);
         assert!(has_tau_route_cmd(&route_tick.bus_tx));
+    }
+
+    #[test]
+    fn wave24a_prewake_standard_car_preserves_deferred_019c_eq_on_expiry() {
+        use mzd_protocol::AudioEqParam;
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bose_amp: true, // Default before standard trim is detected
+                power: crate::power::PowerConfig {
+                    prewake_enabled: true,
+                    prewake_timeout_ms: crate::power::PREWAKE_DEFAULT_HOLD_MS,
+                    init_acc_on: false,
+                },
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let _ = eng.on_bus_events(&[HwBusEvent::VbsReady], 700);
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::LastMode {
+                ent_muted: false,
+                active_src: 0x03,
+                prev_src: 0x03,
+                broadcast_src: 0x03,
+                current_src: 0x03,
+            }],
+            710,
+        );
+        let _ = eng.on_gpio106_acc(true, 10_000);
+
+        // Standard car emits 0x019C (bose=false + custom EQ) at T_acc + 225 ms -> deferred for 2 s.
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::AmpStatus1(AmpStatus1Snapshot {
+                audiopilot: Some(false),
+                centerpoint: Some(false),
+                bose_amp: Some(false),
+                bass: Some(2),
+                treble: Some(-2),
+                balance: Some(3),
+                fade: Some(-3),
+                speed_volume: Some(5),
+            })],
+            10_225,
+        );
+        // Partial-mask follow-up merges into deferred snapshot while still keeping live EQ untouched.
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::AmpStatus1(AmpStatus1Snapshot {
+                bass: Some(4),
+                ..AmpStatus1Snapshot::default()
+            })],
+            10_250,
+        );
+        assert!(eng.audio.is_bose());
+        assert_eq!(eng.audio.eq_values().get(&AudioEqParam::Bass), Some(&0));
+
+        // At T_acc + 2,000 ms (12,000 ms), suppression window expires -> flips to Standard trim
+        // AND hydrates the cached deferred 0x019C EQ values (including SpeedVolume=5)!
+        let exp = eng.tick(12_000);
+        assert!(!eng.audio.is_bose());
+        assert!(exp.persist_hw_prefs);
+        assert_eq!(eng.audio.eq_values().get(&AudioEqParam::Bass), Some(&4));
+        assert_eq!(eng.audio.eq_values().get(&AudioEqParam::Treble), Some(&-2));
+        assert_eq!(eng.audio.eq_values().get(&AudioEqParam::Balance), Some(&3));
+        assert_eq!(eng.audio.eq_values().get(&AudioEqParam::Fade), Some(&-3));
+        assert_eq!(
+            eng.audio.eq_values().get(&AudioEqParam::SpeedVolume),
+            Some(&5)
+        );
+        assert!(!eng
+            .audio
+            .eq_values()
+            .contains_key(&AudioEqParam::Centerpoint));
+        assert!(!eng
+            .audio
+            .eq_values()
+            .contains_key(&AudioEqParam::Audiopilot));
     }
 }

@@ -191,7 +191,7 @@ struct mzd_state_shm {
     uint8_t  backlight_pct;       /* 30     0..=100 normalized % */
     uint8_t  scrim_alpha;         /* 31     0..=255 smooth 800 ms dim-to-black scrim */
     uint8_t  volume;              /* 32     active stream hardware step */
-    uint8_t  max_volume;          /* 33     63 (TAU/Bose) or 100 (Standard) */
+    uint8_t  max_volume;          /* 33     63 (Mazda Gen-1 Bose & Standard TAU) */
     uint8_t  active_stream;       /* 34     MZD_STREAM_* */
     uint8_t  gear;                /* 35     MZD_GEAR_* */
     uint8_t  ignition;            /* 36     MZD_IGN_* */
@@ -567,7 +567,7 @@ struct mzd_evt_hello {
     uint16_t display_h;         /*  2..4  */
     uint32_t caps_flags;        /*  4..8  MZD_HELLO_CAP_* */
     uint8_t  hud_support;       /*  8     MZD_CAP_* */
-    uint8_t  max_volume;        /*  9     63 or 100 */
+    uint8_t  max_volume;        /*  9     63 (Mazda Gen-1 Bose & Standard TAU) */
     uint8_t  storage_backing;   /* 10     MZD_STORAGE_* */
     uint8_t  region;            /* 11     MZD_REGION_* */
     uint32_t verified_eq_mask;  /* 12..16 bit (MZD_EQ_*) verified */
@@ -702,7 +702,7 @@ struct mzd_evt_volume_ui {
     uint8_t display_stream; /* 0 MZD_STREAM_* */
     uint8_t latched_stream; /* 1 MZD_STREAM_* */
     uint8_t level;          /* 2 0..=max_level */
-    uint8_t max_level;      /* 3 63 or 100 */
+    uint8_t max_level;      /* 3 63 (Mazda Gen-1 Bose & Standard TAU) */
     uint8_t music_muted;    /* 4 0 or 1 */
     uint8_t user_initiated; /* 5 1=driver-initiated change, 0=silent HW/amp sync */
     uint8_t event_origin;   /* 6 MZD_VOL_ORIGIN_* */

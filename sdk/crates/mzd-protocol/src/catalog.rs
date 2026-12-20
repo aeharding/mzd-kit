@@ -640,7 +640,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
             notes: "Control music, navigation, voice, and phone call volumes independently, and mute music without silencing directions or calls. Noisy amp startup bursts are filtered out automatically.",
-            tech_note: "`0..=63` (Bose/TAU) or `0..=100` (Standard); `mzdd` filters `500 ms` `0x019b` boot bursts & stream-switch echoes (`EvtVolumeUi.user_initiated == false`).",
+            tech_note: "`0..=63` (Mazda Gen-1 Bose & Standard TAU); `mzdd` filters `500 ms` `0x019b` boot bursts & stream-switch echoes (`EvtVolumeUi.user_initiated == false`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.6",
                 protocol_anchor: "66-audio-bose-eq-evtvolumeui-and-night-trim-ranges",
@@ -1395,7 +1395,7 @@ pub const fn state_shm_field_meta(field: StateShmField) -> StateShmFieldMeta {
             offset: offset_of!(MzdStateShm, max_volume),
             size: size_of::<u8>(),
             wire_type: "u8",
-            meaning: "Exact hardware volume ceiling (`63` TAU/Bose, `100` Standard)",
+            meaning: "Exact hardware volume ceiling (`63` on both Bose and Standard Gen-1 TAU)",
             capability: Some(CapabilityId::AudioVolumeAndMute),
         },
         StateShmField::ActiveStream => StateShmFieldMeta {

@@ -2753,7 +2753,7 @@ cargo run --release --bin mzd-pack -- pack \
           <p>Bose and standard speakers, independent volume streams, and the built-in FM/AM tuner.</p>
         </header>
         <div class="cap-grid">
-            <article class="cap-card" data-status="car" data-search="audio &amp; radio volume &amp; music-only mute verified on car verified on car control music, navigation, voice, and phone call volumes independently, and mute music without silencing directions or calls. noisy amp startup bursts are filtered out automatically. `0..=63` (bose/tau) or `0..=100` (standard); `mzdd` filters `500 ms` `0x019b` boot bursts &amp; stream-switch echoes (`evtvolumeui.user_initiated == false`). car ↔ os">
+            <article class="cap-card" data-status="car" data-search="audio &amp; radio volume &amp; music-only mute verified on car verified on car control music, navigation, voice, and phone call volumes independently, and mute music without silencing directions or calls. noisy amp startup bursts are filtered out automatically. `0..=63` (mazda gen-1 bose &amp; standard tau); `mzdd` filters `500 ms` `0x019b` boot bursts &amp; stream-switch echoes (`evtvolumeui.user_initiated == false`). car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
@@ -2763,7 +2763,7 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>0..=63</code> (Bose/TAU) or <code>0..=100</code> (Standard); <code>mzdd</code> filters <code>500 ms</code> <code>0x019b</code> boot bursts &amp; stream-switch echoes (<code>EvtVolumeUi.user_initiated == false</code>).</p>
+                  <p class="cap-tech-body"><code>0..=63</code> (Mazda Gen-1 Bose &amp; Standard TAU); <code>mzdd</code> filters <code>500 ms</code> <code>0x019b</code> boot bursts &amp; stream-switch echoes (<code>EvtVolumeUi.user_initiated == false</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.6 in API Reference">Wire spec &rarr;</a>
               </div>
@@ -4032,7 +4032,7 @@ cargo run --release --bin mzd-pack -- pack \
               <tr><td class="num">30..31</td><td class="num">1 B</td><td class="mono">backlight_pct</td><td class="mono">u8</td><td>Normalized display brightness <code>0..=100</code> (<code>0</code> = off)</td></tr>
               <tr><td class="num">31..32</td><td class="num">1 B</td><td class="mono">scrim_alpha</td><td class="mono">u8</td><td>Smooth 800 ms dim-to-black compositor scrim (<code>0..=255</code>)</td></tr>
               <tr><td class="num">32..33</td><td class="num">1 B</td><td class="mono">volume</td><td class="mono">u8</td><td>Active stream hardware step (<code>0..=max_volume</code>)</td></tr>
-              <tr><td class="num">33..34</td><td class="num">1 B</td><td class="mono">max_volume</td><td class="mono">u8</td><td>Exact hardware volume ceiling (<code>63</code> TAU/Bose, <code>100</code> Standard)</td></tr>
+              <tr><td class="num">33..34</td><td class="num">1 B</td><td class="mono">max_volume</td><td class="mono">u8</td><td>Exact hardware volume ceiling (<code>63</code> on both Bose and Standard Gen-1 TAU)</td></tr>
               <tr><td class="num">34..35</td><td class="num">1 B</td><td class="mono">active_stream</td><td class="mono">u8</td><td><code>0</code>=media, <code>1</code>=nav, <code>2</code>=voice, <code>3</code>=call, <code>4</code>=chime</td></tr>
               <tr><td class="num">35..36</td><td class="num">1 B</td><td class="mono">gear</td><td class="mono">u8</td><td><code>0</code>=unknown, <code>1</code>=park, <code>2</code>=reverse, <code>3</code>=neutral, <code>4</code>=drive, <code>5</code>=low</td></tr>
               <tr><td class="num">36..37</td><td class="num">1 B</td><td class="mono">ignition</td><td class="mono">u8</td><td><code>0</code>=off, <code>1</code>=acc, <code>2</code>=run, <code>3</code>=start</td></tr>

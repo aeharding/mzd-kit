@@ -114,7 +114,7 @@ Open `O_RDONLY`, `mmap(64, PROT_READ, MAP_SHARED)` (`struct mzd_state_shm`, `#[r
 | `30` | 1 | `backlight_pct` | `u8` | Normalized display brightness `0..=100` (`0` = off) |
 | `31` | 1 | `scrim_alpha` | `u8` | Smooth 800 ms dim-to-black compositor scrim (`0..=255`) |
 | `32` | 1 | `volume` | `u8` | Active stream hardware step (`0..=max_volume`) |
-| `33` | 1 | `max_volume` | `u8` | Exact hardware volume ceiling (`63` TAU/Bose, `100` Standard) |
+| `33` | 1 | `max_volume` | `u8` | Exact hardware volume ceiling (`63` on both Bose and Standard Gen-1 TAU) |
 | `34` | 1 | `active_stream` | `u8` | `0`=media, `1`=nav, `2`=voice, `3`=call, `4`=chime |
 | `35` | 1 | `gear` | `u8` | `0`=unknown, `1`=park, `2`=reverse, `3`=neutral, `4`=drive, `5`=low |
 | `36` | 1 | `ignition` | `u8` | `0`=off, `1`=acc, `2`=run, `3`=start |
