@@ -639,12 +639,15 @@ impl MzdCoreEngine {
         self.backlight.hardware_pwm()
     }
 
-    /// Recommended reactor `epoll`/`poll` sleep timeout (ms): `10 ms` (100 Hz) while ramping,
-    /// `<= 20 ms` while a cooperative `EvtYieldDrmMaster` deadline is armed, `100 ms` when idle.
+    /// Recommended reactor `epoll`/`poll` sleep timeout (ms): `<= 10 ms` (100 Hz) while ramping,
+    /// `<= 20 ms` while a cooperative `EvtYieldDrmMaster` / deadline is armed (clamped to the
+    /// shorter of ramp cadence and earliest deadline), `100 ms` when idle.
     pub fn next_poll_timeout_ms(&self, now_ms: u64) -> i32 {
-        if self.backlight.has_active_ramp() {
-            return 10;
-        }
+        let base: i32 = if self.backlight.has_active_ramp() {
+            10
+        } else {
+            100
+        };
         let mut earliest: Option<u64> = None;
         for cand in [
             self.drm_yield_deadline_ms,
@@ -659,9 +662,9 @@ impl MzdCoreEngine {
             earliest = Some(earliest.map_or(cand, |cur| cur.min(cand)));
         }
         if let Some(dl) = earliest {
-            return dl.saturating_sub(now_ms).clamp(1, 20) as i32;
+            return (dl.saturating_sub(now_ms).clamp(1, 20) as i32).min(base);
         }
-        100
+        base
     }
 
     pub fn guest_connected_count(&self) -> usize {
@@ -1105,8 +1108,9 @@ impl MzdCoreEngine {
         if was_active != now_active {
             out.drm_failover_changed = Some(now_active);
         }
-        if now_active && self.backlight.reset_transient_scale() {
+        if now_active {
             self.backlight_scale_owner_id = None;
+            let _ = self.backlight.reset_transient_scale();
         }
         out.drm_failover_mode = Some(mode);
         out.desired_pwm = Some(self.effective_lvds_pwm());
@@ -1159,9 +1163,8 @@ impl MzdCoreEngine {
             self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
         }
         self.boot_menu_drm_active = true;
-        if self.backlight.reset_transient_scale() {
-            self.backlight_scale_owner_id = None;
-        }
+        self.backlight_scale_owner_id = None;
+        let _ = self.backlight.reset_transient_scale();
         out.drm_failover_changed = Some(true);
         out.desired_pwm = Some(self.effective_lvds_pwm());
         out.hal_events.push(self.backlight.to_hal_event(true));
@@ -2654,7 +2657,13 @@ impl MzdCoreEngine {
                 let clamped_pct = scale_pct.min(100);
                 let clamped_ramp = ramp_ms.min(mzd_protocol::BACKLIGHT_SCALE_MAX_RAMP_MS);
                 let modeset_ready = self.is_display_modeset_ready();
-                if client_id != 0 {
+                // Scope transient-scale disconnect ownership strictly to the primary Guest (or
+                // pre-`CmdGuestReady` sender while `primary_guest_id` is still `None`) so a
+                // one-shot `mzdctl backlight-scale` CLI disconnecting <1 ms later neither cancels
+                // its own ramp nor clobbers an active Guest scale while a primary Guest is running.
+                if client_id != 0
+                    && (self.primary_guest_id.is_none() || self.primary_guest_id == Some(client_id))
+                {
                     if clamped_pct < 100 || clamped_ramp > 0 {
                         self.backlight_scale_owner_id = Some(client_id);
                     } else if self.backlight_scale_owner_id == Some(client_id) {
@@ -5262,5 +5271,50 @@ mod tests {
         assert_eq!(out.desired_pwm, Some(5_000));
         assert_eq!(eng.effective_lvds_pwm(), 5_000);
         assert!(!eng.backlight.has_active_ramp());
+    }
+
+    #[test]
+    fn secondary_mzdctl_backlight_scale_survives_cli_disconnect_and_resets_on_primary_guest_exit() {
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        // Primary Guest (cid=1) completes CmdGuestReady and holds the display.
+        let _ =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(1001), 1, 100);
+        assert_eq!(eng.effective_lvds_pwm(), 5_000);
+
+        // One-shot `mzdctl backlight-scale 28 380` connects as secondary client (cid=2), sends the
+        // command, and exits <1 ms later while primary Guest (cid=1) remains connected.
+        let (ack, _) = eng.handle_command_from_peer(
+            HalCommand::SetBacklightScale {
+                scale_pct: 28,
+                ramp_ms: 380,
+            },
+            Some(2002),
+            2,
+            200,
+        );
+        assert_eq!(ack.status, AckStatus::Ok);
+        let cli_disc = eng.on_peer_disconnected(2, false, true, 1, 201);
+        assert_eq!(cli_disc.desired_pwm, None);
+        assert!(eng.backlight.has_active_ramp());
+
+        // Shorter deadline (e.g. 3 ms remaining on a BT pairing confirm timer) must NOT be delayed
+        // to 10 ms by the active backlight scale ramp (`P2-1`).
+        eng.bt_pairing_pending_deadline_ms = Some(204);
+        assert_eq!(eng.next_poll_timeout_ms(201), 3);
+        eng.bt_pairing_pending_deadline_ms = None;
+        assert_eq!(eng.next_poll_timeout_ms(201), 10);
+
+        // Ramp completes smoothly to 1400 PWM despite `mzdctl` having already exited!
+        for step in (10..=380).step_by(10) {
+            let _ = eng.tick(200 + step);
+        }
+        assert_eq!(eng.effective_lvds_pwm(), 1_400);
+        assert!(!eng.backlight.has_active_ramp());
+
+        // Primary Guest (cid=1) disconnect MUST unconditionally reset back to 100% (5000 PWM).
+        let guest_disc = eng.on_peer_disconnected(1, true, false, 0, 700);
+        assert_eq!(guest_disc.desired_pwm, Some(5_000));
+        assert_eq!(eng.effective_lvds_pwm(), 5_000);
     }
 }

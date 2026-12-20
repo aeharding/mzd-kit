@@ -1247,10 +1247,12 @@ impl ApiMockState {
                 let clamped_pct = scale_pct.min(100);
                 let clamped_ramp = ramp_ms.min(mzd_protocol::BACKLIGHT_SCALE_MAX_RAMP_MS);
                 self.backlight_scale_pct = clamped_pct;
-                if clamped_pct < 100 || clamped_ramp > 0 {
-                    self.backlight_scale_owner_id = Some(cid);
-                } else if self.backlight_scale_owner_id == Some(cid) {
-                    self.backlight_scale_owner_id = None;
+                if self.primary_guest_id.is_none() || self.primary_guest_id == Some(cid) {
+                    if clamped_pct < 100 || clamped_ramp > 0 {
+                        self.backlight_scale_owner_id = Some(cid);
+                    } else if self.backlight_scale_owner_id == Some(cid) {
+                        self.backlight_scale_owner_id = None;
+                    }
                 }
                 self.log(
                     now_ms,

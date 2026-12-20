@@ -77,7 +77,8 @@ COMMANDS:
   mute <on|off>                       Set music mute (alias: set-mute)
   brightness <0..100>                 Set backlight % (alias: set-brightness)
   night-trim <-5..=5>                 Set Stock 74.00.324A night trim step
-  backlight-scale <0..100> [ramp_ms]  Transient LVDS PWM scale & ramp (0..=3000 ms)
+  backlight-scale <0..100> [ramp_ms]  Transient LVDS PWM scale & ramp (0..=3000 ms;
+                                      resets to 100% if zero Guests are connected)
   theme <day|night|auto>              Set night mode (alias: set-night-mode)
   eq <param> <val>                    Set EQ (bass|treble|fade|balance|
                                       speed_volume|centerpoint|audiopilot)
