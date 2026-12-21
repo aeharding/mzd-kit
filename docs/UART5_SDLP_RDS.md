@@ -54,8 +54,8 @@ Implemented in [`mzdd/crates/mzd-hal-mazda-gen1/src/sdlp.rs`](../mzdd/crates/mzd
 | --- | ---: | --- | --- |
 | `0` | `1 B` | `msg_id` | Service dispatch ID (`0x01..=0x05`) |
 | `1..3` | `2 B` | `total_len` | **`u16` big-endian** — total unescaped frame length including header (`5 B`), payload, and CRC (`2 B`); must equal `7 + payload.len()` and lie in `7..=1024`. |
-| `3` | `1 B` | `flags` | Reserved/flags byte (`0x00` in standard frames). |
-| `4` | `1 B` | `seq` | Rolling `u8` frame sequence counter (`0..=255`). |
+| `3` | `1 B` | `reserved / flags` | Reserved/flags byte (`0x00` in standard frames; named `flags` in `sdlp.rs`). |
+| `4` | `1 B` | `sub_info` | Sub-header / frame info byte (currently exposed as `seq` in `sdlp.rs` pending live-car UART5 TAU trace confirmation). |
 | `5 .. total_len-2` | `0..=1017 B` | `payload` | Service-specific binary payload (`payload_len = total_len - 7`). |
 | `total_len-2 .. total_len` | `2 B` | `crc16` | **`u16` big-endian** CRC-16/KERMIT computed over unescaped bytes `0 .. total_len-2`. |
 

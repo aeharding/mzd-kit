@@ -75,7 +75,7 @@ All Layer-1 safety timers use **`CLOCK_MONOTONIC`** exclusively — never wall-c
 | Non-lethal BootPrompt yield (`GUEST_CAP_BOOT_UI=0`) | **`500 ms` (non-lethal)** | Default safe mode when a verified removable USB OS bundle is inserted while parked & non-Reverse: `mzdd` sends `EvtYieldDrmMaster(BootPrompt, 500 ms)` and hosts `mzd-boot usb-prompt` if the Guest confirms `CmdDrmYielded` (**never** `SIGKILL`s an uncooperative Guest). `GUEST_CAP_BOOT_UI=1` opts out with zero DRM interference; Reverse / motion / ACC-OFF / unplug preempts in `<= 15 ms` |
 | `Hold Back while booting` recovery | **`0 ms` idle overhead** | Universal bootloader menu & Stock recovery shortcut (`EarlyBootBackTrigger` + early-boot `mzd-boot menu`, retiring legacy `Back + Nav` 5 s hold); unplugging Live-USB also returns to Stock anytime |
 | ACC-OFF USB power cut | **`410 ms`** | Switched-ACC power drops `~410 ms` after `ACC_OFF`; Guest MUST flush `$MZD_GUEST_DIR` & send `CmdPowerdownReady` within **`250 ms`** |
-| `power_hold` / VIP ceiling | **`50 s` / `53 s`** | VIP enforces `~53 s` absolute ACC-OFF power-cut ceiling; `mzdd` bounds `CmdPowerHold` to `<= 50 s` |
+| `power_hold` / VIP cut | **`50 s` cap / `~60 s` HW cut** | VIP hard-cuts PMIC rails `~60 s` after Public CAN sleep (`~63.8 s` post-ACC-OFF); `mzdd` bounds `CmdPowerHold` to `<= 50 s` (`53 s` software safety ceiling) |
 | Nav silence hold | **`180 ms`** | Audio mixer / Bose L-R split silence hold after last spoken nav frame |
 | LVDS backlight PWM curves | **`0..=100%`** | Mapped internally by `mzdd` onto Stock `74.00.324A` 11-step Day (`100..=9800`), Night (`10..=1500`), & Reverse floors (`>= 233` Night / `>= 1500` Day / `>= 2500` pre-wake) |
 
@@ -244,7 +244,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0155` | `CmdBtForget` | `0 B` + `BT_ADDRESS` | Remove single Bluetooth bond |
 | `0x0156` | `CmdBtClearAll` | `0 B` | Clears all BT bonds on `hci0` |
 | `0x0157` | `CmdSetRadioCoex` | `4 B`: `[wifi_priority:u8]` | Sole-writer `wl12xx/bt_coex_state` (`1`=`coex=0`, `0`=`coex=1`); unconditionally forced to `coex=1` while `CmdBtStartPairing` is active |
-| `0x0160` | `CmdPowerHold` | `4 B`: `[hold:u8]` | Bounded `<= 50 s` inside `mzdd` (`53 s` VIP ceiling); `hold=0` returns `InhibitedByReverse` in Reverse |
+| `0x0160` | `CmdPowerHold` | `4 B`: `[hold:u8]` | Bounded `<= 50 s` inside `mzdd` (`53 s` safety ceiling inside VIP's `~60 s` post-CAN-sleep / `~63.8 s` post-ACC-OFF HW cut); `hold=0` returns `InhibitedByReverse` in Reverse |
 | `0x0161` | `CmdGuestReady` | `4 B`: `[caps:u32]` | `MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` zero-interference Reverse opt-out) \| `MZD_GUEST_CAP_BOOT_UI` (`1 << 1` zero-interference USB prompt opt-out) \| `MZD_GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2` opt-in for `0x001E`/`0x0021`); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2` |
 | `0x0162` | `CmdPowerdownReady` | `0 B` | Guest finished flushing `$MZD_GUEST_DIR` after `EvtShutdownRequested`; returns `InhibitedByReverse` in Reverse |
 | `0x0163` | `CmdGuestHeartbeat` | `4 B`: `[seq:u32]` | Optional 1 Hz Guest liveness signal |
@@ -492,7 +492,7 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
 ## 10. Footguns, Stock Behavior & Hardware Limits
 
 - **Cold-boot wall clock (`1970-01-01`):** Mazda Connect Gen-1 cold-boots without a trusted wall clock until GNSS/phone/manual sync runs, which breaks TLS certificate validation (including Android Auto / HTTPS). Layer-1 safety timers strictly use `CLOCK_MONOTONIC`; Guests setting system time should use standard Linux `clock_settime()`.
-- **410 ms ACC-OFF USB power cut & 53 s VIP ceiling:** Switched USB/SD power drops ~410 ms after `ACC_OFF`, and the Renesas VIP MCU enforces an absolute ~53 s ceiling even with `CmdPowerHold`. Flush `$MZD_GUEST_DIR` and reply `CmdPowerdownReady` within `250 ms` of `EvtShutdownRequested`.
+- **410 ms ACC-OFF USB power cut & `~60 s` post-CAN-sleep VIP cut:** Switched USB/SD power drops ~410 ms after `ACC_OFF`, and the Renesas VIP MCU hard-cuts PMIC rails `~60 s` after Public CAN sleep (`~63.8 s` post-ACC-OFF) even with `CmdPowerHold` (`mzdd` bounds holds to `<= 50 s` / `53 s` software safety ceiling). Flush `$MZD_GUEST_DIR` and reply `CmdPowerdownReady` within `250 ms` of `EvtShutdownRequested`.
 - **Never hardcode `/dev/dri/card0`:** On i.MX6Q with `etnaviv`, `etnaviv` probes `card0` (0 connectors) while `imx-drm` KMS probes `card1`. Always open `$MZD_DRM_DEVICE` or scan `/dev/dri/card0..7` for a KMS connector.
 - **Mazda Bose/TAU `0x019b` boot storms & echoes:** Stock Bose amps emit duplicate `0x019b` volume frames during the first `500 ms` after boot and echo frames on stream switches; Layer 1 filters these below the API (`EvtVolumeUi.user_initiated == 0`).
 - **Unverified / trim-dependent signals on Gen-1:** PRNDL `gear`, `parking_brake`, and `EvtDoorUnlockWake` (`0x0007`) are not universally emitted across all Mazda Connect Gen-1 trims; never gate critical drive behavior on unverified signals.

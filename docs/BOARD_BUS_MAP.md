@@ -18,10 +18,12 @@ The 7-inch dashboard display uses a Maxim **`MAX9259`** GMSL serializer (on the 
 
 - **Line discipline:** **`230,400 bps`, `8E1`** (8 data bits, even parity, 1 stop bit), single-wire half-duplex (`CREAD = 0` during TX so transmitted bytes are not echoed into RX), DMA disabled in DTS for deterministic PIO framing.
 - **Display MCU TX frame (`11 B`):** `[0x79, 0x04, 0x00, 0x06, 0x01, 0x01, cmd, sub, d0, d1, csum]` where `csum = sum(b[0..10]) & 0xFF` (header sum `0x79 + 0x04 + 0x00 + 0x06 + 0x01 + 0x01 = 0x85`).
-- **Display MCU RX frame:** `[0x79, 0x02, 0x00, len, resp_grp, resp_sub, payload..., csum]`:
-  - Status / Mode / Brightness reply: **`17 B`** (`len = 0x0C`, `resp_grp = 0x02`).
-  - Firmware version reply: **`31 B`** (`len = 0x1A`, `resp_grp = 0x05`).
-  - Multi-touch reply: up to **`34 B`** (`resp_grp = 0x03`, `6 + 7 * N` bytes for `N <= 4` simultaneous fingers).
+- **Display MCU RX framing:**
+  - **6-byte header (`Status` / `Firmware Version`):** `[0x79, 0x02, 0x00, len, resp_grp, resp_sub, payload..., csum]`
+    - Status / Mode / Brightness reply: **`17 B`** (`len = 0x0C`, `resp_grp = 0x02`).
+    - Firmware version reply: **`31 B`** (`len = 0x1A`, `resp_grp = 0x05`).
+  - **5-byte header (`Multi-Touch`, no `resp_sub`):** `[0x79, 0x02, 0x00, len, 0x03, touch_rec[0..N], csum]`
+    - `resp_grp = 0x03`, `len = 1 + 7 * N` (`N <= 4` simultaneous fingers), 7-byte touch records start immediately at **`b[5..]`** with trailing 1-byte checksum at `b[4 + len]` (total `6 + 7 * N <= 34 B`).
 
 ### 1.2 Complete Display MCU Command Set (`cmd` `0x00..=0x05`; `0x06..=0xFF` Unused)
 
@@ -33,7 +35,7 @@ The 7-inch dashboard display uses a Maxim **`MAX9259`** GMSL serializer (on the 
 | `0x01` | `0x02` | `79 04 00 06 01 01 01 02 00 00 88` | Set **Normal** active mode (`17 B` ack). |
 | `0x01` | `0x03` | `79 04 00 06 01 01 01 03 00 00 89` | Set **Extended** mode (`17 B` ack). |
 | **`0x02`** | `0x00` | `79 04 00 06 01 01 02 00 lo hi cs` | **SetBrightness (`17 B`):** `u16 LE` hardware PWM duty `0..=10,000` (`0.01%` steps; `0` = true LED-off; flicker-free floor `MIN_HW_DUTY = 10`). |
-| **`0x03`** | `0x00` | `79 04 00 06 01 01 03 00 00 00 88` | **GetTouchEvents (`<= 34 B`):** `count = (rx_len - 6) / 7` (`<= 4` fingers, `7 B`/finger; `100 Hz` polling). |
+| **`0x03`** | `0x00` | `79 04 00 06 01 01 03 00 00 00 88` | **GetTouchEvents (`<= 34 B`):** 5-byte header (no `resp_sub`); `count = (rx_len - 6) / 7` (`<= 4` fingers, `7 B`/finger starting at `b[5..]`; `100 Hz` polling). |
 | `0x04` | `0x00` | `79 04 00 06 01 01 04 00 00 00 89` | **Touch Panel FW Version (`31 B`):** `b[6..=29]` = 24-byte ASCII version string. |
 | `0x05` | `0x00` | `79 04 00 06 01 01 05 00 00 00 8A` | **Display MCU FW Version (`31 B`):** `b[6..=29]` = 24-byte ASCII version string. |
 
@@ -56,7 +58,7 @@ Implemented verbatim in [`mzdd/crates/mzdd-core/src/backlight.rs`](../mzdd/crate
 | **Day** | `[100, 230, 500, 1140, 2430, 5000, 5890, 6670, 7440, 8450, 9800]` | Default `0` = `5000` (`50%`) |
 | **Night** | `[10, 20, 30, 50, 90, 150, 250, 390, 620, 940, 1500]` | Default `0` = `150` (`1.5%`) |
 | **Day Camera (Reverse)** | `[1500, 2200, 2900, 3600, 4300, 5000, 5890, 6670, 7440, 8450, 9800]` | Reverse Day floor `1500` |
-| **Night Camera (Reverse)** | `[150, 167, 183, 200, 217, 233, 250, 390, 620, 940, 1500]` | Reverse Night floor `233` (pre-wake floor `2500`) |
+| **Night Camera (Reverse)** | `[150, 167, 183, 200, 217, 233, 250, 390, 620, 940, 1500]` | Reverse Night floor `233` (`mzdd` clamps steps `-5..-1` to `233`; pre-wake floor `2500`) |
 
 ### 1.4 Non-HDCP MAX9259 / MAX9265 GMSL UART-to-I2C Diagnostics
 
@@ -124,7 +126,7 @@ Full binary framing and payload layouts live in [`docs/UART5_SDLP_RDS.md`](UART5
 
 - **Peripheral:** i.MX6Q `UART5` (`0x021f4000`, GIC IRQ `62`, `/dev/ttymxc4`, pads `KEY_COL1`/`KEY_ROW1`, PIO mode), **`500,000 bps` 8N1**, opened strictly **`O_RDONLY | O_NOCTTY`**.
 - **RS-485 direction pin:** `GPIO4_IO06` (`gpio-102`, `DO_RS485_BUF_EN`, pad `KEY_COL0`) is held permanently **LOW** (receive-only; the CMU never transmits on UART5).
-- **Framing:** `0x7E` delimiter, **literal `0x7D` escape** (`0x7D 0x7D -> 0x7D`, `0x7D 0x7E -> 0x7E` — NOT PPP XOR `0x20`), `5 B` header `[msg_id, total_len_be16, reserved, sub_info]` (`total_len_be16 == raw_len` verified), trailing **big-endian CRC-16/KERMIT** (`0x8408`, init `0x0000`).
+- **Framing:** `0x7E` delimiter, **literal `0x7D` escape** (`0x7D 0x7D -> 0x7D`, `0x7D 0x7E -> 0x7E` — NOT PPP XOR `0x20`), `5 B` header `[msg_id, total_len_be16, reserved/flags, sub_info]` (`total_len_be16 == raw_len` verified; `sdlp.rs` currently exposes bytes `3..4` as `flags`/`seq` pending live TAU capture), trailing **big-endian CRC-16/KERMIT** (`0x8408`, init `0x0000`).
 - **Strictly 5 SDLP `msg_id`s:** `0x01` FM RDS / RDS-TMC raw 4-block groups (`6 + N*8 B`, **sole RDS Clock Time Group `4A` path on Gen-1**), `0x02` / `0x03` HD Radio Main / Sub Tuner (`hd_sub_id` `2=LOT Body, 3=LOT Header, 4=AAS` [dropped on `msg_id == 3` in stock], `6=SI, 8=BasicSIS, 9=TuneGetStatus`), `0x04` Japan VICS, `0x05` HD Radio DSQM (`u16 BE`).
 - **Radio transport isolation:**
   - **Analog FM/AM tuning, stereo, 8-char PSN, PTY, PI, & 64 B RadioText:** VIP SPI Private CAN (`0x0192`, `0x01A1`, `0x0195..0x0198`, `0x01BB → 0x01BC`).

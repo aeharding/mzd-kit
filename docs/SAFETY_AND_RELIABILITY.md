@@ -179,7 +179,7 @@ We are strictly transparent about what has been verified on live silicon versus 
 | Hardware / Firmware Dimension | Bench- & Car-Proven Today | Untested / Community-Validation Targets |
 | --- | --- | --- |
 | **Vehicle & Model Year** | **2016 Mazda3 (NA)** — live bench CMU + real-car drives | `2014–2018` other Mazda3 trims; `Mazda6 (2016–2021)`, `CX-3 (2016–2021)`, `CX-5 (2016–2020)`, `CX-9 (2016–2020)`, `MX-5 Miata (2016–2023)`, `Mazda2 / Scion iA (2016–2020)` |
-| **CMU Board Revision & SoC** | **`HW11`** board, Freescale/NXP **i.MX6Q** Quad-Core | Earlier Gen-1 board revisions (**`HW09`**, **`HW10`**) and late-run Gen-1 revisions |
+| **CMU Board Revision & SoC** | **`HW11`** board, Freescale/NXP **i.MX6Q** (fused dual-core, `cpu0`/`cpu1`) | Earlier Gen-1 board revisions (**`HW09`**, **`HW10`**) and late-run Gen-1 revisions |
 | **Internal eMMC Silicon** | **Toshiba `MMC04G`** 4 GB eMMC (`7,684,096` sectors = `3,752 MiB`, `21.58–28.2 MiB/s` DDR52 in Stage 1) | Non-Toshiba 4 GB eMMC parts (e.g., Micron / Samsung / SK Hynix variants if fitted across model years) |
 | **SPI-NOR Bootloader (`mtd0..3`)** | **`IBS 1.68.10`** (`mtd0`) + **`IBC 1.68.21`** (`mtd2`/`mtd3`) — live-verified on NA `74.00.324A` *(and SHA-256 bit-identical inside 4A ADR `74.00.333A` `.up` packages)* | Older or alternate SPI-NOR bootloader builds (preflight allowlist **fails closed** rather than guessing!) |
 | **Stock Firmware Branch & Region** | **NA `74.00.324A`** (`~877–878 MiB` `mmcblk0p1` RelFS) | **EU** (`~2,437 MiB` `p1`), **4A ADR** (`~1,978.6 MiB` `p1`), **JP** trims; older **`70.00.xxx`** (`70.00.100A`, `70.00.335C`) and `v55–v59` branches |

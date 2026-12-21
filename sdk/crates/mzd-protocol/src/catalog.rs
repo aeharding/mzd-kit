@@ -2455,7 +2455,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "CmdPowerHold",
             is_command: true,
             payload_spec: "`4 B`: `[hold:u8]`",
-            wire_details: "Bounded `<= 50 s` inside `mzdd` (`53 s` VIP ceiling); `hold=0` returns `InhibitedByReverse` in Reverse",
+            wire_details: "Bounded `<= 50 s` inside `mzdd` (`53 s` safety ceiling inside VIP's `~60 s` post-CAN-sleep / `~63.8 s` post-ACC-OFF HW cut); `hold=0` returns `InhibitedByReverse` in Reverse",
             site_brief: "request bounded post-ACC power hold (<= 50 s)",
             capability: CapabilityId::PowerAccIgnitionAndQuiesce,
         },

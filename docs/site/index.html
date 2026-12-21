@@ -3559,7 +3559,7 @@ cargo run --release --bin mzd-pack -- pack \
             <tbody>
               <tr>
                 <td><strong>Vehicle &amp; Board</strong></td>
-                <td><span class="badge b-green">PROVEN</span> <strong>2016 Mazda3 NA</strong> &middot; <code>HW11</code> &middot; i.MX6Q Quad-Core</td>
+                <td><span class="badge b-green">PROVEN</span> <strong>2016 Mazda3 NA</strong> &middot; <code>HW11</code> &middot; i.MX6Q (fused dual-core)</td>
                 <td><span class="badge b-amber">COMMUNITY</span> <code>HW09</code> / <code>HW10</code> board revs; Mazda6, CX-3, CX-5, CX-9, MX-5 Miata, Mazda2 / Scion iA</td>
               </tr>
               <tr>
@@ -4270,7 +4270,7 @@ cargo run --release --bin mzd-pack -- pack \
               <tr><td><code>DO_WDI</code> watchdog</td><td class="num">400 ms</td><td><code>mzdd</code> feeds <code>DO_WDI</code> + VIP <code>0x0030</code> unconditionally regardless of Guest state</td></tr>
               <tr><td>FMVSS 111 Reverse failover</td><td class="num">&lt; 5 ms</td><td>Direct <code>mzdd</code> DRM takeover from <code>/run/mzd/camera.shm</code> for default Guests (<code>CAP_REVERSE_RENDER = 0</code>); opted-out Guests (<code>= 1</code>) get zero interference</td></tr>
               <tr><td>ACC-OFF Guest quiesce</td><td class="num">250 ms / 410 ms</td><td>USB/SD power drops ~410 ms after <code>ACC_OFF</code>; Guest flushes &amp; sends <code>PowerdownReady</code> in 250 ms</td></tr>
-              <tr><td><code>CmdPowerHold</code> ceiling</td><td class="num">50 s / 53 s</td><td>VIP enforces ~53 s hard ACC-OFF cut; <code>mzdd</code> bounds hold requests to &le; 50 s</td></tr>
+              <tr><td><code>CmdPowerHold</code> ceiling</td><td class="num">50 s / ~60 s</td><td>VIP hard-cuts PMIC ~60 s after CAN sleep (~63.8 s post-ACC-OFF); <code>mzdd</code> bounds holds to &le; 50 s (53 s safety ceiling)</td></tr>
               <tr><td>Non-lethal USB prompt (<code>GUEST_CAP_BOOT_UI=0</code>)</td><td class="num">500 ms / &le; 15 ms</td><td>Parked USB bundle triggers non-lethal cooperative yield (never kills Guest) for the 1-screen <code>Cancel</code> &middot; <code>Try</code> &middot; <code>Install</code> popup (choosing <code>Install</code> reboots ~2 s into standalone <code>mzd-boot</code> confirm); Reverse / motion / ACC-OFF / unplug preempts in &le;15 ms; <code>=1</code> opts out (<code>EvtUsbBundleReady 0x0015</code>)</td></tr>
               <tr><td><code>Hold Back</code> while booting</td><td class="num">0 ms idle</td><td>Universal standalone Commander-only <code>mzd-boot</code> menu &amp; 3&times; crash auto-recovery (100% ghost-touch immune; works from key-on or right after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> hard reset)</td></tr>
             </tbody>

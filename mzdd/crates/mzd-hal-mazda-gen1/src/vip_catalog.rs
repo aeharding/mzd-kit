@@ -1765,11 +1765,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x016c,
         dir: VipDirection::Rx,
         domain: VipDomain::PublicCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::Raw,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PublicModeData016c",
-        summary: "Public CAN mode-data status frame",
+        summary: "1 B Public CAN ignition status on harness removal",
     },
     VipMsgEntry {
         msg_id: 0x016d,
@@ -1835,11 +1835,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x0173,
         dir: VipDirection::Rx,
         domain: VipDomain::PublicCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::Raw,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PublicModeData0173",
-        summary: "Public CAN mode-data status frame",
+        summary: "1 B Public CAN status flag frame",
     },
     VipMsgEntry {
         msg_id: 0x0174,
@@ -1935,11 +1935,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x017d,
         dir: VipDirection::Rx,
         domain: VipDomain::PublicCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::Raw,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PublicModeData017d",
-        summary: "Public CAN mode-data status frame",
+        summary: "11/13/14/16 B Public CAN 1-byte chunked status frame (p[0] in 0..=4)",
     },
     VipMsgEntry {
         msg_id: 0x017e,
@@ -1955,11 +1955,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x017f,
         dir: VipDirection::Rx,
         domain: VipDomain::PublicCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::PidMask1B,
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "PublicModeData017f",
-        summary: "2 B public CAN mode-data status notification",
+        summary: "2 B (1 B mask 0x01/0x02/0x04) Public CAN status notification",
     },
     // ── Private CAN Infotainment: TAU Tuner, RDS, HD/XM/DAB, Bose AMP, CD/DVD (0x0180..=0x01E5) ──
     VipMsgEntry {
@@ -2066,11 +2066,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x018a,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::PidMask1B,
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "SiriusXmChannelMap",
-        summary: "6-11 B SiriusXM channel-map / station data packets",
+        summary: "6/9/11 B (1 B mask 0x01 + chunk idx) SiriusXM channel-map / station data packets",
     },
     VipMsgEntry {
         msg_id: 0x018b,
@@ -2116,11 +2116,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x0191,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::PidMask1B,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PrivateModeData0191",
-        summary: "Private CAN mode-data (0xA03D) status frame",
+        summary: "5/8/9 B (1 B mask 0x01 + chunk idx) Private CAN multi-chunk status frame (0xA03D)",
     },
     VipMsgEntry {
         msg_id: 0x0192,
@@ -2136,11 +2136,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x0194,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::PidMask1B,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PrivateModeData0194",
-        summary: "Private CAN mode-data (0xA043) status frame",
+        summary: "3/9 B (1 B mask 0x01 + chunk idx) Private CAN multi-chunk status frame (0xA043)",
     },
     VipMsgEntry {
         msg_id: 0x0195,
@@ -2236,11 +2236,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x019e,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::PidMask1B,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "TauDiagStatus019e",
-        summary: "9/13/16 B multi-chunk SiriusXM signal-strength info response (0xA07F, polled via 0x01A6)",
+        summary: "9/13/16 B (1 B mask 0x01 + chunk idx) SiriusXM signal-strength info response (0xA07F, polled via 0x01A6)",
     },
     VipMsgEntry {
         msg_id: 0x019f,
@@ -2256,11 +2256,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x01a0,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::PidMask1B,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "HdPsdResponse",
-        summary: "HD Radio PSD (0xA054) text response",
+        summary: "7/9/11 B (1 B mask 0x01 + chunk idx) HD Radio PSD (0xA054) text response",
     },
     VipMsgEntry {
         msg_id: 0x01a1,
@@ -2726,11 +2726,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x01d4,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::Raw,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PrivateModeData01d4",
-        summary: "Private CAN mode-data status frame",
+        summary: "1 B Private CAN video source change status",
     },
     VipMsgEntry {
         msg_id: 0x01d5,
@@ -2816,11 +2816,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x01df,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::ModeData,
+        framing: VipFraming::PidMask1B,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DabModeData01df",
-        summary: "DAB mode-data (0xA0DC) status frame (EU trims)",
+        summary: "7/9 B (1 B mask 0x01 + chunk idx) DAB multi-chunk status frame (0xA0DC, EU trims)",
     },
     VipMsgEntry {
         msg_id: 0x01e0,
@@ -3400,6 +3400,21 @@ mod tests {
             VipFraming::PidMask1B
         );
         assert_eq!(lookup_vip_msg(0x0211).unwrap().name, "DiagAuxCmdTx");
+
+        // Verify 1-byte/1-byte-chunked RX frames are never misclassified as 2-byte ModeData
+        // (0x0123 is the sole pure-RX 2-byte ModeData frame).
+        for id in [0x016c, 0x0173, 0x017d, 0x01d4] {
+            assert_eq!(lookup_vip_msg(id).unwrap().framing, VipFraming::Raw);
+        }
+        for id in [0x017f, 0x018a, 0x0191, 0x0194, 0x019e, 0x01a0, 0x01df] {
+            assert_eq!(lookup_vip_msg(id).unwrap().framing, VipFraming::PidMask1B);
+        }
+        let pure_rx_mode_data: Vec<u16> = VIP_MSG_CATALOG
+            .iter()
+            .filter(|e| e.dir == VipDirection::Rx && e.framing == VipFraming::ModeData)
+            .map(|e| e.msg_id)
+            .collect();
+        assert_eq!(pure_rx_mode_data, vec![0x0123]);
         assert_eq!(lookup_vip_msg(0x008b).unwrap().name, "SwcVolDown");
         assert_eq!(lookup_vip_msg(0x008c).unwrap().name, "SwcVolUp");
         assert_eq!(lookup_vip_msg(0x0091).unwrap().name, "SwcVolDownAlt");
