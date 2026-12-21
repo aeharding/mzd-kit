@@ -17,14 +17,15 @@ use mzd_protocol::{
     CameraSignalState, CapabilitySupport, DRM_YIELD_TIMEOUT_MS, DrmYieldReason, GUEST_CAP_BOOT_UI,
     GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS,
     GnssFixObservation, GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck,
-    HalCommand, HalConn, HalEvent, HalFrame, HalHello, HalServer, INPUT_FLAG_REVERSE_ACTIVE,
-    INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE,
-    IgnitionState, InputKind, InputPhase, InputServer, InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV,
-    MIN_SAFE_BATTERY_MV, MaintenanceActionKind, MzdFlags, MzdInputEvent, NightModePolicy,
-    PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand, ReverseSource,
-    STATE_SHM_FILE, STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter, StateSnapshot,
-    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion,
-    VideoStandard, VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent, endpoint_path,
+    HalCommand, HalConn, HalEvent, HalFrame, HalHello, HalServer, HudGuidanceSource,
+    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    INPUT_SOCK_FILE, IgnitionState, InputKind, InputPhase, InputServer, InterlockBlock,
+    MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MaintenanceActionKind, MzdFlags, MzdInputEvent,
+    NightModePolicy, PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand,
+    ReverseSource, STATE_SHM_FILE, STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter,
+    StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear,
+    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
+    VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent, endpoint_path,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -241,12 +242,108 @@ struct ApiMockState {
     usb_bundle: Option<UsbBundleInfo>,
     dismissed_bundle_key: Option<String>,
 
-    // Flight log, normalized time observations, powertrain telemetry, & input sequence
+    // Flight log, normalized time observations, powertrain telemetry, vehicle settings & HUD
     flight_entries: Vec<String>,
     time_observations: BTreeMap<TimeSource, TimeObservation>,
     powertrain: PowertrainTelemetry,
     gnss_fix: Option<GnssFixObservation>,
+    hud_owner: Option<HudGuidanceSource>,
+    vehicle_settings: BTreeMap<VehicleSettingKey, VehicleSettingValue>,
     input_seq: u32,
+}
+
+fn default_sim_vehicle_settings() -> BTreeMap<VehicleSettingKey, VehicleSettingValue> {
+    let mut m = BTreeMap::new();
+    // Mirrors a real 2016 Mazda3 Grand Touring (AT5 + Mono ADD HUD; BsmEnabled/HudTilt/DRL/AFS absent).
+    m.insert(
+        VehicleSettingKey::WalkAwayLock,
+        VehicleSettingValue::Bool(true),
+    );
+    m.insert(
+        VehicleSettingKey::ThreeBlinkTurnSignal,
+        VehicleSettingValue::Bool(true),
+    );
+    m.insert(
+        VehicleSettingKey::AutoHeadlightSensitivity,
+        VehicleSettingValue::Int(2),
+    );
+    m.insert(VehicleSettingKey::HudHeight, VehicleSettingValue::Int(0));
+    m.insert(
+        VehicleSettingKey::InteriorLightTimeoutSec,
+        VehicleSettingValue::Int(15),
+    );
+    m.insert(
+        VehicleSettingKey::AutoRelockTimeSec,
+        VehicleSettingValue::Int(60),
+    );
+    m.insert(
+        VehicleSettingKey::RainSensingWipers,
+        VehicleSettingValue::Bool(true),
+    );
+    m.insert(VehicleSettingKey::DoorLockMode, VehicleSettingValue::Int(2));
+    m.insert(
+        VehicleSettingKey::HudBrightness,
+        VehicleSettingValue::Int(0),
+    );
+    m.insert(
+        VehicleSettingKey::InteriorLightDoorOpenMin,
+        VehicleSettingValue::Int(30),
+    );
+    m.insert(
+        VehicleSettingKey::HeadlightOffTimerSec,
+        VehicleSettingValue::Int(120),
+    );
+    m.insert(
+        VehicleSettingKey::KeylessUnlockMode,
+        VehicleSettingValue::Int(0),
+    );
+    m.insert(
+        VehicleSettingKey::KeylessBeepVolume,
+        VehicleSettingValue::Int(2),
+    );
+    m.insert(
+        VehicleSettingKey::TurnSignalVolume,
+        VehicleSettingValue::Int(1),
+    );
+    m.insert(
+        VehicleSettingKey::HeadlightOnWarningVol,
+        VehicleSettingValue::Int(2),
+    );
+    m.insert(VehicleSettingKey::BsmVolume, VehicleSettingValue::Int(2));
+    m.insert(
+        VehicleSettingKey::FuelTripASync,
+        VehicleSettingValue::Bool(false),
+    );
+    m.insert(
+        VehicleSettingKey::HighBeamControl,
+        VehicleSettingValue::Bool(true),
+    );
+    m.insert(
+        VehicleSettingKey::LdwsAlertSound,
+        VehicleSettingValue::Int(0),
+    );
+    m.insert(VehicleSettingKey::LdwsVolume, VehicleSettingValue::Int(1));
+    m.insert(
+        VehicleSettingKey::HudActive,
+        VehicleSettingValue::Bool(true),
+    );
+    m.insert(
+        VehicleSettingKey::HudAutoBrightness,
+        VehicleSettingValue::Bool(true),
+    );
+    m.insert(
+        VehicleSettingKey::HudCalibration,
+        VehicleSettingValue::Int(0),
+    );
+    m.insert(
+        VehicleSettingKey::DistanceUnitMiles,
+        VehicleSettingValue::Bool(true),
+    );
+    m.insert(
+        VehicleSettingKey::TempUnitFahrenheit,
+        VehicleSettingValue::Bool(true),
+    );
+    m
 }
 
 impl ApiMockState {
@@ -336,6 +433,8 @@ impl ApiMockState {
             time_observations: BTreeMap::new(),
             powertrain: PowertrainTelemetry::default(),
             gnss_fix: None,
+            hud_owner: None,
+            vehicle_settings: default_sim_vehicle_settings(),
             input_seq: 0,
         }
     }
@@ -608,23 +707,30 @@ impl ApiMockState {
     }
 
     fn build_hello(&self) -> HalHello {
+        let mut verified_bcm_mask = 0u32;
+        let mut vehicle_settings: Vec<VehicleSettingDescriptor> =
+            Vec::with_capacity(self.vehicle_settings.len());
+        for &key in self.vehicle_settings.keys() {
+            verified_bcm_mask |= key.mask_bit();
+            vehicle_settings.push(key.verified_descriptor(true));
+        }
         HalHello {
             board_id: "mzd-vm-api-mock".to_string(),
             display: [800, 480],
             has_backup_camera: true,
             has_carplay: true,
             has_tuner: true,
-            has_hud: false,
-            hud_support: CapabilitySupport::Unsupported,
-            hud_live_tx_enabled: false,
+            has_hud: true,
+            hud_support: CapabilitySupport::Verified,
+            hud_live_tx_enabled: true,
             bose_amp: self.bose_amp,
             max_volume: self.max_volume(),
             region: self.region,
             boot1_bytes: 0,
             verified_eq_mask: AudioEqParam::verified_mask(self.bose_amp),
-            verified_bcm_mask: 0,
+            verified_bcm_mask,
             audio_eq: AudioEqParam::canonical_descriptors(self.bose_amp, true),
-            vehicle_settings: Vec::new(),
+            vehicle_settings,
             guest_storage: GuestStorageInfo {
                 path: "/var/lib/mzd/guest/demo-guest".to_string(),
                 backing: GuestStorageBacking::Memory,
@@ -659,6 +765,13 @@ impl ApiMockState {
         }
         if let Some(ref fix) = self.gnss_fix {
             events.push(HalEvent::GnssFix(fix.clone()));
+        }
+        for (&key_id, &value) in &self.vehicle_settings {
+            events.push(HalEvent::VehicleSetting {
+                key_id,
+                key: key_id.as_str().to_owned(),
+                value,
+            });
         }
         events
     }
@@ -1360,24 +1473,120 @@ impl ApiMockState {
                 out.broadcast.push(self.tuner_event());
                 ok_ack("seek issued", false)
             }
-            HalCommand::SetHudNav { .. } | HalCommand::SetHudBrightness { .. } => {
+            HalCommand::SetHudNav { source, .. } => {
                 if rev {
                     err_ack(AckStatus::InhibitedByReverse, "hud inhibited in reverse")
+                } else if let Some(owner) = self.hud_owner
+                    && owner != source
+                {
+                    err_ack(
+                        AckStatus::InhibitedByTbtOwner,
+                        "hud owned by another tbt source",
+                    )
                 } else {
-                    err_ack(AckStatus::Unsupported, "hud unsupported in default profile")
+                    self.hud_owner = Some(source);
+                    ok_ack("hud guidance updated", false)
                 }
             }
-            HalCommand::ClearHud { .. } => {
-                err_ack(AckStatus::Unsupported, "hud unsupported in default profile")
+            HalCommand::SetHudBrightness { percent } => {
+                if rev {
+                    err_ack(AckStatus::InhibitedByReverse, "hud inhibited in reverse")
+                } else if self.ignition == IgnitionState::Off
+                    || !self.acc_on
+                    || self.stealth_dark
+                    || self.quiescing
+                {
+                    err_ack(
+                        AckStatus::BlockedByInterlock,
+                        "hud brightness requires ignition on",
+                    )
+                } else if percent > 100 {
+                    err_ack(
+                        AckStatus::InvalidValue,
+                        "hud brightness out of range 0..=100",
+                    )
+                } else {
+                    let wire = ((u16::from(percent) * 40 + 50) / 100) as i32;
+                    let val = VehicleSettingValue::Int(wire - 20);
+                    self.vehicle_settings
+                        .insert(VehicleSettingKey::HudBrightness, val);
+                    out.broadcast.push(HalEvent::VehicleSetting {
+                        key_id: VehicleSettingKey::HudBrightness,
+                        key: VehicleSettingKey::HudBrightness.as_str().to_owned(),
+                        value: val,
+                    });
+                    ok_ack("hud brightness updated", true)
+                }
             }
-            HalCommand::SetVehicleSetting { .. } => {
+            HalCommand::ClearHud { source } => {
+                if self.hud_owner == Some(source) {
+                    self.hud_owner = None;
+                }
+                ok_ack("hud cleared", false)
+            }
+            HalCommand::SetVehicleSetting { key_id, key, value } => {
                 if rev {
                     err_ack(
                         AckStatus::InhibitedByReverse,
                         "vehicle setting inhibited in reverse",
                     )
+                } else if key_id != VehicleSettingKey::Custom
+                    && !key.is_empty()
+                    && VehicleSettingKey::from_key_str(&key) != key_id
+                {
+                    err_ack(
+                        AckStatus::BadRequest,
+                        "vehicle setting key_id and key string mismatch",
+                    )
                 } else {
-                    err_ack(AckStatus::Unsupported, "vehicle setting unsupported")
+                    let resolved_id = if key_id != VehicleSettingKey::Custom {
+                        key_id
+                    } else {
+                        VehicleSettingKey::from_key_str(&key)
+                    };
+                    let ignition_active = self.ignition != IgnitionState::Off
+                        && self.acc_on
+                        && !self.stealth_dark
+                        && !self.quiescing;
+                    let is_parked = self.speed_kph_x10 == 0
+                        && !matches!(
+                            self.gear,
+                            VehicleGear::Drive | VehicleGear::Low | VehicleGear::Reverse
+                        );
+                    if resolved_id == VehicleSettingKey::Custom
+                        || !self.vehicle_settings.contains_key(&resolved_id)
+                    {
+                        err_ack(
+                            AckStatus::Unsupported,
+                            "vehicle setting unsupported on this vehicle",
+                        )
+                    } else if !ignition_active {
+                        err_ack(
+                            AckStatus::BlockedByInterlock,
+                            "vehicle setting requires ignition on",
+                        )
+                    } else if resolved_id.requires_parked() && !is_parked {
+                        err_ack(
+                            AckStatus::BlockedByInterlock,
+                            "vehicle setting requires parked vehicle",
+                        )
+                    } else if let Err(reason) = resolved_id.validate_value(value, Some(4)) {
+                        err_ack(AckStatus::InvalidValue, reason)
+                    } else {
+                        self.vehicle_settings.insert(resolved_id, value);
+                        let key_str = resolved_id.as_str().to_owned();
+                        self.log(
+                            now_ms,
+                            "veh_setting",
+                            &format!("veh_setting_tx key={key_str} val={value:?}"),
+                        );
+                        out.broadcast.push(HalEvent::VehicleSetting {
+                            key_id: resolved_id,
+                            key: key_str,
+                            value,
+                        });
+                        ok_ack("vehicle setting updated", true)
+                    }
                 }
             }
             HalCommand::MaintenanceAction(act) => match act.kind() {
@@ -2512,5 +2721,149 @@ mod tests {
 
         drop(cam_shm);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave29_sim_server_vehicle_settings_hud_and_interlocks() {
+        let mut st = ApiMockState::new(PathBuf::from("/tmp/mzd-sim-w29-veh-settings"));
+        let hello = st.build_hello();
+        assert!(hello.has_hud);
+        assert_eq!(hello.hud_support, CapabilitySupport::Verified);
+        assert_eq!(hello.vehicle_settings.len(), 25);
+        assert_ne!(
+            hello.verified_bcm_mask & VehicleSettingKey::WalkAwayLock.mask_bit(),
+            0
+        );
+        assert_eq!(
+            hello.verified_bcm_mask & VehicleSettingKey::HudTilt.mask_bit(),
+            0
+        );
+        assert!(st.initial_events(0).iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleSetting {
+                key_id: VehicleSettingKey::InteriorLightTimeoutSec,
+                value: VehicleSettingValue::Int(15),
+                ..
+            }
+        )));
+
+        // Valid parked write broadcasts EvtVehicleSetting
+        let (ack_ok, step_ok) = st.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::InteriorLightTimeoutSec,
+                key: String::new(),
+                value: VehicleSettingValue::Int(7),
+            },
+            1,
+            None,
+            100,
+        );
+        assert_eq!(ack_ok.status, AckStatus::Ok);
+        assert!(step_ok.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleSetting {
+                key_id: VehicleSettingKey::InteriorLightTimeoutSec,
+                value: VehicleSettingValue::Int(7),
+                ..
+            }
+        )));
+
+        // Invalid discrete LUT value (12 s) & AT5 out-of-range DoorLockMode (5) -> InvalidValue
+        let (ack_bad_lut, _) = st.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::InteriorLightTimeoutSec,
+                key: String::new(),
+                value: VehicleSettingValue::Int(12),
+            },
+            1,
+            None,
+            110,
+        );
+        assert_eq!(ack_bad_lut.status, AckStatus::InvalidValue);
+        let (ack_bad_dl, _) = st.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::DoorLockMode,
+                key: String::new(),
+                value: VehicleSettingValue::Int(5),
+            },
+            1,
+            None,
+            120,
+        );
+        assert_eq!(ack_bad_dl.status, AckStatus::InvalidValue);
+
+        // Moving blocks chassis settings while allowing HUD & Units
+        st.speed_kph_x10 = 400;
+        let (ack_mv, _) = st.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::WalkAwayLock,
+                key: String::new(),
+                value: VehicleSettingValue::Bool(false),
+            },
+            1,
+            None,
+            130,
+        );
+        assert_eq!(ack_mv.status, AckStatus::BlockedByInterlock);
+        let (ack_hud_mv, _) = st.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::HudHeight,
+                key: String::new(),
+                value: VehicleSettingValue::Int(4),
+            },
+            1,
+            None,
+            140,
+        );
+        assert_eq!(ack_hud_mv.status, AckStatus::Ok);
+
+        // CmdSetHudBrightness syncs HudBrightness (-20..=+20)
+        let (ack_hb, step_hb) =
+            st.handle_command(HalCommand::SetHudBrightness { percent: 100 }, 1, None, 150);
+        assert_eq!(ack_hb.status, AckStatus::Ok);
+        assert!(step_hb.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleSetting {
+                key_id: VehicleSettingKey::HudBrightness,
+                value: VehicleSettingValue::Int(20),
+                ..
+            }
+        )));
+
+        // Unequipped key -> Unsupported; Reverse -> InhibitedByReverse; key mismatch -> BadRequest
+        let (ack_un, _) = st.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::HudTilt,
+                key: String::new(),
+                value: VehicleSettingValue::Int(0),
+            },
+            1,
+            None,
+            160,
+        );
+        assert_eq!(ack_un.status, AckStatus::Unsupported);
+        let (ack_mm, _) = st.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::HudHeight,
+                key: "walk_away_lock".to_string(),
+                value: VehicleSettingValue::Int(0),
+            },
+            1,
+            None,
+            170,
+        );
+        assert_eq!(ack_mm.status, AckStatus::BadRequest);
+        set_reverse(&mut st, true, 180);
+        let (ack_rev, _) = st.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::HudHeight,
+                key: String::new(),
+                value: VehicleSettingValue::Int(0),
+            },
+            1,
+            None,
+            190,
+        );
+        assert_eq!(ack_rev.status, AckStatus::InhibitedByReverse);
     }
 }

@@ -11,7 +11,7 @@ use mzd_protocol::{
 use mzdd_core::audio::AMP_MAX_VOLUME;
 use mzdd_core::bus::{
     AmpStatus1Snapshot, AmpStatus2Snapshot, EcoBusDelta, HwBusCommand, HwBusEvent, MaintBusDelta,
-    SoundSelectStatusSnapshot, TauStatusSnapshot,
+    SoundSelectStatusSnapshot, TauStatusSnapshot, VehicleSettingsBusDelta,
 };
 use mzdd_core::tuner::{AM_MIN_KHZ, AM_STEP_KHZ, FM_MIN_KHZ, FM_STEP_KHZ};
 use std::collections::VecDeque;
@@ -65,6 +65,7 @@ pub const MSG_WHEEL_SPEED: u16 = 0x0100;
 pub const MSG_POWERTRAIN_DATA: u16 = 0x0107;
 pub const MSG_EATC_SIS_GROUP: u16 = 0x0108;
 pub const MSG_REGEN_CONTROL: u16 = 0x0112;
+pub const MSG_HUD_TILT_STATUS: u16 = 0x0115;
 pub const MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
 pub const MSG_EPAS_CONTROL: u16 = 0x0119;
 pub const MSG_TRANS_GEAR_ENGINE_INFO: u16 = 0x011a;
@@ -73,10 +74,18 @@ pub const MSG_EATC_ENGINE_INFO: u16 = 0x011e;
 pub const MSG_ENGINE_CONF: u16 = 0x0121;
 pub const MSG_GCC_TELEMETRY: u16 = 0x0123;
 pub const MSG_HEC_DISP_CONFIG: u16 = 0x0124;
+pub const MSG_FSC2_CUSTOMIZE_TX: u16 = 0x0127;
+pub const MSG_RBCM_CUSTOMIZE_TX: u16 = 0x0129;
+pub const MSG_HEC_CUSTOMIZE_TX: u16 = 0x012f;
 pub const MSG_CMU_CONTROL: u16 = 0x0131;
 pub const MSG_NAVI_COMPASS_SIGNAL: u16 = 0x0132;
+pub const MSG_HUD_SETTINGS_TX: u16 = 0x0133;
 pub const MSG_HEC_DISP_STATUS: u16 = 0x0134;
+pub const MSG_SSU_CUSTOMIZE_TX: u16 = 0x0135;
 pub const MSG_HEC_CUSTOMISED_1: u16 = 0x0139;
+pub const MSG_RBCM_CUSTOMISED: u16 = 0x013a;
+pub const MSG_SSU_CUSTOMISED: u16 = 0x013b;
+pub const MSG_FSC2_CUSTOMISED: u16 = 0x013f;
 pub const MSG_CLUSTER_WARNINGS: u16 = 0x0143;
 pub const MSG_VBS_READY: u16 = 0x0144;
 pub const MSG_HUD_NAV_DISPLAY: u16 = 0x0145;
@@ -87,7 +96,11 @@ pub const MSG_PCM_WARNING_STATUS_2: u16 = 0x0157;
 pub const MSG_SISS_GROUP: u16 = 0x0159;
 pub const MSG_ENGINE_VEHICLE_THROTTLE: u16 = 0x015b;
 pub const MSG_SPI_COMM_READY: u16 = 0x0160;
+pub const MSG_HUD_BRIGHTNESS_STATUS: u16 = 0x0161;
+pub const MSG_HEC_CUSTOMISED_2: u16 = 0x016e;
 pub const MSG_IDM_CYL_STATE: u16 = 0x0175;
+pub const MSG_HUD_CALIBRATION_STATUS: u16 = 0x0177;
+pub const MSG_HUD_AUTO_BRIGHT_STATUS: u16 = 0x0178;
 pub const MSG_IELOOP_FLOW: u16 = 0x0179;
 pub const MSG_AM_VOLUME_MUTE: u16 = 0x0187;
 pub const MSG_AM_AUDIO_SETTINGS: u16 = 0x0189;
@@ -398,6 +411,14 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
             // fall back to read-only EngineConf poll rather than transmitting a write.
             Err(_) => VipMessage::new(MSG_GENERIC_VIP_POLL_REQ, &[0x21, 0x01]),
         },
+        HwBusCommand::SetVehicleSetting {
+            msg_id,
+            len,
+            payload,
+        } => {
+            let n = usize::from(len).min(payload.len());
+            VipMessage::new(msg_id, &payload[..n])
+        }
     }
 }
 
@@ -620,21 +641,30 @@ pub fn decode_amp_status_1_bose(payload: &[u8]) -> Option<bool> {
 /// Decode Mazda Gen-1 Public CAN `0x0124` (`MSG_HEC_DISP_CONFIG`, 2-byte continuation PID mask,
 /// 16 B on full mask `ff 3f` = 13 PIDs with bit 9 `u16 LE` cumulative fuel).
 ///
-/// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x28a8c`) and 48/48 live-car frames
-/// (`ff 3f 04 02 00 02 00 00 0e 01 01 19 03 00 01 00`):
-/// - `b1` (`payload[3]` on full mask): `DistncUnitCnfg_D_Init` (`0=unconfigured, 1=km, 2=mi`)
-/// - `b5` (`payload[7]` on full mask): `AvgFuelEco_Rst_HEC` (`0/1` cluster trip-A avg-fuel reset)
-/// - `b7` (`payload[9]` on full mask): `HUD_Equip_B_Status` (`0=Not equipped, 1=Equipped`)
-/// - `b9` (`payload[11..13]` on full mask): `CmltAvlFuelE_D_HEC` (`u16 LE`, `0.01 L/100km`,
-///   `0xFFFD` over-range preserved, `0xFFFF` SNA filtered out)
-/// - `b11` (`payload[14]` on full mask): `HUD_VERSION_D_STATUS` (`0=Lane Table A, !=0=Lane Table B`)
+/// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x28ad4..0x28b50`) and 48/48 live-car
+/// frames (`ff 3f 04 02 00 02 00 00 0e 01 01 19 03 00 01 00`):
+/// - `b1` (`payload[3]`): `DistncUnitCnfg_D_Init` (`0=unconfigured, 1=km, 2=mi`)
+/// - `b2` (`payload[4]`): `DistncUnit_Actl` (`0=editable, 1=inhibited`)
+/// - `b3` (`payload[5]`): `TempUnitCnfg_D_Init` (`0=unconfigured, 1=°C, 2=°F`)
+/// - `b4` (`payload[6]`): `TempUnit_Actl` (`0=editable, 1=inhibited`)
+/// - `b5` (`payload[7]`): `AvgFuelEco_Rst_HEC` (`0/1` cluster trip-A avg-fuel reset)
+/// - `b6` (`payload[8]`): `HUD_Tilt_Level` (`1..=27`, `height = 14 - wire`; live `0x0e = 14 -> 0`)
+/// - `b7` (`payload[9]`): `HUD_Equip_B_Status` (`0=Not equipped, 1=Equipped`)
+/// - `b9` (`payload[11..13]`): `CmltAvlFuelE_D_HEC` (`u16 LE`, `0.01 L/100km`, NOT HUD brightness!)
+/// - `b11` (`payload[14]`): `HUD_VERSION_D_STATUS` (`0=Lane Table A, !=0=Lane Table B`)
+/// - `b12` (`payload[15]`): `HUD_Rotation_Level` (`0..=6`, `tilt = wire - 3`; WHUD/J78 only)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HecDispConfigFrame {
     pub dist_unit_cfg: Option<u8>,
+    pub dist_unit_actl: Option<u8>,
+    pub temp_unit_cfg: Option<u8>,
+    pub temp_unit_actl: Option<u8>,
     pub avg_fuel_rst_hec: Option<bool>,
+    pub hud_height_raw: Option<u8>,
     pub hud_equipped: Option<bool>,
     pub cluster_avg_fuel_raw: Option<u16>,
     pub hud_version_status: Option<u8>,
+    pub hud_rotation_raw: Option<u8>,
 }
 
 impl HecDispConfigFrame {
@@ -654,7 +684,23 @@ impl HecDispConfigFrame {
                         let v = slice[0];
                         out.dist_unit_cfg = (v <= 2).then_some(v);
                     }
+                    2 => {
+                        let v = slice[0];
+                        out.dist_unit_actl = (v != 0xff).then_some(v);
+                    }
+                    3 => {
+                        let v = slice[0];
+                        out.temp_unit_cfg = (v <= 2).then_some(v);
+                    }
+                    4 => {
+                        let v = slice[0];
+                        out.temp_unit_actl = (v != 0xff).then_some(v);
+                    }
                     5 => out.avg_fuel_rst_hec = decode_amp_bool_flag(slice[0]),
+                    6 => {
+                        let v = slice[0];
+                        out.hud_height_raw = (1..=27).contains(&v).then_some(v);
+                    }
                     7 => out.hud_equipped = decode_amp_bool_flag(slice[0]),
                     9 => {
                         let v = u16::from_le_bytes([slice[0], slice[1]]);
@@ -664,15 +710,24 @@ impl HecDispConfigFrame {
                         let v = slice[0];
                         out.hud_version_status = (v != 0xff).then_some(v);
                     }
+                    12 => {
+                        let v = slice[0];
+                        out.hud_rotation_raw = (v <= 6).then_some(v);
+                    }
                     _ => {}
                 }
             }
         }
         if out.dist_unit_cfg.is_none()
+            && out.dist_unit_actl.is_none()
+            && out.temp_unit_cfg.is_none()
+            && out.temp_unit_actl.is_none()
             && out.avg_fuel_rst_hec.is_none()
+            && out.hud_height_raw.is_none()
             && out.hud_equipped.is_none()
             && out.cluster_avg_fuel_raw.is_none()
             && out.hud_version_status.is_none()
+            && out.hud_rotation_raw.is_none()
         {
             return None;
         }
@@ -1569,10 +1624,25 @@ impl EngineConfFrame {
 
 /// Decoded Mazda Gen-1 Public CAN `0x0139` (`MSG_HEC_CUSTOMISED_1`, 2B cont mask `ff 7f`, 16 B).
 ///
-/// Extracts `b9` (`payload[11]` on full mask `ff 7f`): `CstmzStat_Trip_Rst_Mde` (`0..=2`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x2a078`) and 25/25 live-car frames
+/// (`ff 7f 02 03 01 02 03 03 02 03 00 01 00 00 00 00`):
+/// - `b1` (`p[3]`): `HeadlightOnWarningVol` (`DD 78`)
+/// - `b2` (`p[4]`): `LdwsAlertSound` (`DD 79`)
+/// - `b3` (`p[5]`): `TurnSignalVolume` (`DD 7A`)
+/// - `b6` (`p[8]`): `LdwsVolume` (`DD 7D`)
+/// - `b7` (`p[9]`): `BsmVolume` (`DD 7E`)
+/// - `b9` (`p[11]`): `FuelTripASync` (`DD 80`, also `EcoBusDelta::trip_reset_sync_mode` `0..=2`)
+/// - `b12` (`p[14]`): `AfsEnabled` (`DF 51`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HecCustomised1Frame {
-    pub trip_reset_sync_mode: u8,
+    pub trip_reset_sync_mode: Option<u8>,
+    pub headlight_on_warn_vol: Option<u8>,
+    pub ldws_alert_sound: Option<u8>,
+    pub turn_signal_vol: Option<u8>,
+    pub ldws_vol: Option<u8>,
+    pub bsm_vol: Option<u8>,
+    pub fuel_trip_a_sync: Option<u8>,
+    pub afs_enabled: Option<u8>,
 }
 
 impl HecCustomised1Frame {
@@ -1581,18 +1651,157 @@ impl HecCustomised1Frame {
         if mask == 0 {
             return None;
         }
+        let mut out = Self::default();
         for bit in 0u16..14 {
             if (mask & (1u16 << bit)) != 0 {
                 let v = *payload.get(idx)?;
                 idx += 1;
-                if bit == 9 && v <= 2 {
-                    return Some(Self {
-                        trip_reset_sync_mode: v,
-                    });
+                match bit {
+                    1 => out.headlight_on_warn_vol = Some(v),
+                    2 => out.ldws_alert_sound = Some(v),
+                    3 => out.turn_signal_vol = Some(v),
+                    6 => out.ldws_vol = Some(v),
+                    7 => out.bsm_vol = Some(v),
+                    9 => {
+                        out.fuel_trip_a_sync = Some(v);
+                        if v <= 2 {
+                            out.trip_reset_sync_mode = Some(v);
+                        }
+                    }
+                    12 => out.afs_enabled = Some(v),
+                    _ => {}
                 }
             }
         }
-        None
+        if out.trip_reset_sync_mode.is_none()
+            && out.headlight_on_warn_vol.is_none()
+            && out.ldws_alert_sound.is_none()
+            && out.turn_signal_vol.is_none()
+            && out.ldws_vol.is_none()
+            && out.bsm_vol.is_none()
+            && out.fuel_trip_a_sync.is_none()
+            && out.afs_enabled.is_none()
+        {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x013A` (`MSG_RBCM_CUSTOMISED`, 15 B, `payload[1..=14]`).
+///
+/// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x1d240`, reads `[r4,#0x7..#0x14]`
+/// directly — NOT `TwoPIDMask` `payload[2..]`) and 25/25 live-car frames
+/// (`01 03 01 01 05 02 02 02 00 00 08 00 00 00 00`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RbcmCustomisedFrame {
+    pub at5_door_lock: u8,
+    pub int_light_timeout: u8,
+    pub int_light_door_open: u8,
+    pub headlight_off_timer: u8,
+    pub three_blink: u8,
+    pub rain_wipers: u8,
+    pub auto_headlight_sens: u8,
+    pub drl_enabled: u8,
+    pub mt_door_lock: u8,
+    pub coming_home_light: u8,
+    pub leaving_home_light: u8,
+    pub at6_door_lock: u8,
+}
+
+impl RbcmCustomisedFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 15 || (payload[0] & 0x01) == 0 {
+            return None;
+        }
+        Some(Self {
+            at5_door_lock: payload[1],
+            int_light_timeout: payload[2],
+            int_light_door_open: payload[3],
+            headlight_off_timer: payload[4],
+            three_blink: payload[5],
+            rain_wipers: payload[6],
+            auto_headlight_sens: payload[7],
+            drl_enabled: payload[8],
+            mt_door_lock: payload[9],
+            coming_home_light: payload[11],
+            leaving_home_light: payload[12],
+            at6_door_lock: payload[13],
+        })
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x013B` (`MSG_SSU_CUSTOMISED`, 5 B, `payload[1..=4]`).
+///
+/// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x1cef8`, reads `[r4,#0x7..#0xa]`)
+/// and 25/25 live-car frames (`0f 02 02 01 03`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SsuCustomisedFrame {
+    pub walk_away_lock: u8,
+    pub auto_relock_time: u8,
+    pub keyless_unlock_mode: u8,
+    pub keyless_beep_vol: u8,
+}
+
+impl SsuCustomisedFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 5 || payload[0] == 0 {
+            return None;
+        }
+        Some(Self {
+            walk_away_lock: payload[1],
+            auto_relock_time: payload[2],
+            keyless_unlock_mode: payload[3],
+            keyless_beep_vol: payload[4],
+        })
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x016E` (`MSG_HEC_CUSTOMISED_2`, 1B mask, `b1:0xD919` 6 B).
+///
+/// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x29e5c`/`0x29fa4`) and 25/25 live-car
+/// frames (`02 00 00 00 00 00 00`): handles both `mask == 0x02` (`b1` at `payload[1..=6]`,
+/// `BsmEnabled` at `payload[6]`) and `mask == 0x03` (`b0` 10 B response + `b1` at `payload[11..=16]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HecCustomised2Frame {
+    pub bsm_enabled: u8,
+}
+
+impl HecCustomised2Frame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x80) != 0 || (mask & 0x02) == 0 {
+            return None;
+        }
+        let off = 1 + if (mask & 0x01) != 0 { 10 } else { 0 };
+        if payload.len() < off + 6 {
+            return None;
+        }
+        Some(Self {
+            bsm_enabled: payload[off + 5],
+        })
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x013F` (`MSG_FSC2_CUSTOMISED`, 3 B, `PID 0xFE78`).
+///
+/// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x283f8`, reads `[r4,#0x7..#0x8]`)
+/// and 25/25 live-car frames (`03 02 01`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fsc2CustomisedFrame {
+    pub hbc_enabled: u8,
+    pub hbc_sens: u8,
+}
+
+impl Fsc2CustomisedFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 3 || (payload[0] & 0x01) == 0 {
+            return None;
+        }
+        Some(Self {
+            hbc_enabled: payload[1],
+            hbc_sens: payload[2],
+        })
     }
 }
 
@@ -2284,6 +2493,18 @@ impl VipLinkState {
                     if !eco.is_empty() {
                         out.push(HwBusEvent::EcoUpdate(eco));
                     }
+                    let vs = VehicleSettingsBusDelta {
+                        dist_unit_cfg: cfg.dist_unit_cfg,
+                        dist_unit_actl: cfg.dist_unit_actl,
+                        temp_unit_cfg: cfg.temp_unit_cfg,
+                        temp_unit_actl: cfg.temp_unit_actl,
+                        hud_height_raw: cfg.hud_height_raw,
+                        hud_rotation_raw: cfg.hud_rotation_raw,
+                        ..VehicleSettingsBusDelta::default()
+                    };
+                    if !vs.is_empty() {
+                        out.push(HwBusEvent::VehicleSettingsRx(vs));
+                    }
                 }
             }
             MSG_HEC_DISP_STATUS => {
@@ -2303,14 +2524,123 @@ impl VipLinkState {
                             ..EcoBusDelta::default()
                         }));
                     }
+                    if st.hud_active.is_some() || st.hud_type.is_some() {
+                        out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
+                            hud_active: st.hud_active,
+                            hud_type: st.hud_type,
+                            ..VehicleSettingsBusDelta::default()
+                        }));
+                    }
                 }
             }
             MSG_HEC_CUSTOMISED_1 => {
                 if let Some(hc) = HecCustomised1Frame::decode(p) {
-                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
-                        trip_reset_sync_mode: Some(hc.trip_reset_sync_mode),
-                        ..EcoBusDelta::default()
+                    if let Some(mode) = hc.trip_reset_sync_mode {
+                        out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                            trip_reset_sync_mode: Some(mode),
+                            ..EcoBusDelta::default()
+                        }));
+                    }
+                    let vs = VehicleSettingsBusDelta {
+                        hec_headlight_on_warn_vol: hc.headlight_on_warn_vol,
+                        hec_ldws_alert_sound: hc.ldws_alert_sound,
+                        hec_turn_signal_vol: hc.turn_signal_vol,
+                        hec_ldws_vol: hc.ldws_vol,
+                        hec_bsm_vol: hc.bsm_vol,
+                        hec_fuel_trip_a_sync: hc.fuel_trip_a_sync,
+                        hec_afs_enabled: hc.afs_enabled,
+                        ..VehicleSettingsBusDelta::default()
+                    };
+                    if !vs.is_empty() {
+                        out.push(HwBusEvent::VehicleSettingsRx(vs));
+                    }
+                }
+            }
+            MSG_RBCM_CUSTOMISED => {
+                if let Some(r) = RbcmCustomisedFrame::decode(p) {
+                    out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
+                        rbcm_at5_door_lock: Some(r.at5_door_lock),
+                        rbcm_int_light_timeout: Some(r.int_light_timeout),
+                        rbcm_int_light_door_open: Some(r.int_light_door_open),
+                        rbcm_headlight_off_timer: Some(r.headlight_off_timer),
+                        rbcm_three_blink: Some(r.three_blink),
+                        rbcm_rain_wipers: Some(r.rain_wipers),
+                        rbcm_auto_headlight_sens: Some(r.auto_headlight_sens),
+                        rbcm_drl_enabled: Some(r.drl_enabled),
+                        rbcm_mt_door_lock: Some(r.mt_door_lock),
+                        rbcm_coming_home_light: Some(r.coming_home_light),
+                        rbcm_leaving_home_light: Some(r.leaving_home_light),
+                        rbcm_at6_door_lock: Some(r.at6_door_lock),
+                        ..VehicleSettingsBusDelta::default()
                     }));
+                }
+            }
+            MSG_SSU_CUSTOMISED => {
+                if let Some(s) = SsuCustomisedFrame::decode(p) {
+                    out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
+                        ssu_walk_away_lock: Some(s.walk_away_lock),
+                        ssu_auto_relock_time: Some(s.auto_relock_time),
+                        ssu_keyless_unlock_mode: Some(s.keyless_unlock_mode),
+                        ssu_keyless_beep_vol: Some(s.keyless_beep_vol),
+                        ..VehicleSettingsBusDelta::default()
+                    }));
+                }
+            }
+            MSG_HEC_CUSTOMISED_2 => {
+                if let Some(h2) = HecCustomised2Frame::decode(p) {
+                    out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
+                        hec_bsm_enabled: Some(h2.bsm_enabled),
+                        ..VehicleSettingsBusDelta::default()
+                    }));
+                }
+            }
+            MSG_FSC2_CUSTOMISED => {
+                if let Some(f2) = Fsc2CustomisedFrame::decode(p) {
+                    out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
+                        fsc_hbc_enabled: Some(f2.hbc_enabled),
+                        ..VehicleSettingsBusDelta::default()
+                    }));
+                }
+            }
+            // Dedicated 1-byte raw HUD readbacks (`libjcimod_can @ 0xf2bc..0xf51c`, `payload[0]`, no mask)
+            MSG_HUD_TILT_STATUS => {
+                if let Some(&v) = p.first() {
+                    if (1..=27).contains(&v) {
+                        out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
+                            hud_height_raw: Some(v),
+                            ..VehicleSettingsBusDelta::default()
+                        }));
+                    }
+                }
+            }
+            MSG_HUD_BRIGHTNESS_STATUS => {
+                if let Some(&v) = p.first() {
+                    if v <= 40 {
+                        out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
+                            hud_brightness_raw: Some(v),
+                            ..VehicleSettingsBusDelta::default()
+                        }));
+                    }
+                }
+            }
+            MSG_HUD_CALIBRATION_STATUS => {
+                if let Some(&v) = p.first() {
+                    if v <= 4 {
+                        out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
+                            hud_calibration_raw: Some(v),
+                            ..VehicleSettingsBusDelta::default()
+                        }));
+                    }
+                }
+            }
+            MSG_HUD_AUTO_BRIGHT_STATUS => {
+                if let Some(&v) = p.first() {
+                    if v <= 1 {
+                        out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
+                            hud_auto_brightness_raw: Some(v),
+                            ..VehicleSettingsBusDelta::default()
+                        }));
+                    }
                 }
             }
             MSG_CLUSTER_WARNINGS => {
@@ -6604,5 +6934,452 @@ mod tests {
                 "wire mismatch for {act:?}"
             );
         }
+    }
+
+    #[test]
+    fn wave29_real_car_corpus_vehicle_settings_rx_interlocks_and_tx_wire_parity() {
+        use mzd_protocol::{
+            AckStatus, HalCommand, HalEvent, IgnitionState, VehicleGear, VehicleSettingKey,
+            VehicleSettingValue::{Bool, Int},
+        };
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use mzdd_core::settings::DoorLockVariant;
+        use mzdd_core::tuner::OemBusTxPolicy;
+        use std::sync::Arc;
+
+        // 1. Bench CMU (no ECU frames received yet): verified_bcm_mask == 0, writes -> Unsupported!
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bus_tx_wire_fmt: Some(format_hw_command_wire_hex),
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        assert_eq!(eng.build_hello().verified_bcm_mask, 0);
+        assert!(eng.build_hello().vehicle_settings.is_empty());
+        let (ack_bench, out_bench) = eng.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::WalkAwayLock,
+                key: String::new(),
+                value: Bool(false),
+            },
+            100,
+        );
+        assert_eq!(ack_bench.status, AckStatus::Unsupported);
+        assert!(out_bench.bus_tx.is_empty());
+
+        // 2. Replay ALL 7 verbatim real-car corpus frames from Alexander's 2016 Mazda3 Grand Touring!
+        let mut link = VipLinkState::new();
+        let corpus: [(u16, &[u8]); 7] = [
+            // 0x013A RBCM (len=15, payload[1..=14]!)
+            (
+                MSG_RBCM_CUSTOMISED,
+                &[
+                    0x01, 0x03, 0x01, 0x01, 0x05, 0x02, 0x02, 0x02, 0x00, 0x00, 0x08, 0x00, 0x00,
+                    0x00, 0x00,
+                ],
+            ),
+            // 0x013B SSU (len=5)
+            (MSG_SSU_CUSTOMISED, &[0x0f, 0x02, 0x02, 0x01, 0x03]),
+            // 0x0139 HEC1 (len=16)
+            (
+                MSG_HEC_CUSTOMISED_1,
+                &[
+                    0xff, 0x7f, 0x02, 0x03, 0x01, 0x02, 0x03, 0x03, 0x02, 0x03, 0x00, 0x01, 0x00,
+                    0x00, 0x00, 0x00,
+                ],
+            ),
+            // 0x016E HEC2 (len=7, BSM_ONOFF p[6]=0x00 -> unsupported on 2016 car)
+            (
+                MSG_HEC_CUSTOMISED_2,
+                &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ),
+            // 0x013F FSC2 (len=3, HBC p[1]=0x02 -> true)
+            (MSG_FSC2_CUSTOMISED, &[0x03, 0x02, 0x01]),
+            // 0x0124 HEC DispConfig (len=16, dist=mi/actl=0, temp=F/actl=0, hud_h=14->0, hud_equip=1, rot=0)
+            (
+                MSG_HEC_DISP_CONFIG,
+                &[
+                    0xff, 0x3f, 0x04, 0x02, 0x00, 0x02, 0x00, 0x00, 0x0e, 0x01, 0x01, 0x19, 0x03,
+                    0x00, 0x01, 0x00,
+                ],
+            ),
+            // 0x0134 HEC DispStatus (len=14, hud_active=1, hud_type=0 Mono ADD)
+            (
+                MSG_HEC_DISP_STATUS,
+                &[
+                    0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+                    0x00,
+                ],
+            ),
+        ];
+
+        let mut saw_broadcast_hello = false;
+        let mut observed = std::collections::BTreeMap::new();
+        for (idx, (id, raw)) in corpus.iter().enumerate() {
+            let msg = match VipFrame::decode(&VipMessage::new(*id, raw).encode()) {
+                VipFrame::Data(m) => m,
+                other => panic!("unexpected frame: {other:?}"),
+            };
+            let evs = link.handle_rx(msg, 500 + idx as u64 * 10);
+            let step = eng.on_bus_events(&evs, 500 + idx as u64 * 10);
+            saw_broadcast_hello |= step.broadcast_hello;
+            for ev in step.hal_events {
+                if let HalEvent::VehicleSetting { key_id, value, .. } = ev {
+                    observed.insert(key_id, value);
+                }
+            }
+        }
+        assert!(
+            saw_broadcast_hello,
+            "runtime ECU discovery must trigger broadcast_hello"
+        );
+
+        // Exact 25 settings discovered on Alexander's car; 6 unequipped keys strictly absent!
+        let expected_present = [
+            VehicleSettingKey::WalkAwayLock,
+            VehicleSettingKey::ThreeBlinkTurnSignal,
+            VehicleSettingKey::AutoHeadlightSensitivity,
+            VehicleSettingKey::HudHeight,
+            VehicleSettingKey::InteriorLightTimeoutSec,
+            VehicleSettingKey::AutoRelockTimeSec,
+            VehicleSettingKey::RainSensingWipers,
+            VehicleSettingKey::DoorLockMode,
+            VehicleSettingKey::HudBrightness,
+            VehicleSettingKey::InteriorLightDoorOpenMin,
+            VehicleSettingKey::HeadlightOffTimerSec,
+            VehicleSettingKey::KeylessUnlockMode,
+            VehicleSettingKey::KeylessBeepVolume,
+            VehicleSettingKey::TurnSignalVolume,
+            VehicleSettingKey::HeadlightOnWarningVol,
+            VehicleSettingKey::BsmVolume,
+            VehicleSettingKey::FuelTripASync,
+            VehicleSettingKey::HighBeamControl,
+            VehicleSettingKey::LdwsAlertSound,
+            VehicleSettingKey::LdwsVolume,
+            VehicleSettingKey::HudActive,
+            VehicleSettingKey::HudAutoBrightness,
+            VehicleSettingKey::HudCalibration,
+            VehicleSettingKey::DistanceUnitMiles,
+            VehicleSettingKey::TempUnitFahrenheit,
+        ];
+        let mut expected_mask = 0u32;
+        for k in expected_present {
+            expected_mask |= k.mask_bit();
+        }
+        let hello = eng.build_hello();
+        assert_eq!(hello.verified_bcm_mask, expected_mask);
+        assert_eq!(hello.vehicle_settings.len(), 25);
+        assert_eq!(
+            eng.oem.settings.door_lock_variant(),
+            Some(DoorLockVariant::At5)
+        );
+        for absent in [
+            VehicleSettingKey::BsmEnabled,
+            VehicleSettingKey::HudTilt,
+            VehicleSettingKey::DrlEnabled,
+            VehicleSettingKey::ComingHomeLightSec,
+            VehicleSettingKey::LeavingHomeLight,
+            VehicleSettingKey::AfsEnabled,
+        ] {
+            assert_eq!(
+                hello.verified_bcm_mask & absent.mask_bit(),
+                0,
+                "{absent:?} must stay hidden on 2016 Mazda3"
+            );
+        }
+
+        // Verify ALL 22 RX-observed real-car values!
+        let expected_values: [(VehicleSettingKey, mzd_protocol::VehicleSettingValue); 22] = [
+            (VehicleSettingKey::DoorLockMode, Int(2)),
+            (VehicleSettingKey::InteriorLightTimeoutSec, Int(15)),
+            (VehicleSettingKey::InteriorLightDoorOpenMin, Int(30)),
+            (VehicleSettingKey::HeadlightOffTimerSec, Int(120)),
+            (VehicleSettingKey::ThreeBlinkTurnSignal, Bool(true)),
+            (VehicleSettingKey::RainSensingWipers, Bool(true)),
+            (VehicleSettingKey::AutoHeadlightSensitivity, Int(2)),
+            (VehicleSettingKey::WalkAwayLock, Bool(true)),
+            (VehicleSettingKey::AutoRelockTimeSec, Int(60)),
+            (VehicleSettingKey::KeylessUnlockMode, Int(0)),
+            (VehicleSettingKey::KeylessBeepVolume, Int(2)),
+            (VehicleSettingKey::HeadlightOnWarningVol, Int(2)),
+            (VehicleSettingKey::LdwsAlertSound, Int(0)),
+            (VehicleSettingKey::TurnSignalVolume, Int(1)),
+            (VehicleSettingKey::LdwsVolume, Int(1)),
+            (VehicleSettingKey::BsmVolume, Int(2)),
+            (VehicleSettingKey::FuelTripASync, Bool(false)),
+            (VehicleSettingKey::HighBeamControl, Bool(true)),
+            (VehicleSettingKey::DistanceUnitMiles, Bool(true)),
+            (VehicleSettingKey::TempUnitFahrenheit, Bool(true)),
+            (VehicleSettingKey::HudHeight, Int(0)),
+            (VehicleSettingKey::HudActive, Bool(true)),
+        ];
+        for (k, v) in expected_values {
+            assert_eq!(observed.get(&k), Some(&v), "real-car RX mismatch for {k:?}");
+        }
+
+        // 3. Dedicated 1-byte raw HUD readbacks (0x0115, 0x0161, 0x0177, 0x0178)
+        let hud_raws: [(
+            u16,
+            u8,
+            VehicleSettingKey,
+            mzd_protocol::VehicleSettingValue,
+        ); 4] = [
+            (
+                MSG_HUD_TILT_STATUS,
+                11,
+                VehicleSettingKey::HudHeight,
+                Int(3),
+            ),
+            (
+                MSG_HUD_BRIGHTNESS_STATUS,
+                30,
+                VehicleSettingKey::HudBrightness,
+                Int(10),
+            ),
+            (
+                MSG_HUD_CALIBRATION_STATUS,
+                4,
+                VehicleSettingKey::HudCalibration,
+                Int(2),
+            ),
+            (
+                MSG_HUD_AUTO_BRIGHT_STATUS,
+                1,
+                VehicleSettingKey::HudAutoBrightness,
+                Bool(false),
+            ),
+        ];
+        for (id, byte, key, expected_val) in hud_raws {
+            let evs = link.handle_rx(VipMessage::new(id, &[byte]), 700);
+            let _ = eng.on_bus_events(&evs, 700);
+            assert_eq!(eng.oem.settings.cached_value(key), Some(expected_val));
+        }
+
+        // 4. Verify 0x016E equipped BSM (both mask=0x02 7B and combined mask=0x03 17B)!
+        assert_eq!(
+            HecCustomised2Frame::decode(&[0x02, 0, 0, 0, 0, 0, 0x02]).map(|f| f.bsm_enabled),
+            Some(2)
+        );
+        let mut combined_16e = [0u8; 17];
+        combined_16e[0] = 0x03;
+        combined_16e[16] = 0x01;
+        assert_eq!(
+            HecCustomised2Frame::decode(&combined_16e).map(|f| f.bsm_enabled),
+            Some(1)
+        );
+
+        // 5. Verify exact TX wire hex across all 6 ECU groups + CmdSetHudBrightness!
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionChanged(IgnitionState::Run)], 800);
+        let tx_cases: [(VehicleSettingKey, mzd_protocol::VehicleSettingValue, &str); 10] = [
+            (
+                VehicleSettingKey::InteriorLightTimeoutSec,
+                Int(7),
+                "0129:dd1101dd1302",
+            ),
+            (
+                VehicleSettingKey::InteriorLightDoorOpenMin,
+                Int(10),
+                "0129:dd1101dd1403",
+            ),
+            (
+                VehicleSettingKey::WalkAwayLock,
+                Bool(false),
+                "0135:dd8301dd8401",
+            ),
+            (
+                VehicleSettingKey::TurnSignalVolume,
+                Int(0),
+                "012f:dd7601dd7a01",
+            ),
+            (
+                VehicleSettingKey::HighBeamControl,
+                Bool(false),
+                "0127:dd0a01dd0b01",
+            ),
+            (VehicleSettingKey::HudHeight, Int(-4), "0133:dd5c12"),
+            (
+                VehicleSettingKey::HudAutoBrightness,
+                Bool(false),
+                "0133:dd5f01",
+            ),
+            (VehicleSettingKey::HudBrightness, Int(10), "0133:dd601e"),
+            (
+                VehicleSettingKey::DistanceUnitMiles,
+                Bool(false),
+                "0131:dd4c01",
+            ),
+            (
+                VehicleSettingKey::TempUnitFahrenheit,
+                Bool(false),
+                "0131:dd4e01",
+            ),
+        ];
+        for (idx, (key_id, val, want_hex)) in tx_cases.iter().enumerate() {
+            let (ack, out) = eng.handle_command(
+                HalCommand::SetVehicleSetting {
+                    key_id: *key_id,
+                    key: String::new(),
+                    value: *val,
+                },
+                900 + idx as u64 * 10,
+            );
+            assert_eq!(
+                ack.status,
+                AckStatus::Ok,
+                "write failed for {key_id:?}: {:?}",
+                ack.detail
+            );
+            assert_eq!(out.bus_tx.len(), 1);
+            assert_eq!(format_hw_command_wire_hex(out.bus_tx[0]), *want_hex);
+        }
+        // CmdSetHudBrightness 75% -> wire = (75*40+50)/100 = 30 (0x1e) -> step +10
+        let (ack_hb, out_hb) =
+            eng.handle_command(HalCommand::SetHudBrightness { percent: 75 }, 1_050);
+        assert_eq!(ack_hb.status, AckStatus::Ok);
+        assert_eq!(format_hw_command_wire_hex(out_hb.bus_tx[0]), "0133:dd601e");
+        assert!(out_hb.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleSetting {
+                key_id: VehicleSettingKey::HudBrightness,
+                value: Int(10),
+                ..
+            }
+        )));
+
+        // 6. Safety interlocks: Reverse, Ignition Off, Moving/Drive (blocks chassis, allows HUD & Units),
+        //    InvalidValue (AT5 max=4 rejects 5, bad discrete LUT), Unsupported (HudTilt), DisabledByPolicy!
+        // (a) AT5 rejects DoorLockMode = 5 -> InvalidValue
+        let (ack_at5, out_at5) = eng.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::DoorLockMode,
+                key: String::new(),
+                value: Int(5),
+            },
+            1_100,
+        );
+        assert_eq!(ack_at5.status, AckStatus::InvalidValue);
+        assert!(out_at5.bus_tx.is_empty());
+
+        // (b) Unequipped HudTilt -> Unsupported
+        let (ack_tilt, _) = eng.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::HudTilt,
+                key: String::new(),
+                value: Int(0),
+            },
+            1_110,
+        );
+        assert_eq!(ack_tilt.status, AckStatus::Unsupported);
+
+        // (c) Moving (speed > 0 / Drive) blocks RBCM/SSU/HEC/FSC2 but ALLOWS HUD & Units!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 350,
+                gear: VehicleGear::Drive,
+            }],
+            1_120,
+        );
+        let (ack_mv_rbcm, out_mv_rbcm) = eng.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::ThreeBlinkTurnSignal,
+                key: String::new(),
+                value: Bool(false),
+            },
+            1_130,
+        );
+        assert_eq!(ack_mv_rbcm.status, AckStatus::BlockedByInterlock);
+        assert!(out_mv_rbcm.bus_tx.is_empty());
+
+        let (ack_mv_hud, out_mv_hud) = eng.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::HudHeight,
+                key: String::new(),
+                value: Int(2),
+            },
+            1_140,
+        );
+        assert_eq!(ack_mv_hud.status, AckStatus::Ok);
+        assert_eq!(
+            format_hw_command_wire_hex(out_mv_hud.bus_tx[0]),
+            "0133:dd5c0c"
+        );
+
+        let (ack_mv_unit, _) = eng.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::DistanceUnitMiles,
+                key: String::new(),
+                value: Bool(true),
+            },
+            1_150,
+        );
+        assert_eq!(ack_mv_unit.status, AckStatus::Ok);
+
+        // Back to parked, then Ignition Off -> BlockedByInterlock for BOTH chassis and HUD!
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::WheelSpeed {
+                    speed_kph_x10: 0,
+                    gear: VehicleGear::Park,
+                },
+                HwBusEvent::IgnitionChanged(IgnitionState::Off),
+            ],
+            1_160,
+        );
+        let (ack_ig_off, _) = eng.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::HudHeight,
+                key: String::new(),
+                value: Int(0),
+            },
+            1_170,
+        );
+        assert_eq!(ack_ig_off.status, AckStatus::BlockedByInterlock);
+
+        // Reverse -> InhibitedByReverse!
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionChanged(IgnitionState::Run)], 1_180);
+        let _ = eng.on_gpio43_edge(true, 1_190);
+        let (ack_rev, _) = eng.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::WalkAwayLock,
+                key: String::new(),
+                value: Bool(true),
+            },
+            1_200,
+        );
+        assert_eq!(ack_rev.status, AckStatus::InhibitedByReverse);
+        let _ = eng.on_gpio43_edge(false, 1_210);
+
+        // MZD_BCM_LIVE_TX=0 kill switch -> DisabledByPolicy even after ECU RX discovery!
+        let mut ro_eng = MzdCoreEngine::new(
+            EngineConfig {
+                oem_policy: OemBusTxPolicy {
+                    bcm_live_tx: false,
+                    ..OemBusTxPolicy::default()
+                },
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let ssu_evs = link.handle_rx(
+            VipMessage::new(MSG_SSU_CUSTOMISED, &[0x0f, 0x02, 0x02, 0x01, 0x03]),
+            1_300,
+        );
+        let _ = ro_eng.on_bus_events(&ssu_evs, 1_300);
+        assert_ne!(
+            ro_eng.build_hello().verified_bcm_mask & VehicleSettingKey::WalkAwayLock.mask_bit(),
+            0
+        );
+        let (ack_pol, out_pol) = ro_eng.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::WalkAwayLock,
+                key: String::new(),
+                value: Bool(false),
+            },
+            1_310,
+        );
+        assert_eq!(ack_pol.status, AckStatus::DisabledByPolicy);
+        assert!(out_pol.bus_tx.is_empty());
     }
 }

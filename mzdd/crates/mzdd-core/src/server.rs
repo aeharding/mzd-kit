@@ -530,20 +530,13 @@ impl MzdRuntimeServer {
         }
     }
 
-    /// Broadcast one HAL event, cleanly evicting any dead peers (removing them from `epoll` and
-    /// immediately notifying `engine.on_peer_disconnected` so DRM failover NEVER misses a crash!).
-    ///
-    /// Extended telemetry events (`EvtEnergyEconomy`, `EvtMaintenance`) are strictly filtered
-    /// per client so peers without `GUEST_CAP_EXTENDED_TELEMETRY` never receive unknown opcodes.
-    pub fn broadcast_event(&mut self, ev: &HalEvent) {
-        let needs_ext = ev.requires_extended_telemetry();
-        let frame = HalFrame::Event(ev.clone());
+    fn broadcast_frame(&mut self, frame: &HalFrame, needs_ext: bool) {
         let mut dead = Vec::new();
         for (idx, c) in self.clients.iter().enumerate() {
             if needs_ext && !c.extended_telemetry_opt_in {
                 continue;
             }
-            if c.conn.send_frame(&frame).is_err() {
+            if c.conn.send_frame(frame).is_err() {
                 dead.push(idx);
             }
         }
@@ -568,6 +561,24 @@ impl MzdRuntimeServer {
             }
             self.publish_shm();
         }
+    }
+
+    /// Broadcast an updated `HalFrame::Hello` to all connected clients when runtime capabilities
+    /// change (e.g. BCM/SSU/HEC/FSC2 vehicle settings or ADD HUD discovered after initial connect).
+    pub fn broadcast_hello(&mut self) {
+        let frame = HalFrame::Hello(Box::new(self.engine.build_hello()));
+        self.broadcast_frame(&frame, false);
+    }
+
+    /// Broadcast one HAL event, cleanly evicting any dead peers (removing them from `epoll` and
+    /// immediately notifying `engine.on_peer_disconnected` so DRM failover NEVER misses a crash!).
+    ///
+    /// Extended telemetry events (`EvtEnergyEconomy`, `EvtMaintenance`) are strictly filtered
+    /// per client so peers without `GUEST_CAP_EXTENDED_TELEMETRY` never receive unknown opcodes.
+    pub fn broadcast_event(&mut self, ev: &HalEvent) {
+        let needs_ext = ev.requires_extended_telemetry();
+        let frame = HalFrame::Event(ev.clone());
+        self.broadcast_frame(&frame, needs_ext);
     }
 
     pub fn sync_input_clients(&mut self) {
@@ -690,6 +701,10 @@ impl MzdRuntimeServer {
         }
         for ev in out.input_events.drain(..) {
             self.broadcast_input(&ev);
+        }
+        if out.broadcast_hello {
+            out.broadcast_hello = false;
+            self.broadcast_hello();
         }
         for ev in out.hal_events.drain(..) {
             self.broadcast_event(&ev);
@@ -984,6 +999,7 @@ impl Drop for MzdRuntimeServer {
 }
 
 pub fn merge_step(dst: &mut EngineStepOutput, mut src: EngineStepOutput) {
+    dst.broadcast_hello |= src.broadcast_hello;
     dst.hal_events.append(&mut src.hal_events);
     dst.unicast_events.append(&mut src.unicast_events);
     dst.input_events.append(&mut src.input_events);
@@ -2035,6 +2051,108 @@ mod tests {
 
         drop(w28);
         drop(w27);
+        drop(srv);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave29_dynamic_hello_rebroadcast_and_initial_vehicle_settings_replay() {
+        use crate::bus::{HwBusEvent, VehicleSettingsBusDelta};
+        use mzd_protocol::{VehicleSettingKey, VehicleSettingValue};
+
+        let base = unique_tmp_dir("w29-hello");
+        let run_dir = base.join("run");
+        let guest_dir = base.join("guest");
+        fs::create_dir_all(&guest_dir).unwrap();
+        let eng = MzdCoreEngine::new(
+            EngineConfig {
+                guest_storage_path: guest_dir.to_string_lossy().into_owned(),
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let mut srv = MzdRuntimeServer::bind(&run_dir, guest_dir, eng).unwrap();
+
+        // 1. Client #1 connects BEFORE ECUs wake -> initial Hello has verified_bcm_mask == 0.
+        let mut c1 = HalClient::connect(&run_dir.join(HAL_SOCK_FILE)).unwrap();
+        let _ = srv.poll_sockets();
+        let hello1 = match c1.try_recv().unwrap() {
+            Some(HalFrame::Hello(h)) => h,
+            other => panic!("expected initial Hello, got {other:?}"),
+        };
+        assert_eq!(hello1.verified_bcm_mask, 0);
+        assert!(hello1.vehicle_settings.is_empty());
+        while matches!(c1.try_recv(), Ok(Some(_))) {}
+
+        // 2. Live ECU SSU frame arrives at runtime -> server broadcasts updated Hello STRICTLY BEFORE EvtVehicleSetting!
+        let mut out = srv.engine.on_bus_events(
+            &[HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
+                ssu_walk_away_lock: Some(2),
+                ssu_auto_relock_time: Some(2),
+                ..VehicleSettingsBusDelta::default()
+            })],
+            1_000,
+        );
+        assert!(out.broadcast_hello);
+        srv.dispatch_outputs(&mut out);
+
+        let mut frames_c1 = Vec::new();
+        while let Ok(Some(f)) = c1.try_recv() {
+            frames_c1.push(f);
+        }
+        assert!(
+            matches!(
+                frames_c1.first(),
+                Some(HalFrame::Hello(h))
+                    if (h.verified_bcm_mask & VehicleSettingKey::WalkAwayLock.mask_bit()) != 0
+                        && (h.verified_bcm_mask & VehicleSettingKey::AutoRelockTimeSec.mask_bit()) != 0
+            ),
+            "updated Hello must arrive FIRST before EvtVehicleSetting, got {frames_c1:?}"
+        );
+        assert!(frames_c1.iter().skip(1).any(|f| matches!(
+            f,
+            HalFrame::Event(HalEvent::VehicleSetting {
+                key_id: VehicleSettingKey::WalkAwayLock,
+                value: VehicleSettingValue::Bool(true),
+                ..
+            })
+        )));
+
+        // 3. Client #2 connects AFTER discovery -> receives updated Hello + initial_events() replay!
+        let mut c2 = HalClient::connect(&run_dir.join(HAL_SOCK_FILE)).unwrap();
+        let _ = srv.poll_sockets();
+        let hello2 = match c2.try_recv().unwrap() {
+            Some(HalFrame::Hello(h)) => h,
+            other => panic!("expected Hello for c2, got {other:?}"),
+        };
+        assert_ne!(
+            hello2.verified_bcm_mask & VehicleSettingKey::WalkAwayLock.mask_bit(),
+            0
+        );
+        let mut c2_replayed_wal = false;
+        let mut c2_replayed_relock = false;
+        while let Ok(Some(f)) = c2.try_recv() {
+            match f {
+                HalFrame::Event(HalEvent::VehicleSetting {
+                    key_id: VehicleSettingKey::WalkAwayLock,
+                    value: VehicleSettingValue::Bool(true),
+                    ..
+                }) => c2_replayed_wal = true,
+                HalFrame::Event(HalEvent::VehicleSetting {
+                    key_id: VehicleSettingKey::AutoRelockTimeSec,
+                    value: VehicleSettingValue::Int(60),
+                    ..
+                }) => c2_replayed_relock = true,
+                _ => {}
+            }
+        }
+        assert!(
+            c2_replayed_wal && c2_replayed_relock,
+            "newly connecting client must hydrate cached vehicle settings via initial_events()"
+        );
+
+        drop(c2);
+        drop(c1);
         drop(srv);
         let _ = fs::remove_dir_all(&base);
     }

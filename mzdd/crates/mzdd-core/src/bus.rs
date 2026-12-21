@@ -291,7 +291,7 @@ pub struct MaintBusDelta {
 }
 
 impl MaintBusDelta {
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.oil_deteriorate_raw.is_none()
             && self.oil_deterioration_warn.is_none()
             && self.oil_deterioration_active.is_none()
@@ -301,6 +301,102 @@ impl MaintBusDelta {
             && self.maint_wrench_active.is_none()
             && self.fuel_type.is_none()
             && self.ols_variant.is_none()
+    }
+}
+
+/// Raw/decoded vehicle customization & cluster/HUD setting fields observed from VIP SPI CAN frames
+/// (`0x013A`, `0x013B`, `0x0139`, `0x016E`, `0x013F`, `0x0124`, `0x0134`, `0x0115`, `0x0161`,
+/// `0x0177`, `0x0178`).
+///
+/// Customization status bytes (`rbcm_*`, `ssu_*`, `hec_*`, `fsc_*`) preserve the exact raw ECU
+/// wire byte (`0x00`/`0xFF` = unsupported/SNA, `1..=254` = equipped per Stock VBS
+/// `VBS_SETTINGS_GetVehicleSetting_svc @ 0x16a88`) so [`crate::settings::VehicleSettingsController`]
+/// is the single source of truth for `1..=254` availability gating and non-monotonic LUT decoding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleSettingsBusDelta {
+    // 0x013A RBCM (`payload[1..=14]`)
+    pub rbcm_at5_door_lock: Option<u8>,
+    pub rbcm_int_light_timeout: Option<u8>,
+    pub rbcm_int_light_door_open: Option<u8>,
+    pub rbcm_headlight_off_timer: Option<u8>,
+    pub rbcm_three_blink: Option<u8>,
+    pub rbcm_rain_wipers: Option<u8>,
+    pub rbcm_auto_headlight_sens: Option<u8>,
+    pub rbcm_drl_enabled: Option<u8>,
+    pub rbcm_mt_door_lock: Option<u8>,
+    pub rbcm_coming_home_light: Option<u8>,
+    pub rbcm_leaving_home_light: Option<u8>,
+    pub rbcm_at6_door_lock: Option<u8>,
+    // 0x013B SSU (`payload[1..=4]`)
+    pub ssu_walk_away_lock: Option<u8>,
+    pub ssu_auto_relock_time: Option<u8>,
+    pub ssu_keyless_unlock_mode: Option<u8>,
+    pub ssu_keyless_beep_vol: Option<u8>,
+    // 0x0139 HEC1 (`payload[2..=15]`)
+    pub hec_headlight_on_warn_vol: Option<u8>,
+    pub hec_ldws_alert_sound: Option<u8>,
+    pub hec_turn_signal_vol: Option<u8>,
+    pub hec_ldws_vol: Option<u8>,
+    pub hec_bsm_vol: Option<u8>,
+    pub hec_fuel_trip_a_sync: Option<u8>,
+    pub hec_afs_enabled: Option<u8>,
+    // 0x016E HEC2 (`b1:0xD919` `p[6]`)
+    pub hec_bsm_enabled: Option<u8>,
+    // 0x013F FSC2 (`p[1]`)
+    pub fsc_hbc_enabled: Option<u8>,
+    // 0x0124 Cluster units & HUD height/rotation
+    pub dist_unit_cfg: Option<u8>,
+    pub dist_unit_actl: Option<u8>,
+    pub temp_unit_cfg: Option<u8>,
+    pub temp_unit_actl: Option<u8>,
+    pub hud_height_raw: Option<u8>,
+    pub hud_rotation_raw: Option<u8>,
+    // 0x0134 HUD active/type & 1-byte raw HUD readbacks (`0x0115`/`0x0161`/`0x0177`/`0x0178`)
+    pub hud_active: Option<bool>,
+    pub hud_type: Option<u8>,
+    pub hud_brightness_raw: Option<u8>,
+    pub hud_calibration_raw: Option<u8>,
+    pub hud_auto_brightness_raw: Option<u8>,
+}
+
+impl VehicleSettingsBusDelta {
+    pub const fn is_empty(&self) -> bool {
+        self.rbcm_at5_door_lock.is_none()
+            && self.rbcm_int_light_timeout.is_none()
+            && self.rbcm_int_light_door_open.is_none()
+            && self.rbcm_headlight_off_timer.is_none()
+            && self.rbcm_three_blink.is_none()
+            && self.rbcm_rain_wipers.is_none()
+            && self.rbcm_auto_headlight_sens.is_none()
+            && self.rbcm_drl_enabled.is_none()
+            && self.rbcm_mt_door_lock.is_none()
+            && self.rbcm_coming_home_light.is_none()
+            && self.rbcm_leaving_home_light.is_none()
+            && self.rbcm_at6_door_lock.is_none()
+            && self.ssu_walk_away_lock.is_none()
+            && self.ssu_auto_relock_time.is_none()
+            && self.ssu_keyless_unlock_mode.is_none()
+            && self.ssu_keyless_beep_vol.is_none()
+            && self.hec_headlight_on_warn_vol.is_none()
+            && self.hec_ldws_alert_sound.is_none()
+            && self.hec_turn_signal_vol.is_none()
+            && self.hec_ldws_vol.is_none()
+            && self.hec_bsm_vol.is_none()
+            && self.hec_fuel_trip_a_sync.is_none()
+            && self.hec_afs_enabled.is_none()
+            && self.hec_bsm_enabled.is_none()
+            && self.fsc_hbc_enabled.is_none()
+            && self.dist_unit_cfg.is_none()
+            && self.dist_unit_actl.is_none()
+            && self.temp_unit_cfg.is_none()
+            && self.temp_unit_actl.is_none()
+            && self.hud_height_raw.is_none()
+            && self.hud_rotation_raw.is_none()
+            && self.hud_active.is_none()
+            && self.hud_type.is_none()
+            && self.hud_brightness_raw.is_none()
+            && self.hud_calibration_raw.is_none()
+            && self.hud_auto_brightness_raw.is_none()
     }
 }
 
@@ -396,6 +492,8 @@ pub enum HwBusEvent {
     EcoUpdate(EcoBusDelta),
     /// Normalized partial delta for `EvtMaintenance` (`0x0021`).
     MaintUpdate(MaintBusDelta),
+    /// Vehicle customization / cluster-unit / HUD setting status observed from RBCM/SSU/HEC/FSC2/HUD.
+    VehicleSettingsRx(VehicleSettingsBusDelta),
 }
 
 /// Board-neutral outbound hardware bus command translated by the board HAL into wire frames.
@@ -467,4 +565,11 @@ pub enum HwBusCommand {
     /// Interlock-guarded maintenance poll or write action (`CmdMaintenanceAction`, `0x0142` ->
     /// `0x01D5` / `0x0131` / `0x0145`).
     MaintenanceAction(MaintenanceAction),
+    /// Verbatim VIP vehicle-customization / HUD / cluster-unit write command
+    /// (`0x0129` RBCM, `0x0135` SSU, `0x012F` HEC, `0x0127` FSC2, `0x0133` HUD, `0x0131` Units).
+    SetVehicleSetting {
+        msg_id: u16,
+        len: u8,
+        payload: [u8; 8],
+    },
 }

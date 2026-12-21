@@ -421,6 +421,7 @@ struct CliArgs {
     vip_capture: Option<VipCaptureConfig>,
     bt_adapter_name: String,
     hud_live_tx_override: bool,
+    bcm_live_tx: bool,
 }
 
 fn parse_clamped_prewake_timeout_ms(source: &str, raw: &str) -> Option<u64> {
@@ -603,6 +604,9 @@ fn parse_args() -> CliArgs {
     let hud_live_tx_override = std::env::var("MZD_HUD_LIVE_TX")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
         .unwrap_or(false);
+    let bcm_live_tx = !std::env::var("MZD_BCM_LIVE_TX")
+        .map(|v| matches!(v.trim(), "0" | "false" | "FALSE"))
+        .unwrap_or(false);
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -720,6 +724,7 @@ fn parse_args() -> CliArgs {
         vip_capture,
         bt_adapter_name,
         hud_live_tx_override,
+        bcm_live_tx,
     }
 }
 
@@ -795,15 +800,21 @@ fn main() {
             guest_storage_quota_bytes / (1024 * 1024)
         );
     }
+    if !cli.bcm_live_tx {
+        eprintln!("mzdd: MZD_BCM_LIVE_TX=0 kill-switch active (vehicle settings read-only)");
+    }
     let oem_policy = if cli.hud_live_tx_override {
         eprintln!("mzdd: MZD_HUD_LIVE_TX=1 opt-in bench/test override active");
         OemBusTxPolicy {
             hud_support: mzd_protocol::CapabilitySupport::Verified,
             hud_live_tx: true,
-            bcm_live_tx: false,
+            bcm_live_tx: cli.bcm_live_tx,
         }
     } else {
-        OemBusTxPolicy::default()
+        OemBusTxPolicy {
+            bcm_live_tx: cli.bcm_live_tx,
+            ..OemBusTxPolicy::default()
+        }
     };
     let cfg = EngineConfig {
         board_id: "mazda-gen1-cmu".to_string(),

@@ -305,19 +305,40 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `key_id` (`u16`) | Enum / Canonical Key | `value_kind` | Wire Type & Meaning |
 |---:|---|---|---|
 | `0` | `Custom` (`""`) | `0` or `1` | Custom string key carried in `MZD_TLV_SETTING_KEY` (`0x000F`); `mask_bit() == 0` |
-| `1` | `WalkAwayLock` (`walk_away_lock`) | `0` (`Bool`) | `0`=off, `1`=on — Auto-lock doors when walking away with key fob |
-| `2` | `ThreeBlinkTurnSignal` (`three_blink_turn_signal`) | `0` (`Bool`) | `0`=off, `1`=on — 3-flash one-touch lane-change turn signal |
-| `3` | `AutoHeadlightSensitivity` (`auto_headlight_sensitivity`) | `1` (`Int`) | Trim-defined integer sensitivity step for auto headlamps |
-| `4` | `HudHeight` (`hud_height`) | `1` (`Int`) | Active Driving Display (ADD) vertical projection height step |
-| `5` | `InteriorLightTimeoutSec` (`interior_light_timeout_sec`) | `1` (`Int`) | Interior cabin light fade-out timeout in seconds |
-| `6` | `AutoRelockTimeSec` (`auto_relock_time_sec`, alias `auto_relock_s`) | `1` (`Int`) | Auto-relock delay in seconds if no door is opened after unlock |
-| `7` | `RainSensingWipers` (`rain_sensing_wipers`) | `0` (`Bool`) | `0`=off, `1`=on — Automatic rain-sensing front wipers |
-| `8` | `DoorLockMode` (`door_lock_mode`) | `1` (`Int`) | Trim-defined integer auto door-lock mode enum |
-| `9` | `HudBrightness` (`hud_brightness`) | `1` (`Int`) | Active Driving Display brightness offset step |
-| `10` | `HudTilt` (`hud_tilt`) | `1` (`Int`) | Active Driving Display horizon tilt adjustment step |
+| `1` | `WalkAwayLock` (`walk_away_lock`) | `0` (`Bool`) | `0`=off, `1`=on — SSU `0x013B p[1]` / `0x0135 [DD 84]` Auto-lock doors on walk-away |
+| `2` | `ThreeBlinkTurnSignal` (`three_blink_turn_signal`) | `0` (`Bool`) | `0`=off, `1`=on — RBCM `0x013A p[5]` / `0x0129 [DD 16]` 3-flash lane-change turn signal |
+| `3` | `AutoHeadlightSensitivity` (`auto_headlight_sensitivity`) | `1` (`Int`) | `1..=5` (`1`=Dark..`5`=Light) — RBCM `0x013A p[7]` / `0x0129 [DD 18]` auto headlamp sensitivity |
+| `4` | `HudHeight` (`hud_height`) | `1` (`Int`) | `-13..=+13` — ADD HUD `0x0124 b6`/`0x0115` (`14 - wire`) / `0x0133 [DD 5C]` vertical height |
+| `5` | `InteriorLightTimeoutSec` (`interior_light_timeout_sec`) | `1` (`Int`) | `7\|15\|30\|60` s (`7`=7.5 s) — RBCM `0x013A p[2]` / `0x0129 [DD 13]` door-closed fade timeout (LUT `1↔15,2↔7,3↔30,4↔60`) |
+| `6` | `AutoRelockTimeSec` (`auto_relock_time_sec`, alias `auto_relock_s`) | `1` (`Int`) | `30\|60\|90` s — SSU `0x013B p[2]` / `0x0135 [DD 85]` auto-relock delay if no door opens |
+| `7` | `RainSensingWipers` (`rain_sensing_wipers`) | `0` (`Bool`) | `0`=off, `1`=on — RBCM `0x013A p[6]` / `0x0129 [DD 17]` automatic rain-sensing wipers |
+| `8` | `DoorLockMode` (`door_lock_mode`) | `1` (`Int`) | `0..=5` (AT6 `DA 24` `5↔0x0A`), `0..=4` (AT5 `DD 12`), or `0..=2` (MT `DD 1A`) — RBCM `0x013A` auto door-lock mode |
+| `9` | `HudBrightness` (`hud_brightness`) | `1` (`Int`) | `-20..=+20` — ADD HUD `0x0161` / `0x0133 [DD 60]` (`wire = b + 20`) manual brightness offset |
+| `10` | `HudTilt` (`hud_tilt`) | `1` (`Int`) | `-3..=+3` — WHUD/J78 (`hud_type == 2`) `0x0124 b12` / `0x0133 [D9 1C]` (`wire = r + 3`) horizon tilt |
+| `11` | `InteriorLightDoorOpenMin` (`interior_light_door_open_min`) | `1` (`Int`) | `10\|30\|60` min — RBCM `0x013A p[3]` / `0x0129 [DD 14]` door-open interior light timeout (LUT `1↔30,2↔60,3↔10`) |
+| `12` | `HeadlightOffTimerSec` (`headlight_off_timer_sec`) | `1` (`Int`) | `0\|30\|60\|90\|120` s — RBCM `0x013A p[4]` / `0x0129 [DD 15]` headlight auto-off timer |
+| `13` | `KeylessUnlockMode` (`keyless_unlock_mode`) | `1` (`Int`) | `0`=All Doors, `1`=Driver Once / All Twice — SSU `0x013B p[3]` / `0x0135 [DD 86]` |
+| `14` | `KeylessBeepVolume` (`keyless_beep_volume`) | `1` (`Int`) | `0..=3` (`0`=Off, `1`=Low, `2`=Medium, `3`=High) — SSU `0x013B p[4]` / `0x0135 [DD 87]` |
+| `15` | `TurnSignalVolume` (`turn_signal_volume`) | `1` (`Int`) | `0`=Low, `1`=High — HEC `0x0139 p[5]` / `0x012F [DD 7A]` turn signal click volume |
+| `16` | `HeadlightOnWarningVol` (`headlight_on_warning_vol`) | `1` (`Int`) | `0..=2` (`0`=Off, `1`=Low, `2`=High) — HEC `0x0139 p[3]` / `0x012F [DD 78]` lights-on chime volume |
+| `17` | `BsmVolume` (`bsm_volume`) | `1` (`Int`) | `0..=2` (`0`=Off, `1`=Low, `2`=High) — HEC `0x0139 p[9]` / `0x012F [DD 7E]` blind-spot monitor alert volume |
+| `18` | `BsmEnabled` (`bsm_enabled`) | `0` (`Bool`) | `0`=off, `1`=on — HEC2 `0x016E p[6]` / `0x012F [D9 36]` blind-spot monitoring master enable |
+| `19` | `FuelTripASync` (`fuel_trip_a_sync`) | `0` (`Bool`) | `0`=off, `1`=on — HEC `0x0139 p[11]` / `0x012F [DD 80]` sync avg fuel economy reset with Trip A |
+| `20` | `HighBeamControl` (`high_beam_control`) | `0` (`Bool`) | `0`=off, `1`=on — FSC2 `0x013F p[1]` / `0x0127 [DD 0B]` automatic high-beam control (HBC) |
+| `21` | `LdwsAlertSound` (`ldws_alert_sound`) | `1` (`Int`) | `0`=Beep, `1`=Rumble, `2`=Vibration — HEC `0x0139 p[4]` / `0x012F [DD 79]` LDWS alert sound |
+| `22` | `LdwsVolume` (`ldws_volume`) | `1` (`Int`) | `0`=Low, `1`=Medium, `2`=High — HEC `0x0139 p[8]` / `0x012F [DD 7D]` LDWS alert volume |
+| `23` | `HudActive` (`hud_active`) | `0` (`Bool`) | `0`=off, `1`=on — ADD HUD `0x0134 b8` / `0x0133 [DD 5D]` display active enable |
+| `24` | `HudAutoBrightness` (`hud_auto_brightness`) | `0` (`Bool`) | `1`=Auto (`wire 0`), `0`=Manual (`wire 1`) — ADD HUD `0x0178` / `0x0133 [DD 5F]` auto brightness control |
+| `25` | `HudCalibration` (`hud_calibration`) | `1` (`Int`) | `-2..=+2` — ADD HUD `0x0177` / `0x0133 [DD 5E]` (`wire = c + 2`) auto-brightness calibration trim |
+| `26` | `DistanceUnitMiles` (`distance_unit_miles`) | `0` (`Bool`) | `0`=km (`wire 1`), `1`=mi (`wire 2`) — Cluster `0x0124 b1/b2` / `0x0131 [DD 4C]` distance unit |
+| `27` | `TempUnitFahrenheit` (`temp_unit_fahrenheit`) | `0` (`Bool`) | `0`=°C (`wire 1`), `1`=°F (`wire 2`) — Cluster `0x0124 b3/b4` / `0x0131 [DD 4E]` temperature unit |
+| `28` | `DrlEnabled` (`drl_enabled`) | `0` (`Bool`) | `0`=off, `1`=on — RBCM `0x013A p[8]` / `0x0129 [DD 19]` daytime running lights (trim-dependent) |
+| `29` | `ComingHomeLightSec` (`coming_home_light_sec`) | `1` (`Int`) | `0\|30\|60\|90\|120` s — RBCM `0x013A p[11]` / `0x0129 [DA 22]` coming-home light timer (trim-dependent) |
+| `30` | `LeavingHomeLight` (`leaving_home_light`) | `0` (`Bool`) | `0`=off, `1`=on — RBCM `0x013A p[12]` / `0x0129 [DA 23]` leaving-home light enable (trim-dependent) |
+| `31` | `AfsEnabled` (`afs_enabled`) | `0` (`Bool`) | `0`=off, `1`=on — HEC `0x0139 p[14]` / `0x012F [DF 51]` adaptive front-lighting system (AFS, trim-dependent) |
 <!-- generated:protocol-vehicle-settings:end -->
 
-- **Trim gating (`EvtHello.verified_bcm_mask`):** Bit `(1u32 << (key_id as u16))` is set **only** when a trim profile registers that setting with `CapabilitySupport::Verified`. `mzdd-core` starts fail-closed (`verified_bcm_mask = 0`, `bcm_live_tx = false`); `CmdSetVehicleSetting` (`0x0140`) rejects with `InhibitedByReverse` in Reverse, `Unsupported` when unregistered, `DisabledByPolicy` when `live_tx == false`, and `InvalidValue` on `Bool`/`Int` kind mismatch. Render only settings present in `EvtHello.verified_bcm_mask` / `EvtHello.vehicle_settings`.
+- **Dynamic trim discovery (`EvtHello.verified_bcm_mask` & live re-broadcast):** Bit `(1u32 << (key_id as u16))` is set **only** when the real car ECU proves capability (`status_byte in 1..=254` on `0x013A`/`0x013B`/`0x0139`/`0x016E`/`0x013F`, `hud_equipped == true` on `0x0124`, or uninhibited `*_Actl != 1 && unit in 1..=2` on `0x0124`; `HudTilt` gated strictly on WHUD/J78 `hud_type == 2` or verified non-zero rotation RX). `mzdd` starts strictly fail-closed (`verified_bcm_mask = 0` -> `Unsupported` on bench CMUs and unequipped trims), broadcasts a fresh `HalFrame::Hello` followed by `EvtVehicleSetting` whenever capabilities change at runtime, and replays cached values on connect. `CmdSetVehicleSetting` (`0x0140`) enforces `InhibitedByReverse` in Reverse, `Unsupported` when unregistered, `DisabledByPolicy` when `MZD_BCM_LIVE_TX=0`, `BlockedByInterlock` when ignition is off or (for chassis/door/lighting/turn/safety writes) while moving / in Drive-Low-Reverse, `InvalidValue` on kind/range/discrete LUT mismatch (including dynamic `DoorLockMode` AT6/AT5/MT bounds), and a `450 ms` per-key TX echo guard against stale periodic RX frames. Render only settings present in `EvtHello.verified_bcm_mask` / `EvtHello.vehicle_settings`.
 - **Maintenance Reminders & i-ELOOP:** Native Mazda VIP/CAN i-ELOOP / i-stop / fuel-economy (`EvtEnergyEconomy` `0x001E`), flexible oil life & cluster maintenance wrench (`EvtMaintenance` `0x0021`), and fail-closed maintenance actions (`CmdMaintenanceAction` `0x0142`) are exposed opt-in behind `MZD_GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2`) — see **`§6.12`** below. Custom Guest-defined service schedules (date or locally tracked mileage) remain plain atomic files in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`).
 
 ### 6.8 Time Sources & Plain-Linux System Clock

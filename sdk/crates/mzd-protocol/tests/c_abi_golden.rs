@@ -566,6 +566,27 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_VEH_SETTING_DOOR_LOCK_MODE", MZD_VEH_SETTING_DOOR_LOCK_MODE);
     ADD_U64("MZD_VEH_SETTING_HUD_BRIGHTNESS", MZD_VEH_SETTING_HUD_BRIGHTNESS);
     ADD_U64("MZD_VEH_SETTING_HUD_TILT", MZD_VEH_SETTING_HUD_TILT);
+    ADD_U64("MZD_VEH_SETTING_INTERIOR_LIGHT_DOOR_OPEN_MIN", MZD_VEH_SETTING_INTERIOR_LIGHT_DOOR_OPEN_MIN);
+    ADD_U64("MZD_VEH_SETTING_HEADLIGHT_OFF_TIMER_S", MZD_VEH_SETTING_HEADLIGHT_OFF_TIMER_S);
+    ADD_U64("MZD_VEH_SETTING_KEYLESS_UNLOCK_MODE", MZD_VEH_SETTING_KEYLESS_UNLOCK_MODE);
+    ADD_U64("MZD_VEH_SETTING_KEYLESS_BEEP_VOL", MZD_VEH_SETTING_KEYLESS_BEEP_VOL);
+    ADD_U64("MZD_VEH_SETTING_TURN_SIGNAL_VOL", MZD_VEH_SETTING_TURN_SIGNAL_VOL);
+    ADD_U64("MZD_VEH_SETTING_HEADLIGHT_ON_WARN_VOL", MZD_VEH_SETTING_HEADLIGHT_ON_WARN_VOL);
+    ADD_U64("MZD_VEH_SETTING_BSM_VOL", MZD_VEH_SETTING_BSM_VOL);
+    ADD_U64("MZD_VEH_SETTING_BSM_ENABLED", MZD_VEH_SETTING_BSM_ENABLED);
+    ADD_U64("MZD_VEH_SETTING_FUEL_TRIP_A_SYNC", MZD_VEH_SETTING_FUEL_TRIP_A_SYNC);
+    ADD_U64("MZD_VEH_SETTING_HIGH_BEAM_CONTROL", MZD_VEH_SETTING_HIGH_BEAM_CONTROL);
+    ADD_U64("MZD_VEH_SETTING_LDWS_ALERT_SOUND", MZD_VEH_SETTING_LDWS_ALERT_SOUND);
+    ADD_U64("MZD_VEH_SETTING_LDWS_VOL", MZD_VEH_SETTING_LDWS_VOL);
+    ADD_U64("MZD_VEH_SETTING_HUD_ACTIVE", MZD_VEH_SETTING_HUD_ACTIVE);
+    ADD_U64("MZD_VEH_SETTING_HUD_AUTO_BRIGHTNESS", MZD_VEH_SETTING_HUD_AUTO_BRIGHTNESS);
+    ADD_U64("MZD_VEH_SETTING_HUD_CALIBRATION", MZD_VEH_SETTING_HUD_CALIBRATION);
+    ADD_U64("MZD_VEH_SETTING_DISTANCE_UNIT_MILES", MZD_VEH_SETTING_DISTANCE_UNIT_MILES);
+    ADD_U64("MZD_VEH_SETTING_TEMP_UNIT_FAHRENHEIT", MZD_VEH_SETTING_TEMP_UNIT_FAHRENHEIT);
+    ADD_U64("MZD_VEH_SETTING_DRL_ENABLED", MZD_VEH_SETTING_DRL_ENABLED);
+    ADD_U64("MZD_VEH_SETTING_COMING_HOME_LIGHT_S", MZD_VEH_SETTING_COMING_HOME_LIGHT_S);
+    ADD_U64("MZD_VEH_SETTING_LEAVING_HOME_LIGHT", MZD_VEH_SETTING_LEAVING_HOME_LIGHT);
+    ADD_U64("MZD_VEH_SETTING_AFS_ENABLED", MZD_VEH_SETTING_AFS_ENABLED);
 
     ADD_U64("MZD_REGION_UNKNOWN", MZD_REGION_UNKNOWN);
     ADD_U64("MZD_REGION_NORTH_AMERICA", MZD_REGION_NORTH_AMERICA);
@@ -2296,6 +2317,90 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         (
             "MZD_VEH_SETTING_HUD_TILT",
             VehicleSettingKey::HudTilt as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_INTERIOR_LIGHT_DOOR_OPEN_MIN",
+            VehicleSettingKey::InteriorLightDoorOpenMin as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_HEADLIGHT_OFF_TIMER_S",
+            VehicleSettingKey::HeadlightOffTimerSec as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_KEYLESS_UNLOCK_MODE",
+            VehicleSettingKey::KeylessUnlockMode as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_KEYLESS_BEEP_VOL",
+            VehicleSettingKey::KeylessBeepVolume as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_TURN_SIGNAL_VOL",
+            VehicleSettingKey::TurnSignalVolume as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_HEADLIGHT_ON_WARN_VOL",
+            VehicleSettingKey::HeadlightOnWarningVol as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_BSM_VOL",
+            VehicleSettingKey::BsmVolume as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_BSM_ENABLED",
+            VehicleSettingKey::BsmEnabled as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_FUEL_TRIP_A_SYNC",
+            VehicleSettingKey::FuelTripASync as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_HIGH_BEAM_CONTROL",
+            VehicleSettingKey::HighBeamControl as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_LDWS_ALERT_SOUND",
+            VehicleSettingKey::LdwsAlertSound as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_LDWS_VOL",
+            VehicleSettingKey::LdwsVolume as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_HUD_ACTIVE",
+            VehicleSettingKey::HudActive as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_HUD_AUTO_BRIGHTNESS",
+            VehicleSettingKey::HudAutoBrightness as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_HUD_CALIBRATION",
+            VehicleSettingKey::HudCalibration as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_DISTANCE_UNIT_MILES",
+            VehicleSettingKey::DistanceUnitMiles as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_TEMP_UNIT_FAHRENHEIT",
+            VehicleSettingKey::TempUnitFahrenheit as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_DRL_ENABLED",
+            VehicleSettingKey::DrlEnabled as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_COMING_HOME_LIGHT_S",
+            VehicleSettingKey::ComingHomeLightSec as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_LEAVING_HOME_LIGHT",
+            VehicleSettingKey::LeavingHomeLight as u64,
+        ),
+        (
+            "MZD_VEH_SETTING_AFS_ENABLED",
+            VehicleSettingKey::AfsEnabled as u64,
         ),
         ("MZD_REGION_UNKNOWN", VehicleRegion::Unknown as u64),
         (

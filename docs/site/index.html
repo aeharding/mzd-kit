@@ -2946,32 +2946,32 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.12 (0x001E/0x0021/0x0142) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="sim" data-search="car data &amp; settings car customization settings simulator only simulator only toggle factory mazda convenience features like walk-away door locks, 3-blink turn signals, auto headlights, and rain-sensing wipers once verified on your car's trim. typed schema `vehiclesettingkey` (`key_id 1..=10`); `mzdd` fails closed (`unsupported`, `verified_bcm_mask = 0`) until trim-verified on live hardware. car ↔ os">
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings car customization settings simulator only simulator only read and toggle factory mazda door locks, interior and exterior lighting, turn signals, blind-spot monitoring, lane warnings, wipers, cluster units, and windshield hud settings automatically detected for your car's trim. typed schema `vehiclesettingkey` (`key_id 1..=31`); dynamically discovered from live rbcm (`0x013a`), ssu (`0x013b`), hec (`0x0139`/`0x016e`), fsc2 (`0x013f`), and cluster (`0x0124`/`0x0134`) status bytes (`1..=254`), with fail-closed bench behavior (`verified_bcm_mask = 0` -&gt; `unsupported`), `mzd_bcm_live_tx=0` kill switch, parked/ignition/reverse interlocks, and `450 ms` per-key tx echo guard. car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
               </div>
               <h3 class="cap-card-title">Car customization settings</h3>
-              <p class="cap-card-desc">Toggle factory Mazda convenience features like walk-away door locks, 3-blink turn signals, auto headlights, and rain-sensing wipers once verified on your car's trim.</p>
+              <p class="cap-card-desc">Read and toggle factory Mazda door locks, interior and exterior lighting, turn signals, blind-spot monitoring, lane warnings, wipers, cluster units, and windshield HUD settings automatically detected for your car's trim.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Typed schema <code>VehicleSettingKey</code> (<code>key_id 1..=10</code>); <code>mzdd</code> fails closed (<code>Unsupported</code>, <code>verified_bcm_mask = 0</code>) until trim-verified on live hardware.</p>
+                  <p class="cap-tech-body">Typed schema <code>VehicleSettingKey</code> (<code>key_id 1..=31</code>); dynamically discovered from live RBCM (<code>0x013A</code>), SSU (<code>0x013B</code>), HEC (<code>0x0139</code>/<code>0x016E</code>), FSC2 (<code>0x013F</code>), and cluster (<code>0x0124</code>/<code>0x0134</code>) status bytes (<code>1..=254</code>), with fail-closed bench behavior (<code>verified_bcm_mask = 0</code> -&gt; <code>Unsupported</code>), <code>MZD_BCM_LIVE_TX=0</code> kill switch, parked/ignition/Reverse interlocks, and <code>450 ms</code> per-key TX echo guard.</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.7 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="sim" data-search="car data &amp; settings windshield hud (add) simulator only simulator only send turn-by-turn navigation arrows, distance, speed limits, and brightness adjustments to mazda's pop-up windshield display on equipped trims. `cmdsethudnav`, `cmdsethudbrightness`, `cmdclearhud` (`0x0130..0x0132`); enforces tbt exclusivity and fails closed (`unsupported`) until verified on an add-equipped trim. os → car">
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings windshield hud (add) simulator only simulator only send turn-by-turn navigation arrows, distance, speed limits, and live height, brightness, calibration, and on/off adjustments to mazda's pop-up windshield display on equipped trims. auto-detected via `0x0124` (`b7`) &amp; `0x0134` (`b8`/`b9`); `cmdsethudnav`, `cmdsethudbrightness` (`0x0133 [dd 60]`), `cmdclearhud` (`0x0130..0x0132`), and `hud*` vehicle settings (`0x0133`) fail closed (`unsupported`) when add hud is absent (`hudtilt` strictly gated on whud `hud_type == 2`). car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
-                <span class="cap-dir-chip" title="Control or output sent from your OS to the car">OS → Car</span>
+                <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
               </div>
               <h3 class="cap-card-title">Windshield HUD (ADD)</h3>
-              <p class="cap-card-desc">Send turn-by-turn navigation arrows, distance, speed limits, and brightness adjustments to Mazda's pop-up windshield display on equipped trims.</p>
+              <p class="cap-card-desc">Send turn-by-turn navigation arrows, distance, speed limits, and live height, brightness, calibration, and on/off adjustments to Mazda's pop-up windshield display on equipped trims.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>CmdSetHudNav</code>, <code>CmdSetHudBrightness</code>, <code>CmdClearHud</code> (<code>0x0130..0x0132</code>); enforces TBT exclusivity and fails closed (<code>Unsupported</code>) until verified on an ADD-equipped trim.</p>
+                  <p class="cap-tech-body">Auto-detected via <code>0x0124</code> (<code>b7</code>) &amp; <code>0x0134</code> (<code>b8</code>/<code>b9</code>); <code>CmdSetHudNav</code>, <code>CmdSetHudBrightness</code> (<code>0x0133 [DD 60]</code>), <code>CmdClearHud</code> (<code>0x0130..0x0132</code>), and <code>Hud*</code> vehicle settings (<code>0x0133</code>) fail closed (<code>Unsupported</code>) when ADD HUD is absent (<code>HudTilt</code> strictly gated on WHUD <code>hud_type == 2</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.3 (0x0130..0x0132) in API Reference">Wire spec &rarr;</a>
               </div>

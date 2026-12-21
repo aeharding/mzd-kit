@@ -21,11 +21,12 @@ use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
 use mzd_protocol::{
     AckStatus, AudioStream, BluetoothDevice, CameraSignalState, CapabilitySupport, CarKey,
     DrmYieldReason, GnssFixObservation, GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand,
-    HalEvent, HalHello, InputKind, InputPhase, InterlockBlock, MaintenanceActionKind, MzdFlags,
-    MzdInputEvent, PowertrainTelemetry, ReverseSource, RotaryId, SimInject, StateSnapshot,
-    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion,
-    VideoStandard, VolumeEventOrigin, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
-    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
+    HalEvent, HalHello, IgnitionState, InputKind, InputPhase, InterlockBlock,
+    MaintenanceActionKind, MzdFlags, MzdInputEvent, PowertrainTelemetry, ReverseSource, RotaryId,
+    SimInject, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode,
+    VehicleGear, VehicleRegion, VideoStandard, VolumeEventOrigin,
+    BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS, BRIGHTNESS_STEP_MAX,
+    BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
     DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY,
     GUEST_CAP_REVERSE_RENDER, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
     INPUT_FLAG_WAKE_CONSUMED,
@@ -196,6 +197,10 @@ fn classify_commander_input(ev: &MzdInputEvent) -> Option<FirstCommanderKind> {
 
 #[derive(Debug, Default)]
 pub struct EngineStepOutput {
+    /// True whenever runtime capabilities (`verified_bcm_mask`, `vehicle_settings`, `hud_support`,
+    /// `hud_live_tx`) changed and `MzdRuntimeServer` must broadcast a fresh `HalFrame::Hello` to
+    /// all connected clients BEFORE draining `hal_events`.
+    pub broadcast_hello: bool,
     pub hal_events: Vec<HalEvent>,
     /// Unicast events sent strictly to the requesting client BEFORE `Ack` (e.g. `EvtFlightRecorder`).
     pub unicast_events: Vec<HalEvent>,
@@ -420,7 +425,10 @@ impl MzdCoreEngine {
             oem_policy.hud_live_tx = true;
             flight.record(0, "hud", "hud_hw hydrated persisted hud_equipped=true");
         }
-        let oem = OemControls::new(oem_policy);
+        let mut oem = OemControls::new(oem_policy);
+        if hud_equipped == Some(true) || oem.policy.hud_support == CapabilitySupport::Verified {
+            let _ = oem.sync_hud_settings(true, None);
+        }
         let power = PowerSupervisor::new(cfg.power);
         let tuner = TunerController::with_region(cfg.region);
         let early_boot_back = EarlyBootBackTrigger::new(cfg.boot_menu_already_ran);
@@ -1032,6 +1040,7 @@ impl MzdCoreEngine {
         if let Some(ref fix) = self.last_gnss_fix {
             events.push(HalEvent::GnssFix(fix.clone()));
         }
+        events.extend(self.oem.initial_setting_events());
         events
     }
 
@@ -2357,6 +2366,7 @@ impl MzdCoreEngine {
                         self.hud_dist_unit_cfg,
                         self.oem.policy.hud_live_tx,
                     );
+                    let prev_hud_caps = (self.oem.policy.hud_support, self.oem.policy.hud_live_tx);
                     if let Some(a) = *active {
                         self.hud_active = Some(a);
                     }
@@ -2391,6 +2401,17 @@ impl MzdCoreEngine {
                             out.persist_hw_prefs = true;
                         }
                     }
+                    let hud_effective = self.hud_equipped == Some(true)
+                        || (self.cfg.hud_live_tx_forced
+                            && self.oem.policy.hud_support == CapabilitySupport::Verified);
+                    let vs_hud = self.oem.sync_hud_settings(hud_effective, self.hud_type);
+                    if vs_hud.hello_changed
+                        || (self.oem.policy.hud_support, self.oem.policy.hud_live_tx)
+                            != prev_hud_caps
+                    {
+                        out.broadcast_hello = true;
+                    }
+                    out.hal_events.extend(vs_hud.events);
                     let new_state = (
                         self.hud_equipped,
                         self.hud_active,
@@ -2437,6 +2458,35 @@ impl MzdCoreEngine {
                 HwBusEvent::MaintUpdate(delta) => {
                     let eco_step = self.eco.on_maint_delta(delta);
                     self.apply_eco_step(eco_step, now_ms, &mut out);
+                }
+                HwBusEvent::VehicleSettingsRx(delta) => {
+                    let policy_changed = self
+                        .oem
+                        .settings
+                        .sync_policy(self.oem.policy.bcm_live_tx, self.oem.policy.hud_live_tx);
+                    let vs_step = self.oem.settings.on_rx(delta, now_ms);
+                    if policy_changed || vs_step.hello_changed {
+                        out.broadcast_hello = true;
+                    }
+                    if !vs_step.newly_discovered.is_empty() {
+                        let names: Vec<&str> = vs_step
+                            .newly_discovered
+                            .iter()
+                            .map(|k| k.as_str())
+                            .collect();
+                        self.flight.record(
+                            now_ms,
+                            "veh_setting",
+                            &format!(
+                                "veh_settings_discovered count={} mask=0x{:08x} door_lock={:?} keys={}",
+                                names.len(),
+                                self.oem.verified_bcm_mask(),
+                                self.oem.settings.door_lock_variant(),
+                                names.join(","),
+                            ),
+                        );
+                    }
+                    out.hal_events.extend(vs_step.events);
                 }
             }
         }
@@ -3439,9 +3489,50 @@ impl MzdCoreEngine {
                 }
             }
             HalCommand::SetHudBrightness { percent } => {
-                match self.oem.set_hud_brightness(percent, rev) {
-                    Ok(()) => ok_ack("hud brightness updated", true),
-                    Err(status) => err_ack(status, "hud brightness rejected"),
+                if rev {
+                    err_ack(
+                        AckStatus::InhibitedByReverse,
+                        "hud brightness inhibited in reverse",
+                    )
+                } else if self.oem.policy.hud_support == CapabilitySupport::Unsupported {
+                    err_ack(AckStatus::Unsupported, "hud unsupported on this vehicle")
+                } else if !self.oem.policy.hud_live_tx {
+                    err_ack(
+                        AckStatus::DisabledByPolicy,
+                        "hud live TX disabled by policy",
+                    )
+                } else if self.power.ignition == IgnitionState::Off
+                    || !self.power.acc_on
+                    || self.power.stealth_dark
+                    || self.power.quiescing
+                {
+                    err_ack(
+                        AckStatus::BlockedByInterlock,
+                        "hud brightness requires ignition on",
+                    )
+                } else {
+                    match self.oem.set_hud_brightness(percent, rev) {
+                        Ok(()) => {
+                            if let Some((bus_cmd, setting_ev)) = self
+                                .oem
+                                .settings
+                                .record_hud_brightness_pct_tx(percent, now_ms)
+                            {
+                                let tx_suffix = self.format_bus_tx_suffix(bus_cmd);
+                                self.flight.record(
+                                    now_ms,
+                                    "hud",
+                                    &format!("hud_brightness_tx pct={percent}{tx_suffix}"),
+                                );
+                                out.bus_tx.push(bus_cmd);
+                                if let Some(ev) = setting_ev {
+                                    out.hal_events.push(ev);
+                                }
+                            }
+                            ok_ack("hud brightness updated", true)
+                        }
+                        Err(status) => err_ack(status, "hud brightness rejected"),
+                    }
                 }
             }
             HalCommand::ClearHud { source } => match self.oem.clear_hud(source) {
@@ -3462,8 +3553,32 @@ impl MzdCoreEngine {
                 Err(status) => err_ack(status, "hud clear rejected"),
             },
             HalCommand::SetVehicleSetting { key_id, key, value } => {
-                match self.oem.set_vehicle_setting(key_id, &key, value, rev) {
-                    Ok((resolved_id, resolved_key)) => {
+                let ignition_active = self.power.ignition != IgnitionState::Off
+                    && self.power.acc_on
+                    && !self.power.stealth_dark
+                    && !self.power.quiescing;
+                let is_parked = self.speed_kph_x10 == 0
+                    && !matches!(
+                        self.gear,
+                        VehicleGear::Drive | VehicleGear::Low | VehicleGear::Reverse
+                    );
+                match self.oem.set_vehicle_setting(
+                    key_id,
+                    &key,
+                    value,
+                    rev,
+                    ignition_active,
+                    is_parked,
+                    now_ms,
+                ) {
+                    Ok((resolved_id, resolved_key, bus_cmd)) => {
+                        let tx_suffix = self.format_bus_tx_suffix(bus_cmd);
+                        self.flight.record(
+                            now_ms,
+                            "veh_setting",
+                            &format!("veh_setting_tx key={resolved_key} val={value:?}{tx_suffix}"),
+                        );
+                        out.bus_tx.push(bus_cmd);
                         out.hal_events.push(HalEvent::VehicleSetting {
                             key_id: resolved_id,
                             key: resolved_key,
@@ -3471,7 +3586,7 @@ impl MzdCoreEngine {
                         });
                         ok_ack("vehicle setting updated", true)
                     }
-                    Err(status) => err_ack(status, "vehicle setting rejected"),
+                    Err((status, reason)) => err_ack(status, reason),
                 }
             }
             HalCommand::MaintenanceAction(act) => match act.kind() {

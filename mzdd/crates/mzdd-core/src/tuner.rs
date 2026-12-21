@@ -3,12 +3,12 @@
 
 use crate::bus::HwBusCommand;
 use crate::rds::{RdsGroupDecoder, RdsMetadataUpdate, RdsRawGroup};
+use crate::settings::{VehicleSettingsController, VehicleSettingsStep};
 use mzd_protocol::{
     AckStatus, CapabilitySupport, HalEvent, HudGuidanceSource, RadioBand, VehicleRegion,
     VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ,
     AM_NA_STEP_KHZ, FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
 };
-use std::collections::BTreeMap;
 
 pub const FM_MIN_KHZ: u32 = FM_NA_MIN_KHZ;
 pub const FM_MAX_KHZ: u32 = FM_NA_MAX_KHZ;
@@ -166,12 +166,28 @@ impl TunerController {
     }
 }
 
-/// Fail-closed OEM Bus TX policy (defaults strictly OFF until verified on trim).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Fail-closed OEM Bus TX policy.
+///
+/// - `hud_support` / `hud_live_tx` start strictly OFF (`Unsupported` / `false`) until live
+///   `0x0124`/`0x0134` or persisted `hw-prefs` confirms ADD HUD equipment.
+/// - `bcm_live_tx` defaults `true` (override with `MZD_BCM_LIVE_TX=0`), while
+///   [`VehicleSettingsController`] starts strictly empty (`verified_bcm_mask == 0` -> `Unsupported`
+///   on bench CMUs and unequipped trims until real ECU status bytes `1..=254` are observed!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OemBusTxPolicy {
     pub hud_support: CapabilitySupport,
     pub hud_live_tx: bool,
     pub bcm_live_tx: bool,
+}
+
+impl Default for OemBusTxPolicy {
+    fn default() -> Self {
+        Self {
+            hud_support: CapabilitySupport::Unsupported,
+            hud_live_tx: false,
+            bcm_live_tx: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -179,8 +195,7 @@ pub struct OemControls {
     pub policy: OemBusTxPolicy,
     hud_owner: Option<HudGuidanceSource>,
     hud_brightness_pct: u8,
-    settings_specs: BTreeMap<String, VehicleSettingDescriptor>,
-    settings_values: BTreeMap<String, VehicleSettingValue>,
+    pub settings: VehicleSettingsController,
 }
 
 impl OemControls {
@@ -189,8 +204,7 @@ impl OemControls {
             policy,
             hud_owner: None,
             hud_brightness_pct: 80,
-            settings_specs: BTreeMap::new(),
-            settings_values: BTreeMap::new(),
+            settings: VehicleSettingsController::new(policy.bcm_live_tx, policy.hud_live_tx),
         }
     }
 
@@ -259,68 +273,51 @@ impl OemControls {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_vehicle_setting(
         &mut self,
         key_id: VehicleSettingKey,
         key: &str,
         value: VehicleSettingValue,
         reverse_active: bool,
-    ) -> Result<(VehicleSettingKey, String), AckStatus> {
-        if reverse_active {
-            return Err(AckStatus::InhibitedByReverse);
-        }
-        let resolved_id = if key_id != VehicleSettingKey::Custom {
-            key_id
-        } else {
-            VehicleSettingKey::from_key_str(key)
-        };
-        let lookup_key = if !key.is_empty() {
-            key
-        } else {
-            resolved_id.as_str()
-        };
-        let Some(spec) = self.settings_specs.get(lookup_key).or_else(|| {
-            if resolved_id != VehicleSettingKey::Custom {
-                self.settings_specs
-                    .values()
-                    .find(|d| d.key_id == resolved_id)
-            } else {
-                None
-            }
-        }) else {
-            return Err(AckStatus::Unsupported);
-        };
-        if spec.support == CapabilitySupport::Unsupported {
-            return Err(AckStatus::Unsupported);
-        }
-        if !spec.live_tx || !self.policy.bcm_live_tx {
-            return Err(AckStatus::DisabledByPolicy);
-        }
-        let type_ok = matches!(
-            (spec.value_kind, value),
-            (0, VehicleSettingValue::Bool(_)) | (1, VehicleSettingValue::Int(_))
-        );
-        if !type_ok {
-            return Err(AckStatus::InvalidValue);
-        }
-        let canonical_key = spec.key.clone();
-        let canonical_id = spec.key_id;
-        self.settings_values.insert(canonical_key.clone(), value);
-        Ok((canonical_id, canonical_key))
+        ignition_active: bool,
+        is_parked: bool,
+        now_ms: u64,
+    ) -> Result<(VehicleSettingKey, String, HwBusCommand), (AckStatus, &'static str)> {
+        self.settings
+            .sync_policy(self.policy.bcm_live_tx, self.policy.hud_live_tx);
+        self.settings.try_write(
+            key_id,
+            key,
+            value,
+            reverse_active,
+            ignition_active,
+            is_parked,
+            now_ms,
+        )
+    }
+
+    pub fn sync_hud_settings(
+        &mut self,
+        hud_equipped: bool,
+        hud_type: Option<u8>,
+    ) -> VehicleSettingsStep {
+        self.settings
+            .sync_policy(self.policy.bcm_live_tx, self.policy.hud_live_tx);
+        self.settings
+            .sync_hud_equipment(hud_equipped, hud_type, self.policy.hud_live_tx)
     }
 
     pub fn setting_descriptors(&self) -> Vec<VehicleSettingDescriptor> {
-        self.settings_specs.values().cloned().collect()
+        self.settings.descriptors()
     }
 
     pub fn verified_bcm_mask(&self) -> u32 {
-        let mut mask = 0u32;
-        for spec in self.settings_specs.values() {
-            if spec.support == CapabilitySupport::Verified {
-                mask |= spec.key_id.mask_bit();
-            }
-        }
-        mask
+        self.settings.verified_bcm_mask()
+    }
+
+    pub fn initial_setting_events(&self) -> Vec<HalEvent> {
+        self.settings.initial_events()
     }
 }
 

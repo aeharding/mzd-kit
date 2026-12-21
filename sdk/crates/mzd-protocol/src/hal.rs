@@ -588,6 +588,27 @@ pub enum VehicleSettingKey {
     DoorLockMode = 8,
     HudBrightness = 9,
     HudTilt = 10,
+    InteriorLightDoorOpenMin = 11,
+    HeadlightOffTimerSec = 12,
+    KeylessUnlockMode = 13,
+    KeylessBeepVolume = 14,
+    TurnSignalVolume = 15,
+    HeadlightOnWarningVol = 16,
+    BsmVolume = 17,
+    BsmEnabled = 18,
+    FuelTripASync = 19,
+    HighBeamControl = 20,
+    LdwsAlertSound = 21,
+    LdwsVolume = 22,
+    HudActive = 23,
+    HudAutoBrightness = 24,
+    HudCalibration = 25,
+    DistanceUnitMiles = 26,
+    TempUnitFahrenheit = 27,
+    DrlEnabled = 28,
+    ComingHomeLightSec = 29,
+    LeavingHomeLight = 30,
+    AfsEnabled = 31,
 }
 
 impl VehicleSettingKey {
@@ -604,6 +625,27 @@ impl VehicleSettingKey {
             Self::DoorLockMode => "door_lock_mode",
             Self::HudBrightness => "hud_brightness",
             Self::HudTilt => "hud_tilt",
+            Self::InteriorLightDoorOpenMin => "interior_light_door_open_min",
+            Self::HeadlightOffTimerSec => "headlight_off_timer_sec",
+            Self::KeylessUnlockMode => "keyless_unlock_mode",
+            Self::KeylessBeepVolume => "keyless_beep_volume",
+            Self::TurnSignalVolume => "turn_signal_volume",
+            Self::HeadlightOnWarningVol => "headlight_on_warning_vol",
+            Self::BsmVolume => "bsm_volume",
+            Self::BsmEnabled => "bsm_enabled",
+            Self::FuelTripASync => "fuel_trip_a_sync",
+            Self::HighBeamControl => "high_beam_control",
+            Self::LdwsAlertSound => "ldws_alert_sound",
+            Self::LdwsVolume => "ldws_volume",
+            Self::HudActive => "hud_active",
+            Self::HudAutoBrightness => "hud_auto_brightness",
+            Self::HudCalibration => "hud_calibration",
+            Self::DistanceUnitMiles => "distance_unit_miles",
+            Self::TempUnitFahrenheit => "temp_unit_fahrenheit",
+            Self::DrlEnabled => "drl_enabled",
+            Self::ComingHomeLightSec => "coming_home_light_sec",
+            Self::LeavingHomeLight => "leaving_home_light",
+            Self::AfsEnabled => "afs_enabled",
         }
     }
 
@@ -619,7 +661,176 @@ impl VehicleSettingKey {
             "door_lock_mode" => Self::DoorLockMode,
             "hud_brightness" => Self::HudBrightness,
             "hud_tilt" => Self::HudTilt,
+            "interior_light_door_open_min" => Self::InteriorLightDoorOpenMin,
+            "headlight_off_timer_sec" => Self::HeadlightOffTimerSec,
+            "keyless_unlock_mode" => Self::KeylessUnlockMode,
+            "keyless_beep_volume" => Self::KeylessBeepVolume,
+            "turn_signal_volume" => Self::TurnSignalVolume,
+            "headlight_on_warning_vol" => Self::HeadlightOnWarningVol,
+            "bsm_volume" => Self::BsmVolume,
+            "bsm_enabled" => Self::BsmEnabled,
+            "fuel_trip_a_sync" => Self::FuelTripASync,
+            "high_beam_control" => Self::HighBeamControl,
+            "ldws_alert_sound" => Self::LdwsAlertSound,
+            "ldws_volume" => Self::LdwsVolume,
+            "hud_active" => Self::HudActive,
+            "hud_auto_brightness" => Self::HudAutoBrightness,
+            "hud_calibration" => Self::HudCalibration,
+            "distance_unit_miles" => Self::DistanceUnitMiles,
+            "temp_unit_fahrenheit" => Self::TempUnitFahrenheit,
+            "drl_enabled" => Self::DrlEnabled,
+            "coming_home_light_sec" => Self::ComingHomeLightSec,
+            "leaving_home_light" => Self::LeavingHomeLight,
+            "afs_enabled" => Self::AfsEnabled,
             _ => Self::Custom,
+        }
+    }
+
+    /// True when this typed key carries a [`VehicleSettingValue::Bool`] payload.
+    #[inline]
+    pub const fn is_bool(self) -> bool {
+        matches!(
+            self,
+            Self::WalkAwayLock
+                | Self::ThreeBlinkTurnSignal
+                | Self::RainSensingWipers
+                | Self::BsmEnabled
+                | Self::FuelTripASync
+                | Self::HighBeamControl
+                | Self::HudActive
+                | Self::HudAutoBrightness
+                | Self::DistanceUnitMiles
+                | Self::TempUnitFahrenheit
+                | Self::DrlEnabled
+                | Self::LeavingHomeLight
+                | Self::AfsEnabled
+        )
+    }
+
+    /// True when this key belongs to Mazda Active Driving Display (ADD HUD, VIP `0x0133`).
+    #[inline]
+    pub const fn is_hud(self) -> bool {
+        matches!(
+            self,
+            Self::HudHeight
+                | Self::HudBrightness
+                | Self::HudTilt
+                | Self::HudActive
+                | Self::HudAutoBrightness
+                | Self::HudCalibration
+        )
+    }
+
+    /// True when this key belongs to cluster display units (VIP `0x0131`).
+    #[inline]
+    pub const fn is_unit(self) -> bool {
+        matches!(self, Self::DistanceUnitMiles | Self::TempUnitFahrenheit)
+    }
+
+    /// True when writing this key requires the vehicle to be parked (`speed == 0`, not `D`/`L`/`R`).
+    ///
+    /// Chassis / door / lighting / turn / safety writes (`0x0129`, `0x0135`, `0x012F`, `0x0127`)
+    /// require a parked vehicle, whereas HUD (`0x0133`) and cluster Units (`0x0131`) are allowed
+    /// whenever ignition is on and Reverse is inactive.
+    #[inline]
+    pub const fn requires_parked(self) -> bool {
+        !(self.is_hud() || self.is_unit())
+    }
+
+    /// Canonical `(min_val, max_val)` descriptor bounds for this key (`(0, 1)` for booleans).
+    pub const fn default_bounds(self) -> (i32, i32) {
+        match self {
+            Self::Custom => (i32::MIN, i32::MAX),
+            Self::WalkAwayLock
+            | Self::ThreeBlinkTurnSignal
+            | Self::RainSensingWipers
+            | Self::BsmEnabled
+            | Self::FuelTripASync
+            | Self::HighBeamControl
+            | Self::HudActive
+            | Self::HudAutoBrightness
+            | Self::DistanceUnitMiles
+            | Self::TempUnitFahrenheit
+            | Self::DrlEnabled
+            | Self::LeavingHomeLight
+            | Self::AfsEnabled => (0, 1),
+            Self::AutoHeadlightSensitivity => (1, 5),
+            Self::HudHeight => (-13, 13),
+            Self::InteriorLightTimeoutSec => (7, 60),
+            Self::AutoRelockTimeSec => (30, 90),
+            Self::DoorLockMode => (0, 5),
+            Self::HudBrightness => (-20, 20),
+            Self::HudTilt => (-3, 3),
+            Self::InteriorLightDoorOpenMin => (10, 60),
+            Self::HeadlightOffTimerSec | Self::ComingHomeLightSec => (0, 120),
+            Self::KeylessUnlockMode | Self::TurnSignalVolume => (0, 1),
+            Self::KeylessBeepVolume => (0, 3),
+            Self::HeadlightOnWarningVol
+            | Self::BsmVolume
+            | Self::LdwsAlertSound
+            | Self::LdwsVolume => (0, 2),
+            Self::HudCalibration => (-2, 2),
+        }
+    }
+
+    /// Validate a [`VehicleSettingValue`] against this key's canonical kind, bounds, and discrete
+    /// allowed set (including dynamic `DoorLockMode` variant ceiling `door_lock_max`).
+    pub fn validate_value(
+        self,
+        value: VehicleSettingValue,
+        door_lock_max: Option<i32>,
+    ) -> Result<(), &'static str> {
+        if self == Self::Custom {
+            return Err("custom setting key requires descriptor validation");
+        }
+        if self.is_bool() {
+            return match value {
+                VehicleSettingValue::Bool(_) => Ok(()),
+                VehicleSettingValue::Int(_) => Err("vehicle setting expects boolean value"),
+            };
+        }
+        let VehicleSettingValue::Int(v) = value else {
+            return Err("vehicle setting expects integer value");
+        };
+        let valid = match self {
+            Self::AutoHeadlightSensitivity => (1..=5).contains(&v),
+            Self::HudHeight => (-13..=13).contains(&v),
+            Self::InteriorLightTimeoutSec => matches!(v, 7 | 15 | 30 | 60),
+            Self::AutoRelockTimeSec => matches!(v, 30 | 60 | 90),
+            Self::DoorLockMode => {
+                let max = door_lock_max.unwrap_or(5).clamp(0, 5);
+                (0..=max).contains(&v)
+            }
+            Self::HudBrightness => (-20..=20).contains(&v),
+            Self::HudTilt => (-3..=3).contains(&v),
+            Self::InteriorLightDoorOpenMin => matches!(v, 10 | 30 | 60),
+            Self::HeadlightOffTimerSec | Self::ComingHomeLightSec => {
+                matches!(v, 0 | 30 | 60 | 90 | 120)
+            }
+            Self::KeylessUnlockMode | Self::TurnSignalVolume => matches!(v, 0 | 1),
+            Self::KeylessBeepVolume => (0..=3).contains(&v),
+            Self::HeadlightOnWarningVol
+            | Self::BsmVolume
+            | Self::LdwsAlertSound
+            | Self::LdwsVolume => (0..=2).contains(&v),
+            Self::HudCalibration => (-2..=2).contains(&v),
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("vehicle setting value out of allowed range")
+        }
+    }
+
+    /// Build a verified [`VehicleSettingDescriptor`] for a typed key (`1..=31`).
+    pub fn verified_descriptor(self, live_tx: bool) -> VehicleSettingDescriptor {
+        VehicleSettingDescriptor {
+            key_id: self,
+            key: self.as_str().to_owned(),
+            support: CapabilitySupport::Verified,
+            value_kind: if self.is_bool() { 0 } else { 1 },
+            live_tx,
         }
     }
 
@@ -649,6 +860,27 @@ impl TryFrom<u16> for VehicleSettingKey {
             8 => Ok(Self::DoorLockMode),
             9 => Ok(Self::HudBrightness),
             10 => Ok(Self::HudTilt),
+            11 => Ok(Self::InteriorLightDoorOpenMin),
+            12 => Ok(Self::HeadlightOffTimerSec),
+            13 => Ok(Self::KeylessUnlockMode),
+            14 => Ok(Self::KeylessBeepVolume),
+            15 => Ok(Self::TurnSignalVolume),
+            16 => Ok(Self::HeadlightOnWarningVol),
+            17 => Ok(Self::BsmVolume),
+            18 => Ok(Self::BsmEnabled),
+            19 => Ok(Self::FuelTripASync),
+            20 => Ok(Self::HighBeamControl),
+            21 => Ok(Self::LdwsAlertSound),
+            22 => Ok(Self::LdwsVolume),
+            23 => Ok(Self::HudActive),
+            24 => Ok(Self::HudAutoBrightness),
+            25 => Ok(Self::HudCalibration),
+            26 => Ok(Self::DistanceUnitMiles),
+            27 => Ok(Self::TempUnitFahrenheit),
+            28 => Ok(Self::DrlEnabled),
+            29 => Ok(Self::ComingHomeLightSec),
+            30 => Ok(Self::LeavingHomeLight),
+            31 => Ok(Self::AfsEnabled),
             other => Err(other),
         }
     }

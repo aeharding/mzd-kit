@@ -20,6 +20,7 @@ pub mod prefs;
 pub mod rds;
 pub mod reverse;
 pub mod server;
+pub mod settings;
 pub mod time;
 pub mod tuner;
 

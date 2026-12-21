@@ -203,7 +203,7 @@ fn main() {
                 CapabilitySupport::Unsupported
             },
             hud_live_tx: args.hud_verified,
-            bcm_live_tx: false,
+            bcm_live_tx: true,
         },
         stock_backup_verified: true,
         can_reboot_stock: true,
@@ -257,7 +257,8 @@ fn main() {
         if let Some(pid) = tick.evict_guest_pid.take() {
             server.drop_clients_by_pid(pid);
         }
-        if !tick.hal_events.is_empty()
+        if tick.broadcast_hello
+            || !tick.hal_events.is_empty()
             || !tick.input_events.is_empty()
             || tick.drm_failover_changed.is_some()
             || tick.drm_failover_mode.is_some()

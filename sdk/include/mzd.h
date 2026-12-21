@@ -470,6 +470,27 @@ struct mzd_input_event {
 #define MZD_VEH_SETTING_DOOR_LOCK_MODE            8u
 #define MZD_VEH_SETTING_HUD_BRIGHTNESS            9u
 #define MZD_VEH_SETTING_HUD_TILT                  10u
+#define MZD_VEH_SETTING_INTERIOR_LIGHT_DOOR_OPEN_MIN 11u
+#define MZD_VEH_SETTING_HEADLIGHT_OFF_TIMER_S     12u
+#define MZD_VEH_SETTING_KEYLESS_UNLOCK_MODE       13u
+#define MZD_VEH_SETTING_KEYLESS_BEEP_VOL          14u
+#define MZD_VEH_SETTING_TURN_SIGNAL_VOL           15u
+#define MZD_VEH_SETTING_HEADLIGHT_ON_WARN_VOL     16u
+#define MZD_VEH_SETTING_BSM_VOL                   17u
+#define MZD_VEH_SETTING_BSM_ENABLED               18u
+#define MZD_VEH_SETTING_FUEL_TRIP_A_SYNC          19u
+#define MZD_VEH_SETTING_HIGH_BEAM_CONTROL         20u
+#define MZD_VEH_SETTING_LDWS_ALERT_SOUND          21u
+#define MZD_VEH_SETTING_LDWS_VOL                  22u
+#define MZD_VEH_SETTING_HUD_ACTIVE                23u
+#define MZD_VEH_SETTING_HUD_AUTO_BRIGHTNESS       24u
+#define MZD_VEH_SETTING_HUD_CALIBRATION           25u
+#define MZD_VEH_SETTING_DISTANCE_UNIT_MILES       26u
+#define MZD_VEH_SETTING_TEMP_UNIT_FAHRENHEIT      27u
+#define MZD_VEH_SETTING_DRL_ENABLED               28u
+#define MZD_VEH_SETTING_COMING_HOME_LIGHT_S       29u
+#define MZD_VEH_SETTING_LEAVING_HOME_LIGHT        30u
+#define MZD_VEH_SETTING_AFS_ENABLED               31u
 
 /* Vehicle Market Region (EvtHello::region) */
 #define MZD_REGION_UNKNOWN       0u
