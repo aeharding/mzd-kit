@@ -263,6 +263,15 @@ pub enum HwBusEvent {
     /// Continuous BCM/ECU `GlobalRealTime` clock (`0x0123 0xC000`, PID `0xDF51`) in deciseconds
     /// (`0.1 s/LSB`; SNA `0xFFFF_FFFF` already filtered out by board HAL).
     GlobalRealTimeDs(u32),
+    /// Mazda Active Driving Display (ADD HUD) equipment, active state, type, lane-table version,
+    /// and cluster distance-unit configuration observed passively from HEC `0x0124` / `0x0134`.
+    HudEquipment {
+        equipped: Option<bool>,
+        active: Option<bool>,
+        hud_type: Option<u8>,
+        version_status: Option<u8>,
+        dist_unit_cfg: Option<u8>,
+    },
     /// Independent normalized time observation (RTC, GNSS, or vehicle bus).
     TimeObservation(TimeObservation),
 }
@@ -311,4 +320,26 @@ pub enum HwBusCommand {
     RadioSeek {
         up: bool,
     },
+    /// Mazda ADD HUD navigation availability handshake (`0x0132 [0xDD, 0x58, state]`, `0x01` = available).
+    HudNaviSignal {
+        state: u8,
+    },
+    /// Mazda ADD HUD primary turn-by-turn maneuver, distance (`×10`), speed limit, and `syncBit`
+    /// (`0x0145 [0xDE, 0x5E, ...]`, `10 B`).
+    HudNavPrimary {
+        dir_icon: u8,
+        dist_x10: u16,
+        dist_unit: u8,
+        speed_limit: u16,
+        speed_unit: u8,
+        sync_bit: u8,
+    },
+    /// Mazda ADD HUD paginated UCS-2 street-name frame (`0x0145 [0xDE, 0x5F, ...]`, `14 B`, 1..=5 pages).
+    HudNavStreetPage {
+        page_info: u8,
+        sync_bit: u8,
+        chars: [u16; 5],
+    },
+    /// Mazda ADD HUD clear lane guidance frame (`0x0156 [0xFE, 0x62, 0, 0, 0, 0, 0, 0, 0, 0]`, `10 B`).
+    HudClearLanes,
 }

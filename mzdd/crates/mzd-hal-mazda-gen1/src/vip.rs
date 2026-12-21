@@ -67,7 +67,12 @@ pub const MSG_EPAS_CONTROL: u16 = 0x0119;
 pub const MSG_TRANS_GEAR_ENGINE_INFO: u16 = 0x011a;
 pub const MSG_HEC_MULTI_SWITCH_FUEL: u16 = 0x011b;
 pub const MSG_GCC_TELEMETRY: u16 = 0x0123;
+pub const MSG_HEC_DISP_CONFIG: u16 = 0x0124;
+pub const MSG_NAVI_COMPASS_SIGNAL: u16 = 0x0132;
+pub const MSG_HEC_DISP_STATUS: u16 = 0x0134;
 pub const MSG_VBS_READY: u16 = 0x0144;
+pub const MSG_HUD_NAV_DISPLAY: u16 = 0x0145;
+pub const MSG_HUD_LANE_TSR: u16 = 0x0156;
 pub const MSG_ENGINE_VEHICLE_THROTTLE: u16 = 0x015b;
 pub const MSG_SPI_COMM_READY: u16 = 0x0160;
 pub const MSG_AM_VOLUME_MUTE: u16 = 0x0187;
@@ -284,6 +289,55 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
             MSG_RADIO_TUNE_SEEK,
             &[VBS_CMD_PREFIX, 0x03, if up { 0x01 } else { 0x02 }],
         ),
+        HwBusCommand::HudNaviSignal { state } => {
+            VipMessage::new(MSG_NAVI_COMPASS_SIGNAL, &[0xdd, 0x58, state])
+        }
+        HwBusCommand::HudNavPrimary {
+            dir_icon,
+            dist_x10,
+            dist_unit,
+            speed_limit,
+            speed_unit,
+            sync_bit,
+        } => {
+            let [dlo, dhi] = dist_x10.to_le_bytes();
+            let [slo, shi] = speed_limit.to_le_bytes();
+            VipMessage::new(
+                MSG_HUD_NAV_DISPLAY,
+                &[
+                    0xde,
+                    0x5e,
+                    dir_icon,
+                    dlo,
+                    dhi,
+                    dist_unit,
+                    slo,
+                    shi,
+                    speed_unit,
+                    sync_bit & 0x07,
+                ],
+            )
+        }
+        HwBusCommand::HudNavStreetPage {
+            page_info,
+            sync_bit,
+            chars,
+        } => {
+            let mut buf = [0u8; 14];
+            buf[0] = 0xde;
+            buf[1] = 0x5f;
+            buf[2] = page_info;
+            buf[3] = sync_bit & 0x07;
+            for (i, ch) in chars.iter().enumerate() {
+                let [lo, hi] = ch.to_le_bytes();
+                buf[4 + i * 2] = lo;
+                buf[5 + i * 2] = hi;
+            }
+            VipMessage::new(MSG_HUD_NAV_DISPLAY, &buf)
+        }
+        HwBusCommand::HudClearLanes => {
+            VipMessage::new(MSG_HUD_LANE_TSR, &[0xfe, 0x62, 0, 0, 0, 0, 0, 0, 0, 0])
+        }
     }
 }
 
@@ -498,6 +552,95 @@ impl AmpStatus1 {
 
 pub fn decode_amp_status_1_bose(payload: &[u8]) -> Option<bool> {
     AmpStatus1::decode(payload).and_then(|st| st.bose_amp)
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0124` (`MSG_HEC_DISP_CONFIG`, 2-byte continuation PID mask,
+/// 16 B on full mask `ff 3f` = 13 PIDs with bit 9 `u16 LE` cumulative fuel).
+///
+/// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x28a8c`) and 48/48 live-car frames
+/// (`ff 3f 04 02 00 02 00 00 0e 01 01 19 03 00 01 00`):
+/// - `b1` (`payload[3]` on full mask): `DistncUnitCnfg_D_Init` (`0=unconfigured, 1=km, 2=mi`)
+/// - `b7` (`payload[9]` on full mask): `HUD_Equip_B_Status` (`0=Not equipped, 1=Equipped`)
+/// - `b11` (`payload[14]` on full mask): `HUD_VERSION_D_STATUS` (`0=Lane Table A, !=0=Lane Table B`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HecDispConfigFrame {
+    pub dist_unit_cfg: Option<u8>,
+    pub hud_equipped: Option<bool>,
+    pub hud_version_status: Option<u8>,
+}
+
+impl HecDispConfigFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        const BIT_WIDTHS: [usize; 13] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1];
+        let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+        if mask == 0 {
+            return None;
+        }
+        let mut out = Self::default();
+        for (bit, &width) in BIT_WIDTHS.iter().enumerate() {
+            if (mask & (1u16 << bit)) != 0 {
+                let slice = payload.get(idx..idx + width)?;
+                idx += width;
+                match bit {
+                    1 => {
+                        let v = slice[0];
+                        out.dist_unit_cfg = (v <= 2).then_some(v);
+                    }
+                    7 => out.hud_equipped = decode_amp_bool_flag(slice[0]),
+                    11 => {
+                        let v = slice[0];
+                        out.hud_version_status = (v != 0xff).then_some(v);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if out.dist_unit_cfg.is_none()
+            && out.hud_equipped.is_none()
+            && out.hud_version_status.is_none()
+        {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0134` (`MSG_HEC_DISP_STATUS`, 2-byte continuation PID mask,
+/// 14 B on full mask `ff 1f` = 12 × 1 B PIDs).
+///
+/// Verified against Stock `74.00.324A` (`MODCAN_GetDataTwoPIDMask @ 0x9550..0x9b68`, `0x28b9c..0x29680`)
+/// and 25/25 live-car frames (`ff 1f 00 00 00 00 00 00 00 00 01 00 00 00`):
+/// - `b8` (`payload[1] & 0x02`, `payload[10]` on full mask): `HUD_ACTIVE_B` (`0=inactive, 1=active`)
+/// - `b9` (`payload[1] & 0x04`, `payload[11]` on full mask): `MULTIDISPLD_HUD_TYPE` (`0=Mono, 1=Color, 2=J78`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HecDispStatusFrame {
+    pub hud_active: Option<bool>,
+    pub hud_type: Option<u8>,
+}
+
+impl HecDispStatusFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+        if mask == 0 {
+            return None;
+        }
+        let mut out = Self::default();
+        for bit in 0u16..12 {
+            if (mask & (1u16 << bit)) != 0 {
+                let val = *payload.get(idx)?;
+                idx += 1;
+                match bit {
+                    8 => out.hud_active = decode_amp_bool_flag(val),
+                    9 => out.hud_type = (val != 0xff).then_some(val),
+                    _ => {}
+                }
+            }
+        }
+        if out.hud_active.is_none() && out.hud_type.is_none() {
+            return None;
+        }
+        Some(out)
+    }
 }
 
 /// Decode Mazda Gen-1 `0x0195` (`MSG_TAU_STATUS`, CAN0 `0x411[4..5]`, 1-byte mask `0x7f`).
@@ -1512,6 +1655,28 @@ impl VipLinkState {
                     if !delta.is_empty() {
                         out.push(HwBusEvent::Powertrain(delta));
                     }
+                }
+            }
+            MSG_HEC_DISP_CONFIG => {
+                if let Some(cfg) = HecDispConfigFrame::decode(p) {
+                    out.push(HwBusEvent::HudEquipment {
+                        equipped: cfg.hud_equipped,
+                        active: None,
+                        hud_type: None,
+                        version_status: cfg.hud_version_status,
+                        dist_unit_cfg: cfg.dist_unit_cfg,
+                    });
+                }
+            }
+            MSG_HEC_DISP_STATUS => {
+                if let Some(st) = HecDispStatusFrame::decode(p) {
+                    out.push(HwBusEvent::HudEquipment {
+                        equipped: None,
+                        active: st.hud_active,
+                        hud_type: st.hud_type,
+                        version_status: None,
+                        dist_unit_cfg: None,
+                    });
                 }
             }
             MSG_HEC_MULTI_SWITCH_FUEL => {
@@ -5162,6 +5327,119 @@ mod tests {
                 120
             ),
             vec![HwBusEvent::SoundSelectStatus(cmumedia)]
+        );
+    }
+
+    #[test]
+    fn wave27_hud_0124_0134_rx_and_0132_0145_0156_tx_wire_codecs() {
+        // 1. Real-car golden 0x0124 (16 B, HUD-equipped US Mazda3, Miles, Lane Table B)
+        let golden_0124: [u8; 16] = [
+            0xff, 0x3f, 0x04, 0x02, 0x00, 0x02, 0x00, 0x00, 0x0e, 0x01, 0x01, 0x19, 0x03, 0x00,
+            0x01, 0x00,
+        ];
+        let cfg = HecDispConfigFrame::decode(&golden_0124).expect("golden 0x0124");
+        assert_eq!(cfg.dist_unit_cfg, Some(2));
+        assert_eq!(cfg.hud_equipped, Some(true));
+        assert_eq!(cfg.hud_version_status, Some(1));
+
+        // Non-HUD 0x0124 (payload[9] = 0, Metric km payload[3] = 1, Lane Table A payload[14] = 0)
+        let mut non_hud_0124 = golden_0124;
+        non_hud_0124[3] = 0x01;
+        non_hud_0124[9] = 0x00;
+        non_hud_0124[14] = 0x00;
+        let non_hud = HecDispConfigFrame::decode(&non_hud_0124).expect("non-HUD 0x0124");
+        assert_eq!(non_hud.dist_unit_cfg, Some(1));
+        assert_eq!(non_hud.hud_equipped, Some(false));
+        assert_eq!(non_hud.hud_version_status, Some(0));
+
+        // Sparse 0x0124 carrying ONLY b7 (HUD_Equip_B_Status = 1) -> mask [0x80, 0x01]
+        let sparse_0124 = HecDispConfigFrame::decode(&[0x80, 0x01, 0x01]).expect("sparse 0x0124");
+        assert_eq!(sparse_0124.hud_equipped, Some(true));
+        assert_eq!(sparse_0124.dist_unit_cfg, None);
+        assert_eq!(sparse_0124.hud_version_status, None);
+
+        // Truncated / SNA 0x0124 fail closed cleanly
+        assert_eq!(HecDispConfigFrame::decode(&[0xff, 0x3f, 0x04, 0x02]), None);
+        assert_eq!(HecDispConfigFrame::decode(&[0x80, 0x01, 0xff]), None);
+
+        // 2. Real-car golden 0x0134 (14 B, 2B cont mask ff 1f: b8=HUD_ACTIVE_B=1, b9=HUD_TYPE=0)
+        let golden_0134: [u8; 14] = [
+            0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        ];
+        let st = HecDispStatusFrame::decode(&golden_0134).expect("golden 0x0134");
+        assert_eq!(st.hud_active, Some(true));
+        assert_eq!(st.hud_type, Some(0));
+
+        // Sparse 0x0134 carrying b8 (0x02) + b9 (0x04) -> mask [0x80, 0x06]
+        let sparse_0134 =
+            HecDispStatusFrame::decode(&[0x80, 0x06, 0x01, 0x02]).expect("sparse 0x0134");
+        assert_eq!(sparse_0134.hud_active, Some(true));
+        assert_eq!(sparse_0134.hud_type, Some(2));
+        // Truncated / non-HUD-bit-only 0x0134 returns None
+        assert_eq!(HecDispStatusFrame::decode(&[0x01, 0x00]), None);
+        assert_eq!(HecDispStatusFrame::decode(&[0xff, 0x1f, 0x00, 0x00]), None);
+
+        // 3. VipLinkState roundtrip dispatches HwBusEvent::HudEquipment for both 0x0124 & 0x0134
+        let roundtrip =
+            |id, data: &[u8]| match VipFrame::decode(&VipMessage::new(id, data).encode()) {
+                VipFrame::Data(m) => m,
+                other => panic!("unexpected frame: {other:?}"),
+            };
+        let mut link = VipLinkState::new();
+        assert_eq!(
+            link.handle_rx(roundtrip(MSG_HEC_DISP_CONFIG, &golden_0124), 500),
+            vec![HwBusEvent::HudEquipment {
+                equipped: Some(true),
+                active: None,
+                hud_type: None,
+                version_status: Some(1),
+                dist_unit_cfg: Some(2),
+            }]
+        );
+        assert_eq!(
+            link.handle_rx(roundtrip(MSG_HEC_DISP_STATUS, &golden_0134), 510),
+            vec![HwBusEvent::HudEquipment {
+                equipped: None,
+                active: Some(true),
+                hud_type: Some(0),
+                version_status: None,
+                dist_unit_cfg: None,
+            }]
+        );
+
+        // 4. Outbound VIP TX encodings for 0x0132, 0x0145 (DE5E & DE5F), and 0x0156 (FE62)
+        assert_eq!(
+            format_hw_command_wire_hex(HwBusCommand::HudNaviSignal { state: 0x01 }),
+            "0132:dd5801"
+        );
+        assert_eq!(
+            format_hw_command_wire_hex(HwBusCommand::HudNavPrimary {
+                dir_icon: 3,
+                dist_x10: 0x0138, // 31.2
+                dist_unit: 2,
+                speed_limit: 55,
+                speed_unit: 1,
+                sync_bit: 1,
+            }),
+            "0145:de5e0338010237000101"
+        );
+        assert_eq!(
+            format_hw_command_wire_hex(HwBusCommand::HudNavStreetPage {
+                page_info: 0x39,
+                sync_bit: 1,
+                chars: [
+                    b'M' as u16,
+                    b'a' as u16,
+                    b'i' as u16,
+                    b'n' as u16,
+                    b' ' as u16
+                ],
+            }),
+            "0145:de5f39014d00610069006e002000"
+        );
+        assert_eq!(
+            format_hw_command_wire_hex(HwBusCommand::HudClearLanes),
+            "0156:fe620000000000000000"
         );
     }
 }

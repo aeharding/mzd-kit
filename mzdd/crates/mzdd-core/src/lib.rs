@@ -13,6 +13,7 @@ pub mod bus;
 pub mod engine;
 pub mod flight;
 pub mod gnss;
+pub mod hud;
 pub mod power;
 pub mod prefs;
 pub mod rds;

@@ -7421,6 +7421,125 @@ else
     fail "Wave 26 1Hz Wi-Fi spike telemetry & telemetry.jsonl upgrades (21v-4): failed (rc=${W26_1HZ_RC} json=${W26_JSON_OK} ino=${W26_INC_INO1}/${W26_INC_INO2} lines=${W26_INC_L1}/${W26_INC_L2})"
 fi
 
+# 21v-5: Wave 27 atomic `driver_state` validation: rejects torn `ap_fw_ps_map=00x`/`0x` and
+#        malformed/missing `tx_queue_count[0..3]` (`None`, `-1`, missing) -> strict JSON `null`
+#        (zero false spikes >120s), while valid `0x0`/`0xc` + `tx_queue_count[0..3]` parse cleanly!
+W27_DS="${W26_DIR}/w27-driver-state"
+mkdir -p "${W27_DS}/wlcore/phy0/wlcore"
+W27_DS_RC=0
+sh -c '
+    set -eu
+    CR=$(printf "\r")
+    PROC_UPTIME_FILE="'"${W27_DS}/uptime"'"
+    IW_CMD="'"${W26_1HZ}/mock-iw.sh"'"
+    WLCORE_DEBUG_ROOT="'"${W27_DS}/wlcore"'"
+    WIFI_1HZ_LOG="'"${W27_DS}/wifi-1hz.jsonl"'"
+    WIFI_1HZ_WINDOW_S=120
+    WIFI_1HZ_HB_S=30
+    WIFI_1HZ_LOG_MAX_BYTES=4194304
+    WIFI_1HZ_LOG_TRIM_KEEP_BYTES=3145728
+    export W26_IW_STA_FILE="'"${W27_DS}/sta"'"
+    . "'"${W26_1HZ}/wifi1hz-fns.sh"'"
+
+    printf "Station 02:00:5e:00:53:71 (on wlan0)\n  inactive time: 10 ms\n  rx packets: 100\n  tx packets: 200\n  tx retries: 0\n  tx failed: 0\n  rx drop misc: 0\n  signal avg: -45 dBm\n  rx bitrate: 65.0 MBit/s MCS 7\n  tx bitrate: 65.0 MBit/s MCS 7\n" > "$W26_IW_STA_FILE"
+    printf "0\n" > "'"${W27_DS}/wlcore/phy0/wlcore/retry_count"'"
+    printf "0\n" > "'"${W27_DS}/wlcore/phy0/wlcore/excessive_retries"'"
+
+    # Sample 1 (u=10s <= 120s): torn ap_fw_ps_map=00x, tx_queue_count[0]=None, [1]=-3, [2] missing, [3]=05
+    printf "10.00 10.00\n" > "$PROC_UPTIME_FILE"
+    cat > "'"${W27_DS}/wlcore/phy0/wlcore/driver_state"'" << '\''DS1'\''
+ap_fw_ps_map = 00x
+sg_enabled = 0
+recovery_count = 0
+tx_blocks_available = 33
+tx_queue_count[0] = None
+tx_queue_count[1] = -3
+tx_queue_count[3] = 05
+DS1
+    append_wifi_1hz_sample
+
+    # Sample 2 (u=11s <= 120s): truncated ap_fw_ps_map=0x and torn sg_enabled=abc -> both null!
+    printf "11.00 11.00\n" > "$PROC_UPTIME_FILE"
+    cat > "'"${W27_DS}/wlcore/phy0/wlcore/driver_state"'" << '\''DS2'\''
+ap_fw_ps_map = 0x
+sg_enabled = abc
+recovery_count = -1
+tx_blocks_available = 0x10
+tx_queue_count[0] = 0
+tx_queue_count[1] = 1
+tx_queue_count[2] = 2
+tx_queue_count[3] = 3
+DS2
+    append_wifi_1hz_sample
+
+    # Sample 3 (u=125s > 120s, first heartbeat): valid ap_fw_ps_map=0x0 -> emits clean row
+    printf "125.00 125.00\n" > "$PROC_UPTIME_FILE"
+    cat > "'"${W27_DS}/wlcore/phy0/wlcore/driver_state"'" << '\''DS3'\''
+ap_fw_ps_map = 0x0
+sg_enabled = 0
+recovery_count = 0
+tx_blocks_available = 33
+tx_queue_count[0] = 0
+tx_queue_count[1] = 0
+tx_queue_count[2] = 0
+tx_queue_count[3] = 0
+DS3
+    append_wifi_1hz_sample
+
+    # Sample 4 (u=126s > 120s, torn ap_fw_ps_map=00x): MUST NOT false-trigger spike!
+    printf "126.00 126.00\n" > "$PROC_UPTIME_FILE"
+    cat > "'"${W27_DS}/wlcore/phy0/wlcore/driver_state"'" << '\''DS4'\''
+ap_fw_ps_map = 00x
+sg_enabled = 0
+recovery_count = 0
+tx_blocks_available = 33
+tx_queue_count[0] = 0
+tx_queue_count[1] = 0
+tx_queue_count[2] = 0
+tx_queue_count[3] = 0
+DS4
+    append_wifi_1hz_sample
+
+    # Sample 5 (u=127s > 120s, valid ap_fw_ps_map=0xc): MUST trigger spike with ps="0xc"!
+    printf "127.00 127.00\n" > "$PROC_UPTIME_FILE"
+    cat > "'"${W27_DS}/wlcore/phy0/wlcore/driver_state"'" << '\''DS5'\''
+ap_fw_ps_map = 0xc
+sg_enabled = 0
+recovery_count = 1
+tx_blocks_available = 28
+tx_queue_count[0] = 0
+tx_queue_count[1] = 2
+tx_queue_count[2] = 4
+tx_queue_count[3] = 0
+DS5
+    append_wifi_1hz_sample
+' || W27_DS_RC=$?
+
+W27_DS_JSON_OK=0
+if python3 - "${W27_DS}/wifi-1hz.jsonl" << 'PYEOF'
+import json, sys
+
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+ups = [r["u"] for r in rows]
+# u=126 with torn 00x MUST be suppressed (no false spike)!
+assert ups == [10.0, 11.0, 125.0, 127.0], f"unexpected uptimes: {ups}"
+assert rows[0]["ps"] is None, rows[0]
+assert rows[0]["txq"] == [None, None, None, 5], rows[0]
+assert rows[1]["ps"] is None and rows[1]["sg"] is None and rows[1]["txblk"] is None, rows[1]
+assert rows[1]["txq"] == [0, 1, 2, 3], rows[1]
+assert rows[2]["ps"] == "0x0" and rows[2]["txq"] == [0, 0, 0, 0], rows[2]
+assert rows[3]["ps"] == "0xc" and rows[3]["txblk"] == 28 and rows[3]["txq"] == [0, 2, 4, 0], rows[3]
+PYEOF
+then
+    W27_DS_JSON_OK=1
+fi
+
+if [ "$W27_DS_RC" -eq 0 ] && [ "$W27_DS_JSON_OK" -eq 1 ]; then
+    pass "Wave 27 atomic driver_state validation (21v-5): rejects torn ap_fw_ps_map=00x/0x and bad/missing tx_queue_count to strict JSON null (0 false spikes), parses valid 0x0/0xc + txq[0..3]"
+else
+    fail "Wave 27 atomic driver_state validation (21v-5): failed (rc=${W27_DS_RC} json=${W27_DS_JSON_OK})"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

@@ -420,6 +420,7 @@ struct CliArgs {
     gnss_dev: Option<PathBuf>,
     vip_capture: Option<VipCaptureConfig>,
     bt_adapter_name: String,
+    hud_live_tx_override: bool,
 }
 
 fn parse_clamped_prewake_timeout_ms(source: &str, raw: &str) -> Option<u64> {
@@ -599,6 +600,9 @@ fn parse_args() -> CliArgs {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok());
     let mut bt_name_cli: Option<String> = None;
+    let hud_live_tx_override = std::env::var("MZD_HUD_LIVE_TX")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        .unwrap_or(false);
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -715,6 +719,7 @@ fn parse_args() -> CliArgs {
         gnss_dev,
         vip_capture,
         bt_adapter_name,
+        hud_live_tx_override,
     }
 }
 
@@ -790,12 +795,23 @@ fn main() {
             guest_storage_quota_bytes / (1024 * 1024)
         );
     }
+    let oem_policy = if cli.hud_live_tx_override {
+        eprintln!("mzdd: MZD_HUD_LIVE_TX=1 opt-in bench/test override active");
+        OemBusTxPolicy {
+            hud_support: mzd_protocol::CapabilitySupport::Verified,
+            hud_live_tx: true,
+            bcm_live_tx: false,
+        }
+    } else {
+        OemBusTxPolicy::default()
+    };
     let cfg = EngineConfig {
         board_id: "mazda-gen1-cmu".to_string(),
         bt_adapter_name: cli.bt_adapter_name.clone(),
         bose_amp: cli.bose_amp,
         has_backup_camera: true,
-        has_hud: false,
+        has_hud: cli.hud_live_tx_override,
+        hud_live_tx_forced: cli.hud_live_tx_override,
         region: cli.region,
         boot1_bytes,
         allow_sim_inject: false, // STRICT: 0x0F00 ALWAYS returns AckStatus::Unsupported on hardware!
@@ -808,7 +824,7 @@ fn main() {
             prewake_timeout_ms: cli.prewake_timeout_ms,
             init_acc_on: init_acc,
         },
-        oem_policy: OemBusTxPolicy::default(),
+        oem_policy,
         stock_backup_verified: stock_ok,
         can_reboot_stock,
         live_usb,

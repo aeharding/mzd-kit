@@ -7,6 +7,7 @@ use crate::audio::{
 use crate::backlight::BacklightController;
 use crate::bus::{AmpStatus1Snapshot, HwBusCommand, HwBusEvent};
 use crate::flight::{FlightRecorder, FLIGHT_RECORDER_CHUNK_BYTES};
+use crate::hud::HudTxController;
 use crate::power::{
     evaluate_lifecycle_interlock, evaluate_usb_try_interlock, CameraPowerPolicy,
     EarlyBootBackTrigger, InterlockInputs, PowerAction, PowerConfig, PowerSupervisor,
@@ -17,13 +18,13 @@ use crate::reverse::{DualSourceReverse, VipReverseDebouncer};
 use crate::time::TimeSourceRegistry;
 use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
 use mzd_protocol::{
-    AckStatus, AudioStream, BluetoothDevice, CameraSignalState, CarKey, DrmYieldReason,
-    GnssFixObservation, GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent,
-    HalHello, InputKind, InputPhase, InterlockBlock, MzdFlags, MzdInputEvent, PowertrainTelemetry,
-    ReverseSource, RotaryId, SimInject, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo,
-    UsbUpdateMode, VehicleGear, VehicleRegion, VideoStandard, VolumeEventOrigin,
-    BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS, BRIGHTNESS_STEP_MAX,
-    BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
+    AckStatus, AudioStream, BluetoothDevice, CameraSignalState, CapabilitySupport, CarKey,
+    DrmYieldReason, GnssFixObservation, GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand,
+    HalEvent, HalHello, InputKind, InputPhase, InterlockBlock, MzdFlags, MzdInputEvent,
+    PowertrainTelemetry, ReverseSource, RotaryId, SimInject, StateSnapshot, TimeObservation,
+    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VideoStandard,
+    VolumeEventOrigin, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
+    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
     DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER,
     INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
 };
@@ -228,6 +229,9 @@ pub struct EngineConfig {
     pub bose_amp: bool,
     pub has_backup_camera: bool,
     pub has_hud: bool,
+    /// Opt-in bench/testing override (`MZD_HUD_LIVE_TX=1`) preventing passive non-HUD `0x0124`
+    /// frames from demoting `oem.policy.hud_live_tx`. Strictly `false` by default in production.
+    pub hud_live_tx_forced: bool,
     pub region: VehicleRegion,
     pub boot1_bytes: u64,
     pub allow_sim_inject: bool,
@@ -263,6 +267,7 @@ impl Default for EngineConfig {
             bose_amp: true,
             has_backup_camera: true,
             has_hud: false,
+            hud_live_tx_forced: false,
             region: VehicleRegion::Unknown,
             boot1_bytes: 0,
             allow_sim_inject: false,
@@ -290,6 +295,7 @@ pub struct MzdCoreEngine {
     pub audio: AudioController,
     pub tuner: TunerController,
     pub oem: OemControls,
+    pub hud_tx: HudTxController,
     pub power: PowerSupervisor,
     pub cam_pwr: CameraPowerPolicy,
     pub early_boot_back: EarlyBootBackTrigger,
@@ -337,6 +343,13 @@ pub struct MzdCoreEngine {
     primary_guest_id: Option<u64>,
     primary_guest_pid: Option<libc::pid_t>,
     backlight_scale_owner_id: Option<u64>,
+    hud_nav_owner_client_id: Option<u64>,
+    hud_equipped: Option<bool>,
+    hud_active: Option<bool>,
+    hud_type: Option<u8>,
+    hud_version_status: Option<u8>,
+    hud_dist_unit_cfg: Option<u8>,
+    hud_hw_logged: bool,
     guest_ready: bool,
     /// Persistent `CAP_REVERSE_RENDER = 1` opt-out: once set by `CmdGuestReady`, survives Guest
     /// crash/disconnect for true zero DRM interference until an explicit `CmdGuestReady` clears it.
@@ -369,11 +382,13 @@ impl MzdCoreEngine {
         let mut flight = FlightRecorder::default();
 
         let mut camera_ever_detected = false;
+        let mut hud_equipped = None;
         if let Some(ref prefs_path) = cfg.hw_prefs_path {
             if let Ok(prefs) = HwPrefs::load_file(prefs_path, audio.max_volume()) {
                 backlight.apply_prefs(&prefs);
                 audio.apply_prefs(&prefs);
                 camera_ever_detected = prefs.camera_ever_detected;
+                hud_equipped = prefs.hud_equipped;
                 flight.record(0, "prefs", "hydrated persisted hw-prefs");
             }
         }
@@ -393,7 +408,16 @@ impl MzdCoreEngine {
             ),
         );
 
-        let oem = OemControls::new(cfg.oem_policy);
+        let mut oem_policy = cfg.oem_policy;
+        if hud_equipped == Some(true)
+            && oem_policy.hud_support == CapabilitySupport::Unsupported
+            && !oem_policy.hud_live_tx
+        {
+            oem_policy.hud_support = CapabilitySupport::Verified;
+            oem_policy.hud_live_tx = true;
+            flight.record(0, "hud", "hud_hw hydrated persisted hud_equipped=true");
+        }
+        let oem = OemControls::new(oem_policy);
         let power = PowerSupervisor::new(cfg.power);
         let tuner = TunerController::with_region(cfg.region);
         let early_boot_back = EarlyBootBackTrigger::new(cfg.boot_menu_already_ran);
@@ -414,6 +438,7 @@ impl MzdCoreEngine {
             audio,
             tuner,
             oem,
+            hud_tx: HudTxController::default(),
             power,
             cam_pwr: CameraPowerPolicy::default(),
             early_boot_back,
@@ -452,6 +477,13 @@ impl MzdCoreEngine {
             primary_guest_id: None,
             primary_guest_pid: None,
             backlight_scale_owner_id: None,
+            hud_nav_owner_client_id: None,
+            hud_equipped,
+            hud_active: None,
+            hud_type: None,
+            hud_version_status: None,
+            hud_dist_unit_cfg: None,
+            hud_hw_logged: false,
             guest_ready: false,
             reverse_render_opt_out: false,
             boot_ui_opt_out: false,
@@ -607,10 +639,34 @@ impl MzdCoreEngine {
             call_vol: self.audio.call_volume(),
             music_muted: self.audio.is_music_muted(),
             camera_ever_detected: self.camera_ever_detected,
+            hud_equipped: self.hud_equipped,
             eq: self.audio.eq_values().clone(),
         };
         prefs.sanitize(self.audio.max_volume());
         prefs
+    }
+
+    fn hud_use_imperial(&self) -> bool {
+        match self.hud_dist_unit_cfg {
+            Some(2) => true,
+            Some(1) => false,
+            _ => self.cfg.region == VehicleRegion::NorthAmerica,
+        }
+    }
+
+    fn clear_hud_for_safety(&mut self, reason: &str, now_ms: u64, out: &mut EngineStepOutput) {
+        self.oem.release_hud_owner();
+        self.hud_nav_owner_client_id = None;
+        if !self.oem.policy.hud_live_tx {
+            let _ = self.hud_tx.clear();
+            return;
+        }
+        let cmds = self.hud_tx.clear();
+        if !cmds.is_empty() {
+            out.bus_tx.extend(cmds);
+            self.flight
+                .record(now_ms, "hud", &format!("hud_nav_clear reason={reason}"));
+        }
     }
 
     pub fn set_hal_ready(&mut self, ready: bool) {
@@ -809,6 +865,7 @@ impl MzdCoreEngine {
                     &format!("scale=100% ramp=0ms pwm={eff_pwm} (guest disconnect)"),
                 );
             }
+            self.clear_hud_for_safety("guest_disconnect", now_ms, &mut out);
             if self.boot_menu_yield_deadline_ms.take().is_some()
                 && !self.dual_rev.is_effective_reverse()
             {
@@ -886,6 +943,9 @@ impl MzdCoreEngine {
                     &format!("scale=100% ramp=0ms pwm={eff_pwm} (guest disconnect)"),
                 );
             }
+        }
+        if is_primary || remaining_clients == 0 || self.hud_nav_owner_client_id == Some(client_id) {
+            self.clear_hud_for_safety("guest_disconnect", now_ms, &mut out);
         }
 
         if self.boot_menu_yield_deadline_ms.is_some()
@@ -1148,7 +1208,12 @@ impl MzdCoreEngine {
         }
     }
 
-    fn apply_power_actions(&mut self, actions: Vec<PowerAction>, out: &mut EngineStepOutput) {
+    fn apply_power_actions(
+        &mut self,
+        actions: Vec<PowerAction>,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
         for a in actions {
             match a {
                 PowerAction::SetPowerHold(h) => out.bus_tx.push(HwBusCommand::PowerHold(h)),
@@ -1159,6 +1224,8 @@ impl MzdCoreEngine {
                     out.sync_guest_storage = true;
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     self.audio.tau_gate.on_acc_off();
+                    self.clear_hud_for_safety("shutdown", now_ms, out);
+                    self.hud_tx.on_power_sleep();
                     if !self.dual_rev.is_effective_reverse() {
                         self.audio.set_stealth_muted(true);
                         out.audio_hw = Some(self.audio.hw_target());
@@ -1184,6 +1251,10 @@ impl MzdCoreEngine {
                 } => {
                     self.backlight.set_stealth_dark(stealth_dark);
                     self.audio.set_stealth_muted(stealth_muted);
+                    if stealth_dark {
+                        self.clear_hud_for_safety("stealth", now_ms, out);
+                        self.hud_tx.on_power_sleep();
+                    }
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     if !stealth_dark && self.is_display_modeset_ready() {
                         out.lvds_wake_requested = true;
@@ -1385,8 +1456,11 @@ impl MzdCoreEngine {
                 }
             }
             if !p_acts.is_empty() {
-                self.apply_power_actions(p_acts, out);
+                self.apply_power_actions(p_acts, now_ms, out);
                 out.hal_events.push(self.power.to_hal_event(now_ms));
+            }
+            if rev_now {
+                self.clear_hud_for_safety("reverse", now_ms, out);
             }
             out.hal_events.push(HalEvent::Reverse {
                 engaged: rev_now,
@@ -1940,7 +2014,7 @@ impl MzdCoreEngine {
                     let was_quiescing = self.power.quiescing;
                     let acts = self.power.on_ignition(*ign, now_ms);
                     let had_actions = !acts.is_empty();
-                    self.apply_power_actions(acts, &mut out);
+                    self.apply_power_actions(acts, now_ms, &mut out);
                     self.sync_audio_and_display_on_acc_transition(
                         prev_acc,
                         was_stealth_dark,
@@ -1965,7 +2039,7 @@ impl MzdCoreEngine {
                     self.flight.record(now_ms, "power", "safe_shutdown");
                     let rev = self.dual_rev.is_effective_reverse();
                     let acts = self.power.on_safe_shutdown_with_reverse(now_ms, rev);
-                    self.apply_power_actions(acts, &mut out);
+                    self.apply_power_actions(acts, now_ms, &mut out);
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                     self.evaluate_drm_failover(now_ms, &mut out);
                 }
@@ -2038,14 +2112,14 @@ impl MzdCoreEngine {
                     let rev = self.dual_rev.is_effective_reverse();
                     let (accepted, acts) = self.power.on_battery_sample(*mv, now_ms, rev);
                     if accepted.is_some() {
-                        self.apply_power_actions(acts, &mut out);
+                        self.apply_power_actions(acts, now_ms, &mut out);
                         out.hal_events.push(self.power.to_hal_event(now_ms));
                         need_lifecycle = true;
                     }
                 }
                 HwBusEvent::DoorUnlockWake => {
                     let acts = self.power.on_door_unlock(now_ms);
-                    self.apply_power_actions(acts, &mut out);
+                    self.apply_power_actions(acts, now_ms, &mut out);
                     out.hal_events.push(HalEvent::DoorUnlockWake);
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                 }
@@ -2252,6 +2326,80 @@ impl MzdCoreEngine {
                     }
                     self.last_global_real_time_ds = Some((*ds, now_ms));
                 }
+                HwBusEvent::HudEquipment {
+                    equipped,
+                    active,
+                    hud_type,
+                    version_status,
+                    dist_unit_cfg,
+                } => {
+                    let prev_state = (
+                        self.hud_equipped,
+                        self.hud_active,
+                        self.hud_type,
+                        self.hud_version_status,
+                        self.hud_dist_unit_cfg,
+                        self.oem.policy.hud_live_tx,
+                    );
+                    if let Some(a) = *active {
+                        self.hud_active = Some(a);
+                    }
+                    if let Some(t) = *hud_type {
+                        self.hud_type = Some(t);
+                    }
+                    if let Some(v) = *version_status {
+                        self.hud_version_status = Some(v);
+                    }
+                    if let Some(u) = *dist_unit_cfg {
+                        self.hud_dist_unit_cfg = Some(u);
+                    }
+                    let detected_hud = *equipped == Some(true) || *active == Some(true);
+                    let confirmed_no_hud = *equipped == Some(false)
+                        && *active != Some(true)
+                        && self.hud_active != Some(true);
+                    if detected_hud {
+                        self.oem.policy.hud_support = CapabilitySupport::Verified;
+                        self.oem.policy.hud_live_tx = true;
+                        if self.hud_equipped != Some(true) {
+                            self.hud_equipped = Some(true);
+                            out.persist_hw_prefs = true;
+                        }
+                    } else if confirmed_no_hud && !self.cfg.hud_live_tx_forced {
+                        self.oem.policy.hud_support = CapabilitySupport::Unsupported;
+                        self.oem.policy.hud_live_tx = false;
+                        self.oem.release_hud_owner();
+                        self.hud_nav_owner_client_id = None;
+                        self.hud_tx.reset();
+                        if self.hud_equipped != Some(false) {
+                            self.hud_equipped = Some(false);
+                            out.persist_hw_prefs = true;
+                        }
+                    }
+                    let new_state = (
+                        self.hud_equipped,
+                        self.hud_active,
+                        self.hud_type,
+                        self.hud_version_status,
+                        self.hud_dist_unit_cfg,
+                        self.oem.policy.hud_live_tx,
+                    );
+                    if !self.hud_hw_logged || new_state != prev_state {
+                        self.hud_hw_logged = true;
+                        self.flight.record(
+                            now_ms,
+                            "hud",
+                            &format!(
+                                "hud_hw equipped={:?} active={:?} type={:?} ver={:?} dist_unit={:?} live_tx={}",
+                                self.hud_equipped,
+                                self.hud_active,
+                                self.hud_type,
+                                self.hud_version_status,
+                                self.hud_dist_unit_cfg,
+                                self.oem.policy.hud_live_tx,
+                            ),
+                        );
+                    }
+                }
                 HwBusEvent::TimeObservation(obs) => {
                     let mut normalized = *obs;
                     if normalized.observed_mono_ms == 0 {
@@ -2342,7 +2490,7 @@ impl MzdCoreEngine {
                     let prev_prefs = self.export_hw_prefs();
                     let prev_hw = self.audio.hw_target();
                     self.audio.set_bose_amp(bose_amp);
-                    let eq_changed = self.audio.apply_amp_status1_eq(&snap);
+                    let eq_changed = self.audio.apply_amp_status1_eq(&snap, now_ms);
                     let new_hw = self.audio.hw_target();
                     if new_hw != prev_hw || prev_bose != bose_amp {
                         out.audio_hw = Some(new_hw);
@@ -2360,7 +2508,7 @@ impl MzdCoreEngine {
                             now_ms,
                             "audio",
                             &format!(
-                                "amp_eq_hydrated bose={bose_amp} bass={:?} treble={:?} bal={:?} fade={:?} alc={:?} cp={:?} ap={:?}",
+                                "amp_eq_rx bose={bose_amp} bass={:?} treble={:?} bal={:?} fade={:?} alc={:?} cp={:?} ap={:?}",
                                 snap.bass,
                                 snap.treble,
                                 snap.balance,
@@ -2402,7 +2550,7 @@ impl MzdCoreEngine {
                 return;
             }
             let prev_prefs = self.export_hw_prefs();
-            let eq_changed = self.audio.apply_amp_status1_eq(&snap);
+            let eq_changed = self.audio.apply_amp_status1_eq(&snap, now_ms);
             if eq_changed {
                 if audio_allowed && self.export_hw_prefs() != prev_prefs {
                     out.persist_hw_prefs = true;
@@ -2411,7 +2559,7 @@ impl MzdCoreEngine {
                     now_ms,
                     "audio",
                     &format!(
-                        "amp_eq_hydrated bose={} bass={:?} treble={:?} bal={:?} fade={:?} alc={:?} cp={:?} ap={:?}",
+                        "amp_eq_rx bose={} bass={:?} treble={:?} bal={:?} fade={:?} alc={:?} cp={:?} ap={:?}",
                         self.audio.is_bose(),
                         snap.bass,
                         snap.treble,
@@ -2448,6 +2596,7 @@ impl MzdCoreEngine {
             // ACC-OFF PowerHold, and Quiescing. Arm the post-ACC wake window instead of
             // firing CMUMEDIA at `T_acc + 0 ms` while the amp is still powered off.
             self.audio.on_acc_wake(now_ms);
+            self.hud_tx.on_power_sleep();
             self.amp_trim_logged = false;
             self.deferred_amp_status1 = None;
             if self.is_tau_audio_allowed() {
@@ -2462,6 +2611,8 @@ impl MzdCoreEngine {
         } else if was_acc && !self.power.acc_on {
             self.audio.tau_gate.on_acc_off();
             self.deferred_amp_status1 = None;
+            self.clear_hud_for_safety("acc_off", now_ms, out);
+            self.hud_tx.on_power_sleep();
         }
     }
 
@@ -2484,7 +2635,7 @@ impl MzdCoreEngine {
         } else {
             self.power.on_acc_changed_with_reverse(on, now_ms, rev)
         };
-        self.apply_power_actions(acts, out);
+        self.apply_power_actions(acts, now_ms, out);
         self.sync_audio_and_display_on_acc_transition(
             was_acc,
             was_stealth_dark,
@@ -2585,7 +2736,7 @@ impl MzdCoreEngine {
         let rev = self.dual_rev.is_effective_reverse();
         let p_acts = self.power.tick(now_ms, rev);
         if !p_acts.is_empty() {
-            self.apply_power_actions(p_acts, &mut out);
+            self.apply_power_actions(p_acts, now_ms, &mut out);
             out.hal_events.push(self.power.to_hal_event(now_ms));
         }
 
@@ -2599,16 +2750,31 @@ impl MzdCoreEngine {
             let prev_bose = self.audio.is_bose();
             let prev_hw = self.audio.hw_target();
             self.audio.set_bose_amp(false);
-            let eq_changed = self
-                .deferred_amp_status1
-                .take()
-                .is_some_and(|snap| self.audio.apply_amp_status1_eq(&snap));
+            let deferred_snap = self.deferred_amp_status1.take();
+            let eq_changed =
+                deferred_snap.is_some_and(|snap| self.audio.apply_amp_status1_eq(&snap, now_ms));
             let new_hw = self.audio.hw_target();
             if new_hw != prev_hw || prev_bose {
                 out.audio_hw = Some(new_hw);
             }
             if eq_changed && self.export_hw_prefs() != prev_prefs {
                 out.persist_hw_prefs = true;
+            }
+            if let Some(snap) = deferred_snap.filter(|_| eq_changed) {
+                self.flight.record(
+                    now_ms,
+                    "audio",
+                    &format!(
+                        "amp_eq_rx bose=false bass={:?} treble={:?} bal={:?} fade={:?} alc={:?} cp={:?} ap={:?}",
+                        snap.bass,
+                        snap.treble,
+                        snap.balance,
+                        snap.fade,
+                        snap.speed_volume,
+                        snap.centerpoint,
+                        snap.audiopilot,
+                    ),
+                );
             }
             self.amp_trim_logged = true;
             self.flight.record(
@@ -2982,17 +3148,25 @@ impl MzdCoreEngine {
                 out.bus_tx.extend(hold_tx);
                 ok_ack("volume hud hold updated", false)
             }
-            HalCommand::SetEq { param, value } => match self.audio.set_eq(param, value, rev) {
-                Ok(cmd_tx) => {
-                    if let Some(m) = cmd_tx {
-                        out.bus_tx.push(m);
+            HalCommand::SetEq { param, value } => {
+                match self.audio.set_eq(param, value, rev, now_ms) {
+                    Ok(cmd_tx) => {
+                        if let Some(m) = cmd_tx {
+                            let tx_suffix = self.format_bus_tx_suffix(m);
+                            self.flight.record(
+                                now_ms,
+                                "audio",
+                                &format!("amp_eq_tx param={param:?} val={value}{tx_suffix}"),
+                            );
+                            out.bus_tx.push(m);
+                        }
+                        out.persist_hw_prefs = true;
+                        out.hal_events.push(self.audio.to_hal_event(now_ms));
+                        ok_ack("eq updated", true)
                     }
-                    out.persist_hw_prefs = true;
-                    out.hal_events.push(self.audio.to_hal_event(now_ms));
-                    ok_ack("eq updated", true)
+                    Err(status) => err_ack(status, "eq rejected"),
                 }
-                Err(status) => err_ack(status, "eq rejected"),
-            },
+            }
             HalCommand::SetBrightness { percent } => {
                 if percent > 100 {
                     err_ack(AckStatus::InvalidValue, "percent must be 0..=100")
@@ -3153,14 +3327,65 @@ impl MzdCoreEngine {
                 out.hal_events.push(self.tuner.to_hal_event());
                 ok_ack("seek issued", false)
             }
-            HalCommand::SetHudNav { source, .. } => {
+            HalCommand::SetHudNav {
+                source,
+                maneuver,
+                distance_m,
+                road,
+                speed_limit_kph,
+            } => {
                 if self.backlight.on_nav_maneuver(now_ms) {
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
                         .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                 }
                 match self.oem.set_hud_nav(source, rev) {
-                    Ok(()) => ok_ack("hud guidance updated", false),
+                    Ok(()) => {
+                        if client_id != 0 {
+                            self.hud_nav_owner_client_id = Some(client_id);
+                        }
+                        let hud_tx_allowed = self.oem.policy.hud_live_tx
+                            && self.power.acc_on
+                            && !self.power.stealth_dark
+                            && !self.power.quiescing;
+                        if hud_tx_allowed {
+                            let use_imperial = self.hud_use_imperial();
+                            let em = self.hud_tx.update(
+                                &maneuver,
+                                distance_m,
+                                road.as_deref(),
+                                speed_limit_kph,
+                                use_imperial,
+                            );
+                            if !em.cmds.is_empty() {
+                                out.bus_tx.extend(em.cmds);
+                                if em.cleared {
+                                    self.flight.record(
+                                        now_ms,
+                                        "hud",
+                                        "hud_nav_clear reason=noturn",
+                                    );
+                                } else {
+                                    let safe_street = em.street_display.replace('"', "'");
+                                    self.flight.record(
+                                        now_ms,
+                                        "hud",
+                                        &format!(
+                                            "hud_nav_tx icon={} dist={}u{} spd={}u{} sync={} street=\"{}\"",
+                                            em.dir_icon,
+                                            em.dist_x10,
+                                            em.dist_unit,
+                                            em.speed_limit,
+                                            em.speed_unit,
+                                            em.sync_bit,
+                                            safe_street,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        ok_ack("hud guidance updated", false)
+                    }
                     Err(status) => err_ack(status, "hud guidance rejected"),
                 }
             }
@@ -3171,7 +3396,20 @@ impl MzdCoreEngine {
                 }
             }
             HalCommand::ClearHud { source } => match self.oem.clear_hud(source) {
-                Ok(()) => ok_ack("hud cleared", false),
+                Ok(()) => {
+                    if self.oem.hud_owner().is_none() {
+                        self.hud_nav_owner_client_id = None;
+                        if self.oem.policy.hud_live_tx {
+                            let cmds = self.hud_tx.clear();
+                            if !cmds.is_empty() {
+                                out.bus_tx.extend(cmds);
+                                self.flight
+                                    .record(now_ms, "hud", "hud_nav_clear reason=cmd");
+                            }
+                        }
+                    }
+                    ok_ack("hud cleared", false)
+                }
                 Err(status) => err_ack(status, "hud clear rejected"),
             },
             HalCommand::SetVehicleSetting { key_id, key, value } => {
@@ -3321,7 +3559,7 @@ impl MzdCoreEngine {
             HalCommand::PowerHold { hold } => {
                 match self.power.set_client_power_hold_checked(hold, now_ms, rev) {
                     Ok(acts) => {
-                        self.apply_power_actions(acts, &mut out);
+                        self.apply_power_actions(acts, now_ms, &mut out);
                         out.hal_events.push(self.power.to_hal_event(now_ms));
                         ok_ack("power hold updated", false)
                     }
@@ -3372,7 +3610,7 @@ impl MzdCoreEngine {
             }
             HalCommand::PowerdownReady => match self.power.on_guest_powerdown_ready_checked(rev) {
                 Ok(acts) => {
-                    self.apply_power_actions(acts, &mut out);
+                    self.apply_power_actions(acts, now_ms, &mut out);
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                     self.flight.record(now_ms, "power", "guest PowerdownReady");
                     ok_ack("powerdown ready recorded", false)
@@ -3547,9 +3785,15 @@ impl MzdCoreEngine {
                 let was_acc = self.power.acc_on;
                 let rev = self.dual_rev.is_effective_reverse();
                 let acts = self.power.on_ignition(ignition, now_ms);
-                self.apply_power_actions(acts, out);
+                self.apply_power_actions(acts, now_ms, out);
                 let acts2 = self.power.on_acc_changed_with_reverse(on, now_ms, rev);
-                self.apply_power_actions(acts2, out);
+                self.apply_power_actions(acts2, now_ms, out);
+                if was_acc && !self.power.acc_on {
+                    self.clear_hud_for_safety("acc_off", now_ms, out);
+                    self.hud_tx.on_power_sleep();
+                } else if !was_acc && self.power.acc_on {
+                    self.hud_tx.on_power_sleep();
+                }
                 if !was_acc && self.power.acc_on && self.backlight.on_acc_on(now_ms) {
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
@@ -3561,7 +3805,7 @@ impl MzdCoreEngine {
             }
             SimInject::DoorUnlockWake => {
                 let acts = self.power.on_door_unlock(now_ms);
-                self.apply_power_actions(acts, out);
+                self.apply_power_actions(acts, now_ms, out);
                 out.hal_events.push(HalEvent::DoorUnlockWake);
                 out.hal_events.push(self.power.to_hal_event(now_ms));
             }
@@ -3569,7 +3813,7 @@ impl MzdCoreEngine {
                 let rev = self.dual_rev.is_effective_reverse();
                 let (accepted, acts) = self.power.on_battery_sample(mv, now_ms, rev);
                 if accepted.is_some() {
-                    self.apply_power_actions(acts, out);
+                    self.apply_power_actions(acts, now_ms, out);
                 }
                 out.hal_events.push(self.power.to_hal_event(now_ms));
                 out.hal_events.push(self.lifecycle_event(now_ms));
@@ -7174,5 +7418,318 @@ mod tests {
             log.contains("sound_select active_src=0x10 int=0 duck=0 confirmed=true raw=01100000"),
             "{log}"
         );
+    }
+
+    #[test]
+    fn wave27_eq_pending_tx_settle_and_flight_recorder_logs() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+
+        // User drags Bass -> +4 at t=1_000 ms
+        let (ack, set_out) = eng.handle_command(
+            HalCommand::SetEq {
+                param: mzd_protocol::AudioEqParam::Bass,
+                value: 4,
+            },
+            1_000,
+        );
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert_eq!(
+            set_out.bus_tx,
+            vec![HwBusCommand::TauEq {
+                param: mzd_protocol::AudioEqParam::Bass,
+                value: 4,
+            }]
+        );
+
+        // Stale pre-TX 0x019c (Bass=0) at t=1_150 ms is suppressed (zero snap-back, zero Audio event!)
+        let stale_out = eng.on_bus_events(
+            &[HwBusEvent::AmpStatus1(AmpStatus1Snapshot {
+                bass: Some(0),
+                ..AmpStatus1Snapshot::default()
+            })],
+            1_150,
+        );
+        assert!(
+            !stale_out
+                .hal_events
+                .iter()
+                .any(|e| matches!(e, HalEvent::Audio { .. })),
+            "stale pre-TX 0x019c echo must not emit HalEvent::Audio: {:?}",
+            stale_out.hal_events
+        );
+        assert_eq!(
+            eng.audio.eq_values().get(&mzd_protocol::AudioEqParam::Bass),
+            Some(&4)
+        );
+
+        // After 450 ms settle window expires (t=1_500), authoritative TAU Bass=3 applies & logs!
+        let exp_out = eng.on_bus_events(
+            &[HwBusEvent::AmpStatus1(AmpStatus1Snapshot {
+                bass: Some(3),
+                ..AmpStatus1Snapshot::default()
+            })],
+            1_500,
+        );
+        assert!(exp_out
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::Audio { .. })));
+        assert_eq!(
+            eng.audio.eq_values().get(&mzd_protocol::AudioEqParam::Bass),
+            Some(&3)
+        );
+
+        let log = dump_flight_log(&mut eng, 1_600);
+        assert!(log.contains("amp_eq_tx param=Bass val=4"), "{log}");
+        assert!(log.contains("amp_eq_rx bose=true bass=Some(3)"), "{log}");
+    }
+
+    #[test]
+    fn wave27_hud_auto_detect_prefs_persistence_tx_and_safety_auto_clears() {
+        use mzd_protocol::HudGuidanceSource;
+
+        let dir =
+            std::env::temp_dir().join(format!("mzd-w27-hud-engine-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs_path = dir.join("hw-prefs.cfg");
+
+        // 1. Fresh default engine starts fail-closed (Unsupported, hud_live_tx=false, ZERO TX).
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                hw_prefs_path: Some(prefs_path.clone()),
+                region: VehicleRegion::Europe,
+                ..EngineConfig::default()
+            },
+            Arc::clone(&rev),
+        );
+        assert_eq!(eng.oem.policy.hud_support, CapabilitySupport::Unsupported);
+        assert!(!eng.oem.policy.hud_live_tx);
+        let (ack_un, out_un) = eng.handle_command(
+            HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "Right".to_string(),
+                distance_m: 400,
+                road: Some("Main St".to_string()),
+                speed_limit_kph: Some(89),
+            },
+            100,
+        );
+        assert_eq!(ack_un.status, AckStatus::Unsupported);
+        assert!(out_un.bus_tx.is_empty());
+
+        // 2. Passive 0x0124 reports equipped=true + Imperial (dist_unit_cfg=2) -> promotes & persists!
+        let det_out = eng.on_bus_events(
+            &[HwBusEvent::HudEquipment {
+                equipped: Some(true),
+                active: None,
+                hud_type: None,
+                version_status: Some(1),
+                dist_unit_cfg: Some(2),
+            }],
+            200,
+        );
+        assert!(det_out.persist_hw_prefs);
+        assert_eq!(eng.oem.policy.hud_support, CapabilitySupport::Verified);
+        assert!(eng.oem.policy.hud_live_tx);
+        assert!(eng.build_hello().has_hud);
+        assert!(eng.build_hello().hud_live_tx_enabled);
+        eng.export_hw_prefs().save_file_atomic(&prefs_path).unwrap();
+
+        // 3. Cold-boot reload from persisted hw-prefs pre-enables HUD immediately!
+        let mut cold = MzdCoreEngine::new(
+            EngineConfig {
+                hw_prefs_path: Some(prefs_path.clone()),
+                region: VehicleRegion::NorthAmerica,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        assert_eq!(cold.oem.policy.hud_support, CapabilitySupport::Verified);
+        assert!(cold.oem.policy.hud_live_tx);
+        assert!(cold.build_hello().has_hud);
+        // Non-HUD 0x0124 demotes back to Unsupported and persists hud_equipped=Some(false)!
+        let demote = cold.on_bus_events(
+            &[HwBusEvent::HudEquipment {
+                equipped: Some(false),
+                active: None,
+                hud_type: None,
+                version_status: Some(0),
+                dist_unit_cfg: Some(1),
+            }],
+            300,
+        );
+        assert!(demote.persist_hw_prefs);
+        assert_eq!(cold.oem.policy.hud_support, CapabilitySupport::Unsupported);
+        assert!(!cold.oem.policy.hud_live_tx);
+        assert_eq!(cold.export_hw_prefs().hud_equipped, Some(false));
+
+        // 4. Forced bench override (`hud_live_tx_forced=true`) ignores non-HUD 0x0124 demotion!
+        let mut forced = MzdCoreEngine::new(
+            EngineConfig {
+                has_hud: true,
+                hud_live_tx_forced: true,
+                oem_policy: OemBusTxPolicy {
+                    hud_support: CapabilitySupport::Verified,
+                    hud_live_tx: true,
+                    bcm_live_tx: false,
+                },
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let _ = forced.on_bus_events(
+            &[HwBusEvent::HudEquipment {
+                equipped: Some(false),
+                active: None,
+                hud_type: None,
+                version_status: None,
+                dist_unit_cfg: None,
+            }],
+            350,
+        );
+        assert!(forced.oem.policy.hud_live_tx);
+
+        // 5. SetHudNav from primary Guest (cid=1) emits 0x0132 + DE5E (Imperial from 0x0124!) + DE5F;
+        //    secondary CLI (cid=2) disconnect MUST NOT clear primary Guest's HUD!
+        eng.on_guest_count_changed(1, 350);
+        let _ =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(1001), 1, 360);
+        let (ack_nav, nav_out) = eng.handle_command_from_peer(
+            HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "Right".to_string(),
+                distance_m: 403,
+                road: Some("Main St".to_string()),
+                speed_limit_kph: Some(89),
+            },
+            Some(1001),
+            1,
+            400,
+        );
+        assert_eq!(ack_nav.status, AckStatus::Ok);
+        assert_eq!(nav_out.bus_tx.len(), 4); // 0x0132 + DE5E + 2x DE5F
+        assert_eq!(
+            nav_out.bus_tx[0],
+            HwBusCommand::HudNaviSignal { state: 0x01 }
+        );
+        assert_eq!(
+            nav_out.bus_tx[1],
+            HwBusCommand::HudNavPrimary {
+                dir_icon: 3,
+                dist_x10: 3, // 0.3 mi (Imperial from 0x0124 overrides region=Europe!)
+                dist_unit: crate::hud::HUD_DIST_UNIT_MILES,
+                speed_limit: 55,
+                speed_unit: crate::hud::HUD_SPEED_UNIT_MPH,
+                sync_bit: 1,
+            }
+        );
+
+        // Secondary utility client disconnect preserves active HUD!
+        let util_disc = eng.on_peer_disconnected(2, false, true, 1, 450);
+        assert!(util_disc.bus_tx.is_empty());
+        assert!(eng.hud_tx.is_active());
+
+        // Non-owner ClearHud(Guest) preserves CarPlay's active HUD!
+        let (ack_other_clr, other_clr_out) = eng.handle_command_from_peer(
+            HalCommand::ClearHud {
+                source: HudGuidanceSource::Guest,
+            },
+            Some(1001),
+            1,
+            460,
+        );
+        assert_eq!(ack_other_clr.status, AckStatus::Ok);
+        assert!(other_clr_out.bus_tx.is_empty());
+        assert!(eng.hud_tx.is_active());
+
+        // 6. Safety auto-clear (a): Reverse engaged clears HUD with exact 3-frame Clear sequence!
+        let rev_out = eng.on_gpio43_edge(true, 500);
+        let expected_clear = [
+            HwBusCommand::HudNavPrimary {
+                dir_icon: 0,
+                dist_x10: 0,
+                dist_unit: 0,
+                speed_limit: 0,
+                speed_unit: 0,
+                sync_bit: 0,
+            },
+            HwBusCommand::HudNavStreetPage {
+                page_info: crate::hud::HUD_EMPTY_STREET_PAGE_INFO,
+                sync_bit: 0,
+                chars: [0; 5],
+            },
+            HwBusCommand::HudClearLanes,
+        ];
+        assert!(
+            rev_out.bus_tx.windows(3).any(|w| w == expected_clear),
+            "Reverse must emit exact 3-frame HUD clear sequence: {:?}",
+            rev_out.bus_tx
+        );
+        assert!(!eng.hud_tx.is_active());
+        assert_eq!(eng.oem.hud_owner(), None);
+        let _ = eng.on_gpio43_edge(false, 600);
+
+        // Re-activate HUD, then test safety auto-clear (b): ACC-OFF clears HUD & resets navi signal!
+        let (ack_nav2, _) = eng.handle_command_from_peer(
+            HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "Left".to_string(),
+                distance_m: 150,
+                road: Some("Oak Ave".to_string()),
+                speed_limit_kph: None,
+            },
+            Some(1001),
+            1,
+            700,
+        );
+        assert_eq!(ack_nav2.status, AckStatus::Ok);
+        assert!(eng.hud_tx.is_active());
+        let acc_off_out = eng.on_gpio106_acc(false, 800);
+        assert!(acc_off_out.bus_tx.contains(&HwBusCommand::HudClearLanes));
+        assert!(!eng.hud_tx.is_active());
+        assert!(!eng.hud_tx.navi_signal_sent());
+
+        // Restore ACC-ON -> re-activate HUD -> test safety auto-clear (c): primary Guest disconnect!
+        let _ = eng.on_gpio106_acc(true, 900);
+        let (ack_nav3, nav3_out) = eng.handle_command_from_peer(
+            HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "Straight".to_string(),
+                distance_m: 1_000,
+                road: Some("US-1".to_string()),
+                speed_limit_kph: None,
+            },
+            Some(1001),
+            1,
+            1_000,
+        );
+        assert_eq!(ack_nav3.status, AckStatus::Ok);
+        assert_eq!(
+            nav3_out.bus_tx[0],
+            HwBusCommand::HudNaviSignal { state: 0x01 },
+            "must re-emit 0x0132 DD58 0x01 after ACC-OFF wake"
+        );
+        let disc_out = eng.on_peer_disconnected(1, true, false, 0, 1_100);
+        assert_eq!(disc_out.bus_tx.len(), 3);
+        assert_eq!(disc_out.bus_tx[2], HwBusCommand::HudClearLanes);
+        assert!(!eng.hud_tx.is_active());
+
+        let log = dump_flight_log(&mut eng, 1_200);
+        assert!(log.contains("hud_hw equipped=Some(true)"), "{log}");
+        assert!(
+            log.contains("hud_nav_tx icon=3 dist=3u2 spd=55u1 sync=1 street=\"Main St\""),
+            "{log}"
+        );
+        assert!(log.contains("hud_nav_clear reason=reverse"), "{log}");
+        assert!(log.contains("hud_nav_clear reason=acc_off"), "{log}");
+        assert!(
+            log.contains("hud_nav_clear reason=guest_disconnect"),
+            "{log}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -227,6 +227,17 @@ impl OemControls {
         Ok(())
     }
 
+    pub const fn hud_owner(&self) -> Option<HudGuidanceSource> {
+        self.hud_owner
+    }
+
+    /// Unconditionally release the active HUD guidance owner (used on safety auto-clears:
+    /// Reverse engaged, ACC-OFF / Stealth-Dark / shutdown quiesce, Guest disconnect, or
+    /// non-HUD equipment demotion).
+    pub fn release_hud_owner(&mut self) {
+        self.hud_owner = None;
+    }
+
     pub fn set_hud_brightness(
         &mut self,
         percent: u8,

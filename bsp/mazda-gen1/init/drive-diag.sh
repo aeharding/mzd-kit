@@ -1144,43 +1144,52 @@ _sample_wifi_sta_and_wlcore() {
             case "$_v" in ''|*[!0-9]*) ;; *) W_WL_EXC="$_v" ;; esac
         fi
         if [ -f "$wl_dir/driver_state" ] && [ ! -L "$wl_dir/driver_state" ] && [ -r "$wl_dir/driver_state" ]; then
-            while IFS= read -r _ds_ln || [ -n "$_ds_ln" ]; do
-                _ds_ln="${_ds_ln%"$CR"}"
-                case "$_ds_ln" in
-                    ap_fw_ps_map*=*)
-                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
-                        case "$_v" in ''|*[!0-9A-Fa-fxX]*) ;; *) W_AP_PS_RAW="$_v"; W_AP_PS="\"${_v}\"" ;; esac
-                        ;;
-                    sg_enabled*=*)
-                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
-                        case "$_v" in ''|*[!0-9-]*) ;; *) W_SG="$_v" ;; esac
-                        ;;
-                    recovery_count*=*)
-                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
-                        case "$_v" in ''|*[!0-9-]*) ;; *) W_WL_REC="$_v" ;; esac
-                        ;;
-                    tx_blocks_available*=*)
-                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
-                        case "$_v" in ''|*[!0-9-]*) ;; *) W_TX_BLK="$_v" ;; esac
-                        ;;
-                    'tx_queue_count[0]'*=*)
-                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
-                        case "$_v" in ''|*[!0-9]*) ;; *) _w_q0="$_v" ;; esac
-                        ;;
-                    'tx_queue_count[1]'*=*)
-                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
-                        case "$_v" in ''|*[!0-9]*) ;; *) _w_q1="$_v" ;; esac
-                        ;;
-                    'tx_queue_count[2]'*=*)
-                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
-                        case "$_v" in ''|*[!0-9]*) ;; *) _w_q2="$_v" ;; esac
-                        ;;
-                    'tx_queue_count[3]'*=*)
-                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
-                        case "$_v" in ''|*[!0-9]*) ;; *) _w_q3="$_v" ;; esac
-                        ;;
-                esac
-            done < "$wl_dir/driver_state" 2>/dev/null || true
+            # Snapshot debugfs driver_state in a single atomic buffered `cat` read (avoids
+            # byte-at-a-time shell `read` tearing tokens mid-update into `00x` or `None`)
+            # and validate every token strictly before eval/JSON emission.
+            _ds_buf=$(cat "$wl_dir/driver_state" 2>/dev/null || true)
+            if [ -n "$_ds_buf" ]; then
+                eval "$(printf '%s\n' "$_ds_buf" | awk '
+                    function norm_uint(s) {
+                        while (length(s) > 1 && substr(s, 1, 1) == "0") s = substr(s, 2)
+                        return s
+                    }
+                    function norm_int(s, neg) {
+                        neg = ""
+                        if (substr(s, 1, 1) == "-") { neg = "-"; s = substr(s, 2) }
+                        s = norm_uint(s)
+                        return (s == "0") ? "0" : (neg s)
+                    }
+                    {
+                        sub(/\r$/, "", $0)
+                        eq = index($0, "=")
+                        if (eq <= 1) next
+                        k = substr($0, 1, eq - 1)
+                        v = substr($0, eq + 1)
+                        gsub(/^[ \t]+|[ \t]+$/, "", k)
+                        gsub(/^[ \t]+|[ \t]+$/, "", v)
+                        if (k == "ap_fw_ps_map") {
+                            if (v ~ /^0[xX][0-9A-Fa-f]+$/) {
+                                printf "W_AP_PS_RAW=%s\nW_AP_PS=\"\\\"%s\\\"\"\n", v, v
+                            }
+                        } else if (k == "sg_enabled") {
+                            if (v ~ /^-?[0-9]+$/) printf "W_SG=%s\n", norm_int(v)
+                        } else if (k == "recovery_count") {
+                            if (v ~ /^[0-9]+$/) printf "W_WL_REC=%s\n", norm_uint(v)
+                        } else if (k == "tx_blocks_available") {
+                            if (v ~ /^[0-9]+$/) printf "W_TX_BLK=%s\n", norm_uint(v)
+                        } else if (k == "tx_queue_count[0]") {
+                            if (v ~ /^[0-9]+$/) printf "_w_q0=%s\n", norm_uint(v)
+                        } else if (k == "tx_queue_count[1]") {
+                            if (v ~ /^[0-9]+$/) printf "_w_q1=%s\n", norm_uint(v)
+                        } else if (k == "tx_queue_count[2]") {
+                            if (v ~ /^[0-9]+$/) printf "_w_q2=%s\n", norm_uint(v)
+                        } else if (k == "tx_queue_count[3]") {
+                            if (v ~ /^[0-9]+$/) printf "_w_q3=%s\n", norm_uint(v)
+                        }
+                    }
+                ')"
+            fi
         fi
         break
     done

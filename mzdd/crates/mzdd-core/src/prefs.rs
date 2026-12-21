@@ -39,6 +39,10 @@ pub struct HwPrefs {
     /// on this vehicle so `CameraPowerPolicy` keeps the 6 V rear camera rail warm below 15 km/h
     /// even across `IDLE_STREAMOFF` and on forward-pullout drives (stays `false` on cameraless/bench CMUs).
     pub camera_ever_detected: bool,
+    /// Persisted Mazda ADD HUD equipment state observed passively from HEC `0x0124`/`0x0134`:
+    /// `None` (unknown/legacy), `Some(true)` (HUD-equipped car -> pre-enable on cold boot),
+    /// `Some(false)` (non-HUD car -> stay fail-closed with zero `0x0145` TX).
+    pub hud_equipped: Option<bool>,
     pub eq: BTreeMap<AudioEqParam, i8>,
 }
 
@@ -68,6 +72,7 @@ impl Default for HwPrefs {
             call_vol: 30,
             music_muted: false,
             camera_ever_detected: false,
+            hud_equipped: None,
             eq,
         }
     }
@@ -117,6 +122,17 @@ impl HwPrefs {
             "camera_ever_detected={}",
             u8::from(self.camera_ever_detected)
         );
+        match self.hud_equipped {
+            Some(true) => {
+                let _ = writeln!(out, "hud_equipped=1");
+            }
+            Some(false) => {
+                let _ = writeln!(out, "hud_equipped=0");
+            }
+            None => {
+                let _ = writeln!(out, "hud_equipped=none");
+            }
+        }
         for (&param, &val) in &self.eq {
             let name = match param {
                 AudioEqParam::Bass => "eq_bass",
@@ -197,6 +213,12 @@ impl HwPrefs {
                 "camera_ever_detected" => {
                     prefs.camera_ever_detected = matches!(val, "1" | "true");
                 }
+                "hud_equipped" => match val {
+                    "1" | "true" => prefs.hud_equipped = Some(true),
+                    "0" | "false" => prefs.hud_equipped = Some(false),
+                    "none" => prefs.hud_equipped = None,
+                    _ => {}
+                },
                 "eq_bass" => parse_eq(&mut prefs.eq, AudioEqParam::Bass, val),
                 "eq_treble" => parse_eq(&mut prefs.eq, AudioEqParam::Treble, val),
                 "eq_fade" => parse_eq(&mut prefs.eq, AudioEqParam::Fade, val),
@@ -447,6 +469,7 @@ mod tests {
             call_vol: 40,
             music_muted: true,
             camera_ever_detected: true,
+            hud_equipped: Some(true),
             ..HwPrefs::default()
         };
         prefs.eq.insert(AudioEqParam::Bass, -3);
@@ -459,11 +482,18 @@ mod tests {
         let loaded = HwPrefs::load_file(&path, 63).expect("load");
         assert_eq!(loaded, prefs);
         assert!(loaded.camera_ever_detected);
+        assert_eq!(loaded.hud_equipped, Some(true));
 
-        // Legacy hw-prefs.cfg without `camera_ever_detected` defaults cleanly to false.
+        // Explicit hud_equipped=0 and legacy hw-prefs.cfg without `camera_ever_detected` or
+        // `hud_equipped` decode cleanly (false / None).
         let legacy = HwPrefs::decode("version=1\nday_pct=70\n", 63);
         assert!(!legacy.camera_ever_detected);
+        assert_eq!(legacy.hud_equipped, None);
         assert_eq!(legacy.day_pct, 70);
+        let no_hud = HwPrefs::decode("version=1\nhud_equipped=0\n", 63);
+        assert_eq!(no_hud.hud_equipped, Some(false));
+        let unk_hud = HwPrefs::decode("version=1\nhud_equipped=none\n", 63);
+        assert_eq!(unk_hud.hud_equipped, None);
 
         // Corrupt out-of-range values clamp safely, while any representable u16 screen-off timeout is preserved!
         let corrupt = HwPrefs::decode(

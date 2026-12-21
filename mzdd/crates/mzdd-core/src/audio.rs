@@ -66,6 +66,9 @@ pub const AMP_BOOT_SETTLE_MS: u64 = 500;
 /// triggered by `set_focus(Voice/Nav/Call)` stay `user_initiated = false` (`HardwareSync`) so
 /// tapping Siri or starting a Nav prompt never pops up the Volume HUD.
 pub const FOCUS_SWITCH_AMP_GRACE_MS: u64 = 600;
+/// Pending EQ TX settle window (`450 ms`): protects freshly transmitted `0x0189` EQ updates
+/// against stale in-flight TAU `0x019c` status echoes snapping UI sliders back to prior values.
+pub const EQ_TX_SETTLE_MS: u64 = 450;
 
 /// Single-source-of-truth wrapper around [`AudioEqParam::bounds`] & [`AudioEqParam::is_bose_only`].
 pub const fn eq_param_bounds(param: AudioEqParam) -> (i8, i8, bool) {
@@ -969,6 +972,7 @@ pub struct AudioController {
     sticky_stream: Option<(AudioStream, u64)>,
     mic_enabled: bool,
     eq: BTreeMap<AudioEqParam, i8>,
+    pending_eq_tx: BTreeMap<AudioEqParam, (i8, u64)>,
     first_amp_rx_ms: Option<u64>,
     last_external_amp_stream: Option<AudioStream>,
     last_focus_switch_ms: Option<u64>,
@@ -1010,6 +1014,7 @@ impl AudioController {
             sticky_stream: None,
             mic_enabled: false,
             eq,
+            pending_eq_tx: BTreeMap::new(),
             first_amp_rx_ms: None,
             last_external_amp_stream: None,
             last_focus_switch_ms: None,
@@ -1145,24 +1150,38 @@ impl AudioController {
         self.call_vol = self.call_vol.min(max);
         if bose {
             self.eq.remove(&AudioEqParam::SpeedVolume);
+            self.pending_eq_tx.remove(&AudioEqParam::SpeedVolume);
             self.eq.entry(AudioEqParam::Centerpoint).or_insert(0);
             self.eq.entry(AudioEqParam::Audiopilot).or_insert(0);
         } else {
             self.eq.remove(&AudioEqParam::Centerpoint);
             self.eq.remove(&AudioEqParam::Audiopilot);
+            self.pending_eq_tx.remove(&AudioEqParam::Centerpoint);
+            self.pending_eq_tx.remove(&AudioEqParam::Audiopilot);
             self.eq.entry(AudioEqParam::SpeedVolume).or_insert(0);
         }
     }
 
-    /// Hydrate trim-applicable EQ fields from a decoded `0x019c` (`AmpStatus1Snapshot`) frame.
+    /// Hydrate trim-applicable EQ fields from a decoded `0x019c` (`AmpStatus1Snapshot`) frame,
+    /// suppressing stale in-flight pre-TX echoes for any parameter inside its `EQ_TX_SETTLE_MS`
+    /// (`450 ms`) window until TAU either confirms the target value or the window expires.
     /// Returns `true` iff at least one live EQ value in `self.eq` changed.
-    pub fn apply_amp_status1_eq(&mut self, snap: &AmpStatus1Snapshot) -> bool {
+    pub fn apply_amp_status1_eq(&mut self, snap: &AmpStatus1Snapshot, now_ms: u64) -> bool {
         let mut changed = false;
         let mut apply = |param: AudioEqParam, val: i8| {
             if !param.is_supported_on(self.bose_amp) {
                 return;
             }
             let clamped = param.clamp(val);
+            if let Some(&(target, deadline_ms)) = self.pending_eq_tx.get(&param) {
+                if clamped == target {
+                    self.pending_eq_tx.remove(&param);
+                } else if now_ms < deadline_ms {
+                    return;
+                } else {
+                    self.pending_eq_tx.remove(&param);
+                }
+            }
             if self.eq.get(&param).copied() != Some(clamped) {
                 self.eq.insert(param, clamped);
                 changed = true;
@@ -1239,6 +1258,7 @@ impl AudioController {
     pub fn on_acc_wake(&mut self, now_ms: u64) {
         self.tau_gate.on_acc_wake(now_ms, self.bose_amp);
         self.tau_router.reset_to_media();
+        self.pending_eq_tx.clear();
     }
 
     /// Re-sync `TauAudioStreamRouter` immediately after `TauRouteGate` emits `CMUMEDIA` routing.
@@ -1669,6 +1689,7 @@ impl AudioController {
         param: AudioEqParam,
         value: i8,
         reverse_active: bool,
+        now_ms: u64,
     ) -> Result<Option<HwBusCommand>, AckStatus> {
         if reverse_active {
             return Err(AckStatus::InhibitedByReverse);
@@ -1679,9 +1700,15 @@ impl AudioController {
         if !param.is_valid(value) {
             return Err(AckStatus::InvalidValue);
         }
-        self.eq.insert(param, value);
+        let clamped = param.clamp(value);
+        self.eq.insert(param, clamped);
         if self.eq_live_tx_enabled && !self.stealth_muted {
-            Ok(Some(HwBusCommand::TauEq { param, value }))
+            self.pending_eq_tx
+                .insert(param, (clamped, now_ms.saturating_add(EQ_TX_SETTLE_MS)));
+            Ok(Some(HwBusCommand::TauEq {
+                param,
+                value: clamped,
+            }))
         } else {
             Ok(None)
         }
@@ -1834,14 +1861,14 @@ mod tests {
     fn audio_controller_enforces_bose_eq_music_mute_and_mic_bias() {
         let mut std_audio = AudioController::new(false, false);
         assert_eq!(
-            std_audio.set_eq(AudioEqParam::Centerpoint, 1, false),
+            std_audio.set_eq(AudioEqParam::Centerpoint, 1, false, 100),
             Err(AckStatus::Unsupported)
         );
         assert_eq!(
-            std_audio.set_eq(AudioEqParam::Bass, 2, true),
+            std_audio.set_eq(AudioEqParam::Bass, 2, true, 100),
             Err(AckStatus::InhibitedByReverse)
         );
-        assert!(std_audio.set_eq(AudioEqParam::Bass, 2, false).is_ok());
+        assert!(std_audio.set_eq(AudioEqParam::Bass, 2, false, 100).is_ok());
 
         std_audio.set_mute(true);
         assert!(std_audio.is_muted_for_state());
@@ -2689,11 +2716,13 @@ mod tests {
         assert!(bose.eq_values().contains_key(&AudioEqParam::Centerpoint));
         assert!(bose.eq_values().contains_key(&AudioEqParam::Audiopilot));
         assert_eq!(
-            bose.set_eq(AudioEqParam::SpeedVolume, 3, false),
+            bose.set_eq(AudioEqParam::SpeedVolume, 3, false, 100),
             Err(AckStatus::Unsupported)
         );
-        assert!(bose.set_eq(AudioEqParam::Centerpoint, 1, false).is_ok());
-        assert!(bose.set_eq(AudioEqParam::Audiopilot, 1, false).is_ok());
+        assert!(bose
+            .set_eq(AudioEqParam::Centerpoint, 1, false, 100)
+            .is_ok());
+        assert!(bose.set_eq(AudioEqParam::Audiopilot, 1, false, 100).is_ok());
         let bose_descs = bose.eq_descriptors();
         assert_eq!(
             bose_descs
@@ -2718,7 +2747,7 @@ mod tests {
             .eq_values()
             .contains_key(&AudioEqParam::Audiopilot));
         assert_eq!(
-            std_audio.set_eq(AudioEqParam::SpeedVolume, 5, false),
+            std_audio.set_eq(AudioEqParam::SpeedVolume, 5, false, 100),
             Ok(Some(HwBusCommand::TauEq {
                 param: AudioEqParam::SpeedVolume,
                 value: 5,
@@ -2731,16 +2760,16 @@ mod tests {
         // Stealth-muted pre-wake suppresses live 0x0189 TX on Standard trim too.
         std_audio.set_stealth_muted(true);
         assert_eq!(
-            std_audio.set_eq(AudioEqParam::SpeedVolume, 4, false),
+            std_audio.set_eq(AudioEqParam::SpeedVolume, 4, false, 200),
             Ok(None)
         );
         std_audio.set_stealth_muted(false);
         assert_eq!(
-            std_audio.set_eq(AudioEqParam::Centerpoint, 1, false),
+            std_audio.set_eq(AudioEqParam::Centerpoint, 1, false, 200),
             Err(AckStatus::Unsupported)
         );
         assert_eq!(
-            std_audio.set_eq(AudioEqParam::Audiopilot, 1, false),
+            std_audio.set_eq(AudioEqParam::Audiopilot, 1, false, 200),
             Err(AckStatus::Unsupported)
         );
 
@@ -2753,5 +2782,73 @@ mod tests {
         assert!(!bose.eq_values().contains_key(&AudioEqParam::SpeedVolume));
         assert!(bose.eq_values().contains_key(&AudioEqParam::Centerpoint));
         assert!(bose.eq_values().contains_key(&AudioEqParam::Audiopilot));
+    }
+
+    #[test]
+    fn eq_pending_tx_settle_guard_ignores_stale_echo_and_accepts_confirm_or_expiry() {
+        let mut audio = AudioController::new(true, false);
+        assert_eq!(audio.eq_values().get(&AudioEqParam::Bass), Some(&0));
+        assert_eq!(audio.eq_values().get(&AudioEqParam::Treble), Some(&0));
+
+        // 1. User sets Bass -> +3 at t=1_000 ms (settle deadline = 1_450 ms).
+        assert_eq!(
+            audio.set_eq(AudioEqParam::Bass, 3, false, 1_000),
+            Ok(Some(HwBusCommand::TauEq {
+                param: AudioEqParam::Bass,
+                value: 3,
+            }))
+        );
+
+        // 2. Stale pre-TX 0x019c echo arrives at t=1_100 ms with Bass=0 AND unrelated Treble=-2:
+        //    Bass=0 MUST be ignored (no snap-back!), while unrelated Treble=-2 applies immediately!
+        let stale = AmpStatus1Snapshot {
+            bass: Some(0),
+            treble: Some(-2),
+            ..AmpStatus1Snapshot::default()
+        };
+        assert!(audio.apply_amp_status1_eq(&stale, 1_100));
+        assert_eq!(audio.eq_values().get(&AudioEqParam::Bass), Some(&3));
+        assert_eq!(audio.eq_values().get(&AudioEqParam::Treble), Some(&-2));
+
+        // Pure stale Bass=0 echo alone returns changed=false!
+        let stale_bass_only = AmpStatus1Snapshot {
+            bass: Some(0),
+            ..AmpStatus1Snapshot::default()
+        };
+        assert!(!audio.apply_amp_status1_eq(&stale_bass_only, 1_449));
+        assert_eq!(audio.eq_values().get(&AudioEqParam::Bass), Some(&3));
+
+        // 3. Matching confirmation Bass=3 clears pending entry early (no spurious change), so a
+        //    subsequent genuine hardware change Bass=2 even 10 ms later is accepted immediately!
+        let confirm = AmpStatus1Snapshot {
+            bass: Some(3),
+            ..AmpStatus1Snapshot::default()
+        };
+        assert!(!audio.apply_amp_status1_eq(&confirm, 1_200));
+        let hw_override = AmpStatus1Snapshot {
+            bass: Some(2),
+            ..AmpStatus1Snapshot::default()
+        };
+        assert!(audio.apply_amp_status1_eq(&hw_override, 1_210));
+        assert_eq!(audio.eq_values().get(&AudioEqParam::Bass), Some(&2));
+
+        // 4. Rapid slider drag: Bass -> +4 at t=2_000, Bass -> +5 at t=2_050; delayed echo +4 at
+        //    t=2_080 MUST be ignored because target moved to +5!
+        assert!(audio.set_eq(AudioEqParam::Bass, 4, false, 2_000).is_ok());
+        assert!(audio.set_eq(AudioEqParam::Bass, 5, false, 2_050).is_ok());
+        let delayed_prev = AmpStatus1Snapshot {
+            bass: Some(4),
+            ..AmpStatus1Snapshot::default()
+        };
+        assert!(!audio.apply_amp_status1_eq(&delayed_prev, 2_080));
+        assert_eq!(audio.eq_values().get(&AudioEqParam::Bass), Some(&5));
+
+        // 5. After deadline expires (t = 2_050 + 450 = 2_500), TAU's authoritative value wins!
+        let authoritative = AmpStatus1Snapshot {
+            bass: Some(1),
+            ..AmpStatus1Snapshot::default()
+        };
+        assert!(audio.apply_amp_status1_eq(&authoritative, 2_500));
+        assert_eq!(audio.eq_values().get(&AudioEqParam::Bass), Some(&1));
     }
 }
