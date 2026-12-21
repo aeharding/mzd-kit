@@ -317,7 +317,7 @@ All frames below are fully wire-decoded and ready for additive `PROTOCOL_V1` pro
 
 ### 11.1 Audio Routing, Volume, Bose DSP & Hardware Beep
 
-Audio routing, volume (`0..=63` on **both** Bose and Standard Gen-1 TAU), mute, and split-channel NAVI ducking are wire-identical between Bose and Non-Bose trims. Bose sets `0x019C b2 = 1` and exposes Centerpoint/AudioPilot instead of Non-Bose ALC. No Mid EQ band exists on Gen-1 TAU/Bose.
+Audio routing, volume (`0..=63` on **both** Bose and Standard Gen-1 TAU), mute, and split-channel NAVI ducking are wire-identical between Bose and Non-Bose trims. Bose sets `0x019C` PID slot 2 (`p[4]` on full mask) `= 1` and exposes Centerpoint/AudioPilot instead of Non-Bose ALC. No Mid EQ band exists on Gen-1 TAU/Bose.
 
 | MsgID | Dir | Len | Exact Wire Layout & Gotchas | Provenance |
 |---|---|---:|---|---|
@@ -325,10 +325,10 @@ Audio routing, volume (`0..=63` on **both** Bose and Standard Gen-1 TAU), mute, 
 | **`0x0187`** | Tx | `3/4` | • **Mute/Unmute (`4 B`):** `[0xA0, 0x24, action (1=Unmute, 2=Mute), type (1=Soft, 2=Event)]`.<br>• **Volume (`3 B`):** `[0xA0, 0x25, vol (0..=63)]`.<br>• **NAVI Split-Channel Interrupt (`4 B`, exclusively source `0x14`):** `[0xA0, 0x4D, mode, 0x01]` (`0x01=Off`, **`0x02=InterruptOn`** [locks knob to Nav + Bose Ch-1 duck], `0x03=DuckingOff` [note `0x03` drops Nav latch on knob turn on Bose]). | **Verified on car** |
 | **`0x0188`** | Tx | `7` | **`[0xA0, 0x27, tone_int, tone_dec, cycle, on_time, off_time]`** — Hardware TAU chime/beep synthesizer (independent of ALSA PCM). | Decoded statically |
 | **`0x0189`** | Tx | `3` | `[0xA0, pid, val]` EQ / DSP: `0x2C` Bass (`i8 -6..=+6`), `0x2E` Treble (`i8 -6..=+6`), `0x30` Fader (`i8 -8..=+8`), `0x32` Balance (`i8 -8..=+8`), `0x34` Non-Bose ALC (`0..=7`), **`0x36` ACU Factory Reset (`0x00`)**, **`0x83` Bose Centerpoint & `0x84` Bose AudioPilot (CRITICAL TX/RX POLARITY INVERSION: TX `0x01=OFF, 0x02=ON` vs RX `0x019C` `0x00=OFF, 0x01=ON`!)**. | **Verified on car** |
-| **`0x019B`** | Rx | `4..=14` | `AMP_Status #2` (2 B mask `[0xFF, 0x1F]`, **exactly 12 PIDs `b0..=b11`**): `b0..=b2` Event/Soft/SysMute (`0/1`), **`b3..=b9` active-group booleans (`0/1`, NOT volumes!)** `[TA, AUX, BTHF, RingTone, NAVI, TV, DVD]`, `b10` `DABTA_VOL`, **`b11` single shared active volume (`0..=63`)**. | **Verified on car** |
-| **`0x019C`** | Rx | `2..=10` | `AMP_Status #1` (2 B mask `[0xFF, 0x01]`, 8 PIDs): `b0` AudioPilot (`0/1`), `b1` Centerpoint (`0/1`), **`b2` Bose amp (`0=Std, 1=Bose`)**, `b3` Bass (`i8`), `b4` Treble (`i8`), `b5` Balance (`i8`), `b6` Fader (`i8`), `b7` Non-Bose ALC (`0..=7`). | **Verified on car** |
+| **`0x019B`** | Rx | `4..=14` | `AMP_Status #2` (2 B mask `[0xFF, 0x1F]`, **exactly 12 PID slots `0..=11`, full-mask `p[2..=13]`**): `slot 0..=2` (`p[2..=4]`) Event/Soft/SysMute (`0/1`), **`slot 3..=9` (`p[5..=11]`) active-group booleans (`0/1`, NOT volumes!)** `[TA, AUX, BTHF, RingTone, NAVI, TV, DVD]`, `slot 10` (`p[12]`) `DABTA_VOL`, **`slot 11` (`p[13]`) single shared active volume (`0..=63`)**. | **Verified on car** |
+| **`0x019C`** | Rx | `2..=10` | `AMP_Status #1` (2 B mask `[0xFF, 0x01]`, **8 PID slots `0..=7`, full-mask `p[2..=9]`**): `slot 0` (`p[2]`) AudioPilot (`0/1`), `slot 1` (`p[3]`) Centerpoint (`0/1`), **`slot 2` (`p[4]`) Bose amp (`0=Std, 1=Bose`)**, `slot 3` (`p[5]`) Bass (`i8`), `slot 4` (`p[6]`) Treble (`i8`), `slot 5` (`p[7]`) Balance (`i8`), `slot 6` (`p[8]`) Fader (`i8`), `slot 7` (`p[9]`) Non-Bose ALC (`0..=7`). | **Verified on car** |
 | **`0x019D`** | Rx | `4` | `[0x01, active_src, interrupt_idx, ducking_state]` — TAU active audio source confirmation (`0x10 = CMUMEDIA`). | **Verified on car** |
-| **`0x01AA`** / **`0x01B3`** | Rx | `1` / `3` | `0x01AA`: Entertainment mute (`0x01=Unmuted, 0x02=Muted`). `0x01B3`: `[0x01, src_on, src_off]` source-change ack. | **Verified on car** |
+| **`0x01AA`** / **`0x01B3`** | Rx | `1` / `3` | `0x01AA`: Entertainment mute (`0x01=Unmuted, 0x02=Muted`). `0x01B3`: `[0x01, src_on, src_off]` source-change ack. | `0x01AA`: **Verified on car**; `0x01B3`: Observed on car (partial) |
 | **`0x0240..=0x0242`** | Tx/Rx | `3/1/8` | VIP LastMode (raw, no `0xA0` header): `0x0240 [active, prev, bcast]` write; `0x0241 [0xFF]` poll → `0x0242 [ent_mute, active, prev, bcast, current, cd_stat, cd_type, aux_stat]`. Extended source indices `0x1C..=0x25` (`0x23 = CarPlay`). | **Verified on car** |
 | **`0x0243..=0x0245`** | Tx/Rx | `3/1/3` | VIP VolMgr prompt volumes (raw, no `0xA0` header): `0x0243 [bthf, ring, nav]` (`0..=63`) persist; `0x0244 [0xFF]` poll → `0x0245 [bthf, ring, nav]` snapshot. | Decoded statically *(bench-verified)* |
 
@@ -361,10 +361,10 @@ VIP runs the UDS/ISO-TP server internally on Public HS-CAN (`0x70E..=0x7EA` & `0
 | **`0x0236`** | Rx | `2..=16` | Paged `[page_info, pad_or_len, (fault_id_0, status_0), ...]` for Fault IDs `1..=54`. |
 | `0x0203` → `0x0235` | Tx / Rx | `2` / `2..=16` | Read diagnostic DID (`[0x00, data_id]`) → paged response (up to `100 B`). |
 | `0x0233` → `0x020E`, `0x020F` | Tx / Rx | `1` / `2..=16` | Read Permanent DTC Log (`[0x00]`) → paged log bytes (`0x020E`) & `u16 LE` occurrence counters (`0x020F`). |
-| **`0x0210`** / **`0x022A`** | Rx | `3` / `2` | Unsolicited health alerts: `0x0210 [0x00, err, sub]` (system failure); **`0x022A [fault_id (19..=22 = B119F-*), status]`** (GNSS antenna open/short/overcurrent DTC). |
+| **`0x0210`** / **`0x022A`** / `0x0221` | Rx | `3` / `2` / `2` | Unsolicited health & session alerts: `0x0210 [0x00, err, sub]` (system failure); **`0x022A [fault_id (19..=22 = B119F-*), status]`** (GNSS antenna open/short/overcurrent DTC); `0x0221 [0x00, state]` (UDS extended diagnostic session active). |
 | `0x0205`↔`0x023C`, `0x0206`↔`0x023B` | Rx / Tx | `2..=16` | OBD-II GGDS proxy: VIP forwards external tester routine (`0x0205`) / DID (`0x0206`) requests to host and expects `0x023C` / `0x023B` replies. |
 | `0x01AD` → `0x0234` | Tx / Rx | `3` / `13` | `0x01AD [0xA0, 0x87, tau_num]` polls TAU vehicle info → `0x0234` (`13 B`). TX `0x0234 [0x00, esn[0..=7]]` (`9 B`) reports SXM ESN. |
-| `0x0201` / `0x0207` / `0x0204` / `0x0220` | Tx | `2..=14` | **Write / Test-Mode Commands (keep gated out of default `PROTOCOL_V1`):** `0x0201`/`0x0207` clear DTCs in VIP EEPROM (reply `0x023F`/`0x023D`), `0x0204` RoutineControl (reply `0x023E`), `0x0220` TestScreen mode (`0..=3`). `0x0221` = UDS session active; `0x020A` = MAP boot fail; `0x0211` = internal diag aux handler; `0x0230` = host fault bitmap (`8..=22`). |
+| `0x0201` / `0x0207` / `0x0204` / `0x0220` | Tx | `2..=14` | **Write / Test-Mode Commands (keep gated out of default `PROTOCOL_V1`):** `0x0201`/`0x0207` clear DTCs in VIP EEPROM (reply `0x023F`/`0x023D`), `0x0204` RoutineControl (reply `0x023E`), `0x0220` TestScreen mode (`0..=3`). `0x020A` = MAP boot fail; `0x0211` = internal diag aux handler; `0x0230` = host fault bitmap (`8..=22`). |
 
 ### 12.1 Complete 54-Entry VIP UDS DTC Table (`Fault ID 1..=54`)
 

@@ -3579,7 +3579,7 @@ cargo run --release --bin mzd-pack -- pack \
               </tr>
               <tr>
                 <td><strong>Display &amp; GMSL</strong></td>
-                <td><span class="badge b-green">PROVEN</span> <strong><code>MAX9259</code> + <code>MAX9260</code></strong> 7&Prime; <code>800&times;480</code> LVDS + <code>GPIO148</code> hardware reset</td>
+                <td><span class="badge b-green">PROVEN</span> <strong><code>MAX9259</code> + <code>MAX9264</code></strong> 7&Prime; <code>800&times;480</code> LVDS + <code>GPIO148</code> hardware reset</td>
                 <td><span class="badge b-amber">COMMUNITY</span> Alternate panel/touch revisions on other Gen-1 models (Gen-2 8.8&Prime;/10.25&Prime; unsupported)</td>
               </tr>
             </tbody>
@@ -3672,7 +3672,7 @@ cargo run --release --bin mzd-pack -- pack \
           </div>
           <div class="card">
             <h4><span class="badge b-amber">CAUGHT &amp; FIXED</span> Warm-Stock LVDS HDCP Snow</h4>
-            <p>Live Stock &rarr; Stage&nbsp;2 handoff uncovered Stock&rsquo;s <code>/sys/class/gpio/LVDS Powerdown/</code> alias (with a space). Fixed with post-export alias resolution, dark <code>PWDNB</code> hardware reset, <code>100 ms</code> settle, and pre-kexec MAX9259/MAX9260 HDCP-off disarm (<code>29788ad</code>, <code>2f4dd96</code>, <code>17c31ca</code>) &mdash; <strong>0&nbsp;ms snow</strong> across <strong>14/14</strong> LCD photos.</p>
+            <p>Live Stock &rarr; Stage&nbsp;2 handoff uncovered Stock&rsquo;s <code>/sys/class/gpio/LVDS Powerdown/</code> alias (with a space). Fixed with post-export alias resolution, dark <code>PWDNB</code> hardware reset, <code>100 ms</code> settle, and pre-kexec MAX9259/MAX9264 HDCP-off disarm (<code>29788ad</code>, <code>2f4dd96</code>, <code>17c31ca</code>) &mdash; <strong>0&nbsp;ms snow</strong> across <strong>14/14</strong> LCD photos.</p>
           </div>
           <div class="card">
             <h4><span class="badge b-amber">CAUGHT &amp; FIXED</span> DMA Alignment &amp; VIP Watchdog</h4>

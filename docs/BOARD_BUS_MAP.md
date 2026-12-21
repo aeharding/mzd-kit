@@ -12,7 +12,7 @@ Clean-room hardware reference for every **non-VIP** bus and discrete GPIO on Maz
 
 ## 1. Display MCU & LVDS Link (`UART1` `/dev/ttymxc0` + `IPU1_DI0` / `LDB`)
 
-The 7-inch dashboard display uses a Maxim **`MAX9259`** GMSL serializer (on the CMU) paired with a **`MAX9265`** deserializer and an integrated Display/Touch MCU inside the center display housing. **Backlight, touch, and link diagnostics are NOT on i.MX6 I2C** — all control traffic travels over the MAX9259 GMSL single-wire half-duplex UART channel on `UART1`.
+The 7-inch dashboard display uses a Maxim **`MAX9259`** GMSL serializer (on the CMU) paired with a **`MAX9264`** deserializer and an integrated Display/Touch MCU inside the center display housing. **Backlight, touch, and link diagnostics are NOT on i.MX6 I2C** — all control traffic travels over the MAX9259 GMSL single-wire half-duplex UART channel on `UART1`.
 
 ### 1.1 Serial Framing (`UART1`, `0x02020000`, `/dev/ttymxc0`)
 
@@ -60,20 +60,20 @@ Implemented verbatim in [`mzdd/crates/mzdd-core/src/backlight.rs`](../mzdd/crate
 | **Day Camera (Reverse)** | `[1500, 2200, 2900, 3600, 4300, 5000, 5890, 6670, 7440, 8450, 9800]` | Reverse Day floor `1500` |
 | **Night Camera (Reverse)** | `[150, 167, 183, 200, 217, 233, 250, 390, 620, 940, 1500]` | Reverse Night floor `233` (`mzdd` clamps steps `-5..=-1` to `233`; pre-wake floor `2500`) |
 
-### 1.4 Non-HDCP MAX9259 / MAX9265 GMSL UART-to-I2C Diagnostics
+### 1.4 Non-HDCP MAX9259 / MAX9264 GMSL UART-to-I2C Diagnostics
 
-Raw GMSL register frames share `UART1` using `[0x79, i2c_addr_8bit, reg, count, data...]` (`0x80`/`0x81` = MAX9259 Serializer write/read, `0x90`/`0x91` = MAX9265 Deserializer write/read), replying with ACK byte `0xC3` followed by read data:
+Raw GMSL register frames share `UART1` using `[0x79, i2c_addr_8bit, reg, count, data...]` (`0x80`/`0x81` = MAX9259 Serializer write/read, `0x90`/`0x91` = MAX9264 Deserializer write/read), replying with ACK byte `0xC3` followed by read data:
 
 | TX Wire Bytes | Target & Register | Reply & Link-Diagnostic Meaning |
 |---|---|---|
-| `79 91 1E 02` | MAX9265 `0x1E..=0x1F` (read 2 B) | `[0xC3, dev_id, rev]` — expects `dev_id == 0x06` (MAX9265). |
+| `79 91 1E 02` | MAX9264 `0x1E..=0x1F` (read 2 B) | `[0xC3, dev_id, rev]` — expects `dev_id == 0x06` (MAX9264). |
 | `79 81 08 01` | MAX9259 `0x08` (read 1 B) | `[0xC3, fault]` — 8-bit line-fault register: `0x01` `POS_SHT_BATT`, `0x02` `POS_SHT_GND`, `0x04` `POS_OPN`, `0x08` `NEG_SHT_BATT`, `0x10` `NEG_SHT_GND`, `0x20` `NEG_OPN`, `0x40` `SERIAL_ERROR`, `0x80` `LINES_SHORT`. |
-| `79 91 0D 01` | MAX9265 `0x0D` (read 1 B) | `[0xC3, decerr]` — Deserializer decoding error (`DECERR`) counter. |
-| `79 90 06 01 4F` | MAX9265 `0x06` (write `0x4F`) | `[0xC3]` — Enables DECERR auto-reset (active in `lvds_uart.rs`). |
+| `79 91 0D 01` | MAX9264 `0x0D` (read 1 B) | `[0xC3, decerr]` — Deserializer decoding error (`DECERR`) counter. |
+| `79 90 06 01 4F` | MAX9264 `0x06` (write `0x4F`) | `[0xC3]` — Enables DECERR auto-reset (active in `lvds_uart.rs`). |
 | `79 80 05 01 <v>` | MAX9259 `0x05` (R/W) | `[0xC3]` — Serializer pre-emphasis (`0x70 \| (level & 0x0F)`). |
-| `79 90 05 01 <v>` | MAX9265 `0x05` (R/W) | `[0xC3]` — Deserializer equalizer (`(eq & 0x0F) \| ((b4 & 1) << 4) \| ((b56 & 3) << 5)`). |
+| `79 90 05 01 <v>` | MAX9264 `0x05` (R/W) | `[0xC3]` — Deserializer equalizer (`(eq & 0x0F) \| ((b4 & 1) << 4) \| ((b56 & 3) << 5)`). |
 | `79 80/90 02 01 <v>` | Ser / Des `0x02` (R/W) | `[0xC3]` — Spread-spectrum clock tuning. |
-| `79 91 0E 01` | MAX9265 `0x0E` (read 1 B) | `[0xC3, prbs_err]` — Built-in PRBS bit-error counter. |
+| `79 91 0E 01` | MAX9264 `0x0E` (read 1 B) | `[0xC3, prbs_err]` — Built-in PRBS bit-error counter. |
 
 ### 1.5 LVDS Video Timings & Control Pins (`IPU1_DI0` / `LDB`)
 

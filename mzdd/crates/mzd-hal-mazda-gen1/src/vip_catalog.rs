@@ -678,7 +678,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "KeyBack",
-        summary: "1 B press/release (1/0) for center console Back hardkey (5 s escape hatch)",
+        summary: "1 B press/release (1/0) for center console Back hardkey (hold on boot = mzd-boot recovery menu)",
     },
     VipMsgEntry {
         msg_id: 0x00b6,
@@ -1589,7 +1589,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "SissStopStartGroup",
-        summary: "15 B (2B cont mask ff 1f) i-stop (SISS) readiness & inhibit flags (b2/4/5/6/7/8/11)",
+        summary: "15 B (2B cont mask ff 1f) i-stop (SISS) readiness & inhibit flags (PID slots 2/4/5/6/7/8/11; full-mask p[4,6..=10,14])",
     },
     VipMsgEntry {
         msg_id: 0x015a,
@@ -2210,7 +2210,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "AmpStatus2",
-        summary: "4-14 B (2B cont mask ff 1f, 12 PIDs) b0..=2=Event/Soft/SysMute, b3..=9=active-group booleans (TA/AUX/BTHF/Ring/Nav/TV/DVD), b10=DABTA_VOL, b11=shared active volume (0..=63)",
+        summary: "4-14 B (2B cont mask ff 1f, 12 PID slots, full-mask p[2..=13]) slot 0..=2 (p[2..=4])=Event/Soft/SysMute, slot 3..=9 (p[5..=11])=active-group booleans (TA/AUX/BTHF/Ring/Nav/TV/DVD), slot 10 (p[12])=DABTA_VOL, slot 11 (p[13])=shared active volume (0..=63)",
     },
     VipMsgEntry {
         msg_id: 0x019c,
@@ -2220,7 +2220,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "AmpStatus1",
-        summary: "2-10 B (2B cont mask ff 01, 8 PIDs) b0=AudioPilot (0/1), b1=Centerpoint (0/1), b2=Bose amp (0/1), b3..=6=Bass/Treble/Bal/Fade (i8), b7=Non-Bose ALC (0..=7)",
+        summary: "2-10 B (2B cont mask ff 01, 8 PID slots, full-mask p[2..=9]) slot 0 (p[2])=AudioPilot (0/1), slot 1 (p[3])=Centerpoint (0/1), slot 2 (p[4])=Bose amp (0/1), slot 3..=6 (p[5..=8])=Bass/Treble/Bal/Fade (i8), slot 7 (p[9])=Non-Bose ALC (0..=7)",
     },
     VipMsgEntry {
         msg_id: 0x019d,
