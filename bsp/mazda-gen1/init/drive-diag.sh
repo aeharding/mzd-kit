@@ -16,24 +16,25 @@
 #   - Serializes ALL mounts of MZD_BOOT_DEV against settle-boot.sh and mzd-persist via
 #     the shared kernel flock `${MZD_USB_FAT32_LOCK:-/run/mzd-init/usb-fat32.lock}`.
 #   - Stages the complete zero-secret snapshot into RAM first so the actual FAT32 RW
-#     window is <100 ms (mount RW -> copy -> sync -> remount RO -> sync -> umount -> unlock),
-#     safe against sudden in-car ACC-OFF power drops!
+#     window is <100 ms (mount -o rw,sync -> copy -> remount,ro -> umount -> unlock),
+#     avoiding global `sync` stalls on `mmcblk0p4` during periodic flushes while keeping
+#     global `sync` as safety fallback on `remount,ro` failure or ACC-OFF `FAST_SHUTDOWN=1`!
 #   - Allocates ONE monotonic per-boot folder `mzd-drive-logs/boot-<NNN>/` per CMU boot
 #     (persisted outside STAGE_DIR in `${RUN_DIR}/diag-boot-id`, retaining last 50
 #     boots with octal-safe decimal parsing + 64 MiB USB free-space pruning) plus updates `latest/`.
 #   - Uses fast incremental byte-offset append (`$RUN_DIR/diag-offsets/`) for append-only logs
-#     (32 MiB cap; 16 MiB telemetry.jsonl trimmed to 12 MiB) and SHA-256 unchanged-file skip for
-#     snapshots so 5 s flushes across 2.5+ hour road trips write only ~1-5 KiB deltas (< 30 ms)!
-#   - Runs heavy hardware probes (bluetoothctl, TLV320 i2cdump, media-ctl, amixer, aplay,
-#     clk_summary) ONLY at startup, once on first CarPlay audio active, and at most ONCE
-#     on Reverse exit (deferred ~2 s so it NEVER contends with Reverse -> CarPlay animation!),
-#     and keeps ADV7180 I2C2 dump strictly 1-shot at startup/attach (NEVER racing mzd-cam on
-#     Reverse edges!).
+#     (32 MiB cap; 16 MiB telemetry.jsonl trimmed to 12 MiB; 4 MiB wifi-1hz.jsonl trimmed to 3 MiB)
+#     and SHA-256 unchanged-file skip for snapshots so periodic flushes write only tiny deltas!
+#   - Runs heavy hardware probes (bluetoothctl [skipped when live CarPlay is active to avoid
+#     HCI/D-Bus interference], TLV320 i2cdump, media-ctl, amixer, aplay, clk_summary, iw survey,
+#     wlcore fw_stats) ONLY at startup (deduplicated if audio probe already fired), once on first
+#     CarPlay audio active, and at most ONCE on Reverse exit (deferred ~2 s), plus one calm
+#     radio-only `wlcore-post90.txt` snapshot at uptime >= 90 s (ZERO bluetoothctl/i2cdump/amixer),
+#     and keeps ADV7180 I2C2 dump strictly 1-shot at startup/attach!
 #   - Appends one lightweight zero-secret JSONL flight-recorder row every 10 s (and before
-#     every periodic flush) to `/tmp/telemetry.jsonl` (pure /proc, /sys, iw station dump,
-#     clock-guarded SSI1 regs) and flushes to USB every 5 s (deferred while Reverse is active)
-#     + immediately on first audio / cprxd audio open/error, crash archive, or fast
-#     `SIGUSR1`/`SIGTERM` shutdown flush (skipping slow `i2cdump`/`bluetoothctl`).
+#     every periodic flush) to `/tmp/telemetry.jsonl` plus high-res 1 Hz Wi-Fi spike telemetry
+#     to `/tmp/wifi-1hz.jsonl` (all samples <= 120 s uptime; anomaly/spike + 30 s heartbeat after
+#     120 s; paused during Reverse), flushed incrementally to USB every 30 s + on audio/crash/signal.
 #   - Strictly excludes all secrets (NEVER copies hostapd.conf, wifi-psk, homekit.bin,
 #     or BlueZ LinkKey files).
 #
@@ -130,6 +131,19 @@ STARTUP_HEAVY_MIN_UPTIME_S="${MZD_DIAG_STARTUP_HEAVY_MIN_UPTIME_S:-15}"
 case "$STARTUP_HEAVY_MIN_UPTIME_S" in
     ''|*[!0-9]*) STARTUP_HEAVY_MIN_UPTIME_S=15 ;;
 esac
+WLCORE_POST_UPTIME_S="${MZD_DIAG_WLCORE_POST_UPTIME_S:-90}"
+case "$WLCORE_POST_UPTIME_S" in
+    ''|*[!0-9]*) WLCORE_POST_UPTIME_S=90 ;;
+esac
+WIFI_1HZ_WINDOW_S="${MZD_DIAG_WIFI_1HZ_WINDOW_S:-120}"
+case "$WIFI_1HZ_WINDOW_S" in
+    ''|*[!0-9]*) WIFI_1HZ_WINDOW_S=120 ;;
+esac
+WIFI_1HZ_HB_S="${MZD_DIAG_WIFI_1HZ_HB_S:-30}"
+case "$WIFI_1HZ_HB_S" in
+    ''|*[!0-9]*) WIFI_1HZ_HB_S=30 ;;
+esac
+[ "$WIFI_1HZ_HB_S" -lt 1 ] && WIFI_1HZ_HB_S=1
 LOCK_DIR="${MZD_CMUBOOT_LOCK_DIR:-/run/mzd-init/cmuboot-rw.lock}"
 USB_FAT32_LOCK="${MZD_USB_FAT32_LOCK:-/run/mzd-init/usb-fat32.lock}"
 LOCK_TIMEOUT_S="${MZD_DIAG_LOCK_TIMEOUT_S:-8}"
@@ -139,10 +153,12 @@ esac
 
 # Persist chosen boot-NNN & incremental flush offsets strictly OUTSIDE STAGE_DIR
 # (stage_ram_snapshot wipes STAGE_DIR!).
-# Real CMU mode persists in tmpfs /run/mzd-init/{diag-boot-id,diag-offsets} for the entire boot;
-# offline --dir mode uses MZD_DIAG_{SESSION_FILE,OFFSETS_DIR} when given or ephemeral per-process paths.
+# Real CMU mode persists in tmpfs /run/mzd-init/{diag-boot-id,diag-offsets} and /tmp/* for the
+# entire boot; offline --dir mode uses MZD_DIAG_* overrides when given or ephemeral per-process paths.
 EPHEMERAL_SESSION_FILE=0
 EPHEMERAL_OFFSETS_DIR=0
+EPHEMERAL_WIFI_1HZ_LOG=0
+EPHEMERAL_WLCORE_POST90=0
 if [ "$DIR_MODE" -eq 1 ]; then
     if [ -n "${MZD_DIAG_SESSION_FILE:-}" ]; then
         SESSION_FILE="$MZD_DIAG_SESSION_FILE"
@@ -156,9 +172,23 @@ if [ "$DIR_MODE" -eq 1 ]; then
         OFFSETS_DIR="${STAGE_DIR}.offsets.$$"
         EPHEMERAL_OFFSETS_DIR=1
     fi
+    if [ -n "${MZD_DIAG_WIFI_1HZ_LOG:-}" ]; then
+        WIFI_1HZ_LOG="$MZD_DIAG_WIFI_1HZ_LOG"
+    else
+        WIFI_1HZ_LOG="${STAGE_DIR}.wifi-1hz.$$"
+        EPHEMERAL_WIFI_1HZ_LOG=1
+    fi
+    if [ -n "${MZD_DIAG_WLCORE_POST90:-}" ]; then
+        WLCORE_POST90_CACHE="$MZD_DIAG_WLCORE_POST90"
+    else
+        WLCORE_POST90_CACHE="${STAGE_DIR}.wlcore-post90.$$"
+        EPHEMERAL_WLCORE_POST90=1
+    fi
 else
     SESSION_FILE="${MZD_DIAG_SESSION_FILE:-${RUN_DIR}/diag-boot-id}"
     OFFSETS_DIR="${MZD_DIAG_OFFSETS_DIR:-${RUN_DIR}/diag-offsets}"
+    WIFI_1HZ_LOG="${MZD_DIAG_WIFI_1HZ_LOG:-/tmp/wifi-1hz.jsonl}"
+    WLCORE_POST90_CACHE="${MZD_DIAG_WLCORE_POST90:-/tmp/drive-diag-wlcore-post90.txt}"
 fi
 
 POLL_INTERVAL_US="${MZD_DIAG_POLL_US:-500000}"
@@ -185,6 +215,10 @@ case "$ACTIVE_FLUSH_INTERVAL_MS" in ''|*[!0-9]*) ACTIVE_FLUSH_INTERVAL_MS="$FLUS
 [ "$ACTIVE_FLUSH_INTERVAL_MS" -gt 600000 ] && ACTIVE_FLUSH_INTERVAL_MS=600000
 CPRXD_CHECK_INTERVAL_MS=1000     # 1 s cprxd audio open/error check
 REV_EXIT_DELAY_MS=2000           # 2 s post-Reverse calm before 1-shot heavy snapshot
+WIFI_1HZ_INTERVAL_MS="${MZD_DIAG_WIFI_1HZ_MS:-1000}"  # 1 s high-res Wi-Fi spike telemetry
+case "$WIFI_1HZ_INTERVAL_MS" in ''|*[!0-9]*) WIFI_1HZ_INTERVAL_MS=1000 ;; esac
+[ "$WIFI_1HZ_INTERVAL_MS" -lt 200 ] && WIFI_1HZ_INTERVAL_MS=200
+[ "$WIFI_1HZ_INTERVAL_MS" -gt 60000 ] && WIFI_1HZ_INTERVAL_MS=60000
 
 TICKS_OUT=1
 _ms_to_poll_ticks() {
@@ -228,6 +262,8 @@ _resolve_poll_ticks "${MZD_DIAG_CPRXD_CHECK_TICKS:-}" "$CPRXD_CHECK_INTERVAL_MS"
 CPRXD_CHECK_TICKS="$TICKS_OUT"
 _resolve_poll_ticks "${MZD_DIAG_REV_EXIT_DELAY_TICKS:-}" "$REV_EXIT_DELAY_MS"
 REV_EXIT_HEAVY_DELAY_TICKS="$TICKS_OUT"
+_resolve_poll_ticks "${MZD_DIAG_WIFI_1HZ_TICKS:-}" "$WIFI_1HZ_INTERVAL_MS"
+WIFI_1HZ_TICKS="$TICKS_OUT"
 CR=$(printf '\r')
 
 MAX_BOOT_DIRS="${MZD_DIAG_MAX_BOOTS:-50}"
@@ -237,6 +273,8 @@ ADV_LOG_MAX_BYTES=131072
 LOG_COPY_MAX_BYTES=33554432     # 32 MiB (fits 3-4+ hour continuous road trip without losing start)
 TELEM_LOG_MAX_BYTES=16777216    # 16 MiB (>30 hours @ 5s cadence)
 TELEM_LOG_TRIM_KEEP_BYTES=12582912  # Keep 12 MiB when trimming at 16 MiB
+WIFI_1HZ_LOG_MAX_BYTES=4194304  # 4 MiB RAM cap for 1 Hz Wi-Fi spike telemetry
+WIFI_1HZ_LOG_TRIM_KEEP_BYTES=3145728  # Keep 3 MiB when trimming at 4 MiB
 FLIGHT_REC_MAX_BYTES=262144     # 256 KiB rendered text cap for `mzdctl diag` 64 KiB ring
 GUEST_LOG_MAX_FILES=16
 
@@ -340,9 +378,11 @@ mount_diag_dev_rw() {
 cleanup_mount() {
     if [ "$MOUNTED_BY_US" -eq 1 ]; then
         if [ "$MOUNTED_RW" -eq 1 ]; then
+            # VFAT is mounted with `-o sync` and `mount -o remount,ro` atomically flushes that
+            # superblock via kernel `sync_filesystem(sb)` without stalling `mmcblk0p4`. Reserve
+            # global `sync` strictly as fallback on `remount,ro` failure or `FAST_SHUTDOWN=1`!
             remount_ro_ok=0
             for _r in 1 2 3; do
-                sync
                 if mount -o remount,ro,noatime,nosuid,nodev,noexec "$MNT_DIR" 2>/dev/null \
                     || mount -o remount,ro "$MNT_DIR" 2>/dev/null; then
                     remount_ro_ok=1
@@ -352,8 +392,10 @@ cleanup_mount() {
             done
             if [ "$remount_ro_ok" -ne 1 ]; then
                 echo "DRIVE_DIAG_WARN: remount,ro failed for $MNT_DIR after 3 retries" >&2
+                sync
+            elif [ "${FAST_SHUTDOWN:-0}" = "1" ]; then
+                sync
             fi
-            sync
         fi
         umount_ok=0
         for _u in 1 2 3; do
@@ -378,6 +420,12 @@ cleanup_mount() {
     fi
     if [ -z "$LOCKED_ACTION" ] && [ "$EPHEMERAL_OFFSETS_DIR" -eq 1 ] && [ -n "$OFFSETS_DIR" ]; then
         case "$OFFSETS_DIR" in ''|'/') ;; *) rm -rf "$OFFSETS_DIR" 2>/dev/null || true ;; esac
+    fi
+    if [ -z "$LOCKED_ACTION" ] && [ "$EPHEMERAL_WIFI_1HZ_LOG" -eq 1 ] && [ -n "$WIFI_1HZ_LOG" ]; then
+        rm -f "$WIFI_1HZ_LOG" "${WIFI_1HZ_LOG}.trim" 2>/dev/null || true
+    fi
+    if [ -z "$LOCKED_ACTION" ] && [ "$EPHEMERAL_WLCORE_POST90" -eq 1 ] && [ -n "$WLCORE_POST90_CACHE" ]; then
+        rm -f "$WLCORE_POST90_CACHE" 2>/dev/null || true
     fi
     if [ -z "$LOCKED_ACTION" ] && [ -n "$PROBE_SEEN_FILE" ]; then
         rm -f "$PROBE_SEEN_FILE" 2>/dev/null || true
@@ -516,6 +564,29 @@ read_uptime() {
     echo "0"
 }
 
+# Pure-shell integer uptime reader (octal-safe, zero forks). Sets UPTIME_INT_OUT.
+UPTIME_INT_OUT=0
+read_uptime_int() {
+    UPTIME_INT_OUT=0
+    [ -r "$PROC_UPTIME_FILE" ] && [ ! -L "$PROC_UPTIME_FILE" ] || return 1
+    _ui_raw=""
+    read -r _ui_raw _ < "$PROC_UPTIME_FILE" 2>/dev/null || return 1
+    _ui_raw="${_ui_raw%"$CR"}"
+    _ui_int="${_ui_raw%%.*}"
+    # Strip leading zeros safely (avoid octal interpretation in POSIX sh arithmetic).
+    while [ "${#_ui_int}" -gt 1 ]; do
+        case "$_ui_int" in
+            0*) _ui_int="${_ui_int#0}" ;;
+            *) break ;;
+        esac
+    done
+    case "$_ui_int" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    UPTIME_INT_OUT="$_ui_int"
+    return 0
+}
+
 # Defer startup/early-attach heavy hardware probes (`bluetoothctl`, `i2cdump`, `media-ctl`,
 # `amixer`, `clk_summary`) until kernel uptime >= STARTUP_HEAVY_MIN_UPTIME_S (default 15 s)
 # so `drive-diag.sh` never contends with cold Home reveal or initial CarPlay connect!
@@ -523,22 +594,33 @@ read_uptime() {
 startup_heavy_ready() {
     [ "$RUN_ONCE" = "1" ] && return 0
     [ "$STARTUP_HEAVY_MIN_UPTIME_S" -le 0 ] && return 0
-    [ -r "$PROC_UPTIME_FILE" ] && [ ! -L "$PROC_UPTIME_FILE" ] || return 0
-    _shr_raw=""
-    read -r _shr_raw _ < "$PROC_UPTIME_FILE" 2>/dev/null || return 0
-    _shr_raw="${_shr_raw%"$CR"}"
-    _shr_int="${_shr_raw%%.*}"
-    # Strip leading zeros safely (avoid octal interpretation in POSIX sh arithmetic).
-    while [ "${#_shr_int}" -gt 1 ]; do
-        case "$_shr_int" in
-            0*) _shr_int="${_shr_int#0}" ;;
-            *) break ;;
-        esac
+    read_uptime_int || return 0
+    [ "$UPTIME_INT_OUT" -ge "$STARTUP_HEAVY_MIN_UPTIME_S" ]
+}
+
+# Post-settle 1-shot WL1273 radio snapshot gate (default uptime >= 90 s; returns 1 when
+# `/proc/uptime` is unavailable so non-Linux host tests without mock uptime stay quiet).
+wlcore_post90_ready() {
+    [ "$WLCORE_POST_UPTIME_S" -gt 0 ] || return 1
+    read_uptime_int || return 1
+    [ "$UPTIME_INT_OUT" -ge "$WLCORE_POST_UPTIME_S" ]
+}
+
+# Pure-shell check: returns 0 iff `${LOG_SRC_DIR}/cprxd.log` (checked after optional rotated
+# `.prev`) shows a live CarPlay session (`SESSION_CONNECTED` after the last `SESSION_ENDED` /
+# `SESSION_STOP` / `DAEMON_START`).
+is_carplay_session_live() {
+    _cp_live=0
+    for _cp_log in "${LOG_SRC_DIR}/cprxd.log.prev" "${LOG_SRC_DIR}/cprxd.log"; do
+        [ -f "$_cp_log" ] && [ ! -L "$_cp_log" ] && [ -r "$_cp_log" ] || continue
+        while IFS= read -r _cp_ln || [ -n "$_cp_ln" ]; do
+            case "$_cp_ln" in
+                *SESSION_ENDED*|*SESSION_STOP*|*DAEMON_START*) _cp_live=0 ;;
+                *SESSION_CONNECTED*) _cp_live=1 ;;
+            esac
+        done < "$_cp_log" 2>/dev/null || true
     done
-    case "$_shr_int" in
-        ''|*[!0-9]*) return 0 ;;
-    esac
-    [ "$_shr_int" -ge "$STARTUP_HEAVY_MIN_UPTIME_S" ]
+    [ "$_cp_live" -eq 1 ]
 }
 
 # Pure-shell zero-fork Reverse check (flag file + GPIO43 only; NEVER runs `dd|od|awk`)
@@ -718,9 +800,100 @@ run_btctl() {
     fi
 }
 
-# Heavy hardware probe (bluetoothctl, TLV320 i2cdump, media-ctl, amixer, aplay, clk_summary).
-# Runs ONLY at startup, once on first CarPlay audio active, on Reverse exit, and on shutdown
-# so we NEVER hammer I2C-0 or BlueZ every 10 seconds during a 3-hour drive!
+# Dump TI WL12xx/WL18xx firmware statistics text counters (zero forks for debugfs dir layout;
+# supports single-file `$wl_dir/fw_stats`, directory `$wl_dir/fw_stats/*`, AND real Linux 7.3.7
+# `$wl_dir/wl12xx/fw_stats/*` / `$wl_dir/wl18xx/fw_stats/*`; never reads binary `fw_stats_raw`
+# and never follows symlinks!).
+_dump_wlcore_fw_stats() {
+    _dw_dir="$1"
+    _dw_found=0
+    if [ -f "$_dw_dir/fw_stats" ] && [ ! -L "$_dw_dir/fw_stats" ] && [ -r "$_dw_dir/fw_stats" ]; then
+        _dw_found=1
+        echo "--- $_dw_dir/fw_stats ---"
+        cat "$_dw_dir/fw_stats" 2>&1 || true
+    fi
+    for _dw_sd in "$_dw_dir/fw_stats" "$_dw_dir/wl12xx/fw_stats" "$_dw_dir/wl18xx/fw_stats"; do
+        [ -d "$_dw_sd" ] && [ ! -L "$_dw_sd" ] || continue
+        _dw_found=1
+        echo "--- $_dw_sd ---"
+        for _dw_f in "$_dw_sd"/*; do
+            [ -f "$_dw_f" ] && [ ! -L "$_dw_f" ] && [ -r "$_dw_f" ] || continue
+            _dw_bn="${_dw_f##*/}"
+            case "$_dw_bn" in
+                clear_fw_stats) continue ;;
+            esac
+            _dw_v=""
+            if IFS= read -r _dw_v < "$_dw_f" 2>/dev/null; then
+                _dw_v="${_dw_v%"$CR"}"
+                printf '%s = %s\n' "$_dw_bn" "$_dw_v"
+            fi
+        done
+    done
+    if [ "$_dw_found" -eq 0 ]; then
+        echo "($_dw_dir/fw_stats unavailable)"
+    fi
+}
+
+# Shared radio-only dump (`iw station dump`, `iw survey dump`, `wlcore` state + `fw_stats`).
+_dump_wlcore_radio_section() {
+    echo "=== iw dev wlan0 station dump ==="
+    if [ -x "$IW_CMD" ]; then
+        "$IW_CMD" dev wlan0 station dump 2>&1 || true
+    else
+        echo "(iw not present)"
+    fi
+    echo "=== iw dev wlan0 survey dump ==="
+    if [ -x "$IW_CMD" ]; then
+        "$IW_CMD" dev wlan0 survey dump 2>&1 || true
+    else
+        echo "(iw not present)"
+    fi
+    echo "=== wlcore/driver_state & retry_count ==="
+    wlcore_found=0
+    for wl_dir in "$WLCORE_DEBUG_ROOT"/phy*/wlcore; do
+        [ -d "$wl_dir" ] || continue
+        wlcore_found=1
+        echo "--- $wl_dir ---"
+        if [ -f "$wl_dir/sleep_auth" ] && [ ! -L "$wl_dir/sleep_auth" ] && [ -r "$wl_dir/sleep_auth" ]; then
+            printf 'sleep_auth = %s\n' "$(head -n 1 "$wl_dir/sleep_auth" 2>/dev/null | tr -d '\r\n ')"
+        fi
+        if [ -f "$wl_dir/retry_count" ] && [ ! -L "$wl_dir/retry_count" ] && [ -r "$wl_dir/retry_count" ]; then
+            printf 'retry_count = %s\n' "$(head -n 1 "$wl_dir/retry_count" 2>/dev/null | tr -d '\r\n ')"
+        fi
+        if [ -f "$wl_dir/excessive_retries" ] && [ ! -L "$wl_dir/excessive_retries" ] && [ -r "$wl_dir/excessive_retries" ]; then
+            printf 'excessive_retries = %s\n' "$(head -n 1 "$wl_dir/excessive_retries" 2>/dev/null | tr -d '\r\n ')"
+        fi
+        if [ -f "$wl_dir/vifs_state" ] && [ ! -L "$wl_dir/vifs_state" ] && [ -r "$wl_dir/vifs_state" ]; then
+            echo "--- $wl_dir/vifs_state ---"
+            cat "$wl_dir/vifs_state" 2>&1 || true
+        fi
+        if [ -f "$wl_dir/driver_state" ] && [ ! -L "$wl_dir/driver_state" ] && [ -r "$wl_dir/driver_state" ]; then
+            echo "--- $wl_dir/driver_state ---"
+            cat "$wl_dir/driver_state" 2>&1 || true
+        fi
+        _dump_wlcore_fw_stats "$wl_dir"
+    done
+    if [ "$wlcore_found" -eq 0 ]; then
+        echo "($WLCORE_DEBUG_ROOT/phy*/wlcore unavailable)"
+    fi
+}
+
+# Calm 1-shot post-settle (uptime >= 90 s) radio-only WL1273 snapshot (`wlcore-post90.txt`).
+# Strictly ZERO bluetoothctl, ZERO i2cdump, ZERO amixer, ZERO media-ctl, ZERO devmem!
+capture_wlcore_post90_snapshot() {
+    _wp90_up=$(read_uptime)
+    _wp90_tmp="${WLCORE_POST90_CACHE}.tmp.$$"
+    rm -f "$_wp90_tmp" 2>/dev/null || true
+    {
+        echo "=== wlcore_post90 uptime=${_wp90_up}s ==="
+        _dump_wlcore_radio_section
+    } > "$_wp90_tmp" 2>/dev/null && mv -f "$_wp90_tmp" "$WLCORE_POST90_CACHE" 2>/dev/null || rm -f "$_wp90_tmp" 2>/dev/null || true
+}
+
+# Heavy hardware probe (bluetoothctl [skipped during live CarPlay], TLV320 i2cdump, media-ctl,
+# amixer, aplay, clk_summary, iw survey, wlcore fw_stats).
+# Runs ONLY at startup (deduplicated with audio probe), once on first CarPlay audio active, and
+# at most once on Reverse exit so we NEVER hammer I2C-0 or BlueZ during a 3-hour drive!
 capture_heavy_snapshot() {
     reason="${1:-startup}"
     up=$(read_uptime)
@@ -758,7 +931,9 @@ capture_heavy_snapshot() {
     {
         echo "=== heavy_probe reason=${reason} uptime=${up}s ==="
         echo "=== bluetoothctl show ==="
-        if [ -x "$BTCTL_CMD" ]; then
+        if is_carplay_session_live; then
+            echo "(bluetoothctl skipped: live CarPlay session active — zero HCI/D-Bus probe)"
+        elif [ -x "$BTCTL_CMD" ]; then
             printf 'show\ndevices\nquit\n' | run_btctl > "$bt_devs_tmp"
             cat "$bt_devs_tmp"
             echo "=== bluetoothctl devices Paired ==="
@@ -819,39 +994,7 @@ capture_heavy_snapshot() {
         else
             echo "(iw not present)"
         fi
-        echo "=== iw dev wlan0 station dump ==="
-        if [ -x "$IW_CMD" ]; then
-            "$IW_CMD" dev wlan0 station dump 2>&1 || true
-        else
-            echo "(iw not present)"
-        fi
-        echo "=== wlcore/driver_state & retry_count ==="
-        wlcore_found=0
-        for wl_dir in "$WLCORE_DEBUG_ROOT"/phy*/wlcore; do
-            [ -d "$wl_dir" ] || continue
-            wlcore_found=1
-            echo "--- $wl_dir ---"
-            if [ -f "$wl_dir/sleep_auth" ] && [ ! -L "$wl_dir/sleep_auth" ] && [ -r "$wl_dir/sleep_auth" ]; then
-                printf 'sleep_auth = %s\n' "$(head -n 1 "$wl_dir/sleep_auth" 2>/dev/null | tr -d '\r\n ')"
-            fi
-            if [ -f "$wl_dir/retry_count" ] && [ ! -L "$wl_dir/retry_count" ] && [ -r "$wl_dir/retry_count" ]; then
-                printf 'retry_count = %s\n' "$(head -n 1 "$wl_dir/retry_count" 2>/dev/null | tr -d '\r\n ')"
-            fi
-            if [ -f "$wl_dir/excessive_retries" ] && [ ! -L "$wl_dir/excessive_retries" ] && [ -r "$wl_dir/excessive_retries" ]; then
-                printf 'excessive_retries = %s\n' "$(head -n 1 "$wl_dir/excessive_retries" 2>/dev/null | tr -d '\r\n ')"
-            fi
-            if [ -f "$wl_dir/vifs_state" ] && [ ! -L "$wl_dir/vifs_state" ] && [ -r "$wl_dir/vifs_state" ]; then
-                echo "--- $wl_dir/vifs_state ---"
-                cat "$wl_dir/vifs_state" 2>&1 || true
-            fi
-            if [ -f "$wl_dir/driver_state" ] && [ ! -L "$wl_dir/driver_state" ] && [ -r "$wl_dir/driver_state" ]; then
-                echo "--- $wl_dir/driver_state ---"
-                cat "$wl_dir/driver_state" 2>&1 || true
-            fi
-        done
-        if [ "$wlcore_found" -eq 0 ]; then
-            echo "($WLCORE_DEBUG_ROOT/phy*/wlcore unavailable)"
-        fi
+        _dump_wlcore_radio_section
         echo "=== ip addr ==="
         ip addr 2>&1 || true
         echo "=== amixer -c 0 contents ==="
@@ -927,6 +1070,232 @@ capture_heavy_snapshot() {
     rm -f "$bt_devs_tmp" 2>/dev/null || true
 }
 
+# Shared lightweight Wi-Fi station + wlcore debugfs sampler (zero forks for all wlcore reads!).
+# Sets W_RSSI, W_RXBR, W_TXBR, W_TX_PKTS, W_TX_RET, W_TX_FAIL, W_RX_PKTS, W_RX_DROP, W_INACT,
+# W_WL_RET, W_WL_EXC, W_AP_PS, W_AP_PS_RAW, W_SG, W_WL_REC, W_TX_BLK, W_TXQ.
+_sample_wifi_sta_and_wlcore() {
+    W_RSSI="null"
+    W_RXBR="null"
+    W_TXBR="null"
+    W_TX_PKTS="null"
+    W_TX_RET="null"
+    W_TX_FAIL="null"
+    W_RX_PKTS="null"
+    W_RX_DROP="null"
+    W_INACT="null"
+    W_WL_RET="null"
+    W_WL_EXC="null"
+    W_AP_PS="null"
+    W_AP_PS_RAW=""
+    W_SG="null"
+    W_WL_REC="null"
+    W_TX_BLK="null"
+    _w_q0="null"
+    _w_q1="null"
+    _w_q2="null"
+    _w_q3="null"
+
+    if [ -x "$IW_CMD" ]; then
+        iw_sta=$("$IW_CMD" dev wlan0 station dump 2>/dev/null || true)
+        eval "$(printf '%s\n' "$iw_sta" | awk '
+            /^[[:space:]]*inactive time:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "W_INACT=%s\n", v }
+            /^[[:space:]]*rx packets:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "W_RX_PKTS=%s\n", v }
+            /^[[:space:]]*tx packets:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "W_TX_PKTS=%s\n", v }
+            /^[[:space:]]*tx retries:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "W_TX_RET=%s\n", v }
+            /^[[:space:]]*tx failed:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "W_TX_FAIL=%s\n", v }
+            /^[[:space:]]*rx drop misc:/ { v=$4; gsub(/[^0-9]/, "", v); if (v != "") printf "W_RX_DROP=%s\n", v }
+            /^[[:space:]]*signal avg:/ { v=$3; gsub(/[^0-9-]/, "", v); if (v != "") printf "W_RSSI=%s\n", v }
+            /^[[:space:]]*rx bitrate:/ {
+                s = $0
+                sub(/^[[:space:]]*rx bitrate:[[:space:]]*/, "", s)
+                gsub(/[^A-Za-z0-9.\/ -]/, "", s)
+                if (s != "") printf "W_RXBR=\"\\\"%s\\\"\"\n", s
+            }
+            /^[[:space:]]*tx bitrate:/ {
+                s = $0
+                sub(/^[[:space:]]*tx bitrate:[[:space:]]*/, "", s)
+                gsub(/[^A-Za-z0-9.\/ -]/, "", s)
+                if (s != "") printf "W_TXBR=\"\\\"%s\\\"\"\n", s
+            }
+        ')"
+    fi
+
+    for wl_dir in "$WLCORE_DEBUG_ROOT"/phy*/wlcore; do
+        [ -d "$wl_dir" ] || continue
+        if [ -f "$wl_dir/retry_count" ] && [ ! -L "$wl_dir/retry_count" ] && [ -r "$wl_dir/retry_count" ]; then
+            _v=""
+            IFS= read -r _v < "$wl_dir/retry_count" 2>/dev/null || _v=""
+            _v="${_v%"$CR"}"
+            _v="${_v#"${_v%%[! 	]*}"}"
+            _v="${_v%"${_v##*[! 	]}"}"
+            case "$_v" in ''|*[!0-9]*) ;; *) W_WL_RET="$_v" ;; esac
+        fi
+        if [ -f "$wl_dir/excessive_retries" ] && [ ! -L "$wl_dir/excessive_retries" ] && [ -r "$wl_dir/excessive_retries" ]; then
+            _v=""
+            IFS= read -r _v < "$wl_dir/excessive_retries" 2>/dev/null || _v=""
+            _v="${_v%"$CR"}"
+            _v="${_v#"${_v%%[! 	]*}"}"
+            _v="${_v%"${_v##*[! 	]}"}"
+            case "$_v" in ''|*[!0-9]*) ;; *) W_WL_EXC="$_v" ;; esac
+        fi
+        if [ -f "$wl_dir/driver_state" ] && [ ! -L "$wl_dir/driver_state" ] && [ -r "$wl_dir/driver_state" ]; then
+            while IFS= read -r _ds_ln || [ -n "$_ds_ln" ]; do
+                _ds_ln="${_ds_ln%"$CR"}"
+                case "$_ds_ln" in
+                    ap_fw_ps_map*=*)
+                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
+                        case "$_v" in ''|*[!0-9A-Fa-fxX]*) ;; *) W_AP_PS_RAW="$_v"; W_AP_PS="\"${_v}\"" ;; esac
+                        ;;
+                    sg_enabled*=*)
+                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
+                        case "$_v" in ''|*[!0-9-]*) ;; *) W_SG="$_v" ;; esac
+                        ;;
+                    recovery_count*=*)
+                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
+                        case "$_v" in ''|*[!0-9-]*) ;; *) W_WL_REC="$_v" ;; esac
+                        ;;
+                    tx_blocks_available*=*)
+                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
+                        case "$_v" in ''|*[!0-9-]*) ;; *) W_TX_BLK="$_v" ;; esac
+                        ;;
+                    'tx_queue_count[0]'*=*)
+                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
+                        case "$_v" in ''|*[!0-9]*) ;; *) _w_q0="$_v" ;; esac
+                        ;;
+                    'tx_queue_count[1]'*=*)
+                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
+                        case "$_v" in ''|*[!0-9]*) ;; *) _w_q1="$_v" ;; esac
+                        ;;
+                    'tx_queue_count[2]'*=*)
+                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
+                        case "$_v" in ''|*[!0-9]*) ;; *) _w_q2="$_v" ;; esac
+                        ;;
+                    'tx_queue_count[3]'*=*)
+                        _v="${_ds_ln#*=}"; _v="${_v#"${_v%%[! 	]*}"}"; _v="${_v%"${_v##*[! 	]}"}"
+                        case "$_v" in ''|*[!0-9]*) ;; *) _w_q3="$_v" ;; esac
+                        ;;
+                esac
+            done < "$wl_dir/driver_state" 2>/dev/null || true
+        fi
+        break
+    done
+    W_TXQ="[${_w_q0},${_w_q1},${_w_q2},${_w_q3}]"
+}
+
+# 1 Hz Wi-Fi spike telemetry state (strictly armed-only, paused during Reverse).
+W1HZ_PREV_TX=""
+W1HZ_PREV_RET=""
+W1HZ_PREV_FAIL=""
+W1HZ_PREV_RX=""
+W1HZ_PREV_WL_RET=""
+W1HZ_PREV_WL_EXC=""
+W1HZ_IN_SPIKE=0
+W1HZ_LAST_EMIT_UP=-1
+
+_reset_wifi_1hz_prev() {
+    W1HZ_PREV_TX=""
+    W1HZ_PREV_RET=""
+    W1HZ_PREV_FAIL=""
+    W1HZ_PREV_RX=""
+    W1HZ_PREV_WL_RET=""
+    W1HZ_PREV_WL_EXC=""
+}
+
+_reset_wifi_1hz_state() {
+    _reset_wifi_1hz_prev
+    W1HZ_IN_SPIKE=0
+    W1HZ_LAST_EMIT_UP=-1
+}
+
+DELTA_OUT=0
+_calc_counter_delta() {
+    _cd_cur="$1"
+    _cd_prev="$2"
+    DELTA_OUT=0
+    case "$_cd_cur" in ''|*[!0-9]*) return 0 ;; esac
+    case "$_cd_prev" in ''|*[!0-9]*) return 0 ;; esac
+    if [ "$_cd_cur" -ge "$_cd_prev" ]; then
+        DELTA_OUT=$((_cd_cur - _cd_prev))
+    fi
+}
+
+# High-res 1 Hz Wi-Fi spike telemetry (`/tmp/wifi-1hz.jsonl`):
+# - Always emits during uptime <= WIFI_1HZ_WINDOW_S (default 120 s).
+# - After WIFI_1HZ_WINDOW_S, emits strictly on anomaly/spike rows (`dret >= 15`, `dfail > 0`,
+#   `dwl_exc > 0`, `ap_fw_ps != 0x0`, `inactive_ms >= 250`, `sg_coex != 0`), on spike -> clean
+#   exit boundary, or once every WIFI_1HZ_HB_S (30 s) quiet heartbeat.
+# - Always updates previous counters on every 1 Hz tick so deltas remain true 1-second deltas!
+append_wifi_1hz_sample() {
+    _w1_up=$(read_uptime)
+    case "$_w1_up" in ''|*[!0-9.]*) _w1_up="0" ;; esac
+    read_uptime_int || UPTIME_INT_OUT=0
+    _w1_up_int="$UPTIME_INT_OUT"
+
+    _sample_wifi_sta_and_wlcore
+
+    _calc_counter_delta "$W_TX_PKTS" "$W1HZ_PREV_TX"; _dtx="$DELTA_OUT"
+    _calc_counter_delta "$W_TX_RET" "$W1HZ_PREV_RET"; _dret="$DELTA_OUT"
+    _calc_counter_delta "$W_TX_FAIL" "$W1HZ_PREV_FAIL"; _dfail="$DELTA_OUT"
+    _calc_counter_delta "$W_RX_PKTS" "$W1HZ_PREV_RX"; _drx="$DELTA_OUT"
+    _calc_counter_delta "$W_WL_RET" "$W1HZ_PREV_WL_RET"; _dwl_ret="$DELTA_OUT"
+    _calc_counter_delta "$W_WL_EXC" "$W1HZ_PREV_WL_EXC"; _dwl_exc="$DELTA_OUT"
+
+    case "$W_TX_PKTS" in ''|*[!0-9]*) W1HZ_PREV_TX="" ;; *) W1HZ_PREV_TX="$W_TX_PKTS" ;; esac
+    case "$W_TX_RET" in ''|*[!0-9]*) W1HZ_PREV_RET="" ;; *) W1HZ_PREV_RET="$W_TX_RET" ;; esac
+    case "$W_TX_FAIL" in ''|*[!0-9]*) W1HZ_PREV_FAIL="" ;; *) W1HZ_PREV_FAIL="$W_TX_FAIL" ;; esac
+    case "$W_RX_PKTS" in ''|*[!0-9]*) W1HZ_PREV_RX="" ;; *) W1HZ_PREV_RX="$W_RX_PKTS" ;; esac
+    case "$W_WL_RET" in ''|*[!0-9]*) W1HZ_PREV_WL_RET="" ;; *) W1HZ_PREV_WL_RET="$W_WL_RET" ;; esac
+    case "$W_WL_EXC" in ''|*[!0-9]*) W1HZ_PREV_WL_EXC="" ;; *) W1HZ_PREV_WL_EXC="$W_WL_EXC" ;; esac
+
+    _w1_spike=0
+    if [ "$_dret" -ge 15 ] || [ "$_dfail" -gt 0 ] || [ "$_dwl_exc" -gt 0 ]; then
+        _w1_spike=1
+    fi
+    case "$W_AP_PS_RAW" in
+        ''|0|0x0|0X0|0x00|0X00) ;;
+        *) _w1_spike=1 ;;
+    esac
+    case "$W_INACT" in
+        ''|*[!0-9]*) ;;
+        *) [ "$W_INACT" -ge 250 ] && _w1_spike=1 ;;
+    esac
+    case "$W_SG" in
+        ''|*[!0-9-]*) ;;
+        *) [ "$W_SG" -ne 0 ] && _w1_spike=1 ;;
+    esac
+
+    _w1_emit=0
+    if [ "$_w1_up_int" -le "$WIFI_1HZ_WINDOW_S" ]; then
+        _w1_emit=1
+    elif [ "$_w1_spike" -eq 1 ] || [ "$W1HZ_IN_SPIKE" -eq 1 ]; then
+        _w1_emit=1
+    elif [ "$W1HZ_LAST_EMIT_UP" -lt 0 ] || [ "$_w1_up_int" -lt "$W1HZ_LAST_EMIT_UP" ] \
+        || [ $((_w1_up_int - W1HZ_LAST_EMIT_UP)) -ge "$WIFI_1HZ_HB_S" ]; then
+        _w1_emit=1
+    fi
+
+    W1HZ_IN_SPIKE="$_w1_spike"
+    [ "$_w1_emit" -eq 1 ] || return 0
+    W1HZ_LAST_EMIT_UP="$_w1_up_int"
+
+    # Bound wifi-1hz.jsonl cleanly in RAM (4 MiB -> keep 3 MiB)
+    if [ -f "$WIFI_1HZ_LOG" ] && [ ! -L "$WIFI_1HZ_LOG" ]; then
+        _w1_sz=$(wc -c < "$WIFI_1HZ_LOG" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        case "$_w1_sz" in ''|*[!0-9]*) _w1_sz=0 ;; esac
+        if [ "$_w1_sz" -ge "$WIFI_1HZ_LOG_MAX_BYTES" ]; then
+            tail -c "$WIFI_1HZ_LOG_TRIM_KEEP_BYTES" "$WIFI_1HZ_LOG" 2>/dev/null | tail -n +2 > "${WIFI_1HZ_LOG}.trim" 2>/dev/null \
+                && mv -f "${WIFI_1HZ_LOG}.trim" "$WIFI_1HZ_LOG" 2>/dev/null || true
+        fi
+    fi
+
+    [ ! -L "$WIFI_1HZ_LOG" ] || return 0
+    printf '{"u":%s,"rssi":%s,"rx_br":%s,"tx_br":%s,"tx":%s,"ret":%s,"fail":%s,"rx":%s,"rdrop":%s,"inact":%s,"wl_ret":%s,"wl_exc":%s,"ps":%s,"sg":%s,"txblk":%s,"txq":%s,"dtx":%s,"dret":%s,"dfail":%s,"drx":%s,"dwl_ret":%s,"dwl_exc":%s}\n' \
+        "$_w1_up" "$W_RSSI" "$W_RXBR" "$W_TXBR" "$W_TX_PKTS" "$W_TX_RET" "$W_TX_FAIL" \
+        "$W_RX_PKTS" "$W_RX_DROP" "$W_INACT" "$W_WL_RET" "$W_WL_EXC" "$W_AP_PS" "$W_SG" \
+        "$W_TX_BLK" "$W_TXQ" "$_dtx" "$_dret" "$_dfail" "$_drx" "$_dwl_ret" "$_dwl_exc" \
+        >> "$WIFI_1HZ_LOG" 2>/dev/null || true
+}
+
 # Lightweight 10s flight-recorder JSONL sample (pure /proc, /sys, iw station dump,
 # clock-gate-guarded SSI1 regs; ZERO bluetoothctl, ZERO i2cdump, ZERO media-ctl, ZERO secrets!).
 append_telemetry_sample() {
@@ -935,14 +1304,6 @@ append_telemetry_sample() {
 
     t_ch="null"
     t_txpower="null"
-    t_rssi="null"
-    t_rxbr="null"
-    t_tx_pkts="null"
-    t_tx_ret="null"
-    t_tx_fail="null"
-    t_rx_pkts="null"
-    t_rx_drop="null"
-    t_inact="null"
 
     if [ -x "$IW_CMD" ]; then
         iw_info=$("$IW_CMD" dev wlan0 info 2>/dev/null || true)
@@ -956,54 +1317,29 @@ append_telemetry_sample() {
                 if (p != "") printf "t_txpower=%s\n", p
             }
         ')"
-        iw_sta=$("$IW_CMD" dev wlan0 station dump 2>/dev/null || true)
-        eval "$(printf '%s\n' "$iw_sta" | awk '
-            /^[[:space:]]*inactive time:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "t_inact=%s\n", v }
-            /^[[:space:]]*rx packets:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "t_rx_pkts=%s\n", v }
-            /^[[:space:]]*tx packets:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "t_tx_pkts=%s\n", v }
-            /^[[:space:]]*tx retries:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "t_tx_ret=%s\n", v }
-            /^[[:space:]]*tx failed:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "t_tx_fail=%s\n", v }
-            /^[[:space:]]*rx drop misc:/ { v=$4; gsub(/[^0-9]/, "", v); if (v != "") printf "t_rx_drop=%s\n", v }
-            /^[[:space:]]*signal avg:/ { v=$3; gsub(/[^0-9-]/, "", v); if (v != "") printf "t_rssi=%s\n", v }
-            /^[[:space:]]*rx bitrate:/ {
-                s = $0
-                sub(/^[[:space:]]*rx bitrate:[[:space:]]*/, "", s)
-                gsub(/[^A-Za-z0-9.\/ -]/, "", s)
-                if (s != "") printf "t_rxbr=\"\\\"%s\\\"\"\n", s
-            }
-        ')"
     fi
     if [ "$t_ch" = "null" ] && [ -f "$WIFI_CH_FILE" ] && [ ! -L "$WIFI_CH_FILE" ] && [ -r "$WIFI_CH_FILE" ]; then
         c_f=$(head -n 1 "$WIFI_CH_FILE" 2>/dev/null | tr -d '\r\n ')
         case "$c_f" in 1|6|11) t_ch="$c_f" ;; esac
     fi
 
-    t_wl_ret="null"
-    t_wl_exc="null"
-    t_ap_ps="null"
-    t_sg="null"
-    t_wl_rec="null"
-    t_tx_blk="null"
-    for wl_dir in "$WLCORE_DEBUG_ROOT"/phy*/wlcore; do
-        [ -d "$wl_dir" ] || continue
-        if [ -f "$wl_dir/retry_count" ] && [ ! -L "$wl_dir/retry_count" ] && [ -r "$wl_dir/retry_count" ]; then
-            v=$(head -n 1 "$wl_dir/retry_count" 2>/dev/null | tr -d '\r\n ')
-            case "$v" in ''|*[!0-9]*) ;; *) t_wl_ret="$v" ;; esac
-        fi
-        if [ -f "$wl_dir/excessive_retries" ] && [ ! -L "$wl_dir/excessive_retries" ] && [ -r "$wl_dir/excessive_retries" ]; then
-            v=$(head -n 1 "$wl_dir/excessive_retries" 2>/dev/null | tr -d '\r\n ')
-            case "$v" in ''|*[!0-9]*) ;; *) t_wl_exc="$v" ;; esac
-        fi
-        if [ -f "$wl_dir/driver_state" ] && [ ! -L "$wl_dir/driver_state" ] && [ -r "$wl_dir/driver_state" ]; then
-            eval "$(awk '
-                /^ap_fw_ps_map[[:space:]]*=/ { v=$3; gsub(/[^0-9A-Fa-fxX]/, "", v); if (v != "") printf "t_ap_ps=\"\\\"%s\\\"\"\n", v }
-                /^sg_enabled[[:space:]]*=/ { v=$3; gsub(/[^0-9-]/, "", v); if (v != "") printf "t_sg=%s\n", v }
-                /^recovery_count[[:space:]]*=/ { v=$3; gsub(/[^0-9-]/, "", v); if (v != "") printf "t_wl_rec=%s\n", v }
-                /^tx_blocks_available[[:space:]]*=/ { v=$3; gsub(/[^0-9-]/, "", v); if (v != "") printf "t_tx_blk=%s\n", v }
-            ' "$wl_dir/driver_state" 2>/dev/null)"
-        fi
-        break
-    done
+    _sample_wifi_sta_and_wlcore
+    t_rssi="$W_RSSI"
+    t_rxbr="$W_RXBR"
+    t_txbr="$W_TXBR"
+    t_tx_pkts="$W_TX_PKTS"
+    t_tx_ret="$W_TX_RET"
+    t_tx_fail="$W_TX_FAIL"
+    t_rx_pkts="$W_RX_PKTS"
+    t_rx_drop="$W_RX_DROP"
+    t_inact="$W_INACT"
+    t_wl_ret="$W_WL_RET"
+    t_wl_exc="$W_WL_EXC"
+    t_ap_ps="$W_AP_PS"
+    t_sg="$W_SG"
+    t_wl_rec="$W_WL_REC"
+    t_tx_blk="$W_TX_BLK"
+    t_tx_q="$W_TXQ"
 
     t_load1="null"
     if [ -r /proc/loadavg ]; then
@@ -1067,10 +1403,10 @@ append_telemetry_sample() {
         fi
     fi
 
-    printf '{"uptime_s":%s,"ch":%s,"txpower":%s,"rssi_avg":%s,"rx_bitrate":%s,"tx_pkts":%s,"tx_retries":%s,"tx_failed":%s,"rx_pkts":%s,"rx_drop":%s,"inactive_ms":%s,"wl_retries":%s,"wl_exc":%s,"ap_fw_ps":%s,"sg_coex":%s,"wl_recovery":%s,"tx_blocks":%s,"load1":%s,"mem_free_mb":%s,"soc_temp_mc":%s,"ssi1_scr":%s,"ssi1_stcr":%s,"ssi1_srcr":%s,"service_pids":%s}\n' \
-        "$t_up" "$t_ch" "$t_txpower" "$t_rssi" "$t_rxbr" "$t_tx_pkts" "$t_tx_ret" "$t_tx_fail" \
+    printf '{"uptime_s":%s,"ch":%s,"txpower":%s,"rssi_avg":%s,"rx_bitrate":%s,"tx_bitrate":%s,"tx_pkts":%s,"tx_retries":%s,"tx_failed":%s,"rx_pkts":%s,"rx_drop":%s,"inactive_ms":%s,"wl_retries":%s,"wl_exc":%s,"ap_fw_ps":%s,"sg_coex":%s,"wl_recovery":%s,"tx_blocks":%s,"tx_q":%s,"load1":%s,"mem_free_mb":%s,"soc_temp_mc":%s,"ssi1_scr":%s,"ssi1_stcr":%s,"ssi1_srcr":%s,"service_pids":%s}\n' \
+        "$t_up" "$t_ch" "$t_txpower" "$t_rssi" "$t_rxbr" "$t_txbr" "$t_tx_pkts" "$t_tx_ret" "$t_tx_fail" \
         "$t_rx_pkts" "$t_rx_drop" "$t_inact" "$t_wl_ret" "$t_wl_exc" "$t_ap_ps" "$t_sg" \
-        "$t_wl_rec" "$t_tx_blk" "$t_load1" "$t_mem_mb" "$t_temp_mc" "$s_scr" "$s_stcr" "$s_srcr" "$t_pids" \
+        "$t_wl_rec" "$t_tx_blk" "$t_tx_q" "$t_load1" "$t_mem_mb" "$t_temp_mc" "$s_scr" "$s_stcr" "$s_srcr" "$t_pids" \
         >> "$TELEM_LOG" 2>/dev/null || true
 }
 
@@ -1312,9 +1648,14 @@ stage_ram_snapshot() {
     else
         echo "(bt-wifi-alsa probe not captured yet)" > "$STAGE_DIR/bt-wifi-alsa.txt"
     fi
+    if [ -f "$WLCORE_POST90_CACHE" ] && [ ! -L "$WLCORE_POST90_CACHE" ]; then
+        cp -f "$WLCORE_POST90_CACHE" "$STAGE_DIR/wlcore-post90.txt" 2>/dev/null || true
+    fi
 
     # 4. Continuous flight-recorder telemetry time-series (incremental byte-offset append, 16 MiB cap)
     stage_append_only_log "telemetry.jsonl" "$TELEM_LOG" "$TELEM_LOG_MAX_BYTES"
+    # 4b. High-res 1 Hz Wi-Fi spike telemetry (incremental byte-offset append, 4 MiB cap)
+    stage_append_only_log "wifi-1hz.jsonl" "$WIFI_1HZ_LOG" "$WIFI_1HZ_LOG_MAX_BYTES"
 
     # 5a. Strictly allowlisted append-only non-secret service logs (incremental byte-offset append,
     #     32 MiB cap; NEVER hostapd.conf, wifi-psk, homekit.bin, or BlueZ LinkKeys!)
@@ -1611,9 +1952,9 @@ flush_snapshot_to_dir() {
     latest_dst="$logs_root/latest"
     mkdir -p "$boot_dst/logs" "$latest_dst/logs" 2>/dev/null || return 1
 
-    # 1. Snapshot files (`dmesg`, `cmdline`, `interrupts`, `adv7180`, `camera-pipe`, `bt-wifi-alsa`):
+    # 1. Snapshot files (`dmesg`, `cmdline`, `interrupts`, `adv7180`, `camera-pipe`, `bt-wifi-alsa`, `wlcore-post90`):
     #    skipped completely (0 B written) when unchanged since last flush!
-    for f in dmesg.txt cmdline.txt interrupts.txt adv7180-regs.txt camera-pipe.txt bt-wifi-alsa.txt; do
+    for f in dmesg.txt cmdline.txt interrupts.txt adv7180-regs.txt camera-pipe.txt bt-wifi-alsa.txt wlcore-post90.txt; do
         _sync_snapshot_file_pair "$STAGE_DIR/$f" "$f" "$boot_dst" "$latest_dst"
     done
 
@@ -1659,7 +2000,7 @@ flush_snapshot() {
     fl_rc=0
     if [ "$DIR_MODE" -eq 1 ]; then
         if [ -n "${MZD_USB_FAT32_LOCK:-}" ]; then
-            if ! MZD_DIAG_SESSION_FILE="$SESSION_FILE" MZD_DIAG_OFFSETS_DIR="$OFFSETS_DIR" \
+            if ! FAST_SHUTDOWN="${FAST_SHUTDOWN:-0}" MZD_DIAG_SESSION_FILE="$SESSION_FILE" MZD_DIAG_OFFSETS_DIR="$OFFSETS_DIR" \
                 run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-dir-flush "$USB_DIR"; then
                 echo "DRIVE_DIAG_WARN: locked dir flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
                 fl_rc=1
@@ -1671,7 +2012,7 @@ flush_snapshot() {
             else
                 LOCK_HELD=1
                 dir_rc=0
-                MZD_DIAG_SESSION_FILE="$SESSION_FILE" MZD_DIAG_OFFSETS_DIR="$OFFSETS_DIR" sh "$0" --locked-dir-flush "$USB_DIR" || dir_rc=$?
+                FAST_SHUTDOWN="${FAST_SHUTDOWN:-0}" MZD_DIAG_SESSION_FILE="$SESSION_FILE" MZD_DIAG_OFFSETS_DIR="$OFFSETS_DIR" sh "$0" --locked-dir-flush "$USB_DIR" || dir_rc=$?
                 release_cmuboot_rw_lock "$LOCK_DIR"
                 LOCK_HELD=0
                 [ "$dir_rc" -eq 0 ] || fl_rc="$dir_rc"
@@ -1688,7 +2029,7 @@ flush_snapshot() {
         cleanup_stage_dir
         return 1
     fi
-    if ! MZD_DIAG_SESSION_FILE="$SESSION_FILE" MZD_DIAG_OFFSETS_DIR="$OFFSETS_DIR" \
+    if ! FAST_SHUTDOWN="${FAST_SHUTDOWN:-0}" MZD_DIAG_SESSION_FILE="$SESSION_FILE" MZD_DIAG_OFFSETS_DIR="$OFFSETS_DIR" \
         run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-flush "$BOOT_DEV"; then
         echo "DRIVE_DIAG_WARN: locked flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
         fl_rc=1
@@ -1900,6 +2241,7 @@ prev_rev="0"
 audio_heavy_done=0
 rev_exit_heavy_done=0
 rev_exit_heavy_countdown=0
+wlcore_post90_done=0
 last_crash_cnt=0
 last_cprxd_audio_cnt=0
 
@@ -1920,9 +2262,9 @@ if [ "$AUTO_SCAN" -eq 0 ]; then
         fi
     fi
     DIAG_ATTACHED=1
-    echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS cprxd_check_ticks=$CPRXD_CHECK_TICKS rev_exit_delay_ticks=$REV_EXIT_HEAVY_DELAY_TICKS max_boots=$MAX_BOOT_DIRS"
+    echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS cprxd_check_ticks=$CPRXD_CHECK_TICKS rev_exit_delay_ticks=$REV_EXIT_HEAVY_DELAY_TICKS max_boots=$MAX_BOOT_DIRS wifi_1hz_ticks=$WIFI_1HZ_TICKS"
 else
-    echo "DRIVE_DIAG_AUTOSCAN_START: mode=dormant dormant_sleep_s=$DORMANT_SLEEP_S poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS cprxd_check_ticks=$CPRXD_CHECK_TICKS rev_exit_delay_ticks=$REV_EXIT_HEAVY_DELAY_TICKS max_boots=$MAX_BOOT_DIRS"
+    echo "DRIVE_DIAG_AUTOSCAN_START: mode=dormant dormant_sleep_s=$DORMANT_SLEEP_S poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS cprxd_check_ticks=$CPRXD_CHECK_TICKS rev_exit_delay_ticks=$REV_EXIT_HEAVY_DELAY_TICKS max_boots=$MAX_BOOT_DIRS wifi_1hz_ticks=$WIFI_1HZ_TICKS"
     if ! is_reverse_fast_active && try_attach_diag_target; then
         DIAG_ATTACHED=1
         echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} mode=auto-scan"
@@ -1943,6 +2285,8 @@ if [ "$DIAG_ATTACHED" -eq 1 ]; then
     audio_heavy_done=0
     rev_exit_heavy_done=0
     rev_exit_heavy_countdown=0
+    wlcore_post90_done=0
+    _reset_wifi_1hz_state
     _count_crash_files
     last_crash_cnt="$CUR_CRASH_CNT"
     _count_cprxd_audio_events
@@ -1957,7 +2301,14 @@ if [ "$DIAG_ATTACHED" -eq 1 ]; then
         startup_heavy_pending=1
         startup_heavy_reason="startup"
     fi
+    if [ "$prev_rev" -eq 0 ] && wlcore_post90_ready; then
+        wlcore_post90_done=1
+        capture_wlcore_post90_snapshot
+    fi
     append_telemetry_sample
+    if [ "$prev_rev" -eq 0 ]; then
+        append_wifi_1hz_sample
+    fi
     flush_if_attached || true
 fi
 
@@ -1971,13 +2322,15 @@ fi
 #      zero `dd|od|awk`, zero `iw`/`wlcore`, zero `bluetoothctl`/`i2cdump`) until `MZD_DRIVE_DIAG`
 #      attaches mid-drive, then arms immediately with an `attach` snapshot & flush!
 #    - Active armed mode (DIAG_ATTACHED=1): 500 ms interruptible zero-fork Reverse watcher
-#      (flag file + GPIO43 only; zero `dd|od|awk` in steady state!), 10 s RAM telemetry, 5 s USB
-#      flush (deferred while Reverse active), 1-shot deferred (~2 s) post-Reverse heavy snapshot
-#      (ZERO `i2cdump` on Reverse edges!), non-exiting `SIGUSR1` fast flush (survives cancelled
-#      ACC-OFF / starter crank-sag!), final `SIGTERM` flush, and clean detach on unplug!
+#      (flag file + GPIO43 only; zero `dd|od|awk` in steady state!), 1 Hz Wi-Fi spike telemetry
+#      (paused during Reverse), 10 s RAM telemetry, 30 s targeted USB flush (deferred while
+#      Reverse active, zero periodic global `sync`), 1-shot post-90 s calm `wlcore-post90.txt`,
+#      1-shot deferred (~2 s) post-Reverse heavy snapshot (ZERO `i2cdump` on Reverse edges!),
+#      non-exiting `SIGUSR1` fast flush, final `SIGTERM` flush, and clean detach on unplug!
 telem_ticks=0
 flush_ticks=0
 cprxd_ticks=0
+wifi_1hz_ticks=0
 while [ "$STOP_REQ" -eq 0 ]; do
     if [ "$FLUSH_REQ" -eq 1 ]; then
         handle_usr1_flush
@@ -2000,6 +2353,8 @@ while [ "$STOP_REQ" -eq 0 ]; do
             audio_heavy_done=0
             rev_exit_heavy_done=0
             rev_exit_heavy_countdown=0
+            wlcore_post90_done=0
+            _reset_wifi_1hz_state
             _count_crash_files
             last_crash_cnt="$CUR_CRASH_CNT"
             _count_cprxd_audio_events
@@ -2014,11 +2369,19 @@ while [ "$STOP_REQ" -eq 0 ]; do
                 startup_heavy_pending=1
                 startup_heavy_reason="attach"
             fi
+            if [ "$prev_rev" -eq 0 ] && wlcore_post90_ready; then
+                wlcore_post90_done=1
+                capture_wlcore_post90_snapshot
+            fi
             append_telemetry_sample
+            if [ "$prev_rev" -eq 0 ]; then
+                append_wifi_1hz_sample
+            fi
             flush_if_attached || true
             telem_ticks=0
             flush_ticks=0
             cprxd_ticks=0
+            wifi_1hz_ticks=0
         fi
         continue
     fi
@@ -2038,9 +2401,12 @@ while [ "$STOP_REQ" -eq 0 ]; do
         startup_heavy_pending=0
         rev_exit_heavy_done=0
         rev_exit_heavy_countdown=0
+        wlcore_post90_done=0
+        _reset_wifi_1hz_state
         telem_ticks=0
         flush_ticks=0
         cprxd_ticks=0
+        wifi_1hz_ticks=0
         continue
     fi
 
@@ -2053,10 +2419,17 @@ while [ "$STOP_REQ" -eq 0 ]; do
         capture_heavy_snapshot "$startup_heavy_reason"
         force_flush=1
     fi
+    if [ "$wlcore_post90_done" -eq 0 ] && [ "$cur_rev" -eq 0 ] && wlcore_post90_ready; then
+        wlcore_post90_done=1
+        capture_wlcore_post90_snapshot
+        force_flush=1
+    fi
     if [ "$cur_rev" != "$prev_rev" ]; then
         if [ "$cur_rev" = "1" ]; then
             # Never hammer I2C2 (`i2cdump`) or force a USB flush while Reverse is active!
             rev_exit_heavy_countdown=0
+            wifi_1hz_ticks=0
+            _reset_wifi_1hz_prev
         else
             # Defer 1-shot post-Reverse heavy snapshot by ~2 s so it never contends with
             # Reverse -> CarPlay exit animation, and cap strictly to ONCE per boot!
@@ -2075,11 +2448,13 @@ while [ "$STOP_REQ" -eq 0 ]; do
     fi
 
     # Capture heavy hardware state ONCE when CarPlay/ALSA audio first transitions to RUNNING
+    # (and clear startup_heavy_pending so heavy_probe never fires twice back-to-back!).
     audio_running=0
     if is_pcm_audio_running; then
         audio_running=1
         if [ "$audio_heavy_done" -eq 0 ]; then
             audio_heavy_done=1
+            startup_heavy_pending=0
             capture_heavy_snapshot "first_audio_active"
             force_flush=1
         fi
@@ -2096,11 +2471,22 @@ while [ "$STOP_REQ" -eq 0 ]; do
             last_cprxd_audio_cnt="$CUR_CPRXD_AUDIO_CNT"
             if [ "$audio_heavy_done" -eq 0 ]; then
                 audio_heavy_done=1
+                startup_heavy_pending=0
                 capture_heavy_snapshot "cprxd_audio_event"
             fi
             force_flush=1
         elif [ "$CUR_CPRXD_AUDIO_CNT" -lt "$last_cprxd_audio_cnt" ]; then
             last_cprxd_audio_cnt="$CUR_CPRXD_AUDIO_CNT"
+        fi
+    fi
+
+    # High-res 1 Hz Wi-Fi spike telemetry (strictly armed-only & paused while Reverse is active;
+    # runs before `force_flush` so forced flushes include the current 1 Hz row!).
+    if [ "$cur_rev" -eq 0 ]; then
+        wifi_1hz_ticks=$((wifi_1hz_ticks + 1))
+        if [ "$wifi_1hz_ticks" -ge "$WIFI_1HZ_TICKS" ]; then
+            wifi_1hz_ticks=0
+            append_wifi_1hz_sample
         fi
     fi
 

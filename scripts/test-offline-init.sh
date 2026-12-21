@@ -6505,6 +6505,7 @@ W21_REV_OUT=$(sh -c '
         . "'"${W21_DIR}/rev-block.sh"'"
     }
     capture_heavy_snapshot() { fired=$((fired + 1)); }
+    _reset_wifi_1hz_prev() { :; }
 
     # Sub-case 1: DELAY=1 -> exit tick arms countdown=1 (fired=0); next calm tick fires (fired=1)!
     REV_EXIT_HEAVY_DELAY_TICKS=1
@@ -6938,6 +6939,479 @@ if [ "$W25C_SQ" = "Mazda Hello CMU" ] \
     pass "Wave 25C cprxd.sh alias & guest.toml parity matrix (21u-3): single-quote, CRLF, os-name precedence, symlink rejection, and 64B BT vs 32B SSID cap verified"
 else
     fail "Wave 25C cprxd.sh alias & guest.toml parity matrix (21u-3): failed (sq='${W25C_SQ}' crlf='${W25C_CRLF}' osn='${W25C_OSN}' ossym='${W25C_OSSYM}' long_bt='${W25C_LONG_BT}' long_ssid='${W25C_LONG_SSID}' runsym='${W25C_RUNSYM}')"
+fi
+
+# ---------------------------------------------------------------------------
+# 21v (Wave 26): High-Res 1 Hz Wi-Fi Spike Telemetry, `wlcore/fw_stats`,
+#                Post-90 s Radio Snapshot & Zero-Interference `drive-diag.sh`
+# ---------------------------------------------------------------------------
+W26_DIR="${TMP_ROOT}/w26"
+mkdir -p "${W26_DIR}/bin"
+
+# 21v-1: Targeted USB flush — ZERO global `sync` on normal periodic `remount,ro` success;
+#        global `sync` strictly fires as fallback on `FAST_SHUTDOWN=1` OR `remount,ro` failure;
+#        `flush_snapshot()` propagates `FAST_SHUTDOWN` into `--locked-flush`!
+awk '
+    /^is_mountpoint_active\(\)/ { p = 1 }
+    p { print }
+    p && /^    if \[ "\$LOCK_HELD" -eq 1 \]; then/ { print "        :"; print "    fi"; print "}"; exit }
+' "${INIT_DIR}/drive-diag.sh" > "${W26_DIR}/mount-fns.sh"
+
+cat > "${W26_DIR}/bin/mount" << 'W26_MNT_EOF'
+#!/bin/sh
+printf 'MOUNT %s\n' "$*" >> "$W26_MNT_LOG"
+case "${W26_FAIL_PATTERN:-}" in
+    '') exit 0 ;;
+    *)
+        case "$*" in
+            *$W26_FAIL_PATTERN*) exit 32 ;;
+        esac
+        exit 0
+        ;;
+esac
+W26_MNT_EOF
+cat > "${W26_DIR}/bin/umount" << 'W26_UMNT_EOF'
+#!/bin/sh
+printf 'UMOUNT %s\n' "$*" >> "$W26_MNT_LOG"
+exit 0
+W26_UMNT_EOF
+cat > "${W26_DIR}/bin/sync" << 'W26_SYNC_EOF'
+#!/bin/sh
+printf 'SYNC\n' >> "$W26_MNT_LOG"
+exit 0
+W26_SYNC_EOF
+cat > "${W26_DIR}/bin/usleep" << 'W26_USL_EOF'
+#!/bin/sh
+exit 0
+W26_USL_EOF
+chmod +x "${W26_DIR}/bin/mount" "${W26_DIR}/bin/umount" "${W26_DIR}/bin/sync" "${W26_DIR}/bin/usleep"
+
+# (a) Normal periodic flush (`FAST_SHUTDOWN=0`, `remount,ro` OK) -> 0 global `sync` calls!
+W26_LOG_NORM="${W26_DIR}/mnt-norm.log"
+: > "$W26_LOG_NORM"
+PATH="${W26_DIR}/bin:${PATH}" W26_MNT_LOG="$W26_LOG_NORM" sh -c '
+    PROC_MOUNTS_FILE="'"${W21_DIR}/proc-mounts"'"
+    MNT_DIR="/tmp/w26-mnt"
+    MOUNTED_BY_US=1
+    MOUNTED_RW=1
+    LOCK_HELD=0
+    FAST_SHUTDOWN=0
+    . "'"${W26_DIR}/mount-fns.sh"'"
+    cleanup_mount
+' 2>/dev/null
+W26_SYNC_NORM=$(grep -c '^SYNC$' "$W26_LOG_NORM" 2>/dev/null || true)
+[ -n "$W26_SYNC_NORM" ] || W26_SYNC_NORM=0
+
+# (b) Explicit shutdown flush (`FAST_SHUTDOWN=1`, `remount,ro` OK) -> 1 global `sync` fallback!
+W26_LOG_SHUT="${W26_DIR}/mnt-shut.log"
+: > "$W26_LOG_SHUT"
+PATH="${W26_DIR}/bin:${PATH}" W26_MNT_LOG="$W26_LOG_SHUT" sh -c '
+    PROC_MOUNTS_FILE="'"${W21_DIR}/proc-mounts"'"
+    MNT_DIR="/tmp/w26-mnt"
+    MOUNTED_BY_US=1
+    MOUNTED_RW=1
+    LOCK_HELD=0
+    FAST_SHUTDOWN=1
+    . "'"${W26_DIR}/mount-fns.sh"'"
+    cleanup_mount
+' 2>/dev/null
+W26_SYNC_SHUT=$(grep -c '^SYNC$' "$W26_LOG_SHUT" 2>/dev/null || true)
+[ -n "$W26_SYNC_SHUT" ] || W26_SYNC_SHUT=0
+
+# (c) `remount,ro` failure fallback (`FAST_SHUTDOWN=0`) -> DRIVE_DIAG_WARN + 1 global `sync`!
+W26_LOG_FAIL="${W26_DIR}/mnt-fail.log"
+: > "$W26_LOG_FAIL"
+W26_FAIL_ERR=$(PATH="${W26_DIR}/bin:${PATH}" W26_MNT_LOG="$W26_LOG_FAIL" W26_FAIL_PATTERN="remount,ro" sh -c '
+    PROC_MOUNTS_FILE="'"${W21_DIR}/proc-mounts"'"
+    MNT_DIR="/tmp/w26-mnt"
+    MOUNTED_BY_US=1
+    MOUNTED_RW=1
+    LOCK_HELD=0
+    FAST_SHUTDOWN=0
+    . "'"${W26_DIR}/mount-fns.sh"'"
+    cleanup_mount
+' 2>&1)
+W26_SYNC_FAIL=$(grep -c '^SYNC$' "$W26_LOG_FAIL" 2>/dev/null || true)
+[ -n "$W26_SYNC_FAIL" ] || W26_SYNC_FAIL=0
+
+if [ "$W26_SYNC_NORM" -eq 0 ] \
+    && grep -Fq 'MOUNT -o remount,ro,' "$W26_LOG_NORM" \
+    && grep -Fq 'UMOUNT /tmp/w26-mnt' "$W26_LOG_NORM" \
+    && [ "$W26_SYNC_SHUT" -eq 1 ] \
+    && [ "$W26_SYNC_FAIL" -eq 1 ] \
+    && printf '%s\n' "$W26_FAIL_ERR" | grep -Fq 'DRIVE_DIAG_WARN: remount,ro failed' \
+    && grep -Fq 'FAST_SHUTDOWN="${FAST_SHUTDOWN:-0}"' "${INIT_DIR}/drive-diag.sh"; then
+    pass "Wave 26 targeted USB flush (21v-1): 0 global sync on normal periodic remount,ro, and global sync preserved on FAST_SHUTDOWN=1 and remount,ro failure"
+else
+    fail "Wave 26 targeted USB flush (21v-1): failed (norm=${W26_SYNC_NORM} shut=${W26_SYNC_SHUT} fail=${W26_SYNC_FAIL} err='${W26_FAIL_ERR}')"
+fi
+
+# 21v-2: `is_carplay_session_live()` suppresses `bluetoothctl` during live CarPlay while
+#        preserving BlueZ dir listing, `iw survey`, `wlcore/fw_stats`, AND re-enabling
+#        `bluetoothctl` after `SESSION_ENDED` / `DAEMON_START`; plus deduplicating
+#        `cprxd_audio_event` vs deferred `startup` heavy probes!
+W26_BT="${W26_DIR}/bt-live"
+mkdir -p "${W26_BT}/usb" "${W26_BT}/logs" "${W26_BT}/run" "${W26_BT}/stage" \
+    "${W26_BT}/bluez/02:00:5E:00:53:01/02:00:5E:00:53:15" \
+    "${W26_BT}/wlcore/phy0/wlcore/wl12xx/fw_stats"
+: > "${W26_BT}/usb/MZD_DRIVE_DIAG"
+printf '0\n' > "${W26_BT}/rev"
+printf '0\n' > "${W26_BT}/gpio43"
+printf '20.00 40.00\n' > "${W26_BT}/proc-uptime"
+printf '0\n' > "${W26_BT}/wlcore/phy0/wlcore/sleep_auth"
+printf '12\n' > "${W26_BT}/wlcore/phy0/wlcore/retry_count"
+printf '1\n' > "${W26_BT}/wlcore/phy0/wlcore/excessive_retries"
+printf 'ap_fw_ps_map = 0x0\nsg_enabled = 0\ntx_blocks_available = 38\ntx_queue_count[0] = 1\ntx_queue_count[1] = 2\ntx_queue_count[2] = 3\ntx_queue_count[3] = 4\n' > "${W26_BT}/wlcore/phy0/wlcore/driver_state"
+printf '0\n' > "${W26_BT}/wlcore/phy0/wlcore/wl12xx/fw_stats/tx_internal_desc_overflow"
+printf '42\n' > "${W26_BT}/wlcore/phy0/wlcore/wl12xx/fw_stats/rx_fcs_err"
+printf '7\n' > "${W26_BT}/wlcore/phy0/wlcore/wl12xx/fw_stats/pwr_ps_enter"
+printf '0\n' > "${W26_BT}/wlcore/phy0/wlcore/wl12xx/fw_stats/event_tx_stuck"
+printf 'fw_single_file_counter = 99\n' > "${W26_BT}/wlcore/phy0/wlcore/fw_stats"
+
+W26_BTCTL_CNT="${W26_BT}/btctl.cnt"
+cat > "${W26_BT}/mock-btctl.sh" << EOF
+#!/bin/sh
+echo x >> "${W26_BTCTL_CNT}"
+echo "Controller 02:00:5E:00:53:01 Mazda Greenlight"
+echo "Device 02:00:5E:00:53:15 iPhone"
+EOF
+cat > "${W26_BT}/mock-iw.sh" << 'EOF'
+#!/bin/sh
+if [ "$3" = "info" ]; then
+    echo "Interface wlan0"
+    echo "	channel 11 (2462 MHz), width: 20 MHz"
+    echo "	txpower 25.00 dBm"
+elif [ "$3" = "station" ]; then
+    echo "Station 02:00:5e:00:53:15 (on wlan0)"
+    echo "	inactive time:	12 ms"
+    echo "	rx packets:	1000"
+    echo "	tx packets:	2000"
+    echo "	tx retries:	5"
+    echo "	tx failed:	0"
+    echo "	rx drop misc:	0"
+    echo "	signal avg:	-44 dBm"
+    echo "	rx bitrate:	65.0 MBit/s MCS 7"
+    echo "	tx bitrate:	52.0 MBit/s MCS 5"
+elif [ "$3" = "survey" ]; then
+    echo "Survey data from wlan0"
+    echo "	frequency:			2462 MHz [in use]"
+    echo "	noise:				-96 dBm"
+fi
+EOF
+W26_CODEC_CNT="${W26_BT}/codec.cnt"
+cat > "${W26_BT}/mock-codec.sh" << EOF
+#!/bin/sh
+echo x >> "${W26_CODEC_CNT}"
+echo "00: 00 00 00 10"
+EOF
+chmod +x "${W26_BT}/mock-btctl.sh" "${W26_BT}/mock-iw.sh" "${W26_BT}/mock-codec.sh"
+
+_w26_run_once() {
+    MZD_CMUBOOT_LOCK_DIR="${W26_BT}/lock" \
+    MZD_USB_FAT32_LOCK="${W26_BT}/usb.lock" \
+    MZD_DIAG_STAGE_DIR="${W26_BT}/stage" \
+    MZD_DIAG_RUN_DIR="${W26_BT}/run" \
+    MZD_DIAG_LOG_SRC_DIR="${W26_BT}/logs" \
+    MZD_DIAG_ADV_LOG="${W26_BT}/adv.log" \
+    MZD_DIAG_HEAVY_CAM="${W26_BT}/hcam.txt" \
+    MZD_DIAG_HEAVY_HW="${W26_BT}/hhw.txt" \
+    MZD_DIAG_TELEM_LOG="${W26_BT}/telem.jsonl" \
+    MZD_DIAG_WIFI_1HZ_LOG="${W26_BT}/wifi-1hz.jsonl" \
+    MZD_DIAG_WLCORE_POST90="${W26_BT}/post90.txt" \
+    MZD_DIAG_REVERSE_FILE="${W26_BT}/rev" \
+    MZD_DIAG_GPIO43_FILE="${W26_BT}/gpio43" \
+    MZD_DIAG_SHM_CAM="${W26_BT}/no-shm" \
+    MZD_DIAG_PROC_UPTIME="${W26_BT}/proc-uptime" \
+    MZD_DIAG_BTCTL_CMD="${W26_BT}/mock-btctl.sh" \
+    MZD_DIAG_BLUEZ_DIR="${W26_BT}/bluez" \
+    MZD_DIAG_IW_CMD="${W26_BT}/mock-iw.sh" \
+    MZD_DIAG_WLCORE_ROOT="${W26_BT}/wlcore" \
+    MZD_DIAG_CODEC_I2CDUMP_CMD="${W26_BT}/mock-codec.sh" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "${W26_BT}/usb" --once >/dev/null 2>&1
+}
+
+# (a) Live CarPlay session active -> bluetoothctl skipped (0 calls!), wlcore/fw_stats & iw survey captured!
+printf '[ 5.0s LIFE cprxd] DAEMON_START\n[ 6.5s LIFE cprxd] SESSION_CONNECTED: wireless=true\n' > "${W26_BT}/logs/cprxd.log"
+rm -f "$W26_BTCTL_CNT" "$W26_CODEC_CNT"
+_w26_run_once
+W26_LIVE_BT_CALLS=0
+[ -f "$W26_BTCTL_CNT" ] && W26_LIVE_BT_CALLS=$(wc -l < "$W26_BTCTL_CNT" | tr -d ' \t\r\n')
+W26_LIVE_HW=$(cat "${W26_BT}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null || true)
+
+# (b) Session ended -> bluetoothctl runs cleanly again!
+printf '[ 90.0s LIFE cprxd] SESSION_ENDED: reason=bye\n' >> "${W26_BT}/logs/cprxd.log"
+rm -f "$W26_BTCTL_CNT"
+_w26_run_once
+W26_ENDED_BT_CALLS=0
+[ -f "$W26_BTCTL_CNT" ] && W26_ENDED_BT_CALLS=$(wc -l < "$W26_BTCTL_CNT" | tr -d ' \t\r\n')
+W26_ENDED_HW=$(cat "${W26_BT}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null || true)
+
+# (c) Crash restart (`SESSION_CONNECTED` then `DAEMON_START`) -> NOT live -> bluetoothctl runs!
+printf '[ 95.0s LIFE cprxd] SESSION_CONNECTED\n[ 96.0s LIFE cprxd] DAEMON_START\n' >> "${W26_BT}/logs/cprxd.log"
+rm -f "$W26_BTCTL_CNT"
+_w26_run_once
+W26_RESTART_BT_CALLS=0
+[ -f "$W26_BTCTL_CNT" ] && W26_RESTART_BT_CALLS=$(wc -l < "$W26_BTCTL_CNT" | tr -d ' \t\r\n')
+
+# (d) Deduplication: audio event fires at uptime=10s (<15s) -> advancing to uptime=16s MUST NOT run startup heavy probe again!
+W26_DEDUP="${W26_DIR}/dedup"
+mkdir -p "${W26_DEDUP}/usb" "${W26_DEDUP}/logs" "${W26_DEDUP}/run" "${W26_DEDUP}/stage"
+: > "${W26_DEDUP}/usb/MZD_DRIVE_DIAG"
+printf '0\n' > "${W26_DEDUP}/rev"
+printf '0\n' > "${W26_DEDUP}/gpio43"
+printf '6.00 12.00\n' > "${W26_DEDUP}/proc-uptime"
+printf '[ 5.0s LIFE cprxd] DAEMON_START\n[ 6.0s LIFE cprxd] SESSION_CONNECTED\n' > "${W26_DEDUP}/logs/cprxd.log"
+rm -f "$W26_CODEC_CNT" "$W26_BTCTL_CNT"
+MZD_CMUBOOT_LOCK_DIR="${W26_DEDUP}/lock" \
+MZD_USB_FAT32_LOCK="${W26_DEDUP}/usb.lock" \
+MZD_DIAG_STAGE_DIR="${W26_DEDUP}/stage" \
+MZD_DIAG_RUN_DIR="${W26_DEDUP}/run" \
+MZD_DIAG_LOG_SRC_DIR="${W26_DEDUP}/logs" \
+MZD_DIAG_ADV_LOG="${W26_DEDUP}/adv.log" \
+MZD_DIAG_HEAVY_CAM="${W26_DEDUP}/hcam.txt" \
+MZD_DIAG_HEAVY_HW="${W26_DEDUP}/hhw.txt" \
+MZD_DIAG_TELEM_LOG="${W26_DEDUP}/telem.jsonl" \
+MZD_DIAG_WIFI_1HZ_LOG="${W26_DEDUP}/wifi-1hz.jsonl" \
+MZD_DIAG_WLCORE_POST90="${W26_DEDUP}/post90.txt" \
+MZD_DIAG_REVERSE_FILE="${W26_DEDUP}/rev" \
+MZD_DIAG_GPIO43_FILE="${W26_DEDUP}/gpio43" \
+MZD_DIAG_SHM_CAM="${W26_DEDUP}/no-shm" \
+MZD_DIAG_PROC_UPTIME="${W26_DEDUP}/proc-uptime" \
+MZD_DIAG_BTCTL_CMD="${W26_BT}/mock-btctl.sh" \
+MZD_DIAG_IW_CMD="${W26_BT}/mock-iw.sh" \
+MZD_DIAG_WLCORE_ROOT="${W26_BT}/wlcore" \
+MZD_DIAG_CODEC_I2CDUMP_CMD="${W26_BT}/mock-codec.sh" \
+MZD_DIAG_STARTUP_HEAVY_MIN_UPTIME_S=15 \
+MZD_DIAG_WLCORE_POST_UPTIME_S=90 \
+MZD_DIAG_POLL_US=30000 \
+MZD_DIAG_CPRXD_CHECK_TICKS=1 \
+MZD_DIAG_FLUSH_TICKS=100 \
+sh "${INIT_DIR}/drive-diag.sh" --dir "${W26_DEDUP}/usb" >/dev/null 2>&1 &
+W26_DD_PID=$!
+w26_w=0
+while [ "$w26_w" -lt 60 ] && [ ! -f "${W26_DEDUP}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" ]; do
+    usleep 30000 2>/dev/null || sleep 0.03 2>/dev/null || sleep 1
+    w26_w=$((w26_w + 1))
+done
+printf '10.50 21.00\n' > "${W26_DEDUP}/proc-uptime"
+printf '[10.5s LIFE cprxd] CARPLAY_OPEN_AUDIO\n' >> "${W26_DEDUP}/logs/cprxd.log"
+w26_w=0
+while [ "$w26_w" -lt 60 ] && ! grep -Fq 'heavy_probe reason=cprxd_audio_event' "${W26_DEDUP}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null; do
+    usleep 30000 2>/dev/null || sleep 0.03 2>/dev/null || sleep 1
+    w26_w=$((w26_w + 1))
+done
+printf '16.50 33.00\n' > "${W26_DEDUP}/proc-uptime"
+usleep 200000 2>/dev/null || sleep 0.2 2>/dev/null || true
+W26_DD_CODEC_BEFORE_P90=0
+[ -f "$W26_CODEC_CNT" ] && W26_DD_CODEC_BEFORE_P90=$(wc -l < "$W26_CODEC_CNT" | tr -d ' \t\r\n')
+W26_DD_BT_BEFORE_P90=0
+[ -f "$W26_BTCTL_CNT" ] && W26_DD_BT_BEFORE_P90=$(wc -l < "$W26_BTCTL_CNT" | tr -d ' \t\r\n')
+W26_P90_EARLY_EXISTS=0
+[ -f "${W26_DEDUP}/usb/mzd-drive-logs/latest/wlcore-post90.txt" ] && W26_P90_EARLY_EXISTS=1
+
+# 21v-3 (same daemon!): Advance uptime to 91.50 s -> calm 1-shot `wlcore-post90.txt` lands on USB
+# with ZERO additional bluetoothctl or codec i2cdump calls!
+printf '91.50 183.00\n' > "${W26_DEDUP}/proc-uptime"
+w26_w=0
+while [ "$w26_w" -lt 60 ] && [ ! -f "${W26_DEDUP}/usb/mzd-drive-logs/latest/wlcore-post90.txt" ]; do
+    usleep 30000 2>/dev/null || sleep 0.03 2>/dev/null || sleep 1
+    w26_w=$((w26_w + 1))
+done
+printf '95.00 190.00\n' > "${W26_DEDUP}/proc-uptime"
+usleep 150000 2>/dev/null || sleep 0.15 2>/dev/null || true
+kill -TERM "$W26_DD_PID" 2>/dev/null || true
+wait "$W26_DD_PID" 2>/dev/null || true
+
+W26_DD_CODEC_AFTER_P90=0
+[ -f "$W26_CODEC_CNT" ] && W26_DD_CODEC_AFTER_P90=$(wc -l < "$W26_CODEC_CNT" | tr -d ' \t\r\n')
+W26_DD_BT_AFTER_P90=0
+[ -f "$W26_BTCTL_CNT" ] && W26_DD_BT_AFTER_P90=$(wc -l < "$W26_BTCTL_CNT" | tr -d ' \t\r\n')
+W26_P90_TXT=$(cat "${W26_DEDUP}/usb/mzd-drive-logs/latest/wlcore-post90.txt" 2>/dev/null || true)
+
+if [ "$W26_LIVE_BT_CALLS" -eq 0 ] \
+    && printf '%s\n' "$W26_LIVE_HW" | grep -Fq '(bluetoothctl skipped: live CarPlay session active' \
+    && printf '%s\n' "$W26_LIVE_HW" | grep -Fq '02:00:5E:00:53:15' \
+    && printf '%s\n' "$W26_LIVE_HW" | grep -Fq '=== iw dev wlan0 survey dump ===' \
+    && printf '%s\n' "$W26_LIVE_HW" | grep -Fq 'noise:' \
+    && printf '%s\n' "$W26_LIVE_HW" | grep -Fq 'fw_single_file_counter = 99' \
+    && printf '%s\n' "$W26_LIVE_HW" | grep -Fq 'rx_fcs_err = 42' \
+    && printf '%s\n' "$W26_LIVE_HW" | grep -Fq 'pwr_ps_enter = 7' \
+    && [ "$W26_ENDED_BT_CALLS" -ge 1 ] \
+    && printf '%s\n' "$W26_ENDED_HW" | grep -Fq '=== bluetoothctl devices Paired ===' \
+    && [ "$W26_RESTART_BT_CALLS" -ge 1 ] \
+    && [ "$W26_DD_CODEC_BEFORE_P90" -eq 1 ] \
+    && [ "$W26_DD_BT_BEFORE_P90" -eq 0 ] \
+    && ! grep -Fq 'heavy_probe reason=startup' "${W26_DEDUP}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null; then
+    pass "Wave 26 quiet heavy_probe & dedup (21v-2): skips bluetoothctl during live CarPlay (0 calls), re-enables after SESSION_ENDED/DAEMON_START, captures iw survey + wl12xx/fw_stats, and deduplicates startup vs audio heavy probes"
+else
+    fail "Wave 26 quiet heavy_probe & dedup (21v-2): failed (live_bt=${W26_LIVE_BT_CALLS} end_bt=${W26_ENDED_BT_CALLS} rst_bt=${W26_RESTART_BT_CALLS} dd_codec=${W26_DD_CODEC_BEFORE_P90} dd_bt=${W26_DD_BT_BEFORE_P90})"
+fi
+
+if [ "$W26_P90_EARLY_EXISTS" -eq 0 ] \
+    && [ "$W26_DD_CODEC_AFTER_P90" -eq "$W26_DD_CODEC_BEFORE_P90" ] \
+    && [ "$W26_DD_BT_AFTER_P90" -eq 0 ] \
+    && printf '%s\n' "$W26_P90_TXT" | grep -Fq '=== wlcore_post90 uptime=91.50s ===' \
+    && printf '%s\n' "$W26_P90_TXT" | grep -Fq '=== iw dev wlan0 station dump ===' \
+    && printf '%s\n' "$W26_P90_TXT" | grep -Fq '=== iw dev wlan0 survey dump ===' \
+    && printf '%s\n' "$W26_P90_TXT" | grep -Fq 'tx_internal_desc_overflow = 0' \
+    && printf '%s\n' "$W26_P90_TXT" | grep -Fq 'rx_fcs_err = 42' \
+    && ! printf '%s\n' "$W26_P90_TXT" | grep -Fq 'bluetoothctl' \
+    && ! printf '%s\n' "$W26_P90_TXT" | grep -Fq 'amixer'; then
+    pass "Wave 26 post-90s calm WL1273 snapshot (21v-3): 1-shot wlcore-post90.txt fires strictly >=90s with iw station+survey+driver_state+wl12xx/fw_stats and 0 bluetoothctl/i2cdump/amixer calls"
+else
+    fail "Wave 26 post-90s calm WL1273 snapshot (21v-3): failed (early=${W26_P90_EARLY_EXISTS} codec=${W26_DD_CODEC_BEFORE_P90}->${W26_DD_CODEC_AFTER_P90} bt=${W26_DD_BT_AFTER_P90})"
+fi
+
+# 21v-4: High-res 1 Hz `wifi-1hz.jsonl` (all rows <=120s, spike + clean-exit + 30s heartbeat >120s,
+#        exact 1 s deltas, Reverse pause/reset, incremental USB append) AND `telemetry.jsonl` `tx_bitrate` + `tx_q`!
+W26_1HZ="${W26_DIR}/wifi1hz"
+mkdir -p "${W26_1HZ}/wlcore/phy0/wlcore"
+cat > "${W26_1HZ}/mock-iw.sh" << 'W26_IW1_EOF'
+#!/bin/sh
+if [ "$3" = "station" ]; then
+    cat "${W26_IW_STA_FILE}" 2>/dev/null || true
+fi
+W26_IW1_EOF
+chmod +x "${W26_1HZ}/mock-iw.sh"
+
+# Extract pure telemetry & wifi-1hz helpers from drive-diag.sh for deterministic scripted timeline proof
+awk '
+    /^read_uptime\(\)/ { p = 1 }
+    p && /^capture_adv7180\(\)/ { p = 0 }
+    /^_sample_wifi_sta_and_wlcore\(\)/ { p = 1 }
+    p && /^append_telemetry_sample\(\)/ { exit }
+    p { print }
+' "${INIT_DIR}/drive-diag.sh" > "${W26_1HZ}/wifi1hz-fns.sh"
+
+W26_1HZ_RC=0
+sh -c '
+    set -eu
+    CR=$(printf "\r")
+    PROC_UPTIME_FILE="'"${W26_1HZ}/uptime"'"
+    IW_CMD="'"${W26_1HZ}/mock-iw.sh"'"
+    WLCORE_DEBUG_ROOT="'"${W26_1HZ}/wlcore"'"
+    WIFI_1HZ_LOG="'"${W26_1HZ}/wifi-1hz.jsonl"'"
+    WIFI_1HZ_WINDOW_S=120
+    WIFI_1HZ_HB_S=30
+    WIFI_1HZ_LOG_MAX_BYTES=4194304
+    WIFI_1HZ_LOG_TRIM_KEEP_BYTES=3145728
+    export W26_IW_STA_FILE="'"${W26_1HZ}/sta"'"
+    . "'"${W26_1HZ}/wifi1hz-fns.sh"'"
+
+    set_sample() {
+        printf "%s %s\n" "$1" "$1" > "$PROC_UPTIME_FILE"
+        printf "Station 02:00:5e:00:53:71 (on wlan0)\n  inactive time: %s ms\n  rx packets: %s\n  tx packets: %s\n  tx retries: %s\n  tx failed: %s\n  rx drop misc: 0\n  signal avg: -48 dBm\n  rx bitrate: 65.0 MBit/s MCS 7\n  tx bitrate: 52.0 MBit/s MCS 5\n" \
+            "$6" "$5" "$2" "$3" "$4" > "$W26_IW_STA_FILE"
+        printf "%s\n" "$7" > "'"${W26_1HZ}/wlcore/phy0/wlcore/retry_count"'"
+        printf "%s\n" "$8" > "'"${W26_1HZ}/wlcore/phy0/wlcore/excessive_retries"'"
+        printf "ap_fw_ps_map = %s\nsg_enabled = %s\ntx_blocks_available = 36\ntx_queue_count[0] = %s\ntx_queue_count[1] = 0\ntx_queue_count[2] = %s\ntx_queue_count[3] = 0\n" \
+            "$9" "${10}" "${11}" "${12}" > "'"${W26_1HZ}/wlcore/phy0/wlcore/driver_state"'"
+    }
+
+    # u=10 (<=120s): initial baseline -> emit (all deltas 0)
+    set_sample 10.00 1000 10 0 500 12 20 0 0x0 0 1 2
+    append_wifi_1hz_sample
+    # u=11 (<=120s): normal growth -> emit (dtx=100, dret=5)
+    set_sample 11.00 1100 15 0 550 15 25 0 0x0 0 0 1
+    append_wifi_1hz_sample
+    # u=125 (>120s, quiet, 125-11>=30): quiet heartbeat -> emit
+    set_sample 125.00 1200 16 0 600 10 26 0 0x0 0 0 0
+    append_wifi_1hz_sample
+    # u=126 (>120s, quiet, 126-125<30): MUST BE SUPPRESSED (but updates prev counters!)
+    set_sample 126.00 1300 17 0 650 10 27 0 0x0 0 0 0
+    append_wifi_1hz_sample
+    # u=127 (>120s, SPIKE: dret=20 >= 15, ps=0xc, txq[2]=5): MUST EMIT with exact 1s dret=20!
+    set_sample 127.00 1400 37 0 700 40 47 1 0xc 0 0 5
+    append_wifi_1hz_sample
+    # u=128 (>120s, clean recovery right after spike): MUST EMIT spike->clean boundary!
+    set_sample 128.00 1500 38 0 750 10 48 1 0x0 0 0 0
+    append_wifi_1hz_sample
+    # u=129 (>120s, quiet again): MUST BE SUPPRESSED!
+    set_sample 129.00 1600 39 0 800 10 49 1 0x0 0 0 0
+    append_wifi_1hz_sample
+    # u=159 (>120s, quiet, 159-128=31>=30): 30s quiet heartbeat -> MUST EMIT!
+    set_sample 159.00 1700 40 0 850 10 50 1 0x0 0 0 0
+    append_wifi_1hz_sample
+    # Reverse reset test: clear prev then resume at u=160 -> dtx=0, dret=0 (no fake spike after Reverse!)
+    _reset_wifi_1hz_prev
+    set_sample 160.00 2500 90 0 1200 10 100 1 0x0 0 0 0
+    append_wifi_1hz_sample
+' || W26_1HZ_RC=$?
+
+# Verify incremental USB append on wifi-1hz.jsonl preserves inode across two flushes!
+W26_INC="${W26_DIR}/inc"
+mkdir -p "${W26_INC}/usb" "${W26_INC}/logs" "${W26_INC}/run" "${W26_INC}/stage" "${W26_INC}/offsets"
+: > "${W26_INC}/usb/MZD_DRIVE_DIAG"
+printf '0\n' > "${W26_INC}/rev"
+printf '0\n' > "${W26_INC}/gpio43"
+printf '20.00 40.00\n' > "${W26_INC}/proc-uptime"
+_w26_inc_flush() {
+    MZD_CMUBOOT_LOCK_DIR="${W26_INC}/lock" \
+    MZD_USB_FAT32_LOCK="${W26_INC}/usb.lock" \
+    MZD_DIAG_STAGE_DIR="${W26_INC}/stage" \
+    MZD_DIAG_RUN_DIR="${W26_INC}/run" \
+    MZD_DIAG_SESSION_FILE="${W26_INC}/run/diag-boot-id" \
+    MZD_DIAG_OFFSETS_DIR="${W26_INC}/offsets" \
+    MZD_DIAG_LOG_SRC_DIR="${W26_INC}/logs" \
+    MZD_DIAG_ADV_LOG="${W26_INC}/adv.log" \
+    MZD_DIAG_HEAVY_CAM="${W26_INC}/hcam.txt" \
+    MZD_DIAG_HEAVY_HW="${W26_INC}/hhw.txt" \
+    MZD_DIAG_TELEM_LOG="${W26_INC}/telem.jsonl" \
+    MZD_DIAG_WIFI_1HZ_LOG="${W26_INC}/wifi-1hz.jsonl" \
+    MZD_DIAG_WLCORE_POST90="${W26_INC}/post90.txt" \
+    MZD_DIAG_REVERSE_FILE="${W26_INC}/rev" \
+    MZD_DIAG_GPIO43_FILE="${W26_INC}/gpio43" \
+    MZD_DIAG_SHM_CAM="${W26_INC}/no-shm" \
+    MZD_DIAG_PROC_UPTIME="${W26_INC}/proc-uptime" \
+    MZD_DIAG_IW_CMD="${W26_BT}/mock-iw.sh" \
+    MZD_DIAG_WLCORE_ROOT="${W26_BT}/wlcore" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "${W26_INC}/usb" --once >/dev/null 2>&1
+}
+_w26_inc_flush
+W26_INC_FILE="${W26_INC}/usb/mzd-drive-logs/boot-001/wifi-1hz.jsonl"
+W26_INC_INO1=$(stat -c '%i' "$W26_INC_FILE" 2>/dev/null || stat -f '%i' "$W26_INC_FILE")
+W26_INC_L1=$(wc -l < "$W26_INC_FILE" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+_w26_inc_flush
+W26_INC_INO2=$(stat -c '%i' "$W26_INC_FILE" 2>/dev/null || stat -f '%i' "$W26_INC_FILE")
+W26_INC_L2=$(wc -l < "$W26_INC_FILE" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+
+W26_JSON_OK=0
+if python3 - "${W26_1HZ}/wifi-1hz.jsonl" "${W26_BT}/usb/mzd-drive-logs/latest/telemetry.jsonl" << 'PYEOF'
+import json, sys
+
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+req_keys = {
+    "u", "rssi", "rx_br", "tx_br", "tx", "ret", "fail", "rx", "rdrop", "inact",
+    "wl_ret", "wl_exc", "ps", "sg", "txblk", "txq", "dtx", "dret", "dfail",
+    "drx", "dwl_ret", "dwl_exc",
+}
+for r in rows:
+    assert req_keys == set(r.keys()), f"key mismatch: {set(r.keys()) ^ req_keys}"
+
+ups = [r["u"] for r in rows]
+# Expected emitted uptimes: 10, 11, 125 (hb), 127 (spike), 128 (spike->clean), 159 (hb); 126, 129, 160 suppressed!
+assert ups == [10.0, 11.0, 125.0, 127.0, 128.0, 159.0], f"unexpected emitted uptimes: {ups}"
+assert rows[0]["dtx"] == 0 and rows[0]["dret"] == 0 and rows[0]["txq"] == [1, 0, 2, 0]
+assert rows[0]["tx_br"] == "52.0 MBit/s MCS 5"
+assert rows[1]["dtx"] == 100 and rows[1]["dret"] == 5
+assert rows[3]["dret"] == 20 and rows[3]["dwl_exc"] == 1 and rows[3]["ps"] == "0xc" and rows[3]["txq"] == [0, 0, 5, 0]
+assert rows[4]["dret"] == 1 and rows[4]["ps"] == "0x0"
+
+telem_rows = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+t = telem_rows[-1]
+assert t["tx_bitrate"] == "52.0 MBit/s MCS 5", t.get("tx_bitrate")
+assert t["tx_q"] == [1, 2, 3, 4], t.get("tx_q")
+PYEOF
+then
+    W26_JSON_OK=1
+fi
+
+if [ "$W26_1HZ_RC" -eq 0 ] && [ "$W26_JSON_OK" -eq 1 ] \
+    && [ -n "$W26_INC_INO1" ] && [ "$W26_INC_INO1" = "$W26_INC_INO2" ] \
+    && [ "$W26_INC_L1" -eq 1 ] && [ "$W26_INC_L2" -eq 2 ]; then
+    pass "Wave 26 1Hz Wi-Fi spike telemetry & telemetry.jsonl upgrades (21v-4): <=120s full + >120s spike/recovery/30s-hb + Reverse delta reset + incremental USB append + tx_bitrate/tx_q verified"
+else
+    fail "Wave 26 1Hz Wi-Fi spike telemetry & telemetry.jsonl upgrades (21v-4): failed (rc=${W26_1HZ_RC} json=${W26_JSON_OK} ino=${W26_INC_INO1}/${W26_INC_INO2} lines=${W26_INC_L1}/${W26_INC_L2})"
 fi
 
 echo ""
