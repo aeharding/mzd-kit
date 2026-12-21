@@ -110,7 +110,7 @@ Open `O_RDONLY`, `mmap(64, PROT_READ, MAP_SHARED)` (`struct mzd_state_shm`, `#[r
 | `16` | 8 | `mono_ms` | `u64` | `CLOCK_MONOTONIC` ms of last write (8-byte aligned) |
 | `24` | 2 | `battery_mv` | `u16` | Plausibility-checked 12 V rail mV (`0` = unknown/invalid; `<= 20000`) |
 | `26` | 2 | `speed_kph_x10` | `u16` | Vehicle speed (`0.1 km/h`, e.g. `540` = `54.0 km/h`) |
-| `28` | 2 | `steering_deg_x10` | `i16` | Signed steering wheel angle (`0.1 deg`; simulator-only until #8 decodes VIP frame) |
+| `28` | 2 | `steering_deg_x10` | `i16` | Signed steering wheel angle (`0.1 deg`; simulator-only — Gen-1 VIP `0x0119` never populates bit 0) |
 | `30` | 1 | `backlight_pct` | `u8` | Normalized display brightness `0..=100` (`0` = off) |
 | `31` | 1 | `scrim_alpha` | `u8` | Smooth 800 ms dim-to-black compositor scrim (`0..=255`) |
 | `32` | 1 | `volume` | `u8` | Active stream hardware step (`0..=max_volume`) |
@@ -187,7 +187,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0004` | `EvtAudio` | `12 B` | `active_stream`, `latched_stream`, `volume`, `media/nav/call_volume`, `max_volume`, `flags` (`muted/ducked/mic/bose`) + `EQ_ENTRY`* (`[param, val, 0, 0]`) |
 | `0x0005` | `EvtDisplay` | `8 B` | `backlight_pct`, `scrim_alpha`, `flags` (`night/screen_off/drm_failover/reverse_override`) + opt `LAST_WAKE` |
 | `0x0006` | `EvtPower` | `8 B` | `ignition`, `flags` (`acc_on/prewake/stealth_dark/quiescing/power_hold_active/battery_fresh`), `battery_mv:u16` (`0`=unknown, `<= 20000`), `power_phase:u8` (`0..=5`) |
-| `0x0007` | `EvtDoorUnlockWake` | `0 B` | BCM key-fob pre-wake trigger (simulator-only until #10 in-car verification) |
+| `0x0007` | `EvtDoorUnlockWake` | `0 B` | Stealth pre-wake trigger (detected on Gen-1 via `GPIO106` `ACC OFF` at boot; `0x0002` carries no wake-reason byte; simulator-only event until `#10` validation) |
 | `0x0008` | `EvtShutdownRequested` | `8 B` | `reason:u8` (`0`=acc_off, `1`=low_v, `2`=thermal, `3`=user), `deadline_ms:u32` (`250 ms`) |
 | `0x0009` | `EvtWatchdogHeartbeat` | `16 B` | `seq:u32`, `uptime_ms:u64` (offset 8) |
 | `0x000A` | `EvtVehicle` | `12 B` | `speed_kph_x10:u16`, `steering_deg_x10:i16`, `gear`, `dimmer_level`, `flags` (`parking_brake/night_mode`) |

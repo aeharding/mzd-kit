@@ -2,9 +2,10 @@
 //! Clean, machine-readable Renesas VIP SPI message catalog for Mazda Connect Gen-1.
 //!
 //! Documents known 20-byte full-duplex `/dev/spidev1.0` MsgIDs (`0x0000..=0x03FF`), their
-//! direction, bus domain, payload framing, verification provenance, and concise original
-//! functional summaries. MsgIDs observed on live vehicles whose payload semantics remain
-//! unknown (`0x0039`, `0x01AF`) are explicitly marked [`VipProvenance::ObservedUnknown`].
+//! direction, bus domain, payload framing, verification provenance, and concise clean-room
+//! functional summaries. All 116 live-vehicle RX MsgIDs observed in the 31-drive baseline
+//! corpus are identified (`0` `ObservedUnknown` entries remain; [`VipProvenance::ObservedUnknown`]
+//! is retained for any future unmapped observations).
 
 /// Message transfer direction on the VIP SPI bus (from the i.MX6Q host perspective).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +118,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PublicCanAux0033",
-        summary: "Auxiliary public CAN telemetry group (trim-dependent, not observed on test car)",
+        summary: "Dead legacy host handler (0 VIP MCU emitters; not observed on vehicle)",
     },
     VipMsgEntry {
         msg_id: 0x0034,
@@ -127,17 +128,97 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PublicCanAux0034",
-        summary: "Auxiliary public CAN telemetry group (trim-dependent, not observed on test car)",
+        summary: "Dead legacy host handler (0 VIP MCU emitters; not observed on vehicle)",
+    },
+    VipMsgEntry {
+        msg_id: 0x0037,
+        dir: VipDirection::Rx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "VipSelfResetReason",
+        summary: "2 B u16 LE VIP self-imposed reset / watchdog diagnostic status word",
+    },
+    VipMsgEntry {
+        msg_id: 0x0038,
+        dir: VipDirection::Tx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "VipIdleMonitorCtrlTx",
+        summary: "VIP MCU CPU-idle monitor control frame paired with 0x0039 telemetry",
     },
     VipMsgEntry {
         msg_id: 0x0039,
         dir: VipDirection::Rx,
         domain: VipDomain::System,
         framing: VipFraming::Raw,
-        provenance: VipProvenance::ObservedUnknown,
+        provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
-        name: "ObservedUnknown0039",
-        summary: "Observed on car (4 B periodic frame); exact semantics and producer unknown",
+        name: "VipCpuIdleCounter",
+        summary: "4 B u32 LE VIP MCU CPU-idle loop counter (iterations / 100 per 5,000 ms nominal / ~5.10 s live window)",
+    },
+    VipMsgEntry {
+        msg_id: 0x003a,
+        dir: VipDirection::BiDi,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "SpiLinkDiagCtrl",
+        summary: "16 B VIP SPI transport buffer and queue diagnostic control frame",
+    },
+    VipMsgEntry {
+        msg_id: 0x003b,
+        dir: VipDirection::Tx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "VipVersionReqTx",
+        summary: "Request VIP MCU 19 x 30 B ASCII module version string table (replied via 0x003C)",
+    },
+    VipMsgEntry {
+        msg_id: 0x003c,
+        dir: VipDirection::Rx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "VipVersionResp",
+        summary: "15 B chunk (4 B header + 11 B ASCII) of VIP MCU 19 x 30 B module version strings",
+    },
+    VipMsgEntry {
+        msg_id: 0x003d,
+        dir: VipDirection::Tx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "VipResetReqTx",
+        summary: "Controlled VIP MCU software reset request (acknowledged via 0x003E before reboot)",
+    },
+    VipMsgEntry {
+        msg_id: 0x003e,
+        dir: VipDirection::Rx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "VipResetAck",
+        summary: "15 B VIP MCU reset acknowledgement emitted on 0x003D before rebooting",
+    },
+    VipMsgEntry {
+        msg_id: 0x003f,
+        dir: VipDirection::BiDi,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "SpiLinkErrorStatus",
+        summary: "VIP SPI transport queue and framing error diagnostic status",
     },
     VipMsgEntry {
         msg_id: 0x0041,
@@ -147,7 +228,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PublicCanStatus",
-        summary: "Public CAN bus health/status notification (libjcimod_can/bcm; NOT ACC power)",
+        summary: "2 B Public CAN bus status (0=Idle, 1=Active, 2=Sleep/Inactive, 3=Error; NOT ACC power; anchors ~60 s VIP PMIC cut)",
     },
     VipMsgEntry {
         msg_id: 0x0043,
@@ -157,7 +238,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "PowerHold",
-        summary: "ASCII '1'/'0' rail power-hold request keeping CMU powered after ACC off",
+        summary: "1 B ASCII power-hold control: '0' releases hold / signals shutdown ready; '1' leaves hold asserted (~60 s post-CAN-sleep VIP ceiling)",
     },
     VipMsgEntry {
         msg_id: 0x0044,
@@ -167,7 +248,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PrivateCanStatus",
-        summary: "Private CAN bus health/status notification (libjcimod_can/bcm; NOT ACC power)",
+        summary: "2 B Private CAN bus status (0=Idle, 1=Active, 2=Sleep/Inactive, 3=Error; NOT ACC power)",
     },
     VipMsgEntry {
         msg_id: 0x0046,
@@ -177,7 +258,27 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PublicCanStatusReq",
-        summary: "1 B request polling public CAN availability status from VIP power manager",
+        summary: "1 B [0xFF] request polling Public CAN bus status from VIP power manager (triggers 0x0041)",
+    },
+    VipMsgEntry {
+        msg_id: 0x0047,
+        dir: VipDirection::BiDi,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "PowerHoldAck",
+        summary: "1 B [0x01] VIP power-manager state acknowledgement / wake notification",
+    },
+    VipMsgEntry {
+        msg_id: 0x0048,
+        dir: VipDirection::Tx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "EmergencyShutdownTx",
+        summary: "1 B ASCII '1'/'0' emergency shutdown signal asserted before releasing 0x0043 Power Hold",
     },
     VipMsgEntry {
         msg_id: 0x004a,
@@ -221,13 +322,23 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
     },
     VipMsgEntry {
         msg_id: 0x005a,
-        dir: VipDirection::Tx,
+        dir: VipDirection::BiDi,
         domain: VipDomain::System,
         framing: VipFraming::ModeData,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "GnssPowerState",
-        summary: "3 B [0xA0, 0xF0, state] control for onboard u-blox GNSS module power rail",
+        summary: "3 B u-blox GNSS power: TX BE [0xA0, 0xF0, state 0|1] vs RX LE [0xF0, 0xA0, state] (WARNING: state=0 writes VIP EEPROM)",
+    },
+    VipMsgEntry {
+        msg_id: 0x005b,
+        dir: VipDirection::Tx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "GnssBoardTypeNotifyTx",
+        summary: "1 B CMU board-type / u-blox I2C start notify (0x01=Teseo II, 0x02=WCP NEO-M8L, 0xFF=err; persists 1|2 to VIP EEPROM)",
     },
     VipMsgEntry {
         msg_id: 0x0080,
@@ -248,6 +359,26 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         car_observed: true,
         name: "AtodResponse1",
         summary: "2 B u16 LE raw ADC count; channel 3 scales via 18.367 mV/LSB + 186 mV",
+    },
+    VipMsgEntry {
+        msg_id: 0x0082,
+        dir: VipDirection::Tx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "AtodConfigReqTx",
+        summary: "VIP analog / SWC channel configuration request (acknowledged via 0x0083)",
+    },
+    VipMsgEntry {
+        msg_id: 0x0083,
+        dir: VipDirection::Rx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "AtodConfigAck",
+        summary: "0 B VIP analog / SWC configuration acknowledgement",
     },
     VipMsgEntry {
         msg_id: 0x0084,
@@ -290,6 +421,16 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         summary: "1 B step count for counter-clockwise center Commander dial rotation",
     },
     VipMsgEntry {
+        msg_id: 0x0089,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "CommanderLinAux0089",
+        summary: "1 B Commander / LIN auxiliary input event slot (unassigned in standard key map)",
+    },
+    VipMsgEntry {
         msg_id: 0x008a,
         dir: VipDirection::Rx,
         domain: VipDomain::Input,
@@ -300,6 +441,26 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         summary: "Global hardkey release sentinel clearing all held switch states",
     },
     VipMsgEntry {
+        msg_id: 0x008b,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "SwcVolDown",
+        summary: "1 B press/release (1/0) for steering-wheel Volume Down button (SW1Button1, L1-consumed)",
+    },
+    VipMsgEntry {
+        msg_id: 0x008c,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "SwcVolUp",
+        summary: "1 B press/release (1/0) for steering-wheel Volume Up button (SW1Button2, L1-consumed)",
+    },
+    VipMsgEntry {
         msg_id: 0x008d,
         dir: VipDirection::Rx,
         domain: VipDomain::Input,
@@ -308,6 +469,26 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         car_observed: true,
         name: "SwcTrackNext",
         summary: "1 B press/release (1/0) for steering-wheel Track Next / Seek Up button",
+    },
+    VipMsgEntry {
+        msg_id: 0x008e,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "SwcTrackPrev",
+        summary: "1 B press/release (1/0) for steering-wheel Track Previous / Seek Down button",
+    },
+    VipMsgEntry {
+        msg_id: 0x008f,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "SwcMode",
+        summary: "1 B press/release (1/0) for steering-wheel Mode / Source switch (SW1Button5)",
     },
     VipMsgEntry {
         msg_id: 0x0090,
@@ -327,7 +508,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "SwcVolDownAlt",
-        summary: "1 B press/release (1/0) for steering-wheel Vol- (SW1Button7, Stock vim_app default, L1-consumed)",
+        summary: "1 B press/release (1/0) for steering-wheel Vol- alternate slot (SW1Button7, L1-consumed)",
     },
     VipMsgEntry {
         msg_id: 0x0092,
@@ -337,7 +518,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "SwcTrackNextAlt",
-        summary: "1 B press/release (1/0) for steering-wheel Seek+ (SW1Button8, Stock vim_app default)",
+        summary: "1 B press/release (1/0) for steering-wheel Seek+ alternate slot (SW1Button8)",
     },
     VipMsgEntry {
         msg_id: 0x0093,
@@ -347,7 +528,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "SwcTrackPrevAlt",
-        summary: "1 B press/release (1/0) for steering-wheel Seek- (SW1Button9, Stock vim_app default)",
+        summary: "1 B press/release (1/0) for steering-wheel Seek- alternate slot (SW1Button9)",
     },
     VipMsgEntry {
         msg_id: 0x0094,
@@ -370,12 +551,32 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         summary: "1 B press/release (1/0) for steering-wheel Voice / Push-to-Talk button",
     },
     VipMsgEntry {
-        msg_id: 0x00a7,
+        msg_id: 0x0099,
         dir: VipDirection::Rx,
         domain: VipDomain::Input,
         framing: VipFraming::Raw,
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: false,
+        name: "SwcCallAnswer",
+        summary: "1 B press/release (1/0) for steering-wheel Call Answer / Pick-Up button (SW2Button2)",
+    },
+    VipMsgEntry {
+        msg_id: 0x009a,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "SwcCallHangup",
+        summary: "1 B press/release (1/0) for steering-wheel Call Hang-Up button (SW2Button3)",
+    },
+    VipMsgEntry {
+        msg_id: 0x00a7,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: true,
         name: "KeyMusic",
         summary: "1 B press/release (1/0) for center-console Music hardkey (SW3Button3 / KEY_E)",
     },
@@ -400,6 +601,16 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         summary: "1 B press/release (1/0) for center-console ★ Favorites hardkey (SW3Button5 / KEY_T)",
     },
     VipMsgEntry {
+        msg_id: 0x00aa,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "CommanderUp",
+        summary: "1 B press/release (1/0) for center Commander tilt-up",
+    },
+    VipMsgEntry {
         msg_id: 0x00ab,
         dir: VipDirection::Rx,
         domain: VipDomain::Input,
@@ -418,6 +629,26 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         car_observed: true,
         name: "CommanderDown",
         summary: "1 B press/release (1/0) for center Commander tilt-down",
+    },
+    VipMsgEntry {
+        msg_id: 0x00ad,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "CommanderLeft",
+        summary: "1 B press/release (1/0) for center Commander tilt-left",
+    },
+    VipMsgEntry {
+        msg_id: 0x00ae,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "CommanderRight",
+        summary: "1 B press/release (1/0) for center Commander tilt-right",
     },
     VipMsgEntry {
         msg_id: 0x00b2,
@@ -457,7 +688,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "GpioStatus",
-        summary: "8 B VIP discrete GPIO snapshot: byte[1]=cam_pg, byte[3]=debounced reverse",
+        summary: "8 B VIP discrete GPIO snapshot: b0=mic_pg, b1=cam_pg, b2=usb_pg, b3=debounced reverse, b6=usb_en_fb, b7=CAN inhibit sense",
     },
     VipMsgEntry {
         msg_id: 0x00e0,
@@ -477,7 +708,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: false,
         name: "SafeShutdown",
-        summary: "VIP low-voltage / safe-shutdown request (deferred while Reverse is active)",
+        summary: "0 B VIP emergency voltage/power safe-shutdown request (deferred while Reverse is active)",
     },
     VipMsgEntry {
         msg_id: 0x00e2,
@@ -508,7 +739,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "WiperLightsTurnStatus",
-        summary: "15 B [mask, 14 B]: high/low beam, fog, wiper/washer, brake fluid, turn/ESS",
+        summary: "15 B (mask=0x0F, bulk p[1..=14]): R/L turn, ESS, hi-beam, headlight mode, F/R fog, TNS, auto-light equip, RLS, washer/brake fluid, front wiper",
     },
     VipMsgEntry {
         msg_id: 0x0102,
@@ -518,7 +749,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "ParkingAssistAndMaintSwitch",
-        summary: "10 B parking assistance & maintenance-switch status block",
+        summary: "10 B (mask=0x01, PID 0xFE01): EPB red telltale/disp, active bonnet, EVP, run-flat, & 360 camera view status (cluster maint wrench is 0x0143)",
     },
     VipMsgEntry {
         msg_id: 0x0103,
@@ -528,7 +759,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "EngineControlData",
-        summary: "3 B [mask]: bit 0 engine control flags, bit 1 PCM fuel-level telemetry",
+        summary: "3-4 B [mask]: bit 0 engine control / diesel SCR flags, bit 1 PCM fuel-level telemetry",
     },
     VipMsgEntry {
         msg_id: 0x0104,
@@ -538,7 +769,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "DscControlStatus",
-        summary: "14 B DSC / ABS / traction stability warning and intervention flags",
+        summary: "14 B (mask=0x01, PID 0xDA0F) DSC / ABS / TCS active & lamp flags (NO TPMS; TPMS is strictly 0x0120)",
     },
     VipMsgEntry {
         msg_id: 0x0105,
@@ -548,7 +779,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "KeylessControlStatus",
-        summary: "14 B smart-keyless entry, fob battery, steering-lock, and start-stop warnings",
+        summary: "14 B (mask=0x01, CAN 0x274): Key_Green (p[4]), ESCL (p[6]), Key_Batt_Low (p[9]), Key_Not_Found (p[10]), TransmitterNo (p[11], distinct from 0x0176), DrLockStat (p[12])",
     },
     VipMsgEntry {
         msg_id: 0x0106,
@@ -558,7 +789,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "PcmWarningStatus1",
-        summary: "14 B PCM warning flags (MIL, oil pressure, coolant overtemp, charging)",
+        summary: "14 B (mask=0x01, PID 0xD916) PCM warning status 1: GlobalConfg (p[4]), OilPSol (p[5]), BrakeSwFail (p[8]), BmsWarn (p[10]), RegenBrkFail (p[11])",
     },
     VipMsgEntry {
         msg_id: 0x0107,
@@ -605,10 +836,10 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         dir: VipDirection::Rx,
         domain: VipDomain::PublicCan,
         framing: VipFraming::PidMask1B,
-        provenance: VipProvenance::ObservedOnCarUnverified,
+        provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "CitySafetyStatus",
-        summary: "11 B City Safety / low-speed collision mitigation status flags",
+        summary: "11 B (mask=0x01, CAN 0x21D) SCBS NIR laser: L/C/R range (p[1..3], 0.25 m/LSB, 63=none), amplitude (p[4..6]), closing rate (p[7..9], 20=0 m/s, 31=SNA), EBA req (p[10])",
     },
     VipMsgEntry {
         msg_id: 0x010c,
@@ -618,7 +849,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "ScbsControlStatus",
-        summary: "12 B Smart City Brake Support (SCBS) forward radar/laser status",
+        summary: "12 B (mask=0x01, PID 0xDC20) SCBS service/blockage/unavail/EBA/camera-overtemp (p[10]) & status (p[11])",
     },
     VipMsgEntry {
         msg_id: 0x010d,
@@ -628,7 +859,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "RcmAirbagSeatbeltStatus",
-        summary: "11 B Restraint Control Module: fuel-cutoff, airbag deploy/warning, seatbelts",
+        summary: "11 B (mask=0x01, PID 0xDA15) RCM: crash fuel-cutoff (p[1]==0x0A), airbag deploy/warn, PAD (p[7]), OCS (p[8]), driver/psngr seatbelts (p[9..10])",
     },
     VipMsgEntry {
         msg_id: 0x010e,
@@ -638,7 +869,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "SmartBrakeSystemStatus",
-        summary: "15 B Smart Brake Support (SBS) status and warning flags",
+        summary: "15 B (mask=0x01, PID 0xDA12) ACC/LDW/HBC status lamps, leading vehicle (p[7]), DRSS distance (p[11]), & SBS/PCS fault flags",
     },
     VipMsgEntry {
         msg_id: 0x010f,
@@ -658,7 +889,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "BsmBlindSpotStatus",
-        summary: "14 B Blind Spot Monitoring (BSM) / RCTA status and left/right warnings",
+        summary: "14 B (mask=0x01, PID 0xDC23) BSM/RCTA status & blind-spot warnings (p[3]=R, p[4]=L verified live, p[5]=BSM status, p[12]=RCTA status)",
     },
     VipMsgEntry {
         msg_id: 0x0111,
@@ -668,7 +899,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "DriverOperationAssess",
-        summary: "9 B i-DM driver operation assessment flags",
+        summary: "9 B (mask=0x01, PID 0xDC1D) i-DM driver operation assessment (accel/brake/steer soft & swing, flap counts)",
     },
     VipMsgEntry {
         msg_id: 0x0112,
@@ -678,7 +909,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "IeloopRegenControl",
-        summary: "mask=0x01 (2 B) regen state warn; mask=0x02 (6 B) b1:0xDC11 Warn_RegenCtlStat & Warn_CapaSOC_Pc (1%/LSB)",
+        summary: "mask=0x01 (2 B) regen state warn; mask=0x02 (6 B, CAN 0x20A) b1:0xDC11 RegenCtlStat, CapaSOC (1%/LSB), RegenPw bar (0..=10), DcdcWarningDisp (p[4])",
     },
     VipMsgEntry {
         msg_id: 0x0113,
@@ -698,7 +929,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "ParkingSensorInfo",
-        summary: "11 B ultrasonic parking-sensor zone distances and mute state",
+        summary: "11 B (mask=0x01, PID 0xDA20) 6-zone ultrasonic PSM sonar distances (0..=7 per zone), sys variation, & popup flag",
     },
     VipMsgEntry {
         msg_id: 0x0115,
@@ -715,10 +946,10 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         dir: VipDirection::Rx,
         domain: VipDomain::PublicCan,
         framing: VipFraming::PidMask1B,
-        provenance: VipProvenance::ObservedOnCarUnverified,
+        provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "YawAccelBrakePressure",
-        summary: "10 B IMU yaw rate, longitudinal acceleration, and hydraulic brake pressure",
+        summary: "10 B (mask=0x07, CAN 0x078) IMU: yaw sum/cnt -> (avg-2047)/26.5 deg/s (+CCW); long accel (raw-4000)*0.01 m/s^2 (+Fwd); brake press raw*0.032768-5.0 MPa",
     },
     VipMsgEntry {
         msg_id: 0x0117,
@@ -788,7 +1019,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "EatcAndOilDeterioration",
-        summary: "mask=0x01 (3 B) EATC; mask=0x02 (11 B) b1:0xD920 oil deterioration (10*(raw-1)%), oil level monitor, & sensor warn",
+        summary: "mask=0x01 (3 B) road slope (p[1]-32); mask=0x02 (11 B, 0xD920) i-DM score (p[5]*0.1) & advice (p[4] 1..=7), oil life (p[6]: 10*(raw-1)%), oil level (p[9..10]); mask=0x08 host-dropped",
     },
     VipMsgEntry {
         msg_id: 0x011f,
@@ -798,7 +1029,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "RvmRearVehicleMonitor",
-        summary: "4 B Rear Vehicle Monitoring (RVM) legacy blind-spot warning flags",
+        summary: "4/9 B Rear Vehicle Monitoring (RVM) legacy blind-spot warning flags",
     },
     VipMsgEntry {
         msg_id: 0x0120,
@@ -808,7 +1039,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "TpmsLampControl",
-        summary: "7 B TPMS buzzer, lamp state, and warning indicators",
+        summary: "7 B (mask=0x01, PID 0xDA10) indirect TPMS buzzer/display/lamp (no per-wheel PSI), hazard (p[5]), & brake stop lamp (p[6])",
     },
     VipMsgEntry {
         msg_id: 0x0121,
@@ -828,7 +1059,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "GatewayInformation1",
-        summary: "6 B gateway status and bus-health snapshot",
+        summary: "6 B (mask=0x01, PID 0xDA19) 4 cabin doors ajar (p[1]=RR, p[2]=RL, p[3]=Front-Psngr live-verified, p[4]=Front-Drv) & rear fog ind (p[5]); no trunk/hood ajar",
     },
     VipMsgEntry {
         msg_id: 0x0123,
@@ -848,7 +1079,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecDispControlGroup1",
-        summary: "16 B (2B cont mask ff 3f) HEC display config: p[3..6]=dist/temp units+actl, p[7]=avg_fuel_rst, p[8]=HUD_Height, p[9]=HUD_Equip, p[11..13]=CmltAvlFuelE, p[14]=HUD_VERSION, p[15]=HUD_Rotation",
+        summary: "16 B (2B cont mask ff 3f) HEC display config: p[3..6]=dist/temp units+actl, p[7]=avg_fuel_rst, p[8]=HUD_Height, p[9]=HUD_Equip, p[11..=12]=CmltAvlFuelE (0.01 L/100km), p[14]=HUD_VERSION, p[15]=HUD_Rotation",
     },
     VipMsgEntry {
         msg_id: 0x0125,
@@ -978,7 +1209,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "CmuControlCmdAndResp",
-        summary: "TX: driver ID (0xDD49/59), oil/maint wrench resets (0xDD4A/52/53/54), avg fuel reset (0xDD4F); RX: 3 B Ack",
+        summary: "TX: driver ID (0xDD49 0..=5), oil mode/reset (0xDD4A: 1=Fixed, 2=Flex, 3=Reset!), maint/fuel resets (0xDD4F/52/53/54), units/SCBS; RX: 3 B [00 04 val] (sole bit7=0 2B mask; echoes 0xDD59 HFL only, never reset ACKs)",
     },
     VipMsgEntry {
         msg_id: 0x0132,
@@ -988,7 +1219,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "HecNavCompassAndScoreTx",
-        summary: "TX to cluster/HUD: compass (0xDD57), nav status (0xDD58), i-DM score (0xFEAF)",
+        summary: "TX to cluster/HUD: 16-dir compass (0xDD57, 3 B, 0x10=hide), nav status (0xDD58, 3 B: 0=none/1=NNG/2=JP), i-DM score (0xFEAF, 8 B)",
     },
     VipMsgEntry {
         msg_id: 0x0133,
@@ -998,7 +1229,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "HudSettingsControlTx",
-        summary: "3 B [pid_hi, pid_lo, val] ADD HUD settings TX: height (0xDD5C), active (0xDD5D), calibration (0xDD5E), auto-bright (0xDD5F), brightness (0xDD60), WHUD tilt (0xD91C)",
+        summary: "3 B [pid_hi, pid_lo, val] ADD HUD settings TX: height (0xDD5C = 14-h), active (0xDD5D), calibration (0xDD5E = c+2), auto-bright (0xDD5F: 0=Auto/1=Man), brightness (0xDD60 = b+20), WHUD tilt (0xD91C = t+3)",
     },
     VipMsgEntry {
         msg_id: 0x0134,
@@ -1008,7 +1239,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecDispControlGroup2",
-        summary: "14 B (2B cont mask ff 1f) HEC display status: b8=HUD_ACTIVE_B, b9=MULTIDISPLD_HUD_TYPE, b11=AVGFUELUNITCNFG_D_INIT",
+        summary: "14 B (2B cont mask ff 1f, 12 slots) HEC display status: p[2..9]=LDW/MRCC/FOW/DRS flags, p[10]=HUD_ACTIVE_B, p[11]=HUD_TYPE (0=mono,1=color,2=WHUD), p[12]=IELOOPCHARGEWG, p[13]=AVGFUELUNITCNFG",
     },
     VipMsgEntry {
         msg_id: 0x0135,
@@ -1028,7 +1259,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "SsuCustomizeResp1",
-        summary: "SSU customization status group 1 response",
+        summary: "7/10 B (mask 0x01/0x02) SSU customize resp (b0:0xDD88) & 9 B DSM seat/key memory HUD/indicator recall (b1:0xD91B)",
     },
     VipMsgEntry {
         msg_id: 0x0137,
@@ -1108,7 +1339,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "FscCustomizeSnapshot1",
-        summary: "9 B FSC lane-keep / high-beam control customization snapshot",
+        summary: "9 B (mask=0x01, PID 0xFE75) FSC1 snapshot (reordered p[4..6]: p[4]=LKA buzzer/timing DA1C, p[5]=LKA mode DA1D, p[6]=LKA alert DA21; p[7..8]=AEB)",
     },
     VipMsgEntry {
         msg_id: 0x013f,
@@ -1158,17 +1389,17 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "ParkingAssistAndMaintGroup2",
-        summary: "13 B (2B cont mask ff 0f) cluster warnings & p[3]=MntSwtch_B_Actl maintenance wrench",
+        summary: "13 B (2B cont mask ff 0f, PID 0xFE57) p[3]=MntSwtch_B_Actl wrench, p[4..10]=coolant/ice/fuel/TPMS/AWD warns, p[11]=i-DM avg score (0.1/LSB)",
     },
     VipMsgEntry {
         msg_id: 0x0144,
-        dir: VipDirection::Rx,
+        dir: VipDirection::BiDi,
         domain: VipDomain::PublicCan,
         framing: VipFraming::Raw,
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "VbsReady",
-        summary: "1 B VIP Vehicle Bus Service ready notification unlocking CAN/TAU traffic",
+        summary: "1 B [0x01] Vehicle Bus Service ready flag (host TX unlocks CAN/TAU traffic & VIP echoes back)",
     },
     VipMsgEntry {
         msg_id: 0x0145,
@@ -1178,7 +1409,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "HudAndMaintSyncTx",
-        summary: "TX: HUD turn-by-turn (0xDE5E/0xDE5F) and HEC maintenance distance/period sync (0xD930/0xD931)",
+        summary: "TX: HUD TBT maneuver/dist/speed/syncBit (0xDE5E, 10 B) & paginated UCS-2 street name (0xDE5F, 14 B, 21 chars max); HEC maint dist (0xD930, 6 B) & period (0xD931, 3 B)",
     },
     VipMsgEntry {
         msg_id: 0x0146,
@@ -1268,7 +1499,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "EcmStatus2",
-        summary: "11 B Engine Control Module extended status flags group 2",
+        summary: "11 B (mask=0x01) ECM extended status 2 including RegenBrkFailWarning (0xDF14, W=19)",
     },
     VipMsgEntry {
         msg_id: 0x014f,
@@ -1278,7 +1509,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "TsrTrafficSignControl",
-        summary: "Traffic Sign Recognition (TSR) speed-limit & sign display status",
+        summary: "3 B (CAN 0x35F, PID 0xDF1A) Traffic Sign Recognition: p[1]=TSR_Feature_Mode, p[2]=TSR_Feature_Status",
     },
     VipMsgEntry {
         msg_id: 0x0150,
@@ -1338,7 +1569,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "PowerTrainGroup2",
-        summary: "8 B powertrain warning/status flags (6 PIDs, observed at high rate on car)",
+        summary: "8 B (CAN 0x420[6..7], mask=0x1F) powertrain warnings + hidden unmasked u16 LE p[6..=7]=10-bit AIR_AMB_ACTL (raw uncalibrated; VIP mask omits bit 5)",
     },
     VipMsgEntry {
         msg_id: 0x0159,
@@ -1358,7 +1589,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "EatcEngineInfo2",
-        summary: "2-4 B EATC / A/C compressor load and cabin climate telemetry",
+        summary: "2-4 B (1B mask) clutch stroke, SKE/SISS mode, & b3:0xFE8F i-DM stage (0..=5)",
     },
     VipMsgEntry {
         msg_id: 0x015b,
@@ -1378,7 +1609,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "IdmStageStatus",
-        summary: "2 B i-DM driver coaching stage indicator",
+        summary: "2 B (mask=0x01, PID 0xD914) i-DM achieved stage (0..=5)",
     },
     VipMsgEntry {
         msg_id: 0x015d,
@@ -1388,7 +1619,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "BatteryAnalysisData",
-        summary: "11 B 12 V battery analysis health counters",
+        summary: "5/11 B (CAN 0x4D2/0x4D8) 12 V battery analysis health counters",
     },
     VipMsgEntry {
         msg_id: 0x015e,
@@ -1398,7 +1629,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "BatteryMonitor1",
-        summary: "8-9 B 12 V battery monitor telemetry block 1 (current/voltage/temp)",
+        summary: "8-9 B (mask 0x01/0x02, CAN 0x4D5/0x4D7) Battery/VDT monitor 1: b0=4x u16 LE IDMMntr_A..D, b1=7 B DR_StaticMon",
     },
     VipMsgEntry {
         msg_id: 0x015f,
@@ -1408,7 +1639,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "BatteryMonitor2",
-        summary: "8-9 B 12 V battery monitor telemetry block 2",
+        summary: "8-9 B (mask 0x01/0x02, CAN 0x4D6/0x4D7) Battery/VDT monitor 2: b0=4x u16 LE IDMMntr_E..H, b1=7 B DR_StaticMon",
     },
     VipMsgEntry {
         msg_id: 0x0160,
@@ -1418,7 +1649,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "SpiCommReady",
-        summary: "0 B final frame of startup handshake signaling host SPI link readiness",
+        summary: "0 B host-side SPI comm-ready sentinel (VIP treats len=0 SPI TX as no-op; synthesized locally in stock host on 0x0002)",
     },
     VipMsgEntry {
         msg_id: 0x0161,
@@ -1438,7 +1669,17 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "FbcmInfoGroup",
-        summary: "9 B Front Body Control Module status group",
+        summary: "9 B (mask=0x01, PID 0xFE6F) FBCM: rear wiper (p[1]), ELM flags, oil pressure warn (p[7]), & AFS/headlight warn (p[8])",
+    },
+    VipMsgEntry {
+        msg_id: 0x0163,
+        dir: VipDirection::Rx,
+        domain: VipDomain::PublicCan,
+        framing: VipFraming::PidMask1B,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "KeylessCan274Aux",
+        summary: "10 B VIP-only (dropped by stock host): [0x01, 0x00, (CAN 0x274[3]>>5)&7, 0..]; semantics unidentified (0 car hits)",
     },
     VipMsgEntry {
         msg_id: 0x0164,
@@ -1448,7 +1689,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "DriverRecord",
-        summary: "3 B i-DM driver record / trip counter flags",
+        summary: "3 B OEM Drive Recorder low-voltage & HEV system-copy flags (NOT driver key identity)",
     },
     VipMsgEntry {
         msg_id: 0x0165,
@@ -1458,7 +1699,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "MissingCanStatus",
-        summary: "CAN timeout / missing-ECU diagnostic bitmap",
+        summary: "3-4 B (mask=0x01 5 s / 0x02 10 s) CAN timeout / missing-ECU diagnostic ([mask, can_id_lo, can_id_hi, opt_flag])",
     },
     VipMsgEntry {
         msg_id: 0x0166,
@@ -1485,10 +1726,10 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         dir: VipDirection::Rx,
         domain: VipDomain::PublicCan,
         framing: VipFraming::PidMask1B,
-        provenance: VipProvenance::ObservedOnCarUnverified,
+        provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "PtBmsAndLatAccel",
-        summary: "4 B BMS info 2 & lateral acceleration IMU sample",
+        summary: "4 B (mask=0x02, CAN 0x079) IMU lateral accel: p[1]=QF (3=valid), p[2..=3]=u16 LE 13-bit (raw-4000)*0.01 m/s^2 (+Left, 0xFFFF=SNA)",
     },
     VipMsgEntry {
         msg_id: 0x016a,
@@ -1538,7 +1779,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecCustomizeGroup3",
-        summary: "7 B (1B mask, b1:0xD919) HEC customization group 3 snapshot: p[6]=BSM On/Off (0xD936)",
+        summary: "7/11 B (mask 0x01/0x02) HEC customize group 3: mask=0x02 (7 B) p[1..3]=TSR speed limit, p[4]=Nav_GPD_Timg, p[5]=HUD_GSI, p[6]=BSM On/Off (0xD936)",
     },
     VipMsgEntry {
         msg_id: 0x016f,
@@ -1558,7 +1799,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "ResetFactorySettingsTx",
-        summary: "2 B [0xFE, 0x80] vehicle-customization factory-reset command (UNVERIFIED)",
+        summary: "2 B [0xFE, 0x80] global vehicle-customization factory-reset command (UNVERIFIED)",
     },
     VipMsgEntry {
         msg_id: 0x0171,
@@ -1568,7 +1809,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PsmCustomizeReq",
-        summary: "4-6 B Parking Sensor Module customization write/reset (0xFE81..)",
+        summary: "4-6 B Parking Sensor Module / DAA customization write/reset (0xFE81..)",
     },
     VipMsgEntry {
         msg_id: 0x0172,
@@ -1578,7 +1819,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "Info4x4",
-        summary: "4 B AWD / 4x4 torque-split status (AWD trims only)",
+        summary: "4 B AWD / 4x4 torque-split status (dead host handler; 0 VIP emitters in 10.13.012)",
     },
     VipMsgEntry {
         msg_id: 0x0173,
@@ -1595,10 +1836,10 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         dir: VipDirection::Rx,
         domain: VipDomain::PublicCan,
         framing: VipFraming::PidMask1B,
-        provenance: VipProvenance::ObservedOnCarUnverified,
+        provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "IdmDispData2",
-        summary: "13 B i-DM driving-score / evaluation history payload",
+        summary: "13 B (mask=0x01, PID 0xFE8B) i-DM drive breakdown: accel/brake/steer evals, biased points (clutch=(b5-60)*2, brisk=(u16[7..9]-850)*2, smooth=(u16[9..11]-510)*2)",
     },
     VipMsgEntry {
         msg_id: 0x0175,
@@ -1618,7 +1859,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "SmartKeylessKeyId",
-        summary: "2 B [mask, eng_start_key_u8]: key-fob start ID (0 frames seen in throttled logs; needs unthrottled two-fob capture)",
+        summary: "2 B [0x01, (CAN 0x274[4]>>1)&7] Eng_StartKey (0=Unknown, 1..=5=Driver 1..5, >5->0); one-shot per IGN_ON/CRANK after 0x0144 (no VIP BF11 gate; 0 corpus hits)",
     },
     VipMsgEntry {
         msg_id: 0x0177,
@@ -1668,7 +1909,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "PublicCanGroup017b",
-        summary: "13 B high-rate public CAN PID 0xDC2F telemetry block",
+        summary: "13 B (mask=0x01, PID 0xDC2F) 12 B battery analysis diagnostic group",
     },
     VipMsgEntry {
         msg_id: 0x017c,
@@ -1698,7 +1939,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "WarningBitmapReqTx",
-        summary: "12 B HMI warning-bitmap synchronization to vehicle warning manager (UNVERIFIED)",
+        summary: "16 B (4x u32 LE, MSB-first W=1..=104) warning re-emit bitmap triggering 25 VIP dirty flags (0 CAN TX; always send 16 B—stock host truncates to 12 B causing 4 B VIP over-read)",
     },
     VipMsgEntry {
         msg_id: 0x017f,
@@ -1799,7 +2040,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "BeepControlTx",
-        summary: "7 B [0xA0, 0x27, ...] TAU hardware chime/beep generator control",
+        summary: "7 B [0xA0, 0x27, tone_int, tone_dec, cycle, on_time, off_time] hardware TAU chime/beep synthesizer",
     },
     VipMsgEntry {
         msg_id: 0x0189,
@@ -1807,9 +2048,9 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         domain: VipDomain::Audio,
         framing: VipFraming::ModeData,
         provenance: VipProvenance::VerifiedOnCar,
-        car_observed: true,
+        car_observed: false,
         name: "AmAudioSettingsTx",
-        summary: "3 B [0xA0, pid, val] EQ/DSP control (Bass/Treble/Fade/Bal/ALC/Centerpoint/AudioPilot)",
+        summary: "3 B [0xA0, pid, val] EQ/DSP TX: Bass/Treb (-6..+6), Fade/Bal (-8..+8), ALC (0..7), ACU Reset (0x36 0x00), Centerpoint (0x83)/AudioPilot (0x84) (TX 1=OFF/2=ON vs RX 0/1)",
     },
     VipMsgEntry {
         msg_id: 0x018a,
@@ -1876,10 +2117,10 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         dir: VipDirection::Tx,
         domain: VipDomain::PrivateCan,
         framing: VipFraming::ModeData,
-        provenance: VipProvenance::VerifiedOnCar,
+        provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "RadioTuneSeekTx",
-        summary: "3 B [0xA0, 0x02/0x03/0x05/0x06, dir] TAU step tune, seek, quick-seek, and scan",
+        summary: "3 B [0xA0, 0x02/0x03/0x05/0x06, dir] TAU step tune, seek, quick-seek, and scan (bench TX verified; awaiting car TAU test)",
     },
     VipMsgEntry {
         msg_id: 0x0194,
@@ -1899,7 +2140,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "TauStatus",
-        summary: "8 B (7 PIDs, mask 0x7f) TAU type, region, XM/RSES/AUX/DAB config, and CONNECT_STANDBY (0=Standby, 1=Connected, 2=Disconnected)",
+        summary: "8 B (7 PIDs, mask 0x7F, MS-CAN 0x411[4..5]) TAU type, region, XM/RSES/AUX/DAB config, & CONNECT_STANDBY (0=Standby, 1=Connected, 2=Disconnected; NOT tuner freq/stereo)",
     },
     VipMsgEntry {
         msg_id: 0x0196,
@@ -1909,7 +2150,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "RadioStatus",
-        summary: "3 B (3 PIDs) AM/FM tuner lock, stereo, and seek-state flags",
+        summary: "3 B (mask=0x03, MS-CAN 0x414[4]) p[1]=RDIO_ANB_STATUS (0..3), p[2]=RDIO_STEREO (0=Mono, 1=Stereo)",
     },
     VipMsgEntry {
         msg_id: 0x0197,
@@ -1919,7 +2160,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "RdsStatus",
-        summary: "16 B (12 PIDs) FM RDS flags, AF/REG/TA state, received PTY, and 16-bit PI code",
+        summary: "16 B (2B cont mask ff 1f, 12 PIDs, MS-CAN 0x415[0..5]) PTY, AF/TP/REG/TA flags, PSN/NewData/RDS_Message (p[10] triggers 0x01BB), Alarm/TA int, lock, & u16 LE PI (p[14..=15])",
     },
     VipMsgEntry {
         msg_id: 0x0198,
@@ -1929,7 +2170,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "RdsPsnStatus",
-        summary: "13 B tuned frequency step and 8-byte FM RDS Program Service Name (PS)",
+        summary: "13 B (mask=0x07, MS-CAN 0x414[0..3]+0x416[0..7]) active radio Band (p[1]), Mode (p[2]), u16 LE 1-based channel step (p[3..=4]), & 8-char RDS PSN (p[5..=12])",
     },
     VipMsgEntry {
         msg_id: 0x0199,
@@ -1939,7 +2180,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "HdRadioStatus1",
-        summary: "15 B HD Radio digital lock, SPS subchannel bitmap, and reception status",
+        summary: "15 B (MS-CAN 0x417[0..2]) HD Radio on/off, digital lock, 8 B SPS subchannel bitmap, & active program number",
     },
     VipMsgEntry {
         msg_id: 0x019a,
@@ -1949,7 +2190,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "HdRadioStatus2",
-        summary: "13 B HD Radio callsign / auxiliary status",
+        summary: "13 B (MS-CAN 0x417[2..3]) HD Radio blend/BER/metadata status & u16 LE HD_RADIO_NUM_BLEND",
     },
     VipMsgEntry {
         msg_id: 0x019b,
@@ -1959,7 +2200,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "AmpStatus2",
-        summary: "4-14 B continuation-mask Bose/TAU SW mute (0/1) & independent BTHF/Ringtone/Navi/AMP 0..63 volumes",
+        summary: "4-14 B (2B cont mask ff 1f, 12 PIDs) b0..2=Event/Soft/SysMute, b3..9=active-group booleans (TA/AUX/BTHF/Ring/Nav/TV/DVD), b10=DABTA_VOL, b11=shared active volume (0..=63)",
     },
     VipMsgEntry {
         msg_id: 0x019c,
@@ -1969,7 +2210,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "AmpStatus1",
-        summary: "2-10 B amp trim (bit 2 = Bose amp present), AudioPilot, Centerpoint, and EQ echo",
+        summary: "2-10 B (2B cont mask ff 01, 8 PIDs) b0=AudioPilot (0/1), b1=Centerpoint (0/1), b2=Bose amp (0/1), b3..6=Bass/Treble/Bal/Fade (i8), b7=Non-Bose ALC (0..7)",
     },
     VipMsgEntry {
         msg_id: 0x019d,
@@ -1989,7 +2230,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "TauDiagStatus019e",
-        summary: "TAU diagnostic mode-data (0xA07F) response",
+        summary: "16 B SiriusXM signal-strength info response (0xA07F, polled via 0x01A6)",
     },
     VipMsgEntry {
         msg_id: 0x019f,
@@ -2016,10 +2257,10 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         dir: VipDirection::Tx,
         domain: VipDomain::PrivateCan,
         framing: VipFraming::ModeData,
-        provenance: VipProvenance::VerifiedOnCar,
+        provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "RadioDirectControlTx",
-        summary: "8 B [0xA0, 0x09, step_lo, step_hi, 0, 0, 0, band] direct AM/FM frequency tune",
+        summary: "8 B [0xA0, 0x09, step_lo, step_hi, 0, 0, 0, band] direct AM/FM frequency tune (bench TX verified; awaiting car TAU test)",
     },
     VipMsgEntry {
         msg_id: 0x01a2,
@@ -2102,6 +2343,16 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         summary: "1 B Bose/TAU entertainment mute state (0x01=unmuted, 0x02=muted)",
     },
     VipMsgEntry {
+        msg_id: 0x01ab,
+        dir: VipDirection::Rx,
+        domain: VipDomain::PrivateCan,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "TauStandbyDead01ab",
+        summary: "1/8 B dead unreferenced VIP-only Private CAN code (0 callers, never emitted)",
+    },
+    VipMsgEntry {
         msg_id: 0x01ac,
         dir: VipDirection::Tx,
         domain: VipDomain::PrivateCan,
@@ -2119,7 +2370,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "TauAndCdRoutineTest1",
-        summary: "TAU vehicle-info diag request (0xA087) / CD routine-test response 1",
+        summary: "TX 3 B [0xA0, 0x87, tau_num] TAU vehicle-info request (reply 0x0234); RX 8 B CD routine-test response 1",
     },
     VipMsgEntry {
         msg_id: 0x01ae,
@@ -2129,17 +2380,17 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "CdRoutineTestResp2",
-        summary: "7 B CD/DVD routine-test status response 2",
+        summary: "7 B (MS-CAN 0x37C) CD/DVD routine-test status & mechanism fault slots (DTCs B1D19-79/64/98/00)",
     },
     VipMsgEntry {
         msg_id: 0x01af,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::Raw,
-        provenance: VipProvenance::ObservedUnknown,
+        framing: VipFraming::PidMask1B,
+        provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
-        name: "ObservedUnknown01af",
-        summary: "Observed on car (6 B Private CAN frame); not present in stock private CAN dispatch table",
+        name: "TauRoutineFailureStatus",
+        summary: "6 B (mask=0x03, MS-CAN 0x36C, VIP-only) TAU routine status (p[1..=2]) & 3 fault slots (p[3..=5]: 0x11/12/10/03 -> DTCs B1A89-13/42, B1238-01/16)",
     },
     VipMsgEntry {
         msg_id: 0x01b0,
@@ -2149,7 +2400,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "CdRoutineTest3",
-        summary: "CD/DVD routine-test request (0xA0DF) and response 3",
+        summary: "CD/DVD routine-test request (0xA0DF); RX handler is dead in 10.13.012 (0 VIP emitters)",
     },
     VipMsgEntry {
         msg_id: 0x01b1,
@@ -2209,7 +2460,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "RdsStatusAux",
-        summary: "3 B extended FM RDS status (PID 0xA0A2)",
+        summary: "3 B (mask=0x01, MS-CAN 0x415[6]) extended FM RDS / Highway Advisory Radio (HAR) status (PID 0xA0A2)",
     },
     VipMsgEntry {
         msg_id: 0x01b7,
@@ -2269,7 +2520,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "RadioTextResp",
-        summary: "FM RDS RadioText (RT, up to 64 B) response to 0x01BB poll",
+        summary: "5/8/9 B (10 chunks: 5 + 8*7 + 3 = 64 B) polled FM RDS RadioText response to 0x01BB [0xA0, 0x45, val]",
     },
     VipMsgEntry {
         msg_id: 0x01bd,
@@ -2319,7 +2570,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "XmModuleData2",
-        summary: "9 B SiriusXM module data block 2",
+        summary: "9 B SiriusXM module ESN serial number block (device identifier; never log raw bytes)",
     },
     VipMsgEntry {
         msg_id: 0x01c3,
@@ -2339,7 +2590,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "CdBeepControlStatus1",
-        summary: "CD/DVD beep-control status 1",
+        summary: "2 B (mask=0x01) DVD/DTV control status 1 (not TAU beep feedback)",
     },
     VipMsgEntry {
         msg_id: 0x01c5,
@@ -2349,7 +2600,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "CdTrackPlayStatus2",
-        summary: "CD/DVD playback status 2",
+        summary: "CD/DVD playback status 2 (dead host handler; 0 VIP emitters in 10.13.012)",
     },
     VipMsgEntry {
         msg_id: 0x01c6,
@@ -2369,7 +2620,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "HdRadioStatus3",
-        summary: "4 B HD Radio extended status",
+        summary: "4 B (MS-CAN 0x41B[0]) background HD Radio tuner 2 status",
     },
     VipMsgEntry {
         msg_id: 0x01c8,
@@ -2379,7 +2630,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "CdBeepControlStatus2",
-        summary: "CD/DVD beep-control status 2",
+        summary: "2 B (mask=0x01) DVD/DTV control status 2 (not TAU beep feedback)",
     },
     VipMsgEntry {
         msg_id: 0x01c9,
@@ -2442,6 +2693,16 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         summary: "6 B [0xA0, 0x20, ...] DVD/DTV touch-coordinate forwarder",
     },
     VipMsgEntry {
+        msg_id: 0x01d2,
+        dir: VipDirection::Rx,
+        domain: VipDomain::PrivateCan,
+        framing: VipFraming::PidMask1B,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "PrivateCanAux01d2",
+        summary: "3 B (mask=0x01) VIP-only Private CAN echo/status sibling of 0x01C0 (dropped by stock host)",
+    },
+    VipMsgEntry {
         msg_id: 0x01d3,
         dir: VipDirection::Tx,
         domain: VipDomain::PrivateCan,
@@ -2469,7 +2730,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "GenericVipPollReqTx",
-        summary: "2 B [id_lo, id_hi] generic on-demand VIP snapshot poll for a target MsgID (e.g. 0x0195 TAU status)",
+        summary: "2 B [id_lo, id_hi] generic read-only on-demand VIP snapshot poll for a target MsgID (e.g. 0x0121, 0x0195)",
     },
     VipMsgEntry {
         msg_id: 0x01d6,
@@ -2505,11 +2766,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x01d9,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::PidMask1B,
+        framing: VipFraming::PidMaskCont,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DabStatus",
-        summary: "DAB reception and link status (EU trims)",
+        summary: "15 B (2B cont mask ff 01; stock host expects 1B mask) DAB reception & link status (EU trims)",
     },
     VipMsgEntry {
         msg_id: 0x01da,
@@ -2620,7 +2881,27 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DiagRoutineReqTx",
-        summary: "4 B diagnostic routine-control request",
+        summary: "4 B [0x00, routine_id, param_lo, param_hi] diagnostic routine-control request (reply 0x023E)",
+    },
+    VipMsgEntry {
+        msg_id: 0x0205,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagGgdsRoutineReq",
+        summary: "2 B [0x00, routine_id] VIP UDS/GGDS proxy requesting host routine execution (reply 0x023C)",
+    },
+    VipMsgEntry {
+        msg_id: 0x0206,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagGgdsDataReq",
+        summary: "2 B [0x00, data_id] VIP UDS/GGDS proxy requesting host DID read (reply 0x023B)",
     },
     VipMsgEntry {
         msg_id: 0x0207,
@@ -2630,7 +2911,17 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DiagClearHmiFaultsTx",
-        summary: "3 B HMI-initiated DTC clear request (UNVERIFIED)",
+        summary: "3 B [0x00, 0x01, 0x01] HMI clear-all-DTCs request (mutates VIP EEPROM; reply 0x023D)",
+    },
+    VipMsgEntry {
+        msg_id: 0x020a,
+        dir: VipDirection::Tx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "MapBootFailTx",
+        summary: "1 B ASCII '1'/'0' host boot-failure indicator to VIP diagnostics",
     },
     VipMsgEntry {
         msg_id: 0x020c,
@@ -2640,7 +2931,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DiagReadCmuFaultsTx",
-        summary: "1 B read CMU diagnostic trouble codes request",
+        summary: "1 B [0x00] read CMU diagnostic trouble codes request (reply 0x0236)",
     },
     VipMsgEntry {
         msg_id: 0x020d,
@@ -2650,7 +2941,27 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DiagReadAvcFaultsTx",
-        summary: "1 B read AVC/TAU diagnostic trouble codes request",
+        summary: "1 B [0x00] read AVC/TAU diagnostic trouble codes request (reply 0x0236)",
+    },
+    VipMsgEntry {
+        msg_id: 0x020e,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagPermanentDtcLogResp",
+        summary: "2-16 B paged permanent DTC log bytes in response to 0x0233",
+    },
+    VipMsgEntry {
+        msg_id: 0x020f,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagPermanentDtcCountResp",
+        summary: "2-16 B paged u16 LE permanent DTC occurrence counters in response to 0x0233",
     },
     VipMsgEntry {
         msg_id: 0x0210,
@@ -2660,7 +2971,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "DiagSystemFailureResp",
-        summary: "3 B VIP diagnostic system-failure status notification",
+        summary: "3 B [0x00, error_code, error_substatus] VIP diagnostic system-failure notification",
     },
     VipMsgEntry {
         msg_id: 0x0220,
@@ -2670,7 +2981,27 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DiagTestScreenRespTx",
-        summary: "2 B factory diagnostic test-screen status reply",
+        summary: "2 B [0x00, status 0..=3] diagnostic test-screen state reply",
+    },
+    VipMsgEntry {
+        msg_id: 0x0221,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagSessionNotify",
+        summary: "2 B [0x00, session_state] UDS extended diagnostic session active notification",
+    },
+    VipMsgEntry {
+        msg_id: 0x022a,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagGnssAntennaDtc",
+        summary: "2 B [fault_id (19..=22 = B119F-*), status] unsolicited VIP GNSS antenna fault DTC notification",
     },
     VipMsgEntry {
         msg_id: 0x0230,
@@ -2680,7 +3011,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DiagPeriodicHeartbeatTx",
-        summary: "4 B periodic diagnostic keepalive frame",
+        summary: "4 B host-owned fault bitmap update (fault IDs 8..=22) / diagnostic keepalive",
     },
     VipMsgEntry {
         msg_id: 0x0233,
@@ -2690,17 +3021,87 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DiagPermanentDtcLogReqTx",
-        summary: "1 B permanent DTC log request",
+        summary: "1 B [0x00] permanent DTC log request (replied via 0x020E & 0x020F)",
     },
     VipMsgEntry {
         msg_id: 0x0234,
-        dir: VipDirection::Tx,
+        dir: VipDirection::BiDi,
         domain: VipDomain::Diagnostics,
         framing: VipFraming::Raw,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DiagSendSxmEsnTx",
-        summary: "9 B SiriusXM ESN report to diagnostic service",
+        summary: "TX 9 B [0x00, esn[0..7]] SXM ESN report; RX 13 B TAU Vehicle Info response to 0x01AD",
+    },
+    VipMsgEntry {
+        msg_id: 0x0235,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagDataIdResp",
+        summary: "2-16 B paged diagnostic DID response (up to 100 B reassembled) to 0x0203",
+    },
+    VipMsgEntry {
+        msg_id: 0x0236,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagFaultStatusResp",
+        summary: "2-16 B paged (fault_id 1..=54, status) pairs in response to 0x0202 / 0x020C / 0x020D",
+    },
+    VipMsgEntry {
+        msg_id: 0x023b,
+        dir: VipDirection::Tx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagGgdsDataRespTx",
+        summary: "3-16 B paged ASCII DID reply (14 B/page, max 100 B) to VIP 0x0206",
+    },
+    VipMsgEntry {
+        msg_id: 0x023c,
+        dir: VipDirection::Tx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagGgdsRoutineRespTx",
+        summary: "4 B [0x00, routine_id, status, result] reply to VIP 0x0205",
+    },
+    VipMsgEntry {
+        msg_id: 0x023d,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagClearHmiFaultsResp",
+        summary: "4 B HMI clear-all-DTCs completion status response to 0x0207",
+    },
+    VipMsgEntry {
+        msg_id: 0x023e,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagRoutineResp",
+        summary: "3-4 B [0x00, routine_id, status, opt_result] diagnostic routine-control response to 0x0204",
+    },
+    VipMsgEntry {
+        msg_id: 0x023f,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagClearDtcResp",
+        summary: "2-16 B paged (fault_id, clear_status) pairs in response to 0x0201",
     },
     VipMsgEntry {
         msg_id: 0x0240,
@@ -2892,16 +3293,55 @@ mod tests {
             );
         }
 
-        // Principle #6: observed-on-car frames with unknown semantics MUST stay explicitly flagged.
-        for unknown_id in [0x0039u16, 0x01af] {
-            let e = lookup_vip_msg(unknown_id).expect("unknown car MsgID must be cataloged");
-            assert!(e.car_observed);
-            assert_eq!(e.provenance, VipProvenance::ObservedUnknown);
-        }
+        // All 116 live-vehicle RX MsgIDs in the 31-drive baseline corpus are now identified
+        // (0 ObservedUnknown entries remain; ObservedUnknown stays in the enum for future frames).
+        assert_eq!(
+            VIP_MSG_CATALOG
+                .iter()
+                .filter(|e| e.provenance == VipProvenance::ObservedUnknown)
+                .count(),
+            0
+        );
+        let cpu_idle = lookup_vip_msg(0x0039).expect("0x0039 must be cataloged");
+        assert!(cpu_idle.car_observed);
+        assert_eq!(cpu_idle.provenance, VipProvenance::VerifiedOnCar);
+        assert_eq!(cpu_idle.name, "VipCpuIdleCounter");
+
+        let tau_fail = lookup_vip_msg(0x01af).expect("0x01AF must be cataloged");
+        assert!(tau_fail.car_observed);
+        assert_eq!(tau_fail.provenance, VipProvenance::ObservedOnCarUnverified);
+        assert_eq!(tau_fail.name, "TauRoutineFailureStatus");
+
         let dcdc = lookup_vip_msg(vip::MSG_DCDC_CONTROL).expect("0x0153 must be cataloged");
         assert!(dcdc.car_observed);
         assert_eq!(dcdc.provenance, VipProvenance::VerifiedOnCar);
         assert_eq!(dcdc.name, "DcdcControl");
+
+        // Resolved GNSS, Dynamics, SCBS, and Diagnostics lookups:
+        assert_eq!(lookup_vip_msg(0x005a).unwrap().dir, VipDirection::BiDi);
+        assert_eq!(
+            lookup_vip_msg(0x005b).unwrap().name,
+            "GnssBoardTypeNotifyTx"
+        );
+        assert_eq!(
+            lookup_vip_msg(0x010b).unwrap().provenance,
+            VipProvenance::VerifiedOnCar
+        );
+        assert_eq!(
+            lookup_vip_msg(0x0116).unwrap().provenance,
+            VipProvenance::VerifiedOnCar
+        );
+        assert_eq!(
+            lookup_vip_msg(0x0169).unwrap().provenance,
+            VipProvenance::VerifiedOnCar
+        );
+        assert_eq!(
+            lookup_vip_msg(0x0174).unwrap().provenance,
+            VipProvenance::VerifiedOnCar
+        );
+        assert_eq!(lookup_vip_msg(0x0144).unwrap().dir, VipDirection::BiDi);
+        assert_eq!(lookup_vip_msg(0x022a).unwrap().name, "DiagGnssAntennaDtc");
+        assert_eq!(lookup_vip_msg(0x0236).unwrap().name, "DiagFaultStatusResp");
 
         // Key #7 / #25 / #8 reference lookups:
         assert_eq!(
@@ -2911,13 +3351,16 @@ mod tests {
         assert_eq!(lookup_vip_msg(0x0131).unwrap().dir, VipDirection::BiDi);
         assert_eq!(lookup_vip_msg(0x0145).unwrap().dir, VipDirection::Tx);
 
-        // Proven Stock 74.00.324A Commander / console switches + VIP VolMgr 0x0244 + HUD 0x0133:
-        assert_eq!(VIP_MSG_CATALOG.len(), 268);
+        // Complete sorted catalog covering all 220 VIP->host emitters + host->VIP system/diag TX:
+        assert_eq!(VIP_MSG_CATALOG.len(), 308);
+        assert_eq!(lookup_vip_msg(0x008b).unwrap().name, "SwcVolDown");
+        assert_eq!(lookup_vip_msg(0x008c).unwrap().name, "SwcVolUp");
         assert_eq!(lookup_vip_msg(0x0091).unwrap().name, "SwcVolDownAlt");
         assert_eq!(lookup_vip_msg(0x0092).unwrap().name, "SwcTrackNextAlt");
         assert_eq!(lookup_vip_msg(0x0093).unwrap().name, "SwcTrackPrevAlt");
         assert_eq!(lookup_vip_msg(0x0094).unwrap().name, "VolumeKnobMute");
         assert_eq!(lookup_vip_msg(0x00a7).unwrap().name, "KeyMusic");
+        assert!(lookup_vip_msg(0x00a7).unwrap().car_observed);
         assert_eq!(lookup_vip_msg(0x00a9).unwrap().name, "KeyFavorites");
         assert_eq!(lookup_vip_msg(0x00b6).unwrap().name, "KeyFavoritesCompat");
     }

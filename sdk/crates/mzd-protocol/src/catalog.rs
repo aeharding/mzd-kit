@@ -708,7 +708,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::SimulatorOnly,
             notes: "Read the current FM/AM frequency, signal strength, stereo lock, and live radio station and song text. Works in the simulator today with a clean-room decoder; awaiting live in-car verification against a real Mazda tuner unit.",
-            tech_note: "`EvtTuner` (`0x000B`) reports band, kHz, signal, stereo, and RDS/HD metadata (`docs/UART5_SDLP_RDS.md`). Clean-room `/dev/ttymxc4` UART5 SDLP (`0x7E`/`0x7D` literal escape, CRC-16/KERMIT) + IEC 62106 4-block RDS decoder implemented; static RE showed analog FM `PS`/`RT`/`PTY`/`PI` travel via VIP SPI `VBS_RADIO` while UART5 carries RDS-TMC/HD/VICS — stays simulator-only until live-car TAU verification (`#26`).",
+            tech_note: "`EvtTuner` (`0x000B`) reports band, kHz, signal, stereo, and RDS/HD metadata (`docs/UART5_SDLP_RDS.md`, `docs/VIP_SPI_MAP.md` §11.2). Clean-room `/dev/ttymxc4` UART5 SDLP (`0x7E`/`0x7D` literal escape, BE CRC-16/KERMIT) + IEC 62106 4-block RDS decoder implemented (carrying RDS-TMC, Group `4A` CT, HD LOT/SIS/AAS, VICS, & DSQM). Analog FM/AM status travels over VIP SPI Private CAN (`0x0195` TAU config, `0x0196` stereo/AntB, `0x0198` band/mode/step/8-char PSN, `0x0197` 12-PID PTY/PI/`RDS_MESSAGE`, `0x01BB`->`0x01BC` 64 B RadioText; SiriusXM-HB uses USB CDC-ACM `460800 8N1`, DAB uses Private CAN) — stays simulator-only until live-car TAU verification (`#26`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 (0x000B) & §6.5",
                 protocol_anchor: "65-fmam-radio-units-band-bounds-and-commands",
@@ -809,8 +809,8 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             title: "Steering wheel angle",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator and is wired for equipped cars; awaiting a live capture on a car trim that broadcasts wheel angle rather than steering torque alone.",
-            tech_note: "`state.shm.steering_deg_x10` (`0.1°`) + `EvtVehicle` decodes `0x0119` bit 0 (`0xD904`, `(raw - 16000) * 0.1°`, fault `>= 0x7FFE`); captured Mazda3 `0x0119` frames carry `mask=0x7E` (no bit 0), so steering angle stays simulator-only until verified on a `bit 0=1` trim (`#8`).",
+            notes: "Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator; Gen-1 VIP firmware does not broadcast steering wheel angle on the car bus (only steering torque).",
+            tech_note: "`state.shm.steering_deg_x10` (`0.1°`) + `EvtVehicle` decodes `0x0119` bit 0 (`0xD904`, `(raw - 16000) * 0.1°`, fault `>= 0x7FFE`); Gen-1 VIP hardcodes `0x0119 mask=0x7E` (HS-CAN `0x086`/`0x082` are absent from the Gen-1 VIP RX table, and trailing `0x0119[7..=9]` leaks `0x0116` brake pressure), so steering angle stays simulator-only (`docs/VIP_SPI_MAP.md` §4).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §4 (28..30)",
                 protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
@@ -857,8 +857,8 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             title: "Driver & key-fob identity",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::KnownInStockNotDecoded,
-            notes: "Detect which key fob started the car so your OS can switch driver profiles automatically. Seen in Mazda's factory software, awaiting live in-car confirmation.",
-            tech_note: "Static RE points to VIP `0x0176` (`Eng_StartKey`) as best candidate; awaiting live in-car capture (`#7`).",
+            notes: "Detect which key fob started the car so your OS can switch driver profiles automatically. Wire format is documented for factory Mazda hardware, awaiting a live two-fob car capture and IPC wiring.",
+            tech_note: "Wire format documented in `docs/VIP_SPI_MAP.md` §10: VIP `0x0176` (`Eng_StartKey` `0..=5`, CAN `0x274[4]>>1 & 7`) fires one-shot per `IGN_ON`/`CRANK` after `0x0144` with zero `0x0123 BF11` VIP gate (`0x0105 p[11]` `TransmitterNo` is a separate unused CAN `0x274` bitfield; `0x0136 0xD91B` carries DSM seat/key memory recall); awaiting live two-fob capture (`#7`).",
             wire_ref: WireRef::Issue {
                 label: "Issue #7",
                 number: 7,
@@ -869,11 +869,11 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         CapabilityId::TelemetryUnmappedVipFrames => CapabilityEntry {
             id,
             domain: CapabilityDomain::StillDecodingAndLimits,
-            title: "~95 more car signals",
+            title: "Body, safety & IMU signals",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::KnownInStockNotDecoded,
-            notes: "Doors ajar, exterior lights, wipers, seatbelts, climate status, and tire pressure also travel on the car bus and are being decoded systematically (Tier-1 RPM, coolant, ambient, fuel, odometer, gear, and EPAS torque are already live).",
-            tech_note: "Real-car captures contain ~115 distinct VIP RX MsgIDs (`0x0100..0x01ff`) with Tier-1 powertrain/chassis frames (`0x0100`/`0x0107`/`0x0118`/`0x0119`/`0x011a`/`0x011b`/`0x0123`/`0x015b`) now decoded; remaining body/comfort IDs tracked in `#8` (`docs/VIP_SPI_MAP.md`).",
+            notes: "Doors ajar, exterior lights, wipers, seatbelts, blind-spot alerts, parking sonar, tire pressure, and factory-calibrated yaw/acceleration/brake dynamics are now wire-documented and queued for IPC promotion.",
+            tech_note: "All `116` live-vehicle RX MsgIDs in the 31-drive corpus are now mapped in `vip_catalog.rs` (`308` entries, `0` unknown IDs) and `docs/VIP_SPI_MAP.md` — including 4 cabin doors (`0x0122`), lights/wipers (`0x0101`), seatbelts/airbags (`0x010D`), BSM/RCTA (`0x0110`), TPMS/hazard (`0x0120`), 6-zone PSM (`0x0114`), calibrated IMU yaw/accel/brake (`0x0116`/`0x0169`), SCBS NIR laser (`0x010B`), i-DM (`0x011E`/`0x0174`), `0x0123` 19-block GCC, `0x0039`, & `0x01AF` — ready for additive `PROTOCOL_V1` promotion (`#8`).",
             wire_ref: WireRef::Issue {
                 label: "Issue #8",
                 number: 8,
@@ -887,8 +887,8 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             title: "Clock, GPS time & GNSS fix",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Receive normalized GPS fixes, bounded NMEA sentences, and separate time readings from GPS, the hardware clock, and the car—and set the Linux system clock directly as root. UART3 (ST Teseo II STA8088 @ 115200 8N1) and cold-boot wake/reset hogs are wired; live sky-antenna fix and RTC retention await car confirmation.",
-            tech_note: "Normalized `EvtTimeObservation` (`0x0014`) + `EvtGnssFix` (`0x0017`, 48 B + opt `TLV_NMEA_SENTENCE` `0x0019`) from read-only `/dev/ttymxc2` (`&uart3`, ST Teseo II `STA8088` @ 115200 8N1, `DO_GPS_WAKEUP`/`DO_GPS_RESET` DTS hogs) + `CONFIG_RTC_DRV_SNVS=y`; direct root `clock_settime()` / `/dev/rtc0`.",
+            notes: "Receive normalized GPS fixes, bounded NMEA sentences, and separate time readings from GPS, the hardware clock, and the car—and set the Linux system clock directly as root. Legacy Teseo II UART3 wiring is active; live sky-antenna fix, WCP u-blox strap support, and RTC retention await car confirmation.",
+            tech_note: "Normalized `EvtTimeObservation` (`0x0014`) + `EvtGnssFix` (`0x0017`, 48 B + opt `TLV_NMEA_SENTENCE` `0x0019`) from `/dev/ttymxc2` (`&uart3`, `115200 8N1`) + `CONFIG_RTC_DRV_SNVS=y` + `0x0123 0xC000` `GlobalRealTime` (`0.1 s/LSB` deciseconds; Gen-1 has no cluster wall-clock protocol). NOTE (`docs/BOARD_BUS_MAP.md` §2): WCP u-blox `NEO-M8L` boards (`gpio-115`/`135` straps) swap `gpio-83`/`gpio-161` vs ST Teseo II and attach DDC Port 0 to VIP I2C `0x42` (`0x005B`/`0x005A`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 & §6.8 (0x0014/0x0017)",
                 protocol_anchor: "68-time-sources--plain-linux-system-clock",
@@ -1005,8 +1005,8 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             title: "Door-unlock pre-wake",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Wake the OS silently in the background when you unlock the doors so it's ready the instant you start the car. Works in the simulator; awaiting an in-car test to confirm if Gen-1 hardware wakes on unlock.",
-            tech_note: "`EvtDoorUnlockWake` (`0x0007`) + `PREWAKE_ACTIVE`/`STEALTH_DARK` state machine in `mzdd-core`; live in-car feasibility triage tracked in `#10`.",
+            notes: "Wake the OS silently in the background when you open the doors so it's ready the instant you start the car. Stealth pre-wake is detected via hardware accessory sense at boot; dedicated event semantics remain simulator-only pending full lifecycle validation.",
+            tech_note: "`EvtDoorUnlockWake` (`0x0007`) + `PREWAKE_ACTIVE`/`STEALTH_DARK` state machine in `mzdd-core`; Gen-1 VIP has no wake-reason opcode (`0x0002` is `0 B`), so pre-wake is detected strictly via physical `GPIO106` (`DI_ACC_SENSE` `ACC OFF` at boot) + `GPIO43` (Reverse), with `0x0041` (`Public CAN Sleep`) anchoring the `~60 s` hard VIP PMIC cut (`docs/VIP_SPI_MAP.md` §2.1, `#10`).",
             wire_ref: WireRef::Issue {
                 label: "Issue #10",
                 number: 10,
@@ -1360,7 +1360,7 @@ pub const fn state_shm_field_meta(field: StateShmField) -> StateShmFieldMeta {
             size: size_of::<i16>(),
             wire_type: "i16",
             meaning:
-                "Signed steering wheel angle (`0.1 deg`; simulator-only until #8 decodes VIP frame)",
+                "Signed steering wheel angle (`0.1 deg`; simulator-only — Gen-1 VIP `0x0119` never populates bit 0)",
             capability: Some(CapabilityId::TelemetrySteeringAngle),
         },
         StateShmField::BacklightPct => StateShmFieldMeta {
@@ -2003,7 +2003,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "EvtDoorUnlockWake",
             is_command: false,
             payload_spec: "`0 B`",
-            wire_details: "BCM key-fob pre-wake trigger (simulator-only until #10 in-car verification)",
+            wire_details: "Stealth pre-wake trigger (detected on Gen-1 via `GPIO106` `ACC OFF` at boot; `0x0002` carries no wake-reason byte; simulator-only event until `#10` validation)",
             site_brief: "key-fob pre-wake trigger (sim-only)",
             capability: CapabilityId::PowerDoorUnlockPrewake,
         },
@@ -2031,7 +2031,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             is_command: false,
             payload_spec: "`12 B`",
             wire_details: "`speed_kph_x10:u16`, `steering_deg_x10:i16`, `gear`, `dimmer_level`, `flags` (`parking_brake/night_mode`)",
-            site_brief: "speed, dimmer/night (steer/gear/brake sim-only)",
+            site_brief: "speed, gear, parking brake, dimmer/night (steering angle sim-only)",
             capability: CapabilityId::TelemetryVehicleSpeed,
         },
         HalOpcode::EvtTuner => HalOpcodeMeta {
@@ -2076,7 +2076,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             is_command: false,
             payload_spec: "`8 B`",
             wire_details: "`value_kind:u8` (`0`=bool, `1`=i32), `key_id:u16` (`MZD_VEH_SETTING_*`, `0`=custom TLV), `value_i32:i32` + opt `SETTING_KEY`",
-            site_brief: "typed BCM vehicle setting update (key_id 0..=10)",
+            site_brief: "typed BCM vehicle setting update (key_id 0..=31)",
             capability: CapabilityId::VehicleSettingsBcm,
         },
         HalOpcode::EvtLifecycle => HalOpcodeMeta {
