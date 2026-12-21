@@ -17,10 +17,10 @@ Every `Verified on car` and `Verified on bench` row is backed by a real trace re
 | --- | ---: | --- |
 | **Verified on car** | `22` | Proven on real Mazda Connect Gen-1 vehicle hardware with an in-repo trace or test receipt |
 | Verified on bench | `6` | Proven on real Gen-1 bench CMU silicon (no vehicle CAN/BCM) with an in-repo receipt |
-| Simulator only | `9` | Implemented in `mzd-vm` / `mzdd-sim`; not yet confirmed on car or bench hardware |
-| **Known in stock, not yet decoded** | `3` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
+| Simulator only | `10` | Implemented in `mzd-vm` / `mzdd-sim`; not yet confirmed on car or bench hardware |
+| **Known in stock, not yet decoded** | `2` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
 | Not possible on Gen-1 | `2` | Physically limited or permanently blocked by Gen-1 zero-brick safety invariants |
-| **Total cataloged capabilities** | **`42`** | Covers 100% of `PROTOCOL_V1` (65 HAL opcodes, 20 `state.shm` fields, 22 status flags) plus documented Gen-1 gaps |
+| **Total cataloged capabilities** | **`42`** | Covers 100% of `PROTOCOL_V1` (68 HAL opcodes, 20 `state.shm` fields, 22 status flags) plus documented Gen-1 gaps |
 <!-- generated:capabilities-summary:end -->
 
 > **Hardware stewardship, eMMC wear, `1970-01-01` cold-boot TLS traps, thermal/1 GiB RAM budgets, and zero-interference safety opt-outs (including disabling `mzdd` to drive hardware via `libmzd`)** are documented in [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md).
@@ -80,6 +80,7 @@ Live vehicle telemetry, headlights, customizable car preferences, and the windsh
 | **Engine RPM, coolant, fuel & odometer** | Car → OS (event) | **Verified on car** | Read live engine RPM, PCM speed, accelerator pedal, coolant and outside ambient temperatures, barometric pressure, fuel tank gauge level, total odometer, CAN supply voltage, and EPAS steering torque/assist power. | [PROTOCOL_V1 §6.2 (0x0016) & §6.10](PROTOCOL_V1.md#610-powertrain-environmental-fuel--epas-telemetry-evtpowertrain-0x0016) |
 | **Steering wheel angle** | Car → OS (read) | Simulator only | Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator and is wired for equipped cars; awaiting a live capture on a car trim that broadcasts wheel angle rather than steering torque alone. | [PROTOCOL_V1 §4 (28..30)](PROTOCOL_V1.md#4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns) |
 | **Clock, GPS time & GNSS fix** | Car → OS (event) | Simulator only | Receive normalized GPS fixes, bounded NMEA sentences, and separate time readings from GPS, the hardware clock, and the car—and set the Linux system clock directly as root. UART3 (ST Teseo II STA8088 @ 115200 8N1) and cold-boot wake/reset hogs are wired; live sky-antenna fix and RTC retention await car confirmation. | [PROTOCOL_V1 §6.2 & §6.8 (0x0014/0x0017)](PROTOCOL_V1.md#68-time-sources--plain-linux-system-clock) |
+| **i-ELOOP, i-stop & maintenance** | Bidirectional | Simulator only | Read live i-ELOOP capacitor power, fuel economy pulses, i-stop readiness flags, oil life percentage, and maintenance wrench state—and send interlock-guarded maintenance reset commands when parked. | [PROTOCOL_V1 §6.12 (0x001E/0x0021/0x0142)](PROTOCOL_V1.md#612-extended-energy-economy--maintenance-telemetry-0x001e-0x0021-0x0142) |
 | **Car customization settings** | Bidirectional | Simulator only | Toggle factory Mazda convenience features like walk-away door locks, 3-blink turn signals, auto headlights, and rain-sensing wipers once verified on your car's trim. | [PROTOCOL_V1 §6.7](PROTOCOL_V1.md#67-vehicle-settings-schema-and-maintenance-reminders) |
 | **Windshield HUD (ADD)** | OS → Car (write) | Simulator only | Send turn-by-turn navigation arrows, distance, speed limits, and brightness adjustments to Mazda's pop-up windshield display on equipped trims. | [PROTOCOL_V1 §6.3 (0x0130..0x0132)](PROTOCOL_V1.md#63-commands-guest--mzdd-0x01000x0170--0x0f00) |
 
@@ -126,7 +127,6 @@ Some signals exist in Stock Mazda Connect firmware but haven't been decoded and 
 | --- | --- | --- | --- |
 | Driver & key-fob identity | Car → OS (read) | Detect which key fob started the car so your OS can switch driver profiles automatically. Seen in Mazda's factory software, awaiting live in-car confirmation. | [Issue #7](https://github.com/aeharding/mzd-kit/issues/7) |
 | ~95 more car signals | Car → OS (read) | Doors ajar, exterior lights, wipers, seatbelts, climate status, and tire pressure also travel on the car bus and are being decoded systematically (Tier-1 RPM, coolant, ambient, fuel, odometer, gear, and EPAS torque are already live). | [Issue #8](https://github.com/aeharding/mzd-kit/issues/8) |
-| Maintenance & i-ELOOP | Bidirectional | View oil change, tire rotation, scheduled service reminders, and i-ELOOP energy data—and clear the dashboard maintenance wrench light. Until decoded, apps can track reminders locally. | [Issue #25](https://github.com/aeharding/mzd-kit/issues/25) |
 
 ### Not Possible / Hardware-Limited on Gen-1
 

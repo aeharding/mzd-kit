@@ -44,6 +44,14 @@ pub const GUEST_CAP_REVERSE_RENDER: u32 = 1 << 0;
 /// parked and non-Reverse, without ever killing an uncooperative Guest).
 pub const GUEST_CAP_BOOT_UI: u32 = 1 << 1;
 
+/// Guest capability flag (`CmdGuestReady::caps`): Guest explicitly opts in to receiving additive
+/// extended telemetry events (`EvtEnergyEconomy` `0x001E`, `EvtMaintenance` `0x0021`).
+///
+/// Backward-compatibility invariant: `mzdd` and `mzd-vm` MUST NEVER deliver `0x001E` or `0x0021`
+/// to clients that have not declared `GUEST_CAP_EXTENDED_TELEMETRY`, guaranteeing zero unknown
+/// opcodes on older Guests (e.g. Wave 27 `caps = 0x0003`).
+pub const GUEST_CAP_EXTENDED_TELEMETRY: u32 = 1 << 2;
+
 /// Bitmask flags for [`MzdHalHdr::flags`].
 pub struct HalFlags;
 
@@ -172,6 +180,8 @@ pub enum HalOpcode {
     EvtUsbBundleReady = 0x0015,
     EvtPowertrain = 0x0016,
     EvtGnssFix = 0x0017,
+    EvtEnergyEconomy = 0x001E,
+    EvtMaintenance = 0x0021,
     Ack = 0x00FF,
 
     // Commands (Guest -> `mzdd`)
@@ -197,6 +207,7 @@ pub enum HalOpcode {
     CmdSetHudBrightness = 0x0131,
     CmdClearHud = 0x0132,
     CmdSetVehicleSetting = 0x0140,
+    CmdMaintenanceAction = 0x0142,
     CmdBtStartPairing = 0x0150,
     CmdBtCancelPairing = 0x0151,
     CmdBtRespondSsp = 0x0152,
@@ -248,6 +259,8 @@ impl TryFrom<u16> for HalOpcode {
             0x0015 => Ok(Self::EvtUsbBundleReady),
             0x0016 => Ok(Self::EvtPowertrain),
             0x0017 => Ok(Self::EvtGnssFix),
+            0x001E => Ok(Self::EvtEnergyEconomy),
+            0x0021 => Ok(Self::EvtMaintenance),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
             0x0101 => Ok(Self::CmdAdjustVolume),
@@ -270,6 +283,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0131 => Ok(Self::CmdSetHudBrightness),
             0x0132 => Ok(Self::CmdClearHud),
             0x0140 => Ok(Self::CmdSetVehicleSetting),
+            0x0142 => Ok(Self::CmdMaintenanceAction),
             0x0150 => Ok(Self::CmdBtStartPairing),
             0x0151 => Ok(Self::CmdBtCancelPairing),
             0x0152 => Ok(Self::CmdBtRespondSsp),
@@ -1560,6 +1574,212 @@ impl GnssFixObservation {
     }
 }
 
+/// Presence bitmask bits for [`EnergyEconomyEvent`] (`MZD_EEM_VALID_*` in `sdk/include/mzd.h`).
+pub const EEM_VALID_PULSES: u32 = 1 << 0;
+pub const EEM_VALID_CLUSTER_AVG: u32 = 1 << 1;
+pub const EEM_VALID_UNITS: u32 = 1 << 2;
+pub const EEM_VALID_IELOOP_BARS: u32 = 1 << 3;
+pub const EEM_VALID_IELOOP_TOTALS: u32 = 1 << 4;
+pub const EEM_VALID_IELOOP_FLOW: u32 = 1 << 5;
+pub const EEM_VALID_IELOOP_WARN: u32 = 1 << 6;
+pub const EEM_VALID_ISTOP_STATE: u32 = 1 << 7;
+pub const EEM_VALID_ISTOP_READINESS: u32 = 1 << 8;
+pub const EEM_VALID_CYL_DEACT: u32 = 1 << 9;
+pub const EEM_VALID_EQUIP_FLAGS: u32 = 1 << 10;
+pub const EEM_VALID_OIL_DETERIOR: u32 = 1 << 11;
+
+/// Bitmask flags for [`EnergyEconomyEvent::istop_flags`] (`MZD_ISTOP_FLAG_*` in `sdk/include/mzd.h`).
+pub const ISTOP_FLAG_READY: u16 = 1 << 0;
+pub const ISTOP_FLAG_PT_READY: u16 = 1 << 1;
+pub const ISTOP_FLAG_DENY_BATT: u16 = 1 << 2;
+pub const ISTOP_FLAG_DENY_AC: u16 = 1 << 3;
+pub const ISTOP_FLAG_DENY_KEY_CABIN: u16 = 1 << 4;
+pub const ISTOP_FLAG_DENY_STEER: u16 = 1 << 5;
+pub const ISTOP_FLAG_DENY_BRAKE: u16 = 1 << 6;
+pub const ISTOP_FLAG_DENY_DPF: u16 = 1 << 7;
+pub const ISTOP_FLAG_DENY_NRANGE: u16 = 1 << 8;
+pub const ISTOP_FLAG_LAMP_GREEN: u16 = 1 << 9;
+pub const ISTOP_FLAG_LAMP_AMBER: u16 = 1 << 10;
+pub const ISTOP_FLAG_HEC_AVG_RESET: u16 = 1 << 11;
+
+/// Normalized i-ELOOP, fuel economy, i-stop (SISS), and cylinder deactivation telemetry snapshot
+/// (`EvtEnergyEconomy`, `0x001E`, fixed 48 B C-ABI `struct mzd_evt_energy_economy`).
+///
+/// Delivered strictly to clients that opt in via `CmdGuestReady { caps }` with
+/// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnergyEconomyEvent {
+    pub valid_mask: u32,
+    pub odo_pulse_total: u32,
+    pub fuel_pulse_total: u32,
+    pub cluster_avg_fuel_raw: u16,
+    pub svd_fuel_rate_raw: u16,
+    pub svd_fuel_ieloop_raw: u16,
+    pub regen_power_iel_raw: u16,
+    pub elec_load_iel_raw: u16,
+    pub istop_flags: u16,
+    pub regen_bar_lvl: u8,
+    pub cap_charge_bar_lvl: u8,
+    pub cap_to_elec_active: u8,
+    pub energy_flow_state: u8,
+    pub cap_soc_level: u8,
+    pub cap_soc_pct_warn: u8,
+    pub siss_status: u8,
+    pub siss_engine_state: u8,
+    pub cyl_state: u8,
+    pub dist_unit_cfg: u8,
+    pub fuel_unit_cfg: u8,
+    pub regen_type: u8,
+    pub bisg_type: u8,
+    pub fuel_type: u8,
+    pub oil_deteriorate_lvl: u8,
+    pub trip_reset_sync_mode: u8,
+}
+
+impl EnergyEconomyEvent {
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.valid_mask == 0
+    }
+}
+
+/// Presence bitmask bits for [`MaintenanceEvent`] (`MZD_MAINT_VALID_*` in `sdk/include/mzd.h`).
+pub const MAINT_VALID_OIL_DTR_PCT: u32 = 1 << 0;
+pub const MAINT_VALID_OIL_DTR_WARN: u32 = 1 << 1;
+pub const MAINT_VALID_OIL_DTR_ACTIVE: u32 = 1 << 2;
+pub const MAINT_VALID_OIL_DTR_RESET_ECHO: u32 = 1 << 3;
+pub const MAINT_VALID_OIL_LEVEL_MONITOR: u32 = 1 << 4;
+pub const MAINT_VALID_OIL_LEVEL_SENS_WARN: u32 = 1 << 5;
+pub const MAINT_VALID_MAINT_WRENCH: u32 = 1 << 6;
+pub const MAINT_VALID_FUEL_TYPE: u32 = 1 << 7;
+pub const MAINT_VALID_OLS_VARIANT: u32 = 1 << 8;
+
+/// Normalized vehicle oil-life, oil-level monitor, and maintenance wrench snapshot
+/// (`EvtMaintenance`, `0x0021`, fixed 24 B C-ABI `struct mzd_evt_maintenance`).
+///
+/// Delivered strictly to clients that opt in via `CmdGuestReady { caps }` with
+/// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MaintenanceEvent {
+    pub valid_mask: u32,
+    pub oil_deterioration_pct: u8,
+    pub oil_deterioration_warn: u8,
+    pub oil_deterioration_active: u8,
+    pub oil_deterioration_reset_echo: u8,
+    pub oil_level_monitor: u8,
+    pub oil_level_sens_warn: u8,
+    pub maint_wrench_active: u8,
+    pub fuel_type: u8,
+    pub ols_variant: u8,
+}
+
+impl MaintenanceEvent {
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.valid_mask == 0
+    }
+}
+
+/// Action codes for [`MaintenanceAction`] (`MZD_MAINT_ACTION_*` in `sdk/include/mzd.h`).
+pub const MAINT_ACTION_POLL_ENGINE_CONF: u8 = 0;
+pub const MAINT_ACTION_RESET_OIL_DETERIORATION: u8 = 1;
+pub const MAINT_ACTION_SET_SCHEDULED_DIST: u8 = 2;
+pub const MAINT_ACTION_SET_SCHEDULED_PERIOD: u8 = 3;
+pub const MAINT_ACTION_RESET_SCHEDULED_MAINT: u8 = 4;
+pub const MAINT_ACTION_RESET_TIRE_ROTATION: u8 = 5;
+pub const MAINT_ACTION_RESET_OIL_CHANGE: u8 = 6;
+pub const MAINT_ACTION_RESET_AVG_FUEL: u8 = 7;
+pub const MAINT_ACTION_SET_OIL_MONITOR_MODE: u8 = 8;
+
+/// Typed maintenance action enum (`0..=8`) matching `MZD_MAINT_ACTION_*` in `sdk/include/mzd.h`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MaintenanceActionKind {
+    PollEngineConf = 0,
+    ResetOilDeterioration = 1,
+    SetScheduledDist = 2,
+    SetScheduledPeriod = 3,
+    ResetScheduledMaint = 4,
+    ResetTireRotation = 5,
+    ResetOilChange = 6,
+    ResetAvgFuel = 7,
+    SetOilMonitorMode = 8,
+}
+
+impl TryFrom<u8> for MaintenanceActionKind {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::PollEngineConf),
+            1 => Ok(Self::ResetOilDeterioration),
+            2 => Ok(Self::SetScheduledDist),
+            3 => Ok(Self::SetScheduledPeriod),
+            4 => Ok(Self::ResetScheduledMaint),
+            5 => Ok(Self::ResetTireRotation),
+            6 => Ok(Self::ResetOilChange),
+            7 => Ok(Self::ResetAvgFuel),
+            8 => Ok(Self::SetOilMonitorMode),
+            other => Err(other),
+        }
+    }
+}
+
+/// Maintenance / fuel-reset command payload (`CmdMaintenanceAction`, `0x0142`, fixed 8 B C-ABI
+/// `struct mzd_cmd_maintenance_action`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MaintenanceAction {
+    pub action: u8,
+    pub value_u8: u8,
+    pub distance_u32: u32,
+}
+
+impl MaintenanceAction {
+    #[inline]
+    pub fn kind(&self) -> Result<MaintenanceActionKind, u8> {
+        MaintenanceActionKind::try_from(self.action)
+    }
+
+    pub const fn poll_engine_conf() -> Self {
+        Self {
+            action: MAINT_ACTION_POLL_ENGINE_CONF,
+            value_u8: 0,
+            distance_u32: 0,
+        }
+    }
+
+    pub const fn reset_oil_deterioration() -> Self {
+        Self {
+            action: MAINT_ACTION_RESET_OIL_DETERIORATION,
+            value_u8: 0,
+            distance_u32: 0,
+        }
+    }
+
+    pub const fn set_scheduled_dist(distance_u32: u32) -> Self {
+        Self {
+            action: MAINT_ACTION_SET_SCHEDULED_DIST,
+            value_u8: 0,
+            distance_u32,
+        }
+    }
+
+    pub const fn set_scheduled_period(period_u8: u8) -> Self {
+        Self {
+            action: MAINT_ACTION_SET_SCHEDULED_PERIOD,
+            value_u8: period_u8,
+            distance_u32: 0,
+        }
+    }
+
+    pub const fn set_oil_monitor_mode(mode: u8) -> Self {
+        Self {
+            action: MAINT_ACTION_SET_OIL_MONITOR_MODE,
+            value_u8: mode,
+            distance_u32: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothDevice {
     pub address: String,
@@ -1688,6 +1908,18 @@ pub enum HalEvent {
     UsbBundleReady(UsbBundleInfo),
     Powertrain(PowertrainTelemetry),
     GnssFix(GnssFixObservation),
+    EnergyEconomy(EnergyEconomyEvent),
+    Maintenance(MaintenanceEvent),
+}
+
+impl HalEvent {
+    /// Returns `true` for additive extended telemetry events (`EvtEnergyEconomy` `0x001E`,
+    /// `EvtMaintenance` `0x0021`) that MUST ONLY be delivered to clients that opted in via
+    /// `CmdGuestReady { caps }` with [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+    #[inline]
+    pub const fn requires_extended_telemetry(&self) -> bool {
+        matches!(self, Self::EnergyEconomy(_) | Self::Maintenance(_))
+    }
 }
 
 /// Simulator-only hardware injection event (`0x0F00`, honored ONLY by `mzdd-sim`;
@@ -1817,6 +2049,7 @@ pub enum HalCommand {
         key: String,
         value: VehicleSettingValue,
     },
+    MaintenanceAction(MaintenanceAction),
     BtStartPairing,
     BtCancelPairing,
     BtRespondSsp {
@@ -2135,6 +2368,121 @@ fn decode_powertrain_telemetry(payload: &[u8]) -> Result<PowertrainTelemetry, Pr
     })
 }
 
+fn encode_energy_economy(eem: &EnergyEconomyEvent) -> [u8; 48] {
+    let mut p = [0u8; 48];
+    p[0..4].copy_from_slice(&eem.valid_mask.to_le_bytes());
+    p[4..8].copy_from_slice(&eem.odo_pulse_total.to_le_bytes());
+    p[8..12].copy_from_slice(&eem.fuel_pulse_total.to_le_bytes());
+    p[12..14].copy_from_slice(&eem.cluster_avg_fuel_raw.to_le_bytes());
+    p[14..16].copy_from_slice(&eem.svd_fuel_rate_raw.to_le_bytes());
+    p[16..18].copy_from_slice(&eem.svd_fuel_ieloop_raw.to_le_bytes());
+    p[18..20].copy_from_slice(&eem.regen_power_iel_raw.to_le_bytes());
+    p[20..22].copy_from_slice(&eem.elec_load_iel_raw.to_le_bytes());
+    p[22..24].copy_from_slice(&eem.istop_flags.to_le_bytes());
+    p[24] = eem.regen_bar_lvl;
+    p[25] = eem.cap_charge_bar_lvl;
+    p[26] = eem.cap_to_elec_active;
+    p[27] = eem.energy_flow_state;
+    p[28] = eem.cap_soc_level;
+    p[29] = eem.cap_soc_pct_warn;
+    p[30] = eem.siss_status;
+    p[31] = eem.siss_engine_state;
+    p[32] = eem.cyl_state;
+    p[33] = eem.dist_unit_cfg;
+    p[34] = eem.fuel_unit_cfg;
+    p[35] = eem.regen_type;
+    p[36] = eem.bisg_type;
+    p[37] = eem.fuel_type;
+    p[38] = eem.oil_deteriorate_lvl;
+    p[39] = eem.trip_reset_sync_mode;
+    p
+}
+
+fn decode_energy_economy(payload: &[u8]) -> Result<EnergyEconomyEvent, ProtocolError> {
+    if payload.len() < 48 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(EnergyEconomyEvent {
+        valid_mask: read_u32_le(payload, 0)?,
+        odo_pulse_total: read_u32_le(payload, 4)?,
+        fuel_pulse_total: read_u32_le(payload, 8)?,
+        cluster_avg_fuel_raw: read_u16_le(payload, 12)?,
+        svd_fuel_rate_raw: read_u16_le(payload, 14)?,
+        svd_fuel_ieloop_raw: read_u16_le(payload, 16)?,
+        regen_power_iel_raw: read_u16_le(payload, 18)?,
+        elec_load_iel_raw: read_u16_le(payload, 20)?,
+        istop_flags: read_u16_le(payload, 22)?,
+        regen_bar_lvl: payload[24],
+        cap_charge_bar_lvl: payload[25],
+        cap_to_elec_active: payload[26],
+        energy_flow_state: payload[27],
+        cap_soc_level: payload[28],
+        cap_soc_pct_warn: payload[29],
+        siss_status: payload[30],
+        siss_engine_state: payload[31],
+        cyl_state: payload[32],
+        dist_unit_cfg: payload[33],
+        fuel_unit_cfg: payload[34],
+        regen_type: payload[35],
+        bisg_type: payload[36],
+        fuel_type: payload[37],
+        oil_deteriorate_lvl: payload[38],
+        trip_reset_sync_mode: payload[39],
+    })
+}
+
+fn encode_maintenance_event(m: &MaintenanceEvent) -> [u8; 24] {
+    let mut p = [0u8; 24];
+    p[0..4].copy_from_slice(&m.valid_mask.to_le_bytes());
+    p[4] = m.oil_deterioration_pct;
+    p[5] = m.oil_deterioration_warn;
+    p[6] = m.oil_deterioration_active;
+    p[7] = m.oil_deterioration_reset_echo;
+    p[8] = m.oil_level_monitor;
+    p[9] = m.oil_level_sens_warn;
+    p[10] = m.maint_wrench_active;
+    p[11] = m.fuel_type;
+    p[12] = m.ols_variant;
+    p
+}
+
+fn decode_maintenance_event(payload: &[u8]) -> Result<MaintenanceEvent, ProtocolError> {
+    if payload.len() < 24 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(MaintenanceEvent {
+        valid_mask: read_u32_le(payload, 0)?,
+        oil_deterioration_pct: payload[4],
+        oil_deterioration_warn: payload[5],
+        oil_deterioration_active: payload[6],
+        oil_deterioration_reset_echo: payload[7],
+        oil_level_monitor: payload[8],
+        oil_level_sens_warn: payload[9],
+        maint_wrench_active: payload[10],
+        fuel_type: payload[11],
+        ols_variant: payload[12],
+    })
+}
+
+fn encode_maintenance_action(act: &MaintenanceAction) -> [u8; 8] {
+    let mut p = [0u8; 8];
+    p[0] = act.action;
+    p[1] = act.value_u8;
+    p[4..8].copy_from_slice(&act.distance_u32.to_le_bytes());
+    p
+}
+
+fn decode_maintenance_action(payload: &[u8]) -> Result<MaintenanceAction, ProtocolError> {
+    if payload.len() < 8 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(MaintenanceAction {
+        action: payload[0],
+        value_u8: payload[1],
+        distance_u32: read_u32_le(payload, 4)?,
+    })
+}
+
 fn encode_gnss_fix(fix: &GnssFixObservation) -> Result<Vec<u8>, ProtocolError> {
     if fix.nmea_sentences.len() > MAX_GNSS_NMEA_SENTENCES {
         return Err(ProtocolError::InvalidField("gnss.nmea_sentences"));
@@ -2438,7 +2786,9 @@ impl HalFrame {
             | HalOpcode::EvtTimeObservation
             | HalOpcode::EvtUsbBundleReady
             | HalOpcode::EvtPowertrain
-            | HalOpcode::EvtGnssFix => Ok(Self::Event(decode_event(op, payload)?)),
+            | HalOpcode::EvtGnssFix
+            | HalOpcode::EvtEnergyEconomy
+            | HalOpcode::EvtMaintenance => Ok(Self::Event(decode_event(op, payload)?)),
             _ => Ok(Self::Command {
                 id: hdr.id,
                 want_ack: (hdr.flags & HalFlags::WANT_ACK) != 0,
@@ -2999,6 +3349,14 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             let p = encode_gnss_fix(fix)?;
             finish_frame(HalOpcode::EvtGnssFix, HalFlags::EVENT, 0, 0, &p)
         }
+        HalEvent::EnergyEconomy(eem) => {
+            let p = encode_energy_economy(eem);
+            finish_frame(HalOpcode::EvtEnergyEconomy, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::Maintenance(maint) => {
+            let p = encode_maintenance_event(maint);
+            finish_frame(HalOpcode::EvtMaintenance, HalFlags::EVENT, 0, 0, &p)
+        }
     }
 }
 
@@ -3324,6 +3682,8 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
         }
         HalOpcode::EvtPowertrain => Ok(HalEvent::Powertrain(decode_powertrain_telemetry(payload)?)),
         HalOpcode::EvtGnssFix => Ok(HalEvent::GnssFix(decode_gnss_fix(payload)?)),
+        HalOpcode::EvtEnergyEconomy => Ok(HalEvent::EnergyEconomy(decode_energy_economy(payload)?)),
+        HalOpcode::EvtMaintenance => Ok(HalEvent::Maintenance(decode_maintenance_event(payload)?)),
         other => Err(ProtocolError::UnknownOpcode(other as u16)),
     }
 }
@@ -3480,6 +3840,10 @@ fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, 
         HalCommand::SetVehicleSetting { key_id, key, value } => {
             let p = encode_setting_payload(*key_id, key, *value)?;
             finish_frame(HalOpcode::CmdSetVehicleSetting, flags, 0, id, &p)
+        }
+        HalCommand::MaintenanceAction(act) => {
+            let p = encode_maintenance_action(act);
+            finish_frame(HalOpcode::CmdMaintenanceAction, flags, 0, id, &p)
         }
         HalCommand::BtStartPairing => finish_frame(HalOpcode::CmdBtStartPairing, flags, 0, id, &[]),
         HalCommand::BtCancelPairing => {
@@ -3977,6 +4341,9 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
             let (key_id, key, value) = decode_setting_payload(payload)?;
             Ok(HalCommand::SetVehicleSetting { key_id, key, value })
         }
+        HalOpcode::CmdMaintenanceAction => Ok(HalCommand::MaintenanceAction(
+            decode_maintenance_action(payload)?,
+        )),
         HalOpcode::CmdBtStartPairing => Ok(HalCommand::BtStartPairing),
         HalOpcode::CmdBtCancelPairing => Ok(HalCommand::BtCancelPairing),
         HalOpcode::CmdBtRespondSsp => {
@@ -5811,5 +6178,116 @@ mod tests {
             HalFrame::decode(&short),
             Err(ProtocolError::Truncated)
         ));
+    }
+
+    #[test]
+    fn wave28_energy_economy_maintenance_frames_and_guest_cap_roundtrip() {
+        assert_eq!(GUEST_CAP_EXTENDED_TELEMETRY, 1 << 2);
+
+        let eem = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_PULSES
+                | EEM_VALID_CLUSTER_AVG
+                | EEM_VALID_IELOOP_BARS
+                | EEM_VALID_IELOOP_TOTALS
+                | EEM_VALID_IELOOP_FLOW
+                | EEM_VALID_IELOOP_WARN
+                | EEM_VALID_ISTOP_STATE
+                | EEM_VALID_ISTOP_READINESS
+                | EEM_VALID_CYL_DEACT
+                | EEM_VALID_UNITS
+                | EEM_VALID_EQUIP_FLAGS
+                | EEM_VALID_OIL_DETERIOR,
+            odo_pulse_total: 12_345,
+            fuel_pulse_total: 6_789,
+            cluster_avg_fuel_raw: 793,
+            svd_fuel_rate_raw: 32_500,
+            svd_fuel_ieloop_raw: 1_250,
+            regen_power_iel_raw: 1_000,
+            elec_load_iel_raw: 578,
+            istop_flags: ISTOP_FLAG_READY | ISTOP_FLAG_PT_READY | ISTOP_FLAG_LAMP_GREEN,
+            regen_bar_lvl: 6,
+            cap_charge_bar_lvl: 2,
+            cap_to_elec_active: 1,
+            energy_flow_state: 4,
+            cap_soc_level: 5,
+            cap_soc_pct_warn: 78,
+            siss_status: 1,
+            siss_engine_state: 3,
+            cyl_state: 2,
+            dist_unit_cfg: 2,
+            fuel_unit_cfg: 1,
+            regen_type: 1,
+            bisg_type: 0,
+            fuel_type: 1,
+            oil_deteriorate_lvl: 9,
+            trip_reset_sync_mode: 1,
+        };
+        let eem_ev = HalEvent::EnergyEconomy(eem);
+        assert!(eem_ev.requires_extended_telemetry());
+        let eem_wire = HalFrame::Event(eem_ev.clone()).encode().unwrap();
+        assert_eq!(eem_wire.len(), MZD_HAL_HDR_SIZE + 48);
+        assert_eq!(
+            HalFrame::decode(&eem_wire).unwrap(),
+            HalFrame::Event(eem_ev)
+        );
+
+        let maint = MaintenanceEvent {
+            valid_mask: MAINT_VALID_OIL_DTR_PCT
+                | MAINT_VALID_OIL_DTR_WARN
+                | MAINT_VALID_OIL_DTR_ACTIVE
+                | MAINT_VALID_OIL_DTR_RESET_ECHO
+                | MAINT_VALID_OIL_LEVEL_MONITOR
+                | MAINT_VALID_OIL_LEVEL_SENS_WARN
+                | MAINT_VALID_MAINT_WRENCH
+                | MAINT_VALID_FUEL_TYPE
+                | MAINT_VALID_OLS_VARIANT,
+            oil_deterioration_pct: 80,
+            oil_deterioration_warn: 0,
+            oil_deterioration_active: 1,
+            oil_deterioration_reset_echo: 0,
+            oil_level_monitor: 4,
+            oil_level_sens_warn: 0,
+            maint_wrench_active: 1,
+            fuel_type: 1,
+            ols_variant: 2,
+        };
+        let maint_ev = HalEvent::Maintenance(maint);
+        assert!(maint_ev.requires_extended_telemetry());
+        assert!(!HalEvent::DoorUnlockWake.requires_extended_telemetry());
+        let maint_wire = HalFrame::Event(maint_ev.clone()).encode().unwrap();
+        assert_eq!(maint_wire.len(), MZD_HAL_HDR_SIZE + 24);
+        assert_eq!(
+            HalFrame::decode(&maint_wire).unwrap(),
+            HalFrame::Event(maint_ev)
+        );
+
+        let act = MaintenanceAction {
+            action: MAINT_ACTION_SET_SCHEDULED_DIST,
+            value_u8: 0,
+            distance_u32: 12_000,
+        };
+        let act_frame = HalFrame::Command {
+            id: 91,
+            want_ack: true,
+            cmd: HalCommand::MaintenanceAction(act),
+        };
+        let act_wire = act_frame.encode().unwrap();
+        assert_eq!(act_wire.len(), MZD_HAL_HDR_SIZE + 8);
+        assert_eq!(HalFrame::decode(&act_wire).unwrap(), act_frame);
+
+        // Truncated payloads fail closed.
+        for (op, flags, bad_len) in [
+            (HalOpcode::EvtEnergyEconomy, HalFlags::EVENT, 47u32),
+            (HalOpcode::EvtMaintenance, HalFlags::EVENT, 23u32),
+            (HalOpcode::CmdMaintenanceAction, HalFlags::CMD, 7u32),
+        ] {
+            let mut bad = Vec::new();
+            bad.extend_from_slice(&MzdHalHdr::new(op as u16, flags, 0, 1, bad_len).to_le_bytes());
+            bad.resize(MZD_HAL_HDR_SIZE + bad_len as usize, 0);
+            assert!(matches!(
+                HalFrame::decode(&bad),
+                Err(ProtocolError::Truncated)
+            ));
+        }
     }
 }

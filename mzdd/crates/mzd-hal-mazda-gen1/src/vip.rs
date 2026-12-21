@@ -4,13 +4,14 @@
 //! and `HwBusCommand` <-> `VipMessage` translation for Mazda Connect Gen-1.
 
 use mzd_protocol::{
-    AudioEqParam, AudioStream, CarKey, IgnitionState, MzdInputEvent, PowertrainTelemetry,
-    RadioBand, RotaryId, VehicleGear, MAX_PLAUSIBLE_BATTERY_MV, MIN_PLAUSIBLE_BATTERY_MV,
+    AudioEqParam, AudioStream, CarKey, IgnitionState, MaintenanceActionKind, MzdInputEvent,
+    PowertrainTelemetry, RadioBand, RotaryId, VehicleGear, MAX_PLAUSIBLE_BATTERY_MV,
+    MIN_PLAUSIBLE_BATTERY_MV,
 };
 use mzdd_core::audio::AMP_MAX_VOLUME;
 use mzdd_core::bus::{
-    AmpStatus1Snapshot, AmpStatus2Snapshot, HwBusCommand, HwBusEvent, SoundSelectStatusSnapshot,
-    TauStatusSnapshot,
+    AmpStatus1Snapshot, AmpStatus2Snapshot, EcoBusDelta, HwBusCommand, HwBusEvent, MaintBusDelta,
+    SoundSelectStatusSnapshot, TauStatusSnapshot,
 };
 use mzdd_core::tuner::{AM_MIN_KHZ, AM_STEP_KHZ, FM_MIN_KHZ, FM_STEP_KHZ};
 use std::collections::VecDeque;
@@ -62,19 +63,32 @@ pub const MSG_SAFE_SHUTDOWN: u16 = 0x00e1;
 pub const MSG_CAN_IGNITION: u16 = 0x00e2;
 pub const MSG_WHEEL_SPEED: u16 = 0x0100;
 pub const MSG_POWERTRAIN_DATA: u16 = 0x0107;
+pub const MSG_EATC_SIS_GROUP: u16 = 0x0108;
+pub const MSG_REGEN_CONTROL: u16 = 0x0112;
 pub const MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
 pub const MSG_EPAS_CONTROL: u16 = 0x0119;
 pub const MSG_TRANS_GEAR_ENGINE_INFO: u16 = 0x011a;
 pub const MSG_HEC_MULTI_SWITCH_FUEL: u16 = 0x011b;
+pub const MSG_EATC_ENGINE_INFO: u16 = 0x011e;
+pub const MSG_ENGINE_CONF: u16 = 0x0121;
 pub const MSG_GCC_TELEMETRY: u16 = 0x0123;
 pub const MSG_HEC_DISP_CONFIG: u16 = 0x0124;
+pub const MSG_CMU_CONTROL: u16 = 0x0131;
 pub const MSG_NAVI_COMPASS_SIGNAL: u16 = 0x0132;
 pub const MSG_HEC_DISP_STATUS: u16 = 0x0134;
+pub const MSG_HEC_CUSTOMISED_1: u16 = 0x0139;
+pub const MSG_CLUSTER_WARNINGS: u16 = 0x0143;
 pub const MSG_VBS_READY: u16 = 0x0144;
 pub const MSG_HUD_NAV_DISPLAY: u16 = 0x0145;
+pub const MSG_IELOOP_BARS: u16 = 0x0147;
+pub const MSG_IELOOP_TOTALS: u16 = 0x0149;
 pub const MSG_HUD_LANE_TSR: u16 = 0x0156;
+pub const MSG_PCM_WARNING_STATUS_2: u16 = 0x0157;
+pub const MSG_SISS_GROUP: u16 = 0x0159;
 pub const MSG_ENGINE_VEHICLE_THROTTLE: u16 = 0x015b;
 pub const MSG_SPI_COMM_READY: u16 = 0x0160;
+pub const MSG_IDM_CYL_STATE: u16 = 0x0175;
+pub const MSG_IELOOP_FLOW: u16 = 0x0179;
 pub const MSG_AM_VOLUME_MUTE: u16 = 0x0187;
 pub const MSG_AM_AUDIO_SETTINGS: u16 = 0x0189;
 pub const MSG_RADIO_TUNE_SEEK: u16 = 0x0192;
@@ -103,12 +117,21 @@ pub const WHEEL_SPEED_OFFSET_RAW: u16 = 10_000;
 pub const STEERING_ANGLE_OFFSET_RAW: u16 = 16_000;
 /// Physical steering rack clamp (`±780.0°` = `±7800` in `0.1°` units) for `0xD904`.
 pub const STEERING_ANGLE_MAX_ABS_X10: i32 = 7_800;
-/// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying global runtime,
-/// power mode, and coarse `250 mV`-step CAN supply voltage (`payload[0..2] == [0x00, 0xC0]`).
+/// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying as-built
+/// i-ELOOP (`REGEN_Types`), Bose amp (`AMP_Types`), and mild-hybrid (`BISG_Types`) flags
+/// (`payload[0..2] == [0x10, 0xBF]`, `len >= 14`).
+pub const GCC_SUBOP_REGEN_AMP_ROOF: u16 = 0xbf10;
+/// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying global runtime
+/// (`0.1 s/LSB` deciseconds), power mode, and coarse `250 mV`-step CAN supply voltage
+/// (`payload[0..2] == [0x00, 0xC0]`).
 pub const GCC_SUBOP_RUNTIME_VOLTAGE: u16 = 0xc000;
 /// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying total odometer
 /// (`u32 LE` km) and outside ambient temperature (`b6 - 40` °C) (`payload[0..2] == [0x01, 0xC0]`).
 pub const GCC_SUBOP_ODOMETER_AMBIENT: u16 = 0xc001;
+/// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying vehicle model,
+/// body style, gearbox, steering side, and `EngineFuelCap` at `payload[5]`
+/// (`payload[0..2] == [0x03, 0xC1]`, `len >= 9`).
+pub const GCC_SUBOP_VEHICLE_SPEC: u16 = 0xc103;
 
 /// Decoded 20-byte VIP SPI message (stack-allocated, zero heap allocations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,6 +361,43 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
         HwBusCommand::HudClearLanes => {
             VipMessage::new(MSG_HUD_LANE_TSR, &[0xfe, 0x62, 0, 0, 0, 0, 0, 0, 0, 0])
         }
+        HwBusCommand::MaintenanceAction(act) => match act.kind() {
+            Ok(MaintenanceActionKind::PollEngineConf) => {
+                VipMessage::new(MSG_GENERIC_VIP_POLL_REQ, &[0x21, 0x01])
+            }
+            // CRITICAL SAFETY INVARIANT (Stock `libjcimod_vwm:0x16324`, `svcjcivwm:0x31540`):
+            // `0x03` = Reset Flexible Oil Life; `0x01` disables Flexible Oil Monitor (Fixed mode)!
+            // Always hardcode `0x03` here regardless of `act.value_u8`.
+            Ok(MaintenanceActionKind::ResetOilDeterioration) => {
+                VipMessage::new(MSG_CMU_CONTROL, &[0xdd, 0x4a, 0x03])
+            }
+            Ok(MaintenanceActionKind::SetScheduledDist) => {
+                let [d0, d1, d2, d3] = act.distance_u32.to_le_bytes();
+                VipMessage::new(MSG_HUD_NAV_DISPLAY, &[0xd9, 0x30, d0, d1, d2, d3])
+            }
+            Ok(MaintenanceActionKind::SetScheduledPeriod) => {
+                VipMessage::new(MSG_HUD_NAV_DISPLAY, &[0xd9, 0x31, act.value_u8])
+            }
+            Ok(MaintenanceActionKind::ResetScheduledMaint) => {
+                VipMessage::new(MSG_CMU_CONTROL, &[0xdd, 0x52, act.value_u8])
+            }
+            Ok(MaintenanceActionKind::ResetTireRotation) => {
+                VipMessage::new(MSG_CMU_CONTROL, &[0xdd, 0x53, act.value_u8])
+            }
+            Ok(MaintenanceActionKind::ResetOilChange) => {
+                VipMessage::new(MSG_CMU_CONTROL, &[0xdd, 0x54, act.value_u8])
+            }
+            Ok(MaintenanceActionKind::ResetAvgFuel) => {
+                VipMessage::new(MSG_CMU_CONTROL, &[0xdd, 0x4f, act.value_u8])
+            }
+            Ok(MaintenanceActionKind::SetOilMonitorMode) => VipMessage::new(
+                MSG_CMU_CONTROL,
+                &[0xdd, 0x4a, if act.value_u8 == 2 { 0x02 } else { 0x01 }],
+            ),
+            // Unreachable via MzdCoreEngine (which rejects unknown actions fail-closed),
+            // fall back to read-only EngineConf poll rather than transmitting a write.
+            Err(_) => VipMessage::new(MSG_GENERIC_VIP_POLL_REQ, &[0x21, 0x01]),
+        },
     }
 }
 
@@ -391,7 +451,10 @@ pub fn parse_continuation_pid_mask(data: &[u8]) -> Option<(u16, usize)> {
     let b0 = *data.first()?;
     if (b0 & 0x80) != 0 {
         let b1 = *data.get(1)?;
-        Some((u16::from(b0 & 0x7f) | (u16::from(b1 & 0x7f) << 7), 2))
+        // Verified against Stock `MODCAN_GetDataTwoPIDMask @ 0x9550..0x9b68`:
+        // `b0` bits `0..7` carry PIDs `0..=6` (bit 7 is continuation) and all 8 bits of `b1`
+        // carry PIDs `7..=14` (15-bit mask total).
+        Some((u16::from(b0 & 0x7f) | (u16::from(b1) << 7), 2))
     } else {
         Some((u16::from(b0 & 0x7f), 1))
     }
@@ -560,12 +623,17 @@ pub fn decode_amp_status_1_bose(payload: &[u8]) -> Option<bool> {
 /// Verified against Stock `74.00.324A` (`libjcimod_can @ 0x28a8c`) and 48/48 live-car frames
 /// (`ff 3f 04 02 00 02 00 00 0e 01 01 19 03 00 01 00`):
 /// - `b1` (`payload[3]` on full mask): `DistncUnitCnfg_D_Init` (`0=unconfigured, 1=km, 2=mi`)
+/// - `b5` (`payload[7]` on full mask): `AvgFuelEco_Rst_HEC` (`0/1` cluster trip-A avg-fuel reset)
 /// - `b7` (`payload[9]` on full mask): `HUD_Equip_B_Status` (`0=Not equipped, 1=Equipped`)
+/// - `b9` (`payload[11..13]` on full mask): `CmltAvlFuelE_D_HEC` (`u16 LE`, `0.01 L/100km`,
+///   `0xFFFD` over-range preserved, `0xFFFF` SNA filtered out)
 /// - `b11` (`payload[14]` on full mask): `HUD_VERSION_D_STATUS` (`0=Lane Table A, !=0=Lane Table B`)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HecDispConfigFrame {
     pub dist_unit_cfg: Option<u8>,
+    pub avg_fuel_rst_hec: Option<bool>,
     pub hud_equipped: Option<bool>,
+    pub cluster_avg_fuel_raw: Option<u16>,
     pub hud_version_status: Option<u8>,
 }
 
@@ -586,7 +654,12 @@ impl HecDispConfigFrame {
                         let v = slice[0];
                         out.dist_unit_cfg = (v <= 2).then_some(v);
                     }
+                    5 => out.avg_fuel_rst_hec = decode_amp_bool_flag(slice[0]),
                     7 => out.hud_equipped = decode_amp_bool_flag(slice[0]),
+                    9 => {
+                        let v = u16::from_le_bytes([slice[0], slice[1]]);
+                        out.cluster_avg_fuel_raw = (v != 0xffff).then_some(v);
+                    }
                     11 => {
                         let v = slice[0];
                         out.hud_version_status = (v != 0xff).then_some(v);
@@ -596,7 +669,9 @@ impl HecDispConfigFrame {
             }
         }
         if out.dist_unit_cfg.is_none()
+            && out.avg_fuel_rst_hec.is_none()
             && out.hud_equipped.is_none()
+            && out.cluster_avg_fuel_raw.is_none()
             && out.hud_version_status.is_none()
         {
             return None;
@@ -612,10 +687,12 @@ impl HecDispConfigFrame {
 /// and 25/25 live-car frames (`ff 1f 00 00 00 00 00 00 00 00 01 00 00 00`):
 /// - `b8` (`payload[1] & 0x02`, `payload[10]` on full mask): `HUD_ACTIVE_B` (`0=inactive, 1=active`)
 /// - `b9` (`payload[1] & 0x04`, `payload[11]` on full mask): `MULTIDISPLD_HUD_TYPE` (`0=Mono, 1=Color, 2=J78`)
+/// - `b11` (`payload[1] & 0x10`, `payload[13]` on full mask): `AVGFUELUNITCNFG_D_INIT` (fuel unit config)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HecDispStatusFrame {
     pub hud_active: Option<bool>,
     pub hud_type: Option<u8>,
+    pub fuel_unit_cfg: Option<u8>,
 }
 
 impl HecDispStatusFrame {
@@ -632,11 +709,12 @@ impl HecDispStatusFrame {
                 match bit {
                     8 => out.hud_active = decode_amp_bool_flag(val),
                     9 => out.hud_type = (val != 0xff).then_some(val),
+                    11 => out.fuel_unit_cfg = (val != 0xff).then_some(val),
                     _ => {}
                 }
             }
         }
-        if out.hud_active.is_none() && out.hud_type.is_none() {
+        if out.hud_active.is_none() && out.hud_type.is_none() && out.fuel_unit_cfg.is_none() {
             return None;
         }
         Some(out)
@@ -1065,7 +1143,9 @@ impl PowerTrainDataFrame {
 
 /// Decoded Mazda Gen-1 Public CAN `0x0123` (`MSG_GCC_TELEMETRY`, little-endian `u16` sub-opcode).
 ///
-/// Verified across `2,959` live car frames (`payload[0..2]` is `u16 LE`, NOT big-endian):
+/// Verified across `3,687` live car frames (`payload[0..2]` is `u16 LE`, NOT big-endian):
+/// - `0xBF10` (`[0x10, 0xBF]`, `len >= 14`): `regen_type` (`payload[2]`), `amp_type` (`payload[7]`),
+///   `bisg_type` (`payload[13]`) as-built equipment flags.
 /// - `0xC000` (`[0x00, 0xC0]`, `len >= 8`): `global_real_time_ds` (`u32 LE@2`, `0.1 s/LSB`
 ///   deciseconds; SNA `0xFFFF_FFFF` -> `None` per Stock `libjcimod_vwm @ 0x1b554`),
 ///   `power_mode_raw` (`payload[6]`), and coarse `250 mV`-step CAN supply voltage
@@ -1073,6 +1153,7 @@ impl PowerTrainDataFrame {
 ///   the calibrated 18 mV ATOD ADC rail).
 /// - `0xC001` (`[0x01, 0xC0]`, `len >= 7`): `odometer_km` (`u32 LE@2`, SNA `>= 0xFFFF_FFFE`) and
 ///   outside ambient temperature (`payload[6] - 40` °C, SNA `0xFF`).
+/// - `0xC103` (`[0x03, 0xC1]`, `len >= 9`): `engine_fuel_cap` (`payload[5]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GccTelemetryFrame {
     RuntimeVoltage {
@@ -1084,6 +1165,14 @@ pub enum GccTelemetryFrame {
         odometer_km: Option<u32>,
         ambient_temp_c: Option<i16>,
     },
+    RegenAmpRoof {
+        regen_type: Option<u8>,
+        amp_type: Option<u8>,
+        bisg_type: Option<u8>,
+    },
+    VehicleSpec {
+        engine_fuel_cap: Option<u8>,
+    },
 }
 
 impl GccTelemetryFrame {
@@ -1091,6 +1180,22 @@ impl GccTelemetryFrame {
         let lo = *payload.first()?;
         let hi = *payload.get(1)?;
         match u16::from_le_bytes([lo, hi]) {
+            GCC_SUBOP_REGEN_AMP_ROOF => {
+                if payload.len() < 14 {
+                    return None;
+                }
+                let regen_type = (payload[2] != 0xff).then_some(payload[2]);
+                let amp_type = (payload[7] != 0xff).then_some(payload[7]);
+                let bisg_type = (payload[13] != 0xff).then_some(payload[13]);
+                if regen_type.is_none() && amp_type.is_none() && bisg_type.is_none() {
+                    return None;
+                }
+                Some(Self::RegenAmpRoof {
+                    regen_type,
+                    amp_type,
+                    bisg_type,
+                })
+            }
             GCC_SUBOP_RUNTIME_VOLTAGE => {
                 if payload.len() < 8 {
                     return None;
@@ -1125,6 +1230,14 @@ impl GccTelemetryFrame {
                     odometer_km,
                     ambient_temp_c,
                 })
+            }
+            GCC_SUBOP_VEHICLE_SPEC => {
+                if payload.len() < 9 {
+                    return None;
+                }
+                let engine_fuel_cap = (payload[5] != 0xff).then_some(payload[5]);
+                engine_fuel_cap?;
+                Some(Self::VehicleSpec { engine_fuel_cap })
             }
             _ => None,
         }
@@ -1163,7 +1276,418 @@ impl GccTelemetryFrame {
                 steering_torque: None,
                 epas_assist_power: None,
             },
+            Self::RegenAmpRoof { .. } | Self::VehicleSpec { .. } => PowertrainTelemetry {
+                engine_rpm: None,
+                pcm_speed_kph_x100: None,
+                accel_pedal_raw: None,
+                coolant_temp_c: None,
+                baro_kpa: None,
+                odometer_km: None,
+                ambient_temp_c: None,
+                can_battery_mv: None,
+                fuel_level_raw: None,
+                steering_torque: None,
+                epas_assist_power: None,
+            },
         }
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0147` (`MSG_IELOOP_BARS`, 1B mask `0x07`, 4 B).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IeloopBarsFrame {
+    pub regen_bar_lvl: Option<u8>,
+    pub cap_charge_bar_lvl: Option<u8>,
+    pub cap_to_elec_active: Option<u8>,
+}
+
+impl IeloopBarsFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x80) != 0 || (mask & 0x07) == 0 {
+            return None;
+        }
+        let mut idx = 1usize;
+        let mut out = Self::default();
+        for bit in 0u8..3 {
+            if (mask & (1u8 << bit)) != 0 {
+                let val = *payload.get(idx)?;
+                idx += 1;
+                match bit {
+                    0 if val <= 15 => out.regen_bar_lvl = Some(val),
+                    1 if val <= 15 => out.cap_charge_bar_lvl = Some(val),
+                    2 if val <= 1 => out.cap_to_elec_active = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        if out.regen_bar_lvl.is_none()
+            && out.cap_charge_bar_lvl.is_none()
+            && out.cap_to_elec_active.is_none()
+        {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0149` (`MSG_IELOOP_TOTALS`, 1B mask `0x0F`, 9 B = 4 × u16 LE).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IeloopTotalsFrame {
+    pub svd_fuel_rate_raw: Option<u16>,
+    pub svd_fuel_ieloop_raw: Option<u16>,
+    pub regen_power_iel_raw: Option<u16>,
+    pub elec_load_iel_raw: Option<u16>,
+}
+
+impl IeloopTotalsFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x80) != 0 || (mask & 0x0f) == 0 {
+            return None;
+        }
+        let mut idx = 1usize;
+        let mut out = Self::default();
+        for bit in 0u8..4 {
+            if (mask & (1u8 << bit)) != 0 {
+                let slice = payload.get(idx..idx + 2)?;
+                idx += 2;
+                let v = u16::from_le_bytes([slice[0], slice[1]]);
+                match bit {
+                    0 => out.svd_fuel_rate_raw = Some(v),
+                    1 => out.svd_fuel_ieloop_raw = Some(v),
+                    2 => out.regen_power_iel_raw = Some(v),
+                    3 => out.elec_load_iel_raw = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0179` (`MSG_IELOOP_FLOW`, 1B mask `0x01`, 3 B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IeloopFlowFrame {
+    pub energy_flow_state: Option<u8>,
+    pub cap_soc_level: Option<u8>,
+}
+
+impl IeloopFlowFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x80) != 0 || (mask & 0x01) == 0 || payload.len() < 3 {
+            return None;
+        }
+        let energy_flow_state = (payload[1] <= 15).then_some(payload[1]);
+        let cap_soc_level = (payload[2] <= 8).then_some(payload[2]);
+        if energy_flow_state.is_none() && cap_soc_level.is_none() {
+            return None;
+        }
+        Some(Self {
+            energy_flow_state,
+            cap_soc_level,
+        })
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0112` (`MSG_REGEN_CONTROL`, 1B mask, `b1:0xDC11` 5 B).
+///
+/// Guards against `mask == 0x01` (`2 B` `VWM_STATE_OF_REGEN_PID` frames) and handles both
+/// `mask == 0x02` (`b1` at `payload[1..6]`) and `mask == 0x03` (`b0` 1 B + `b1` at `payload[2..7]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegenControlFrame {
+    pub regen_ctl_stat: Option<u8>,
+    pub cap_soc_pct_warn: Option<u8>,
+}
+
+impl RegenControlFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x80) != 0 || (mask & 0x02) == 0 {
+            return None;
+        }
+        let off = 1 + usize::from((mask & 0x01) != 0);
+        if payload.len() < off + 5 {
+            return None;
+        }
+        let regen_ctl_stat = (payload[off] != 0xff).then_some(payload[off]);
+        let cap_soc_pct_warn = (payload[off + 1] <= 100).then_some(payload[off + 1]);
+        if regen_ctl_stat.is_none() && cap_soc_pct_warn.is_none() {
+            return None;
+        }
+        Some(Self {
+            regen_ctl_stat,
+            cap_soc_pct_warn,
+        })
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0108` (`MSG_EATC_SIS_GROUP`, strictly `mask=0x01` 8 B SISS).
+///
+/// Explicitly ignores `mask == 0x02` (`len = 9`) EATC HVAC frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SissStatusFrame {
+    pub siss_status: u8,
+    pub lamp_green: bool,
+    pub lamp_amber: bool,
+    pub siss_engine_state: u8,
+    pub deny_dpf: bool,
+    pub deny_nrange: bool,
+}
+
+impl SissStatusFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x80) != 0 || (mask & 0x01) == 0 || payload.len() < 8 {
+            return None;
+        }
+        Some(Self {
+            siss_status: payload[1],
+            lamp_green: payload[3] != 0,
+            lamp_amber: payload[4] != 0,
+            siss_engine_state: payload[5],
+            deny_dpf: payload[6] != 0,
+            deny_nrange: payload[7] != 0,
+        })
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0159` (`MSG_SISS_GROUP`, 2B cont mask `ff 1f`, 15 B).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SissGroupFrame {
+    pub deny_batt: Option<bool>,
+    pub deny_ac: Option<bool>,
+    pub deny_key_cabin: Option<bool>,
+    pub deny_steer: Option<bool>,
+    pub deny_brake: Option<bool>,
+    pub pt_ready: Option<bool>,
+    pub ready: Option<bool>,
+}
+
+impl SissGroupFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        const BIT_WIDTHS: [usize; 12] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1];
+        let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+        if mask == 0 {
+            return None;
+        }
+        let mut out = Self::default();
+        for (bit, &width) in BIT_WIDTHS.iter().enumerate() {
+            if (mask & (1u16 << bit)) != 0 {
+                let slice = payload.get(idx..idx + width)?;
+                idx += width;
+                match bit {
+                    2 => out.deny_batt = decode_amp_bool_flag(slice[0]),
+                    4 => out.deny_ac = decode_amp_bool_flag(slice[0]),
+                    5 => out.deny_key_cabin = decode_amp_bool_flag(slice[0]),
+                    6 => out.deny_steer = decode_amp_bool_flag(slice[0]),
+                    7 => out.deny_brake = decode_amp_bool_flag(slice[0]),
+                    8 => out.pt_ready = decode_amp_bool_flag(slice[0]),
+                    11 => out.ready = decode_amp_bool_flag(slice[0]),
+                    _ => {}
+                }
+            }
+        }
+        if out.deny_batt.is_none()
+            && out.deny_ac.is_none()
+            && out.deny_key_cabin.is_none()
+            && out.deny_steer.is_none()
+            && out.deny_brake.is_none()
+            && out.pt_ready.is_none()
+            && out.ready.is_none()
+        {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0175` (`MSG_IDM_CYL_STATE`, 1B mask, `b1:0xD802` 3 B packed).
+///
+/// Handles both `mask == 0x02` (`payload[1..4]`) and `mask == 0x03` (`payload[2..5]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdmCylStateFrame {
+    pub siss_engine_state: Option<u8>,
+    pub cyl_state: Option<u8>,
+}
+
+impl IdmCylStateFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x80) != 0 || (mask & 0x02) == 0 {
+            return None;
+        }
+        let off = 1 + usize::from((mask & 0x01) != 0);
+        if payload.len() < off + 3 {
+            return None;
+        }
+        let siss_engine_state = (payload[off + 1] != 0xff).then_some(payload[off + 1]);
+        let cyl_state = (payload[off + 2] <= 3).then_some(payload[off + 2]);
+        if siss_engine_state.is_none() && cyl_state.is_none() {
+            return None;
+        }
+        Some(Self {
+            siss_engine_state,
+            cyl_state,
+        })
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0121` (`MSG_ENGINE_CONF`, 1B mask `b0:0xDC25`, `b1:0xCB14`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineConfFrame {
+    pub fuel_type: Option<u8>,
+    pub ols_variant: Option<u8>,
+}
+
+impl EngineConfFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x80) != 0 || (mask & 0x03) == 0 {
+            return None;
+        }
+        let mut idx = 1usize;
+        let mut out = Self::default();
+        for bit in 0u8..2 {
+            if (mask & (1u8 << bit)) != 0 {
+                let v = *payload.get(idx)?;
+                idx += 1;
+                match bit {
+                    0 if v != 0xff => out.fuel_type = Some(v),
+                    1 if v != 0xff => out.ols_variant = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        if out.fuel_type.is_none() && out.ols_variant.is_none() {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0139` (`MSG_HEC_CUSTOMISED_1`, 2B cont mask `ff 7f`, 16 B).
+///
+/// Extracts `b9` (`payload[11]` on full mask `ff 7f`): `CstmzStat_Trip_Rst_Mde` (`0..=2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HecCustomised1Frame {
+    pub trip_reset_sync_mode: u8,
+}
+
+impl HecCustomised1Frame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+        if mask == 0 {
+            return None;
+        }
+        for bit in 0u16..14 {
+            if (mask & (1u16 << bit)) != 0 {
+                let v = *payload.get(idx)?;
+                idx += 1;
+                if bit == 9 && v <= 2 {
+                    return Some(Self {
+                        trip_reset_sync_mode: v,
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x011E` (`MSG_EATC_ENGINE_INFO`, 1B mask, `b1:0xD920` 10 B).
+///
+/// Handles both `mask == 0x02` (`b1` at `payload[1..11]`) and `mask == 0x03` (`b0` 2 B + `b1` at
+/// `payload[3..13]`), strictly ignoring `mask == 0x01` (`3 B` EATC-only frames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineOilInfoFrame {
+    pub oil_deteriorate_lvl: u8,
+    pub oil_level_monitor: Option<u8>,
+    pub oil_level_sens_warn: Option<u8>,
+}
+
+impl EngineOilInfoFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x80) != 0 || (mask & 0x02) == 0 {
+            return None;
+        }
+        let off = 1 + if (mask & 0x01) != 0 { 2 } else { 0 };
+        if payload.len() < off + 10 {
+            return None;
+        }
+        Some(Self {
+            oil_deteriorate_lvl: payload[off + 5],
+            oil_level_monitor: (payload[off + 8] != 0xff).then_some(payload[off + 8]),
+            oil_level_sens_warn: decode_amp_bool_flag(payload[off + 9]).map(u8::from),
+        })
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0157` (`MSG_PCM_WARNING_STATUS_2`, 1B mask `0x01`, 16 B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmWarningStatus2Frame {
+    pub oil_deterioration_warn: Option<u8>,
+    pub oil_deterioration_reset_echo: Option<u8>,
+    pub oil_deterioration_active: Option<u8>,
+}
+
+impl PcmWarningStatus2Frame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x80) != 0 || (mask & 0x01) == 0 || payload.len() < 16 {
+            return None;
+        }
+        let oil_deterioration_warn = (payload[7] != 0xff).then_some(payload[7]);
+        let oil_deterioration_reset_echo = (payload[8] != 0xff).then_some(payload[8]);
+        let oil_deterioration_active = (payload[11] != 0xff).then_some(payload[11]);
+        if oil_deterioration_warn.is_none()
+            && oil_deterioration_reset_echo.is_none()
+            && oil_deterioration_active.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            oil_deterioration_warn,
+            oil_deterioration_reset_echo,
+            oil_deterioration_active,
+        })
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0143` (`MSG_CLUSTER_WARNINGS`, 2B cont mask `ff 0f`, 13 B).
+///
+/// Extracts `MntSwtch_B_Actl` (`payload[3]` on full mask `ff 0f` = `0x07FF`, 11 × 1 B fields).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterWarningsFrame {
+    pub maint_wrench_active: u8,
+}
+
+impl ClusterWarningsFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+        if mask == 0 {
+            return None;
+        }
+        if mask == 0x0001 && payload.len() >= idx + 11 {
+            let v = payload[idx + 1];
+            return (v != 0xff).then_some(Self {
+                maint_wrench_active: v,
+            });
+        }
+        for bit in 0u16..11 {
+            if (mask & (1u16 << bit)) != 0 {
+                let v = *payload.get(idx)?;
+                idx += 1;
+                if bit == 1 && v != 0xff {
+                    return Some(Self {
+                        maint_wrench_active: v,
+                    });
+                }
+            }
+        }
+        None
     }
 }
 
@@ -1640,16 +2164,96 @@ impl VipLinkState {
                     if !delta.is_empty() {
                         out.push(HwBusEvent::Powertrain(delta));
                     }
+                    if f.odo_roll_count != 0xff || f.fuel_pulse != 0xff {
+                        out.push(HwBusEvent::EcoPulses {
+                            odo_roll_count: f.odo_roll_count,
+                            fuel_pulse: f.fuel_pulse,
+                        });
+                    }
+                }
+            }
+            MSG_EATC_SIS_GROUP => {
+                if let Some(siss) = SissStatusFrame::decode(p) {
+                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                        siss_status: Some(siss.siss_status),
+                        siss_engine_state: Some(siss.siss_engine_state),
+                        istop_lamp_green: Some(siss.lamp_green),
+                        istop_lamp_amber: Some(siss.lamp_amber),
+                        istop_deny_dpf: Some(siss.deny_dpf),
+                        istop_deny_nrange: Some(siss.deny_nrange),
+                        ..EcoBusDelta::default()
+                    }));
+                }
+            }
+            MSG_REGEN_CONTROL => {
+                if let Some(rc) = RegenControlFrame::decode(p) {
+                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                        regen_ctl_stat: rc.regen_ctl_stat,
+                        cap_soc_pct_warn: rc.cap_soc_pct_warn,
+                        ..EcoBusDelta::default()
+                    }));
+                }
+            }
+            MSG_EATC_ENGINE_INFO => {
+                if let Some(oil) = EngineOilInfoFrame::decode(p) {
+                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                        oil_deteriorate_lvl: Some(oil.oil_deteriorate_lvl),
+                        ..EcoBusDelta::default()
+                    }));
+                    out.push(HwBusEvent::MaintUpdate(MaintBusDelta {
+                        oil_deteriorate_raw: Some(oil.oil_deteriorate_lvl),
+                        oil_level_monitor: oil.oil_level_monitor,
+                        oil_level_sens_warn: oil.oil_level_sens_warn,
+                        ..MaintBusDelta::default()
+                    }));
+                }
+            }
+            MSG_ENGINE_CONF => {
+                if let Some(ec) = EngineConfFrame::decode(p) {
+                    if ec.fuel_type.is_some() {
+                        out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                            fuel_type_primary: ec.fuel_type,
+                            ..EcoBusDelta::default()
+                        }));
+                    }
+                    out.push(HwBusEvent::MaintUpdate(MaintBusDelta {
+                        fuel_type: ec.fuel_type,
+                        ols_variant: ec.ols_variant,
+                        ..MaintBusDelta::default()
+                    }));
                 }
             }
             MSG_GCC_TELEMETRY => {
                 if let Some(f) = GccTelemetryFrame::decode(p) {
-                    if let GccTelemetryFrame::RuntimeVoltage {
-                        global_real_time_ds: Some(ds),
-                        ..
-                    } = f
-                    {
-                        out.push(HwBusEvent::GlobalRealTimeDs(ds));
+                    match f {
+                        GccTelemetryFrame::RuntimeVoltage {
+                            global_real_time_ds: Some(ds),
+                            ..
+                        } => {
+                            out.push(HwBusEvent::GlobalRealTimeDs(ds));
+                        }
+                        GccTelemetryFrame::RegenAmpRoof {
+                            regen_type,
+                            bisg_type,
+                            ..
+                        } => {
+                            if regen_type.is_some() || bisg_type.is_some() {
+                                out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                                    regen_type,
+                                    bisg_type,
+                                    ..EcoBusDelta::default()
+                                }));
+                            }
+                        }
+                        GccTelemetryFrame::VehicleSpec {
+                            engine_fuel_cap: Some(fuel_cap),
+                        } => {
+                            out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                                fuel_type_fallback: Some(fuel_cap),
+                                ..EcoBusDelta::default()
+                            }));
+                        }
+                        _ => {}
                     }
                     let delta = f.to_powertrain_delta();
                     if !delta.is_empty() {
@@ -1659,24 +2263,126 @@ impl VipLinkState {
             }
             MSG_HEC_DISP_CONFIG => {
                 if let Some(cfg) = HecDispConfigFrame::decode(p) {
-                    out.push(HwBusEvent::HudEquipment {
-                        equipped: cfg.hud_equipped,
-                        active: None,
-                        hud_type: None,
-                        version_status: cfg.hud_version_status,
+                    if cfg.hud_equipped.is_some()
+                        || cfg.hud_version_status.is_some()
+                        || cfg.dist_unit_cfg.is_some()
+                    {
+                        out.push(HwBusEvent::HudEquipment {
+                            equipped: cfg.hud_equipped,
+                            active: None,
+                            hud_type: None,
+                            version_status: cfg.hud_version_status,
+                            dist_unit_cfg: cfg.dist_unit_cfg,
+                        });
+                    }
+                    let eco = EcoBusDelta {
                         dist_unit_cfg: cfg.dist_unit_cfg,
-                    });
+                        avg_fuel_rst_hec: cfg.avg_fuel_rst_hec,
+                        cluster_avg_fuel_raw: cfg.cluster_avg_fuel_raw,
+                        ..EcoBusDelta::default()
+                    };
+                    if !eco.is_empty() {
+                        out.push(HwBusEvent::EcoUpdate(eco));
+                    }
                 }
             }
             MSG_HEC_DISP_STATUS => {
                 if let Some(st) = HecDispStatusFrame::decode(p) {
-                    out.push(HwBusEvent::HudEquipment {
-                        equipped: None,
-                        active: st.hud_active,
-                        hud_type: st.hud_type,
-                        version_status: None,
-                        dist_unit_cfg: None,
-                    });
+                    if st.hud_active.is_some() || st.hud_type.is_some() {
+                        out.push(HwBusEvent::HudEquipment {
+                            equipped: None,
+                            active: st.hud_active,
+                            hud_type: st.hud_type,
+                            version_status: None,
+                            dist_unit_cfg: None,
+                        });
+                    }
+                    if st.fuel_unit_cfg.is_some() {
+                        out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                            fuel_unit_cfg: st.fuel_unit_cfg,
+                            ..EcoBusDelta::default()
+                        }));
+                    }
+                }
+            }
+            MSG_HEC_CUSTOMISED_1 => {
+                if let Some(hc) = HecCustomised1Frame::decode(p) {
+                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                        trip_reset_sync_mode: Some(hc.trip_reset_sync_mode),
+                        ..EcoBusDelta::default()
+                    }));
+                }
+            }
+            MSG_CLUSTER_WARNINGS => {
+                if let Some(cw) = ClusterWarningsFrame::decode(p) {
+                    out.push(HwBusEvent::MaintUpdate(MaintBusDelta {
+                        maint_wrench_active: Some(cw.maint_wrench_active),
+                        ..MaintBusDelta::default()
+                    }));
+                }
+            }
+            MSG_IELOOP_BARS => {
+                if let Some(bars) = IeloopBarsFrame::decode(p) {
+                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                        regen_bar_lvl: bars.regen_bar_lvl,
+                        cap_charge_bar_lvl: bars.cap_charge_bar_lvl,
+                        cap_to_elec_active: bars.cap_to_elec_active,
+                        ..EcoBusDelta::default()
+                    }));
+                }
+            }
+            MSG_IELOOP_TOTALS => {
+                if let Some(tot) = IeloopTotalsFrame::decode(p) {
+                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                        svd_fuel_rate_raw: tot.svd_fuel_rate_raw,
+                        svd_fuel_ieloop_raw: tot.svd_fuel_ieloop_raw,
+                        regen_power_iel_raw: tot.regen_power_iel_raw,
+                        elec_load_iel_raw: tot.elec_load_iel_raw,
+                        is_continuous_tick: true,
+                        ..EcoBusDelta::default()
+                    }));
+                }
+            }
+            MSG_PCM_WARNING_STATUS_2 => {
+                if let Some(w2) = PcmWarningStatus2Frame::decode(p) {
+                    out.push(HwBusEvent::MaintUpdate(MaintBusDelta {
+                        oil_deterioration_warn: w2.oil_deterioration_warn,
+                        oil_deterioration_reset_echo: w2.oil_deterioration_reset_echo,
+                        oil_deterioration_active: w2.oil_deterioration_active,
+                        ..MaintBusDelta::default()
+                    }));
+                }
+            }
+            MSG_SISS_GROUP => {
+                if let Some(sg) = SissGroupFrame::decode(p) {
+                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                        istop_deny_batt: sg.deny_batt,
+                        istop_deny_ac: sg.deny_ac,
+                        istop_deny_key_cabin: sg.deny_key_cabin,
+                        istop_deny_steer: sg.deny_steer,
+                        istop_deny_brake: sg.deny_brake,
+                        istop_pt_ready: sg.pt_ready,
+                        istop_ready: sg.ready,
+                        ..EcoBusDelta::default()
+                    }));
+                }
+            }
+            MSG_IDM_CYL_STATE => {
+                if let Some(cyl) = IdmCylStateFrame::decode(p) {
+                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                        siss_engine_state: cyl.siss_engine_state,
+                        cyl_state: cyl.cyl_state,
+                        ..EcoBusDelta::default()
+                    }));
+                }
+            }
+            MSG_IELOOP_FLOW => {
+                if let Some(fl) = IeloopFlowFrame::decode(p) {
+                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                        energy_flow_state: fl.energy_flow_state,
+                        cap_soc_level: fl.cap_soc_level,
+                        ..EcoBusDelta::default()
+                    }));
                 }
             }
             MSG_HEC_MULTI_SWITCH_FUEL => {
@@ -3513,10 +4219,16 @@ mod tests {
                     && pt.baro_kpa == Some(98)
                     && pt.engine_rpm == Some(1_478)
         )));
-        // SNA coolant 0xFF and baro 0x00/0xFF fail closed cleanly without clobbering state.
+        // SNA coolant 0xFF and baro 0x00/0xFF emit zero Powertrain delta (valid 0x00 pulses still
+        // emit EcoPulses), while all-0xFF SNA emits an empty event vector cleanly.
         let raw_107_sna = [0x0f, 0xff, 0x00, 0x00, 0xff];
         assert!(link
             .handle_rx(roundtrip_wire(MSG_POWERTRAIN_DATA, &raw_107_sna), 1_150)
+            .iter()
+            .all(|e| !matches!(e, HwBusEvent::Powertrain(_))));
+        let raw_107_all_sna = [0x0f, 0xff, 0xff, 0xff, 0xff];
+        assert!(link
+            .handle_rx(roundtrip_wire(MSG_POWERTRAIN_DATA, &raw_107_all_sna), 1_160)
             .is_empty());
 
         // 3. 0x0123 (GccTelemetry, u16 LE sub-opcodes):
@@ -5379,33 +6091,46 @@ mod tests {
         assert_eq!(HecDispStatusFrame::decode(&[0x01, 0x00]), None);
         assert_eq!(HecDispStatusFrame::decode(&[0xff, 0x1f, 0x00, 0x00]), None);
 
-        // 3. VipLinkState roundtrip dispatches HwBusEvent::HudEquipment for both 0x0124 & 0x0134
+        // 3. VipLinkState roundtrip dispatches HwBusEvent::HudEquipment + EcoUpdate for 0x0124 & 0x0134
         let roundtrip =
             |id, data: &[u8]| match VipFrame::decode(&VipMessage::new(id, data).encode()) {
                 VipFrame::Data(m) => m,
                 other => panic!("unexpected frame: {other:?}"),
             };
         let mut link = VipLinkState::new();
+        let rx_124 = link.handle_rx(roundtrip(MSG_HEC_DISP_CONFIG, &golden_0124), 500);
         assert_eq!(
-            link.handle_rx(roundtrip(MSG_HEC_DISP_CONFIG, &golden_0124), 500),
-            vec![HwBusEvent::HudEquipment {
+            rx_124[0],
+            HwBusEvent::HudEquipment {
                 equipped: Some(true),
                 active: None,
                 hud_type: None,
                 version_status: Some(1),
                 dist_unit_cfg: Some(2),
-            }]
+            }
         );
+        assert!(matches!(
+            rx_124[1],
+            HwBusEvent::EcoUpdate(d)
+                if d.dist_unit_cfg == Some(2)
+                    && d.avg_fuel_rst_hec == Some(false)
+                    && d.cluster_avg_fuel_raw == Some(0x0319)
+        ));
+        let rx_134 = link.handle_rx(roundtrip(MSG_HEC_DISP_STATUS, &golden_0134), 510);
         assert_eq!(
-            link.handle_rx(roundtrip(MSG_HEC_DISP_STATUS, &golden_0134), 510),
-            vec![HwBusEvent::HudEquipment {
+            rx_134[0],
+            HwBusEvent::HudEquipment {
                 equipped: None,
                 active: Some(true),
                 hud_type: Some(0),
                 version_status: None,
                 dist_unit_cfg: None,
-            }]
+            }
         );
+        assert!(matches!(
+            rx_134[1],
+            HwBusEvent::EcoUpdate(d) if d.fuel_unit_cfg == Some(0)
+        ));
 
         // 4. Outbound VIP TX encodings for 0x0132, 0x0145 (DE5E & DE5F), and 0x0156 (FE62)
         assert_eq!(
@@ -5441,5 +6166,443 @@ mod tests {
             format_hw_command_wire_hex(HwBusCommand::HudClearLanes),
             "0156:fe620000000000000000"
         );
+    }
+
+    #[test]
+    fn wave28_real_car_corpus_eco_and_maint_rx_decoders() {
+        use mzd_protocol::{
+            HalCommand, HalEvent, EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT,
+            EEM_VALID_EQUIP_FLAGS, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
+            EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS,
+            EEM_VALID_ISTOP_STATE, EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES, EEM_VALID_UNITS,
+            ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_LAMP_AMBER, MAINT_VALID_FUEL_TYPE,
+            MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+            MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN,
+            MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN,
+            MAINT_VALID_OLS_VARIANT,
+        };
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        let roundtrip =
+            |id, data: &[u8]| match VipFrame::decode(&VipMessage::new(id, data).encode()) {
+                VipFrame::Data(m) => m,
+                other => panic!("unexpected frame: {other:?}"),
+            };
+
+        let mut link = VipLinkState::new();
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+
+        // Negative / mask-discrimination unit assertions first:
+        // - 0x0108 mask=0x02 (9B EATC HVAC) MUST be ignored; mask=0x01 (8B SISS) decoded.
+        assert_eq!(
+            SissStatusFrame::decode(&[0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00]),
+            None
+        );
+        // - 0x0112 mask=0x01 (2B VWM_STATE_OF_REGEN_PID) ignored; mask=0x03 shifts b1 by +1 B.
+        assert_eq!(RegenControlFrame::decode(&[0x01, 0x02]), None);
+        let rc_both = RegenControlFrame::decode(&[0x03, 0x00, 0x02, 0x55, 0x04, 0x00, 0x00])
+            .expect("0x0112 mask=0x03");
+        assert_eq!(rc_both.regen_ctl_stat, Some(2));
+        assert_eq!(rc_both.cap_soc_pct_warn, Some(0x55)); // 85%
+                                                          // - 0x011E mask=0x01 (3B EATC slope) ignored; mask=0x03 shifts b1 by +2 B.
+        assert_eq!(EngineOilInfoFrame::decode(&[0x01, 0x1c, 0x01]), None);
+        let oil_both = EngineOilInfoFrame::decode(&[
+            0x03, 0x1c, 0x01, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x09, 0x02, 0x2a, 0x04, 0x01,
+        ])
+        .expect("0x011E mask=0x03");
+        assert_eq!(oil_both.oil_deteriorate_lvl, 9); // 80%
+        assert_eq!(oil_both.oil_level_monitor, Some(4));
+        assert_eq!(oil_both.oil_level_sens_warn, Some(1));
+        // - 0x0175 mask=0x01 (2B) ignored; mask=0x03 shifts b1 by +1 B.
+        assert_eq!(IdmCylStateFrame::decode(&[0x01, 0x00]), None);
+        let cyl_both =
+            IdmCylStateFrame::decode(&[0x03, 0x00, 0x00, 0x02, 0x03]).expect("0x0175 mask=0x03");
+        assert_eq!(cyl_both.siss_engine_state, Some(2));
+        assert_eq!(cyl_both.cyl_state, Some(3));
+
+        // Feed verbatim real-car corpus frames for all 16 MsgIDs end-to-end!
+        // 1. 0x0107 real-car pulses + mod-255 wraparound (250 -> 5 = +10) + 0xFF SNA ignored.
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip(MSG_POWERTRAIN_DATA, &[0x0f, 0x49, 0x00, 0x0e, 0x30]),
+                1_000,
+            ),
+            1_000,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip(MSG_POWERTRAIN_DATA, &[0x0f, 0x49, 0xfa, 0x0f, 0x30]),
+                1_050,
+            ),
+            1_050,
+        );
+        // Within 200 ms continuous throttle -> suppressed until >= 1_200 ms!
+        let throttled = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip(MSG_POWERTRAIN_DATA, &[0x0f, 0x49, 0x05, 0x10, 0x30]),
+                1_100,
+            ),
+            1_100,
+        );
+        assert!(
+            !throttled
+                .hal_events
+                .iter()
+                .any(|e| matches!(e, HalEvent::EnergyEconomy(_))),
+            "continuous 0x0107 updates within 200 ms must be throttled to <= 5 Hz"
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip(MSG_POWERTRAIN_DATA, &[0x0f, 0x49, 0xff, 0xff, 0x30]),
+                1_150,
+            ),
+            1_150,
+        );
+        // Tick at 1_200 ms flushes unwrapped odo (0->250=+250, 250->5=+10 => 260) & fuel (14->15->16 => 2)!
+        let flushed = eng.tick(1_200);
+        let eem_p = flushed
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::EnergyEconomy(v) => Some(*v),
+                _ => None,
+            })
+            .expect("throttled 0x0107 pulses flush at +200 ms");
+        assert_eq!(eem_p.odo_pulse_total, 260);
+        assert_eq!(eem_p.fuel_pulse_total, 2);
+        assert_ne!(eem_p.valid_mask & EEM_VALID_PULSES, 0);
+
+        // 2..16. Verbatim real-car corpus frames:
+        let corpus_frames: &[(u16, &[u8], u64)] = &[
+            // 0x0124: cluster_avg_fuel_raw = 0x0319 (793 = 7.93 L/100km), dist_unit_cfg = 2 (mi)
+            (
+                MSG_HEC_DISP_CONFIG,
+                &[
+                    0xff, 0x3f, 0x04, 0x02, 0x00, 0x02, 0x00, 0x00, 0x0e, 0x01, 0x01, 0x19, 0x03,
+                    0x00, 0x01, 0x00,
+                ],
+                1_500,
+            ),
+            // 0x0134: b11 fuel_unit_cfg = 0
+            (
+                MSG_HEC_DISP_STATUS,
+                &[
+                    0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+                    0x00,
+                ],
+                1_510,
+            ),
+            // 0x0147: regen_bar_lvl=6, cap_charge_bar_lvl=2, cap_to_elec_active=0
+            (MSG_IELOOP_BARS, &[0x07, 0x06, 0x02, 0x00], 1_520),
+            // 0x0149: svd_fuel_rate_raw=0x7ef4 (32500), svd_ieloop=0, regen_pwr=0, elec_load=0x0242 (578 W)
+            (
+                MSG_IELOOP_TOTALS,
+                &[0x0f, 0xf4, 0x7e, 0x00, 0x00, 0x00, 0x00, 0x42, 0x02],
+                1_530,
+            ),
+            // 0x0179: energy_flow_state=0, cap_soc_level=0; followed by keep-prior sentinel 8!
+            (MSG_IELOOP_FLOW, &[0x01, 0x00, 0x00], 1_540),
+            (MSG_IELOOP_FLOW, &[0x01, 0x03, 0x05], 1_550),
+            (MSG_IELOOP_FLOW, &[0x01, 0x03, 0x08], 1_560), // keep-prior sentinel 8 keeps 5!
+            // 0x0112: mask=0x02, regen_ctl_stat=1, cap_soc_pct_warn=0x26 (38%)
+            (
+                MSG_REGEN_CONTROL,
+                &[0x02, 0x01, 0x26, 0x00, 0x00, 0x00],
+                1_570,
+            ),
+            // 0x0108: mask=0x01, siss_status=0, lamp_amber=1, siss_engine_state=1
+            (
+                MSG_EATC_SIS_GROUP,
+                &[0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00],
+                1_580,
+            ),
+            // 0x0159: ff 1f, deny_batt=1 (p[4]), deny_ac=1 (p[6]), ready=0 (p[14])
+            (
+                MSG_SISS_GROUP,
+                &[
+                    0xff, 0x1f, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00,
+                ],
+                1_590,
+            ),
+            // 0x0175: mask=0x02, siss_engine_state=3, cyl_state=0
+            (MSG_IDM_CYL_STATE, &[0x02, 0x00, 0x03, 0x00], 1_600),
+            // 0x0123 0xC000: GlobalRealTime deciseconds (`0xC060BC3B`) + 14.5 V
+            (
+                MSG_GCC_TELEMETRY,
+                &[0x00, 0xc0, 0x3b, 0xbc, 0x60, 0xc0, 0x07, 0x3a],
+                1_610,
+            ),
+            // 0x0123 0xC103: engine_fuel_cap=2 (fallback)
+            (
+                MSG_GCC_TELEMETRY,
+                &[0x03, 0xc1, 0x01, 0x02, 0x03, 0x02, 0x00, 0x01, 0x01],
+                1_620,
+            ),
+            // 0x0123 0xBF10: regen_type=1, amp_type=1, bisg_type=0
+            (
+                MSG_GCC_TELEMETRY,
+                &[
+                    0x10, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00,
+                ],
+                1_630,
+            ),
+            // 0x0121: primary fuel_type=1 (overrides 0xC103 fallback 2!), ols_variant=2
+            (MSG_ENGINE_CONF, &[0x03, 0x01, 0x02], 1_640),
+            // 0x0139: ff 7f, b9 (p[11]) trip_reset_sync_mode = 1
+            (
+                MSG_HEC_CUSTOMISED_1,
+                &[
+                    0xff, 0x7f, 0x02, 0x03, 0x01, 0x02, 0x03, 0x03, 0x02, 0x03, 0x00, 0x01, 0x00,
+                    0x00, 0x00, 0x00,
+                ],
+                1_650,
+            ),
+            // 0x011E: real-car non-flexible SNA oil_deteriorate_lvl=0x0f -> pct=0xFF, valid bit cleared
+            (
+                MSG_EATC_ENGINE_INFO,
+                &[
+                    0x02, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x02, 0x2a, 0x00, 0x00,
+                ],
+                1_660,
+            ),
+            // 0x0157: real-car PCM Warning Status 2 (all 0 on p[7], p[8], p[11])
+            (
+                MSG_PCM_WARNING_STATUS_2,
+                &[
+                    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x01,
+                ],
+                1_670,
+            ),
+            // 0x0143: real-car Cluster Warnings (ff 0f, p[3] = 0x00 maint_wrench_active=0)
+            (
+                MSG_CLUSTER_WARNINGS,
+                &[
+                    0xff, 0x0f, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x25, 0x00,
+                ],
+                1_680,
+            ),
+        ];
+
+        for &(msg_id, payload, ts) in corpus_frames {
+            let evs = link.handle_rx(roundtrip(msg_id, payload), ts);
+            let _ = eng.on_bus_events(&evs, ts);
+        }
+
+        // Verify full Eco snapshot after all real-car corpus frames!
+        let eco = eng.eco.eco_snapshot().expect("eco snapshot populated");
+        let all_eem_bits = EEM_VALID_PULSES
+            | EEM_VALID_CLUSTER_AVG
+            | EEM_VALID_IELOOP_BARS
+            | EEM_VALID_IELOOP_TOTALS
+            | EEM_VALID_IELOOP_FLOW
+            | EEM_VALID_IELOOP_WARN
+            | EEM_VALID_ISTOP_STATE
+            | EEM_VALID_ISTOP_READINESS
+            | EEM_VALID_CYL_DEACT
+            | EEM_VALID_UNITS
+            | EEM_VALID_EQUIP_FLAGS
+            | EEM_VALID_OIL_DETERIOR;
+        assert_eq!(eco.valid_mask, all_eem_bits);
+        assert_eq!(eco.cluster_avg_fuel_raw, 793);
+        assert_eq!(eco.svd_fuel_rate_raw, 32_500);
+        assert_eq!(eco.elec_load_iel_raw, 578);
+        assert_eq!(eco.regen_bar_lvl, 6);
+        assert_eq!(eco.cap_charge_bar_lvl, 2);
+        assert_eq!(eco.energy_flow_state, 3);
+        assert_eq!(
+            eco.cap_soc_level, 5,
+            "0x0179 sentinel 8 must keep prior SOC 5"
+        );
+        assert_eq!(eco.cap_soc_pct_warn, 38);
+        assert_eq!(eco.siss_status, 0);
+        assert_eq!(eco.siss_engine_state, 3);
+        assert_eq!(eco.cyl_state, 0);
+        assert_eq!(
+            eco.istop_flags,
+            ISTOP_FLAG_DENY_BATT | ISTOP_FLAG_DENY_AC | ISTOP_FLAG_LAMP_AMBER
+        );
+        assert_eq!(eco.dist_unit_cfg, 2);
+        assert_eq!(eco.fuel_unit_cfg, 0);
+        assert_eq!(eco.regen_type, 1);
+        assert_eq!(eco.bisg_type, 0);
+        assert_eq!(
+            eco.fuel_type, 1,
+            "0x0121 primary fuel_type overrides 0xC103 fallback"
+        );
+        assert_eq!(eco.oil_deteriorate_lvl, 0x0f);
+        assert_eq!(eco.trip_reset_sync_mode, 1);
+        assert_eq!(eng.last_global_real_time_ds(), Some((0xc060_bc3b, 1_610)));
+
+        // Verify Maintenance snapshot with non-flexible SNA 0x0F first (OIL_DTR_PCT cleared, pct=0xFF).
+        let maint_sna = eng.eco.maint_snapshot().expect("maint snapshot");
+        assert_eq!(maint_sna.valid_mask & MAINT_VALID_OIL_DTR_PCT, 0);
+        assert_eq!(maint_sna.oil_deterioration_pct, 0xff);
+        assert_ne!(maint_sna.valid_mask & MAINT_VALID_OIL_DTR_WARN, 0);
+        assert_ne!(maint_sna.valid_mask & MAINT_VALID_OIL_DTR_ACTIVE, 0);
+        assert_ne!(maint_sna.valid_mask & MAINT_VALID_OIL_DTR_RESET_ECHO, 0);
+        assert_ne!(maint_sna.valid_mask & MAINT_VALID_OIL_LEVEL_MONITOR, 0);
+        assert_ne!(maint_sna.valid_mask & MAINT_VALID_OIL_LEVEL_SENS_WARN, 0);
+        assert_ne!(maint_sna.valid_mask & MAINT_VALID_MAINT_WRENCH, 0);
+        assert_ne!(maint_sna.valid_mask & MAINT_VALID_FUEL_TYPE, 0);
+        assert_ne!(maint_sna.valid_mask & MAINT_VALID_OLS_VARIANT, 0);
+        assert_eq!(maint_sna.fuel_type, 1);
+        assert_eq!(maint_sna.ols_variant, 2);
+
+        // Now feed valid Flexible Oil Life 0x011E (raw=8 -> 70%, raw=11 -> 100%, raw=1 -> 0%).
+        for (raw, expected_pct) in [(1u8, 0u8), (8, 70), (11, 100)] {
+            let evs = link.handle_rx(
+                roundtrip(
+                    MSG_EATC_ENGINE_INFO,
+                    &[
+                        0x02, 0x2e, 0x00, 0x00, 0x00, 0x00, raw, 0x02, 0x2a, 0x05, 0x00,
+                    ],
+                ),
+                2_000 + u64::from(raw) * 10,
+            );
+            let _ = eng.on_bus_events(&evs, 2_000 + u64::from(raw) * 10);
+            let m = eng.eco.maint_snapshot().unwrap();
+            assert_ne!(m.valid_mask & MAINT_VALID_OIL_DTR_PCT, 0);
+            assert_eq!(m.oil_deterioration_pct, expected_pct);
+        }
+
+        // Verify FlightRecorder captured concise `[eco]` and `[maint]` entries!
+        let (_, dump) = eng.handle_command(HalCommand::DumpFlightRecorder, 3_000);
+        let log: String = dump
+            .unicast_events
+            .iter()
+            .filter_map(|e| match e {
+                HalEvent::FlightRecorder { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(log.contains("[eco] "), "flight log missing [eco]:\n{log}");
+        assert!(
+            log.contains("[maint] "),
+            "flight log missing [maint]:\n{log}"
+        );
+    }
+
+    #[test]
+    fn wave28_maintenance_action_tx_wire_codecs_and_oil_reset_safety_03() {
+        use mzd_protocol::{
+            MaintenanceAction, MAINT_ACTION_POLL_ENGINE_CONF, MAINT_ACTION_RESET_AVG_FUEL,
+            MAINT_ACTION_RESET_OIL_CHANGE, MAINT_ACTION_RESET_OIL_DETERIORATION,
+            MAINT_ACTION_RESET_SCHEDULED_MAINT, MAINT_ACTION_RESET_TIRE_ROTATION,
+            MAINT_ACTION_SET_OIL_MONITOR_MODE, MAINT_ACTION_SET_SCHEDULED_DIST,
+            MAINT_ACTION_SET_SCHEDULED_PERIOD,
+        };
+
+        // CRITICAL SAFETY INVARIANT: `ResetOilDeterioration` MUST ALWAYS encode `0x0131 [DD 4A 03]`
+        // regardless of caller `value_u8` — NEVER `0x01` (which disables Flexible Oil Monitor!).
+        for caller_val in [0u8, 1, 2, 3, 0xff] {
+            let wire =
+                format_hw_command_wire_hex(HwBusCommand::MaintenanceAction(MaintenanceAction {
+                    action: MAINT_ACTION_RESET_OIL_DETERIORATION,
+                    value_u8: caller_val,
+                    distance_u32: 0,
+                }));
+            assert_eq!(
+                wire, "0131:dd4a03",
+                "ResetOilDeterioration must ALWAYS encode 0131:dd4a03 (never 0x01!) for caller_val={caller_val}"
+            );
+            assert_ne!(wire, "0131:dd4a01");
+        }
+
+        // Exhaustive verification of all 9 MaintenanceAction encodings (0..=8):
+        let cases: &[(MaintenanceAction, &str)] = &[
+            (
+                MaintenanceAction {
+                    action: MAINT_ACTION_POLL_ENGINE_CONF,
+                    value_u8: 0,
+                    distance_u32: 0,
+                },
+                "01d5:2101",
+            ),
+            (
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_OIL_DETERIORATION,
+                    value_u8: 0,
+                    distance_u32: 0,
+                },
+                "0131:dd4a03",
+            ),
+            (
+                MaintenanceAction {
+                    action: MAINT_ACTION_SET_SCHEDULED_DIST,
+                    value_u8: 0,
+                    distance_u32: 0x0001_ffff,
+                },
+                "0145:d930ffff0100",
+            ),
+            (
+                MaintenanceAction {
+                    action: MAINT_ACTION_SET_SCHEDULED_PERIOD,
+                    value_u8: 67,
+                    distance_u32: 0,
+                },
+                "0145:d93143",
+            ),
+            (
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_SCHEDULED_MAINT,
+                    value_u8: 1,
+                    distance_u32: 0,
+                },
+                "0131:dd5201",
+            ),
+            (
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_TIRE_ROTATION,
+                    value_u8: 1,
+                    distance_u32: 0,
+                },
+                "0131:dd5301",
+            ),
+            (
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_OIL_CHANGE,
+                    value_u8: 1,
+                    distance_u32: 0,
+                },
+                "0131:dd5401",
+            ),
+            (
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_AVG_FUEL,
+                    value_u8: 1,
+                    distance_u32: 0,
+                },
+                "0131:dd4f01",
+            ),
+            (
+                MaintenanceAction {
+                    action: MAINT_ACTION_SET_OIL_MONITOR_MODE,
+                    value_u8: 1,
+                    distance_u32: 0,
+                },
+                "0131:dd4a01",
+            ),
+            (
+                MaintenanceAction {
+                    action: MAINT_ACTION_SET_OIL_MONITOR_MODE,
+                    value_u8: 2,
+                    distance_u32: 0,
+                },
+                "0131:dd4a02",
+            ),
+        ];
+        for &(act, expected_wire) in cases {
+            assert_eq!(
+                format_hw_command_wire_hex(HwBusCommand::MaintenanceAction(act)),
+                expected_wire,
+                "wire mismatch for {act:?}"
+            );
+        }
     }
 }

@@ -3,8 +3,8 @@
 //! and board-specific HAL adapters (such as `mzd-hal-mazda-gen1`).
 
 use mzd_protocol::{
-    AudioEqParam, CarKey, IgnitionState, MzdInputEvent, PowertrainTelemetry, RadioBand,
-    TimeObservation, VehicleGear,
+    AudioEqParam, CarKey, IgnitionState, MaintenanceAction, MzdInputEvent, PowertrainTelemetry,
+    RadioBand, TimeObservation, VehicleGear,
 };
 
 /// Decoded external-amp status frame (`0x019b` `AMP_Status_2` on Mazda Gen-1 Bose).
@@ -191,6 +191,119 @@ impl SoundSelectStatusSnapshot {
     }
 }
 
+/// Normalized partial delta for Mazda i-ELOOP / Fuel Economy / i-stop / Cylinder Deactivation
+/// telemetry (`EvtEnergyEconomy`, `0x001E`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EcoBusDelta {
+    pub cluster_avg_fuel_raw: Option<u16>,
+    pub avg_fuel_rst_hec: Option<bool>,
+    pub dist_unit_cfg: Option<u8>,
+    pub fuel_unit_cfg: Option<u8>,
+    pub regen_bar_lvl: Option<u8>,
+    pub cap_charge_bar_lvl: Option<u8>,
+    pub cap_to_elec_active: Option<u8>,
+    pub svd_fuel_rate_raw: Option<u16>,
+    pub svd_fuel_ieloop_raw: Option<u16>,
+    pub regen_power_iel_raw: Option<u16>,
+    pub elec_load_iel_raw: Option<u16>,
+    pub energy_flow_state: Option<u8>,
+    pub cap_soc_level: Option<u8>,
+    pub regen_ctl_stat: Option<u8>,
+    pub cap_soc_pct_warn: Option<u8>,
+    pub siss_status: Option<u8>,
+    pub siss_engine_state: Option<u8>,
+    pub istop_lamp_green: Option<bool>,
+    pub istop_lamp_amber: Option<bool>,
+    pub istop_deny_dpf: Option<bool>,
+    pub istop_deny_nrange: Option<bool>,
+    pub istop_ready: Option<bool>,
+    pub istop_pt_ready: Option<bool>,
+    pub istop_deny_batt: Option<bool>,
+    pub istop_deny_ac: Option<bool>,
+    pub istop_deny_key_cabin: Option<bool>,
+    pub istop_deny_steer: Option<bool>,
+    pub istop_deny_brake: Option<bool>,
+    pub cyl_state: Option<u8>,
+    pub regen_type: Option<u8>,
+    pub bisg_type: Option<u8>,
+    pub fuel_type_primary: Option<u8>,
+    pub fuel_type_fallback: Option<u8>,
+    pub oil_deteriorate_lvl: Option<u8>,
+    pub trip_reset_sync_mode: Option<u8>,
+    /// `true` for high-rate continuous frames (`0x0149`) that should be rate-limited (`<= 5 Hz`).
+    pub is_continuous_tick: bool,
+}
+
+impl EcoBusDelta {
+    pub const fn is_empty(&self) -> bool {
+        self.cluster_avg_fuel_raw.is_none()
+            && self.avg_fuel_rst_hec.is_none()
+            && self.dist_unit_cfg.is_none()
+            && self.fuel_unit_cfg.is_none()
+            && self.regen_bar_lvl.is_none()
+            && self.cap_charge_bar_lvl.is_none()
+            && self.cap_to_elec_active.is_none()
+            && self.svd_fuel_rate_raw.is_none()
+            && self.svd_fuel_ieloop_raw.is_none()
+            && self.regen_power_iel_raw.is_none()
+            && self.elec_load_iel_raw.is_none()
+            && self.energy_flow_state.is_none()
+            && self.cap_soc_level.is_none()
+            && self.regen_ctl_stat.is_none()
+            && self.cap_soc_pct_warn.is_none()
+            && self.siss_status.is_none()
+            && self.siss_engine_state.is_none()
+            && self.istop_lamp_green.is_none()
+            && self.istop_lamp_amber.is_none()
+            && self.istop_deny_dpf.is_none()
+            && self.istop_deny_nrange.is_none()
+            && self.istop_ready.is_none()
+            && self.istop_pt_ready.is_none()
+            && self.istop_deny_batt.is_none()
+            && self.istop_deny_ac.is_none()
+            && self.istop_deny_key_cabin.is_none()
+            && self.istop_deny_steer.is_none()
+            && self.istop_deny_brake.is_none()
+            && self.cyl_state.is_none()
+            && self.regen_type.is_none()
+            && self.bisg_type.is_none()
+            && self.fuel_type_primary.is_none()
+            && self.fuel_type_fallback.is_none()
+            && self.oil_deteriorate_lvl.is_none()
+            && self.trip_reset_sync_mode.is_none()
+    }
+}
+
+/// Normalized partial delta for Mazda Maintenance / Oil Life / Wrench telemetry
+/// (`EvtMaintenance`, `0x0021`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MaintBusDelta {
+    /// Raw `0x011E b1+5` `EEM_OIL_DETERIORATE_LEVEL` (`1..=11 -> 10*(raw-1)%`, else SNA `0xFF`).
+    pub oil_deteriorate_raw: Option<u8>,
+    pub oil_deterioration_warn: Option<u8>,
+    pub oil_deterioration_active: Option<u8>,
+    pub oil_deterioration_reset_echo: Option<u8>,
+    pub oil_level_monitor: Option<u8>,
+    pub oil_level_sens_warn: Option<u8>,
+    pub maint_wrench_active: Option<u8>,
+    pub fuel_type: Option<u8>,
+    pub ols_variant: Option<u8>,
+}
+
+impl MaintBusDelta {
+    pub const fn is_empty(&self) -> bool {
+        self.oil_deteriorate_raw.is_none()
+            && self.oil_deterioration_warn.is_none()
+            && self.oil_deterioration_active.is_none()
+            && self.oil_deterioration_reset_echo.is_none()
+            && self.oil_level_monitor.is_none()
+            && self.oil_level_sens_warn.is_none()
+            && self.maint_wrench_active.is_none()
+            && self.fuel_type.is_none()
+            && self.ols_variant.is_none()
+    }
+}
+
 /// Format raw wire bytes as compact lowercase hex (e.g. `a04d0201`) for flight-recorder logs.
 pub fn format_hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -274,6 +387,15 @@ pub enum HwBusEvent {
     },
     /// Independent normalized time observation (RTC, GNSS, or vehicle bus).
     TimeObservation(TimeObservation),
+    /// Raw mod-255 rolling odometer & fuel injection pulse counters (`0x0107` `p[2]`, `p[3]`; `0xFF` SNA).
+    EcoPulses {
+        odo_roll_count: u8,
+        fuel_pulse: u8,
+    },
+    /// Normalized partial delta for `EvtEnergyEconomy` (`0x001E`).
+    EcoUpdate(EcoBusDelta),
+    /// Normalized partial delta for `EvtMaintenance` (`0x0021`).
+    MaintUpdate(MaintBusDelta),
 }
 
 /// Board-neutral outbound hardware bus command translated by the board HAL into wire frames.
@@ -342,4 +464,7 @@ pub enum HwBusCommand {
     },
     /// Mazda ADD HUD clear lane guidance frame (`0x0156 [0xFE, 0x62, 0, 0, 0, 0, 0, 0, 0, 0]`, `10 B`).
     HudClearLanes,
+    /// Interlock-guarded maintenance poll or write action (`CmdMaintenanceAction`, `0x0142` ->
+    /// `0x01D5` / `0x0131` / `0x0145`).
+    MaintenanceAction(MaintenanceAction),
 }

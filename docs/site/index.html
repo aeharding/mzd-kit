@@ -2508,10 +2508,10 @@ cargo run --release --bin mzd-pack -- pack \
         <a class="cap-nav-link active" href="#cap-screen-and-camera" data-cap-nav="screen-and-camera"><span class="cap-nav-num">01</span><span class="cap-nav-text">Screen &amp; Camera</span><span class="cap-nav-count" data-cap-nav-count="screen-and-camera">7</span></a>
         <a class="cap-nav-link" href="#cap-controls-and-touch" data-cap-nav="controls-and-touch"><span class="cap-nav-num">02</span><span class="cap-nav-text">Controls &amp; Touch</span><span class="cap-nav-count" data-cap-nav-count="controls-and-touch">4</span></a>
         <a class="cap-nav-link" href="#cap-audio-and-radio" data-cap-nav="audio-and-radio"><span class="cap-nav-num">03</span><span class="cap-nav-text">Audio &amp; Radio</span><span class="cap-nav-count" data-cap-nav-count="audio-and-radio">5</span></a>
-        <a class="cap-nav-link" href="#cap-car-data-and-settings" data-cap-nav="car-data-and-settings"><span class="cap-nav-num">04</span><span class="cap-nav-text">Car Data &amp; Settings</span><span class="cap-nav-count" data-cap-nav-count="car-data-and-settings">8</span></a>
+        <a class="cap-nav-link" href="#cap-car-data-and-settings" data-cap-nav="car-data-and-settings"><span class="cap-nav-num">04</span><span class="cap-nav-text">Car Data &amp; Settings</span><span class="cap-nav-count" data-cap-nav-count="car-data-and-settings">9</span></a>
         <a class="cap-nav-link" href="#cap-power-and-storage" data-cap-nav="power-and-storage"><span class="cap-nav-num">05</span><span class="cap-nav-text">Power &amp; Storage</span><span class="cap-nav-count" data-cap-nav-count="power-and-storage">9</span></a>
         <a class="cap-nav-link" href="#cap-wireless-and-carplay" data-cap-nav="wireless-and-carplay"><span class="cap-nav-num">06</span><span class="cap-nav-text">Wireless &amp; CarPlay</span><span class="cap-nav-count" data-cap-nav-count="wireless-and-carplay">4</span></a>
-        <a class="cap-nav-link" href="#cap-still-decoding-and-limits" data-cap-nav="still-decoding-and-limits"><span class="cap-nav-num">07</span><span class="cap-nav-text">Still Decoding &amp; Limits</span><span class="cap-nav-count" data-cap-nav-count="still-decoding-and-limits">5</span></a>
+        <a class="cap-nav-link" href="#cap-still-decoding-and-limits" data-cap-nav="still-decoding-and-limits"><span class="cap-nav-num">07</span><span class="cap-nav-text">Still Decoding &amp; Limits</span><span class="cap-nav-count" data-cap-nav-count="still-decoding-and-limits">4</span></a>
       </div>
       <div class="cap-legend">
         <div class="nav-label">Verification</div>
@@ -2541,8 +2541,8 @@ cargo run --release --bin mzd-pack -- pack \
           <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">42</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="car" aria-pressed="false"><span class="cap-dot dot-car" aria-hidden="true"></span>Verified on car <span class="cap-count">22</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false"><span class="cap-dot dot-bench" aria-hidden="true"></span>Verified on bench <span class="cap-count">6</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">9</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false"><span class="cap-dot dot-gap" aria-hidden="true"></span>Still decoding <span class="cap-count">3</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">10</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false"><span class="cap-dot dot-gap" aria-hidden="true"></span>Still decoding <span class="cap-count">2</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="not-possible" aria-pressed="false"><span class="cap-dot dot-no" aria-hidden="true"></span>Gen-1 limit <span class="cap-count">2</span></button>
         </div>
         <label class="cap-search-wrap">
@@ -2836,7 +2836,7 @@ cargo run --release --bin mzd-pack -- pack \
           <span class="cap-chapter-num">Chapter 04</span>
           <div class="cap-chapter-title-row">
             <h2>Car Data &amp; Settings</h2>
-            <span class="cap-domain-count">8</span>
+            <span class="cap-domain-count">9</span>
           </div>
           <p>Live vehicle telemetry, headlights, customizable car preferences, and the windshield head-up display.</p>
         </header>
@@ -2929,6 +2929,21 @@ cargo run --release --bin mzd-pack -- pack \
                   <p class="cap-tech-body">Normalized <code>EvtTimeObservation</code> (<code>0x0014</code>) + <code>EvtGnssFix</code> (<code>0x0017</code>, 48 B + opt <code>TLV_NMEA_SENTENCE</code> <code>0x0019</code>) from read-only <code>/dev/ttymxc2</code> (<code>&amp;uart3</code>, ST Teseo II <code>STA8088</code> @ 115200 8N1, <code>DO_GPS_WAKEUP</code>/<code>DO_GPS_RESET</code> DTS hogs) + <code>CONFIG_RTC_DRV_SNVS=y</code>; direct root <code>clock_settime()</code> / <code>/dev/rtc0</code>.</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.2 &amp; §6.8 (0x0014/0x0017) in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings i-eloop, i-stop &amp; maintenance simulator only simulator only read live i-eloop capacitor power, fuel economy pulses, i-stop readiness flags, oil life percentage, and maintenance wrench state—and send interlock-guarded maintenance reset commands when parked. opt-in `guest_cap_extended_telemetry` (`1 &lt;&lt; 2`): `evtenergyeconomy` (`0x001e`, 48 b), `evtmaintenance` (`0x0021`, 24 b), and `cmdmaintenanceaction` (`0x0142`, 8 b, parked acc-on non-reverse interlock). decoded from 31-drive car corpus (`0x0107`/`0x0108`/`0x0112`/`0x011e`/`0x0121`/`0x0123`/`0x0124`/`0x0134`/`0x0139`/`0x0143`/`0x0147`/`0x0149`/`0x0157`/`0x0159`/`0x0175`/`0x0179`); live tx awaiting in-car verification (`#25`). car ↔ os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
+                <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
+              </div>
+              <h3 class="cap-card-title">i-ELOOP, i-stop &amp; maintenance</h3>
+              <p class="cap-card-desc">Read live i-ELOOP capacitor power, fuel economy pulses, i-stop readiness flags, oil life percentage, and maintenance wrench state—and send interlock-guarded maintenance reset commands when parked.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body">Opt-in <code>GUEST_CAP_EXTENDED_TELEMETRY</code> (<code>1 &lt;&lt; 2</code>): <code>EvtEnergyEconomy</code> (<code>0x001E</code>, 48 B), <code>EvtMaintenance</code> (<code>0x0021</code>, 24 B), and <code>CmdMaintenanceAction</code> (<code>0x0142</code>, 8 B, parked ACC-ON non-Reverse interlock). Decoded from 31-drive car corpus (<code>0x0107</code>/<code>0x0108</code>/<code>0x0112</code>/<code>0x011E</code>/<code>0x0121</code>/<code>0x0123</code>/<code>0x0124</code>/<code>0x0134</code>/<code>0x0139</code>/<code>0x0143</code>/<code>0x0147</code>/<code>0x0149</code>/<code>0x0157</code>/<code>0x0159</code>/<code>0x0175</code>/<code>0x0179</code>); live TX awaiting in-car verification (<code>#25</code>).</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.12 (0x001E/0x0021/0x0142) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="car data &amp; settings car customization settings simulator only simulator only toggle factory mazda convenience features like walk-away door locks, 3-blink turn signals, auto headlights, and rain-sensing wipers once verified on your car's trim. typed schema `vehiclesettingkey` (`key_id 1..=10`); `mzdd` fails closed (`unsupported`, `verified_bcm_mask = 0`) until trim-verified on live hardware. car ↔ os">
@@ -3190,7 +3205,7 @@ cargo run --release --bin mzd-pack -- pack \
           <span class="cap-chapter-num">Chapter 07</span>
           <div class="cap-chapter-title-row">
             <h2>Still Decoding &amp; Limits</h2>
-            <span class="cap-domain-count">5</span>
+            <span class="cap-domain-count">4</span>
           </div>
           <p>Honest boundaries: features Mazda's factory software has that we haven't decoded yet, plus permanent Gen-1 hardware and safety limits.</p>
         </header>
@@ -3225,21 +3240,6 @@ cargo run --release --bin mzd-pack -- pack \
                   <p class="cap-tech-body">Real-car captures contain ~115 distinct VIP RX MsgIDs (<code>0x0100..0x01ff</code>) with Tier-1 powertrain/chassis frames (<code>0x0100</code>/<code>0x0107</code>/<code>0x0118</code>/<code>0x0119</code>/<code>0x011a</code>/<code>0x011b</code>/<code>0x0123</code>/<code>0x015b</code>) now decoded; remaining body/comfort IDs tracked in <code>#8</code> (<code>docs/VIP_SPI_MAP.md</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="https://github.com/aeharding/mzd-kit/issues/8" target="_blank" rel="noopener" title="Issue #8">Track #8 &rarr;</a>
-              </div>
-            </article>
-            <article class="cap-card" data-status="stock-gap" data-search="still decoding &amp; limits maintenance &amp; i-eloop known in stock, not yet decoded still decoding view oil change, tire rotation, scheduled service reminders, and i-eloop energy data—and clear the dashboard maintenance wrench light. until decoded, apps can track reminders locally. stock `schedmaint` vbs module handles maintenance intervals, cluster wrench reset, and i-eloop over vehiclebus/bcm (`#25`); track intervals locally in `$mzd_guest_dir` meanwhile. car ↔ os">
-              <div class="cap-card-meta">
-                <span class="cap-badge dot-gap" title="Known in stock, not yet decoded"><span class="cap-dot" aria-hidden="true"></span>Still decoding</span>
-                <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
-              </div>
-              <h3 class="cap-card-title">Maintenance &amp; i-ELOOP</h3>
-              <p class="cap-card-desc">View oil change, tire rotation, scheduled service reminders, and i-ELOOP energy data—and clear the dashboard maintenance wrench light. Until decoded, apps can track reminders locally.</p>
-              <div class="cap-card-foot">
-                <details class="cap-tech">
-                  <summary>Technical details</summary>
-                  <p class="cap-tech-body">Stock <code>schedmaint</code> VBS module handles maintenance intervals, cluster wrench reset, and i-ELOOP over VehicleBus/BCM (<code>#25</code>); track intervals locally in <code>$MZD_GUEST_DIR</code> meanwhile.</p>
-                </details>
-                <a class="cap-spec-link" href="https://github.com/aeharding/mzd-kit/issues/25" target="_blank" rel="noopener" title="Issue #25">Track #25 &rarr;</a>
               </div>
             </article>
           </div>
@@ -4165,6 +4165,8 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0015</td><td><code>EvtUsbBundleReady</code> (<code>16 B</code> + TLVs) &mdash; verified removable USB OS bundle insert/remove notification</td></tr>
                 <tr><td class="num">0x0016</td><td><code>EvtPowertrain</code> (<code>32 B</code>) &mdash; merged powertrain, coolant, ambient, fuel, odometer &amp; EPAS telemetry</td></tr>
                 <tr><td class="num">0x0017</td><td><code>EvtGnssFix</code> (<code>48 B</code> + TLVs) &mdash; normalized onboard GNSS fix + bounded verified NMEA TLVs</td></tr>
+                <tr><td class="num">0x001E</td><td><code>EvtEnergyEconomy</code> (<code>48 B</code>) &mdash; opt-in i-ELOOP, fuel economy, i-stop &amp; cylinder telemetry</td></tr>
+                <tr><td class="num">0x0021</td><td><code>EvtMaintenance</code> (<code>24 B</code>) &mdash; opt-in oil life %, oil level, wrench &amp; engine config</td></tr>
                 <tr><td class="num">0x00FF</td><td><code>Ack</code> (<code>0 B</code>) &mdash; status, correlation id, PERSISTED &amp; opt DETAIL_TEXT</td></tr>
                 <!-- generated:site-hal-events:end -->
               </tbody>
@@ -4197,6 +4199,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0131</td><td><code>CmdSetHudBrightness</code> &mdash; ADD HUD brightness 0..=100% (fail-closed)</td></tr>
                 <tr><td class="num">0x0132</td><td><code>CmdClearHud</code> &mdash; clear active ADD HUD guidance</td></tr>
                 <tr><td class="num">0x0140</td><td><code>CmdSetVehicleSetting</code> &mdash; write typed BCM vehicle setting (fail-closed)</td></tr>
+                <tr><td class="num">0x0142</td><td><code>CmdMaintenanceAction</code> &mdash; interlock-guarded oil/maintenance/fuel reset &amp; poll</td></tr>
                 <tr><td class="num">0x0150</td><td><code>CmdBtStartPairing</code> &mdash; open 120 s BT pairing + force bt_coex_state=1</td></tr>
                 <tr><td class="num">0x0151</td><td><code>CmdBtCancelPairing</code> &mdash; cancel BT pairing &amp; clear BT_PAIRING_ACTIVE</td></tr>
                 <tr><td class="num">0x0152</td><td><code>CmdBtRespondSsp</code> &mdash; accept/reject 6-digit Bluetooth SSP prompt</td></tr>

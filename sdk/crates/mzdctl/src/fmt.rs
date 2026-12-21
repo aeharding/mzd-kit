@@ -905,6 +905,34 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             }
             format!("[hal]   gnss_fix {}", parts.join(" "))
         }
+        HalEvent::EnergyEconomy(eem) => format!(
+            "[hal]   energy_economy mask=0x{:04x} odo_p={} fuel_p={} avg={} regen={}W load={}W soc={}% bars={}/{} flow={} istop=0x{:04x} cyl={}",
+            eem.valid_mask,
+            eem.odo_pulse_total,
+            eem.fuel_pulse_total,
+            eem.cluster_avg_fuel_raw,
+            eem.regen_power_iel_raw,
+            eem.elec_load_iel_raw,
+            eem.cap_soc_pct_warn,
+            eem.regen_bar_lvl,
+            eem.cap_charge_bar_lvl,
+            eem.energy_flow_state,
+            eem.istop_flags,
+            eem.cyl_state,
+        ),
+        HalEvent::Maintenance(m) => format!(
+            "[hal]   maintenance mask=0x{:04x} oil_pct={} warn={} active={} reset_echo={} oil_lvl={} sens_warn={} wrench={} fuel_type={} ols={}",
+            m.valid_mask,
+            m.oil_deterioration_pct,
+            m.oil_deterioration_warn,
+            m.oil_deterioration_active,
+            m.oil_deterioration_reset_echo,
+            m.oil_level_monitor,
+            m.oil_level_sens_warn,
+            m.maint_wrench_active,
+            m.fuel_type,
+            m.ols_variant,
+        ),
     }
 }
 
@@ -1246,5 +1274,46 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
                 nmea_json.join(","),
             )
         }
+        HalEvent::EnergyEconomy(eem) => format!(
+            "{{\"source\":\"hal\",\"type\":\"energy_economy\",\"valid_mask\":{},\"odo_pulse_total\":{},\"fuel_pulse_total\":{},\"cluster_avg_fuel_raw\":{},\"svd_fuel_rate_raw\":{},\"svd_fuel_ieloop_raw\":{},\"regen_power_iel_raw\":{},\"elec_load_iel_raw\":{},\"istop_flags\":{},\"regen_bar_lvl\":{},\"cap_charge_bar_lvl\":{},\"cap_to_elec_active\":{},\"energy_flow_state\":{},\"cap_soc_level\":{},\"cap_soc_pct_warn\":{},\"siss_status\":{},\"siss_engine_state\":{},\"cyl_state\":{},\"dist_unit_cfg\":{},\"fuel_unit_cfg\":{},\"regen_type\":{},\"bisg_type\":{},\"fuel_type\":{},\"oil_deteriorate_lvl\":{},\"trip_reset_sync_mode\":{}}}",
+            eem.valid_mask,
+            eem.odo_pulse_total,
+            eem.fuel_pulse_total,
+            eem.cluster_avg_fuel_raw,
+            eem.svd_fuel_rate_raw,
+            eem.svd_fuel_ieloop_raw,
+            eem.regen_power_iel_raw,
+            eem.elec_load_iel_raw,
+            eem.istop_flags,
+            eem.regen_bar_lvl,
+            eem.cap_charge_bar_lvl,
+            eem.cap_to_elec_active,
+            eem.energy_flow_state,
+            eem.cap_soc_level,
+            eem.cap_soc_pct_warn,
+            eem.siss_status,
+            eem.siss_engine_state,
+            eem.cyl_state,
+            eem.dist_unit_cfg,
+            eem.fuel_unit_cfg,
+            eem.regen_type,
+            eem.bisg_type,
+            eem.fuel_type,
+            eem.oil_deteriorate_lvl,
+            eem.trip_reset_sync_mode,
+        ),
+        HalEvent::Maintenance(m) => format!(
+            "{{\"source\":\"hal\",\"type\":\"maintenance\",\"valid_mask\":{},\"oil_deterioration_pct\":{},\"oil_deterioration_warn\":{},\"oil_deterioration_active\":{},\"oil_deterioration_reset_echo\":{},\"oil_level_monitor\":{},\"oil_level_sens_warn\":{},\"maint_wrench_active\":{},\"fuel_type\":{},\"ols_variant\":{}}}",
+            m.valid_mask,
+            m.oil_deterioration_pct,
+            m.oil_deterioration_warn,
+            m.oil_deterioration_active,
+            m.oil_deterioration_reset_echo,
+            m.oil_level_monitor,
+            m.oil_level_sens_warn,
+            m.maint_wrench_active,
+            m.fuel_type,
+            m.ols_variant,
+        ),
     }
 }

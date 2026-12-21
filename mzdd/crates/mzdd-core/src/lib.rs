@@ -10,6 +10,7 @@
 pub mod audio;
 pub mod backlight;
 pub mod bus;
+pub mod eco;
 pub mod engine;
 pub mod flight;
 pub mod gnss;

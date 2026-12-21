@@ -15,10 +15,11 @@ use mzd_protocol::{
     tlv_tags, AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, BluetoothDevice,
     CamShmHeader, CameraSignalState, CapabilitySupport, DisplayShmHeader, DisplayShmHost,
     DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, DmabufStop, DrmYieldReason,
-    GnssFixObservation, GnssFixQuality, GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand,
-    HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HudGuidanceSource, IgnitionState, InputKind,
-    InputPhase, InterlockBlock, MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy,
-    PowerPhase, PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, ShutdownReason, SimInject,
+    EnergyEconomyEvent, GnssFixObservation, GnssFixQuality, GuestStorageBacking, GuestStorageInfo,
+    HalAck, HalCommand, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HudGuidanceSource,
+    IgnitionState, InputKind, InputPhase, InterlockBlock, MaintenanceAction, MaintenanceEvent,
+    MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy, PowerPhase,
+    PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, ShutdownReason, SimInject,
     StateShmWriter, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear,
     VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
     VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, AMP_MAX_VOLUME_BOSE,
@@ -33,24 +34,37 @@ use mzd_protocol::{
     DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
     DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
     DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
-    DRM_YIELD_TIMEOUT_MS, ESCAPE_HATCH_HOLD_MS, FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ,
+    DRM_YIELD_TIMEOUT_MS, EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT, EEM_VALID_EQUIP_FLAGS,
+    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
+    EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES,
+    EEM_VALID_UNITS, ESCAPE_HATCH_HOLD_MS, FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ,
     FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ, FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
     FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP,
     GNSS_VALID_HEADING, GNSS_VALID_POS, GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT,
-    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
-    LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV, MAX_DMABUF_FDS, MAX_GNSS_NMEA_SENTENCES,
-    MAX_GNSS_NMEA_SENTENCE_BYTES, MAX_HAL_PAYLOAD_BYTES, MAX_PLAUSIBLE_BATTERY_MV,
-    MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV,
-    MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION,
-    NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME,
-    PROTOCOL_VERSION, PT_VALID_ACCEL_PEDAL, PT_VALID_AMBIENT_TEMP, PT_VALID_BARO_KPA,
-    PT_VALID_CAN_BATTERY_MV, PT_VALID_COOLANT_TEMP, PT_VALID_EPAS_POWER, PT_VALID_FUEL_LEVEL,
-    PT_VALID_ODOMETER_KM, PT_VALID_PCM_SPEED, PT_VALID_RPM, PT_VALID_STEERING_TORQUE,
-    STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY, TIME_FLAG_HAS_UTC_OFFSET,
-    TIME_FLAG_VALID, TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS, USB_BUNDLE_FLAG_CAN_INSTALL,
-    USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT, VIP_POWER_CUT_CEILING_MS,
-    WDI_PERIOD_MS,
+    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS,
+    INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
+    INPUT_FLAG_WAKE_CONSUMED, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_BRAKE,
+    ISTOP_FLAG_DENY_DPF, ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE, ISTOP_FLAG_DENY_STEER,
+    ISTOP_FLAG_HEC_AVG_RESET, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY,
+    ISTOP_FLAG_READY, LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV,
+    MAINT_ACTION_POLL_ENGINE_CONF, MAINT_ACTION_RESET_AVG_FUEL, MAINT_ACTION_RESET_OIL_CHANGE,
+    MAINT_ACTION_RESET_OIL_DETERIORATION, MAINT_ACTION_RESET_SCHEDULED_MAINT,
+    MAINT_ACTION_RESET_TIRE_ROTATION, MAINT_ACTION_SET_OIL_MONITOR_MODE,
+    MAINT_ACTION_SET_SCHEDULED_DIST, MAINT_ACTION_SET_SCHEDULED_PERIOD, MAINT_VALID_FUEL_TYPE,
+    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+    MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
+    MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT, MAX_DMABUF_FDS,
+    MAX_GNSS_NMEA_SENTENCES, MAX_GNSS_NMEA_SENTENCE_BYTES, MAX_HAL_PAYLOAD_BYTES,
+    MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV,
+    MIN_SAFE_BATTERY_MV, MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE,
+    MZD_STATE_VERSION, NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA,
+    PROMPT_MIN_VOLUME, PROTOCOL_VERSION, PT_VALID_ACCEL_PEDAL, PT_VALID_AMBIENT_TEMP,
+    PT_VALID_BARO_KPA, PT_VALID_CAN_BATTERY_MV, PT_VALID_COOLANT_TEMP, PT_VALID_EPAS_POWER,
+    PT_VALID_FUEL_LEVEL, PT_VALID_ODOMETER_KM, PT_VALID_PCM_SPEED, PT_VALID_RPM,
+    PT_VALID_STEERING_TORQUE, STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY,
+    TIME_FLAG_HAS_UTC_OFFSET, TIME_FLAG_VALID, TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS,
+    USB_BUNDLE_FLAG_CAN_INSTALL, USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT,
+    VIP_POWER_CUT_CEILING_MS, WDI_PERIOD_MS,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -464,6 +478,8 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_USB_BUNDLE_READY", MZD_OP_EVT_USB_BUNDLE_READY);
     ADD_U64("MZD_OP_EVT_POWERTRAIN", MZD_OP_EVT_POWERTRAIN);
     ADD_U64("MZD_OP_EVT_GNSS_FIX", MZD_OP_EVT_GNSS_FIX);
+    ADD_U64("MZD_OP_EVT_ENERGY_ECONOMY", MZD_OP_EVT_ENERGY_ECONOMY);
+    ADD_U64("MZD_OP_EVT_MAINTENANCE", MZD_OP_EVT_MAINTENANCE);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
 
     /* All 39 Command opcodes */
@@ -489,6 +505,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_CMD_SET_HUD_BRIGHTNESS", MZD_OP_CMD_SET_HUD_BRIGHTNESS);
     ADD_U64("MZD_OP_CMD_CLEAR_HUD", MZD_OP_CMD_CLEAR_HUD);
     ADD_U64("MZD_OP_CMD_SET_VEH_SETTING", MZD_OP_CMD_SET_VEH_SETTING);
+    ADD_U64("MZD_OP_CMD_MAINTENANCE_ACTION", MZD_OP_CMD_MAINTENANCE_ACTION);
     ADD_U64("MZD_OP_CMD_BT_START_PAIRING", MZD_OP_CMD_BT_START_PAIRING);
     ADD_U64("MZD_OP_CMD_BT_CANCEL_PAIRING", MZD_OP_CMD_BT_CANCEL_PAIRING);
     ADD_U64("MZD_OP_CMD_BT_RESPOND_SSP", MZD_OP_CMD_BT_RESPOND_SSP);
@@ -557,6 +574,49 @@ static void emit_constants_and_layouts(void) {
 
     ADD_U64("MZD_GUEST_CAP_REVERSE_RENDER", MZD_GUEST_CAP_REVERSE_RENDER);
     ADD_U64("MZD_GUEST_CAP_BOOT_UI", MZD_GUEST_CAP_BOOT_UI);
+    ADD_U64("MZD_GUEST_CAP_EXTENDED_TELEMETRY", MZD_GUEST_CAP_EXTENDED_TELEMETRY);
+    ADD_U64("MZD_EEM_VALID_PULSES", MZD_EEM_VALID_PULSES);
+    ADD_U64("MZD_EEM_VALID_CLUSTER_AVG", MZD_EEM_VALID_CLUSTER_AVG);
+    ADD_U64("MZD_EEM_VALID_IELOOP_BARS", MZD_EEM_VALID_IELOOP_BARS);
+    ADD_U64("MZD_EEM_VALID_IELOOP_TOTALS", MZD_EEM_VALID_IELOOP_TOTALS);
+    ADD_U64("MZD_EEM_VALID_IELOOP_FLOW", MZD_EEM_VALID_IELOOP_FLOW);
+    ADD_U64("MZD_EEM_VALID_IELOOP_WARN", MZD_EEM_VALID_IELOOP_WARN);
+    ADD_U64("MZD_EEM_VALID_ISTOP_STATE", MZD_EEM_VALID_ISTOP_STATE);
+    ADD_U64("MZD_EEM_VALID_ISTOP_READINESS", MZD_EEM_VALID_ISTOP_READINESS);
+    ADD_U64("MZD_EEM_VALID_CYL_DEACT", MZD_EEM_VALID_CYL_DEACT);
+    ADD_U64("MZD_EEM_VALID_UNITS", MZD_EEM_VALID_UNITS);
+    ADD_U64("MZD_EEM_VALID_EQUIP_FLAGS", MZD_EEM_VALID_EQUIP_FLAGS);
+    ADD_U64("MZD_EEM_VALID_OIL_DETERIOR", MZD_EEM_VALID_OIL_DETERIOR);
+    ADD_U64("MZD_ISTOP_FLAG_READY", MZD_ISTOP_FLAG_READY);
+    ADD_U64("MZD_ISTOP_FLAG_PT_READY", MZD_ISTOP_FLAG_PT_READY);
+    ADD_U64("MZD_ISTOP_FLAG_DENY_BATT", MZD_ISTOP_FLAG_DENY_BATT);
+    ADD_U64("MZD_ISTOP_FLAG_DENY_AC", MZD_ISTOP_FLAG_DENY_AC);
+    ADD_U64("MZD_ISTOP_FLAG_DENY_KEY_CABIN", MZD_ISTOP_FLAG_DENY_KEY_CABIN);
+    ADD_U64("MZD_ISTOP_FLAG_DENY_STEER", MZD_ISTOP_FLAG_DENY_STEER);
+    ADD_U64("MZD_ISTOP_FLAG_DENY_BRAKE", MZD_ISTOP_FLAG_DENY_BRAKE);
+    ADD_U64("MZD_ISTOP_FLAG_DENY_DPF", MZD_ISTOP_FLAG_DENY_DPF);
+    ADD_U64("MZD_ISTOP_FLAG_DENY_NRANGE", MZD_ISTOP_FLAG_DENY_NRANGE);
+    ADD_U64("MZD_ISTOP_FLAG_LAMP_GREEN", MZD_ISTOP_FLAG_LAMP_GREEN);
+    ADD_U64("MZD_ISTOP_FLAG_LAMP_AMBER", MZD_ISTOP_FLAG_LAMP_AMBER);
+    ADD_U64("MZD_ISTOP_FLAG_HEC_AVG_RESET", MZD_ISTOP_FLAG_HEC_AVG_RESET);
+    ADD_U64("MZD_MAINT_VALID_OIL_DTR_PCT", MZD_MAINT_VALID_OIL_DTR_PCT);
+    ADD_U64("MZD_MAINT_VALID_OIL_DTR_WARN", MZD_MAINT_VALID_OIL_DTR_WARN);
+    ADD_U64("MZD_MAINT_VALID_OIL_DTR_ACTIVE", MZD_MAINT_VALID_OIL_DTR_ACTIVE);
+    ADD_U64("MZD_MAINT_VALID_OIL_DTR_RESET_ECHO", MZD_MAINT_VALID_OIL_DTR_RESET_ECHO);
+    ADD_U64("MZD_MAINT_VALID_OIL_LEVEL_MONITOR", MZD_MAINT_VALID_OIL_LEVEL_MONITOR);
+    ADD_U64("MZD_MAINT_VALID_OIL_LEVEL_SENS_WARN", MZD_MAINT_VALID_OIL_LEVEL_SENS_WARN);
+    ADD_U64("MZD_MAINT_VALID_MAINT_WRENCH", MZD_MAINT_VALID_MAINT_WRENCH);
+    ADD_U64("MZD_MAINT_VALID_FUEL_TYPE", MZD_MAINT_VALID_FUEL_TYPE);
+    ADD_U64("MZD_MAINT_VALID_OLS_VARIANT", MZD_MAINT_VALID_OLS_VARIANT);
+    ADD_U64("MZD_MAINT_ACTION_POLL_ENGINE_CONF", MZD_MAINT_ACTION_POLL_ENGINE_CONF);
+    ADD_U64("MZD_MAINT_ACTION_RESET_OIL_DETERIORATION", MZD_MAINT_ACTION_RESET_OIL_DETERIORATION);
+    ADD_U64("MZD_MAINT_ACTION_SET_SCHEDULED_DIST", MZD_MAINT_ACTION_SET_SCHEDULED_DIST);
+    ADD_U64("MZD_MAINT_ACTION_SET_SCHEDULED_PERIOD", MZD_MAINT_ACTION_SET_SCHEDULED_PERIOD);
+    ADD_U64("MZD_MAINT_ACTION_RESET_SCHEDULED_MAINT", MZD_MAINT_ACTION_RESET_SCHEDULED_MAINT);
+    ADD_U64("MZD_MAINT_ACTION_RESET_TIRE_ROTATION", MZD_MAINT_ACTION_RESET_TIRE_ROTATION);
+    ADD_U64("MZD_MAINT_ACTION_RESET_OIL_CHANGE", MZD_MAINT_ACTION_RESET_OIL_CHANGE);
+    ADD_U64("MZD_MAINT_ACTION_RESET_AVG_FUEL", MZD_MAINT_ACTION_RESET_AVG_FUEL);
+    ADD_U64("MZD_MAINT_ACTION_SET_OIL_MONITOR_MODE", MZD_MAINT_ACTION_SET_OIL_MONITOR_MODE);
     ADD_U64("MZD_DRM_YIELD_REVERSE", MZD_DRM_YIELD_REVERSE);
     ADD_U64("MZD_DRM_YIELD_RECOVERY", MZD_DRM_YIELD_RECOVERY);
     ADD_U64("MZD_DRM_YIELD_BOOT_PROMPT", MZD_DRM_YIELD_BOOT_PROMPT);
@@ -689,6 +749,13 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_evt_usb_bundle_ready", sizeof(struct mzd_evt_usb_bundle_ready));
     ADD_U64("sizeof_evt_powertrain", sizeof(struct mzd_evt_powertrain));
     ADD_U64("sizeof_evt_gnss_fix", sizeof(struct mzd_evt_gnss_fix));
+    ADD_U64("sizeof_evt_energy_economy", sizeof(struct mzd_evt_energy_economy));
+    ADD_U64("off_eem_istop_flags", offsetof(struct mzd_evt_energy_economy, istop_flags));
+    ADD_U64("off_eem_trip_reset_sync_mode", offsetof(struct mzd_evt_energy_economy, trip_reset_sync_mode));
+    ADD_U64("sizeof_evt_maintenance", sizeof(struct mzd_evt_maintenance));
+    ADD_U64("off_maint_ols_variant", offsetof(struct mzd_evt_maintenance, ols_variant));
+    ADD_U64("sizeof_cmd_maintenance_action", sizeof(struct mzd_cmd_maintenance_action));
+    ADD_U64("off_cmd_maint_distance", offsetof(struct mzd_cmd_maintenance_action, distance_u32));
     ADD_U64("sizeof_cmd_usb_update", sizeof(struct mzd_cmd_usb_update));
     ADD_U64("sizeof_cmd_night_trim", sizeof(struct mzd_cmd_night_trim));
     ADD_U64("sizeof_cmd_set_backlight_scale", sizeof(mzd_cmd_set_backlight_scale_t));
@@ -1207,6 +1274,63 @@ static void emit_hal_events(void) {
                      "$GPVTG,180.25,T,,M,12.50,N,23.15,K,A*30");
     emit_hal_frame("evt_gnss_fix", MZD_OP_EVT_GNSS_FIX, MZD_HAL_FLAG_EVENT, 0u, 0u, p, pos);
 
+    /* 0x001E EvtEnergyEconomy (48 B fixed C-ABI) */
+    struct mzd_evt_energy_economy eem;
+    memset(&eem, 0, sizeof(eem));
+    eem.valid_mask = MZD_EEM_VALID_PULSES | MZD_EEM_VALID_CLUSTER_AVG
+                   | MZD_EEM_VALID_IELOOP_BARS | MZD_EEM_VALID_IELOOP_TOTALS
+                   | MZD_EEM_VALID_IELOOP_FLOW | MZD_EEM_VALID_IELOOP_WARN
+                   | MZD_EEM_VALID_ISTOP_STATE | MZD_EEM_VALID_ISTOP_READINESS
+                   | MZD_EEM_VALID_CYL_DEACT | MZD_EEM_VALID_UNITS
+                   | MZD_EEM_VALID_EQUIP_FLAGS | MZD_EEM_VALID_OIL_DETERIOR;
+    eem.odo_pulse_total = 25000u;
+    eem.fuel_pulse_total = 1750u;
+    eem.cluster_avg_fuel_raw = 793u;
+    eem.svd_fuel_rate_raw = 32500u;
+    eem.svd_fuel_ieloop_raw = 1125u;
+    eem.regen_power_iel_raw = 900u;
+    eem.elec_load_iel_raw = 578u;
+    eem.istop_flags = (uint16_t)(MZD_ISTOP_FLAG_READY | MZD_ISTOP_FLAG_PT_READY
+                               | MZD_ISTOP_FLAG_DENY_AC | MZD_ISTOP_FLAG_LAMP_GREEN);
+    eem.regen_bar_lvl = 6u;
+    eem.cap_charge_bar_lvl = 2u;
+    eem.cap_to_elec_active = 1u;
+    eem.energy_flow_state = 3u;
+    eem.cap_soc_level = 5u;
+    eem.cap_soc_pct_warn = 74u;
+    eem.siss_status = 1u;
+    eem.siss_engine_state = 3u;
+    eem.cyl_state = 2u;
+    eem.dist_unit_cfg = 2u;
+    eem.fuel_unit_cfg = 1u;
+    eem.regen_type = 1u;
+    eem.bisg_type = 0u;
+    eem.fuel_type = 1u;
+    eem.oil_deteriorate_lvl = 8u;
+    eem.trip_reset_sync_mode = 1u;
+    emit_hal_frame("evt_energy_economy", MZD_OP_EVT_ENERGY_ECONOMY, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&eem, sizeof(eem));
+
+    /* 0x0021 EvtMaintenance (24 B fixed C-ABI) */
+    struct mzd_evt_maintenance maint;
+    memset(&maint, 0, sizeof(maint));
+    maint.valid_mask = MZD_MAINT_VALID_OIL_DTR_PCT | MZD_MAINT_VALID_OIL_DTR_WARN
+                     | MZD_MAINT_VALID_OIL_DTR_ACTIVE | MZD_MAINT_VALID_OIL_DTR_RESET_ECHO
+                     | MZD_MAINT_VALID_OIL_LEVEL_MONITOR | MZD_MAINT_VALID_OIL_LEVEL_SENS_WARN
+                     | MZD_MAINT_VALID_MAINT_WRENCH | MZD_MAINT_VALID_FUEL_TYPE
+                     | MZD_MAINT_VALID_OLS_VARIANT;
+    maint.oil_deterioration_pct = 70u;
+    maint.oil_deterioration_warn = 0u;
+    maint.oil_deterioration_active = 1u;
+    maint.oil_deterioration_reset_echo = 0u;
+    maint.oil_level_monitor = 5u;
+    maint.oil_level_sens_warn = 0u;
+    maint.maint_wrench_active = 1u;
+    maint.fuel_type = 1u;
+    maint.ols_variant = 2u;
+    emit_hal_frame("evt_maintenance", MZD_OP_EVT_MAINTENANCE, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&maint, sizeof(maint));
+
     /* 0x00FF Ack (PERSISTED + DETAIL_TEXT TLV) */
     pos = 0u;
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DETAIL_TEXT, "reverse active");
@@ -1302,6 +1426,15 @@ static void emit_hal_commands(void) {
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_SETTING_KEY, "walk_away_lock");
     emit_hal_frame("cmd_set_veh_setting", MZD_OP_CMD_SET_VEH_SETTING, cack, 0u, 21u, p, pos);
 
+    /* 0x0142 CmdMaintenanceAction */
+    struct mzd_cmd_maintenance_action ma;
+    memset(&ma, 0, sizeof(ma));
+    ma.action = MZD_MAINT_ACTION_SET_SCHEDULED_DIST;
+    ma.value_u8 = 0u;
+    ma.distance_u32 = 12000u;
+    emit_hal_frame("cmd_maintenance_action", MZD_OP_CMD_MAINTENANCE_ACTION, cack, 0u, 49u,
+                   (const uint8_t *)&ma, sizeof(ma));
+
     /* 0x0150..0x0157 Bluetooth & Radio Coex */
     emit_hal_frame("cmd_bt_pair", MZD_OP_CMD_BT_START_PAIRING, cack, 0u, 22u, NULL, 0u);
     emit_hal_frame("cmd_bt_cancel", MZD_OP_CMD_BT_CANCEL_PAIRING, cack, 0u, 23u, NULL, 0u);
@@ -1336,6 +1469,12 @@ static void emit_hal_commands(void) {
     struct mzd_cmd_guest_ready gr_boot = { MZD_GUEST_CAP_BOOT_UI };
     emit_hal_frame("cmd_guest_ready_boot_ui", MZD_OP_CMD_GUEST_READY, cack, 0u, 43u,
                    (const uint8_t *)&gr_boot, sizeof(gr_boot));
+
+    struct mzd_cmd_guest_ready gr_ext = {
+        MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI | MZD_GUEST_CAP_EXTENDED_TELEMETRY
+    };
+    emit_hal_frame("cmd_guest_ready_ext_telemetry", MZD_OP_CMD_GUEST_READY, cack, 0u, 50u,
+                   (const uint8_t *)&gr_ext, sizeof(gr_ext));
 
     /* Truncated 0-byte CmdGuestReady MUST be rejected fail-closed by Rust decoder! */
     emit_hal_frame("cmd_guest_ready_truncated_0b", MZD_OP_CMD_GUEST_READY, cack, 0u, 32u, NULL, 0u);
@@ -1465,12 +1604,16 @@ int main() {
     mzd_evt_usb_bundle_ready u{};
     mzd_evt_powertrain pt{};
     mzd_evt_gnss_fix gf{};
+    mzd_evt_energy_economy eem{};
+    mzd_evt_maintenance maint{};
+    mzd_cmd_maintenance_action ma{};
     mzd_cmd_usb_update cu{MZD_USB_UPDATE_TRY};
-    mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI};
+    mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI | MZD_GUEST_CAP_EXTENDED_TELEMETRY};
     return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(d) == 64 &&
             sizeof(h) == 40 && sizeof(v) == 8 && sizeof(y) == 4 &&
             sizeof(f) == 12 && sizeof(t) == 32 && sizeof(u) == 16 &&
-            sizeof(pt) == 32 && sizeof(gf) == 48 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 3u) ? 0 : 1;
+            sizeof(pt) == 32 && sizeof(gf) == 48 && sizeof(eem) == 48 &&
+            sizeof(maint) == 24 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 7u) ? 0 : 1;
 }
 "#;
 
@@ -1949,6 +2092,11 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ),
         ("MZD_OP_EVT_POWERTRAIN", HalOpcode::EvtPowertrain as u64),
         ("MZD_OP_EVT_GNSS_FIX", HalOpcode::EvtGnssFix as u64),
+        (
+            "MZD_OP_EVT_ENERGY_ECONOMY",
+            HalOpcode::EvtEnergyEconomy as u64,
+        ),
+        ("MZD_OP_EVT_MAINTENANCE", HalOpcode::EvtMaintenance as u64),
         ("MZD_OP_ACK", HalOpcode::Ack as u64),
         ("MZD_OP_CMD_SET_VOLUME", HalOpcode::CmdSetVolume as u64),
         (
@@ -2013,6 +2161,10 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         (
             "MZD_OP_CMD_SET_VEH_SETTING",
             HalOpcode::CmdSetVehicleSetting as u64,
+        ),
+        (
+            "MZD_OP_CMD_MAINTENANCE_ACTION",
+            HalOpcode::CmdMaintenanceAction as u64,
         ),
         (
             "MZD_OP_CMD_BT_START_PAIRING",
@@ -2157,6 +2309,154 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             u64::from(GUEST_CAP_REVERSE_RENDER),
         ),
         ("MZD_GUEST_CAP_BOOT_UI", u64::from(GUEST_CAP_BOOT_UI)),
+        (
+            "MZD_GUEST_CAP_EXTENDED_TELEMETRY",
+            u64::from(GUEST_CAP_EXTENDED_TELEMETRY),
+        ),
+        ("MZD_EEM_VALID_PULSES", u64::from(EEM_VALID_PULSES)),
+        (
+            "MZD_EEM_VALID_CLUSTER_AVG",
+            u64::from(EEM_VALID_CLUSTER_AVG),
+        ),
+        (
+            "MZD_EEM_VALID_IELOOP_BARS",
+            u64::from(EEM_VALID_IELOOP_BARS),
+        ),
+        (
+            "MZD_EEM_VALID_IELOOP_TOTALS",
+            u64::from(EEM_VALID_IELOOP_TOTALS),
+        ),
+        (
+            "MZD_EEM_VALID_IELOOP_FLOW",
+            u64::from(EEM_VALID_IELOOP_FLOW),
+        ),
+        (
+            "MZD_EEM_VALID_IELOOP_WARN",
+            u64::from(EEM_VALID_IELOOP_WARN),
+        ),
+        (
+            "MZD_EEM_VALID_ISTOP_STATE",
+            u64::from(EEM_VALID_ISTOP_STATE),
+        ),
+        (
+            "MZD_EEM_VALID_ISTOP_READINESS",
+            u64::from(EEM_VALID_ISTOP_READINESS),
+        ),
+        ("MZD_EEM_VALID_CYL_DEACT", u64::from(EEM_VALID_CYL_DEACT)),
+        ("MZD_EEM_VALID_UNITS", u64::from(EEM_VALID_UNITS)),
+        (
+            "MZD_EEM_VALID_EQUIP_FLAGS",
+            u64::from(EEM_VALID_EQUIP_FLAGS),
+        ),
+        (
+            "MZD_EEM_VALID_OIL_DETERIOR",
+            u64::from(EEM_VALID_OIL_DETERIOR),
+        ),
+        ("MZD_ISTOP_FLAG_READY", u64::from(ISTOP_FLAG_READY)),
+        ("MZD_ISTOP_FLAG_PT_READY", u64::from(ISTOP_FLAG_PT_READY)),
+        ("MZD_ISTOP_FLAG_DENY_BATT", u64::from(ISTOP_FLAG_DENY_BATT)),
+        ("MZD_ISTOP_FLAG_DENY_AC", u64::from(ISTOP_FLAG_DENY_AC)),
+        (
+            "MZD_ISTOP_FLAG_DENY_KEY_CABIN",
+            u64::from(ISTOP_FLAG_DENY_KEY_CABIN),
+        ),
+        (
+            "MZD_ISTOP_FLAG_DENY_STEER",
+            u64::from(ISTOP_FLAG_DENY_STEER),
+        ),
+        (
+            "MZD_ISTOP_FLAG_DENY_BRAKE",
+            u64::from(ISTOP_FLAG_DENY_BRAKE),
+        ),
+        ("MZD_ISTOP_FLAG_DENY_DPF", u64::from(ISTOP_FLAG_DENY_DPF)),
+        (
+            "MZD_ISTOP_FLAG_DENY_NRANGE",
+            u64::from(ISTOP_FLAG_DENY_NRANGE),
+        ),
+        (
+            "MZD_ISTOP_FLAG_LAMP_GREEN",
+            u64::from(ISTOP_FLAG_LAMP_GREEN),
+        ),
+        (
+            "MZD_ISTOP_FLAG_LAMP_AMBER",
+            u64::from(ISTOP_FLAG_LAMP_AMBER),
+        ),
+        (
+            "MZD_ISTOP_FLAG_HEC_AVG_RESET",
+            u64::from(ISTOP_FLAG_HEC_AVG_RESET),
+        ),
+        (
+            "MZD_MAINT_VALID_OIL_DTR_PCT",
+            u64::from(MAINT_VALID_OIL_DTR_PCT),
+        ),
+        (
+            "MZD_MAINT_VALID_OIL_DTR_WARN",
+            u64::from(MAINT_VALID_OIL_DTR_WARN),
+        ),
+        (
+            "MZD_MAINT_VALID_OIL_DTR_ACTIVE",
+            u64::from(MAINT_VALID_OIL_DTR_ACTIVE),
+        ),
+        (
+            "MZD_MAINT_VALID_OIL_DTR_RESET_ECHO",
+            u64::from(MAINT_VALID_OIL_DTR_RESET_ECHO),
+        ),
+        (
+            "MZD_MAINT_VALID_OIL_LEVEL_MONITOR",
+            u64::from(MAINT_VALID_OIL_LEVEL_MONITOR),
+        ),
+        (
+            "MZD_MAINT_VALID_OIL_LEVEL_SENS_WARN",
+            u64::from(MAINT_VALID_OIL_LEVEL_SENS_WARN),
+        ),
+        (
+            "MZD_MAINT_VALID_MAINT_WRENCH",
+            u64::from(MAINT_VALID_MAINT_WRENCH),
+        ),
+        (
+            "MZD_MAINT_VALID_FUEL_TYPE",
+            u64::from(MAINT_VALID_FUEL_TYPE),
+        ),
+        (
+            "MZD_MAINT_VALID_OLS_VARIANT",
+            u64::from(MAINT_VALID_OLS_VARIANT),
+        ),
+        (
+            "MZD_MAINT_ACTION_POLL_ENGINE_CONF",
+            u64::from(MAINT_ACTION_POLL_ENGINE_CONF),
+        ),
+        (
+            "MZD_MAINT_ACTION_RESET_OIL_DETERIORATION",
+            u64::from(MAINT_ACTION_RESET_OIL_DETERIORATION),
+        ),
+        (
+            "MZD_MAINT_ACTION_SET_SCHEDULED_DIST",
+            u64::from(MAINT_ACTION_SET_SCHEDULED_DIST),
+        ),
+        (
+            "MZD_MAINT_ACTION_SET_SCHEDULED_PERIOD",
+            u64::from(MAINT_ACTION_SET_SCHEDULED_PERIOD),
+        ),
+        (
+            "MZD_MAINT_ACTION_RESET_SCHEDULED_MAINT",
+            u64::from(MAINT_ACTION_RESET_SCHEDULED_MAINT),
+        ),
+        (
+            "MZD_MAINT_ACTION_RESET_TIRE_ROTATION",
+            u64::from(MAINT_ACTION_RESET_TIRE_ROTATION),
+        ),
+        (
+            "MZD_MAINT_ACTION_RESET_OIL_CHANGE",
+            u64::from(MAINT_ACTION_RESET_OIL_CHANGE),
+        ),
+        (
+            "MZD_MAINT_ACTION_RESET_AVG_FUEL",
+            u64::from(MAINT_ACTION_RESET_AVG_FUEL),
+        ),
+        (
+            "MZD_MAINT_ACTION_SET_OIL_MONITOR_MODE",
+            u64::from(MAINT_ACTION_SET_OIL_MONITOR_MODE),
+        ),
         ("MZD_DRM_YIELD_REVERSE", DrmYieldReason::Reverse as u64),
         ("MZD_DRM_YIELD_RECOVERY", DrmYieldReason::Recovery as u64),
         (
@@ -2398,6 +2698,13 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_evt_usb_bundle_ready", 16),
         ("sizeof_evt_powertrain", 32),
         ("sizeof_evt_gnss_fix", 48),
+        ("sizeof_evt_energy_economy", 48),
+        ("off_eem_istop_flags", 22),
+        ("off_eem_trip_reset_sync_mode", 39),
+        ("sizeof_evt_maintenance", 24),
+        ("off_maint_ols_variant", 12),
+        ("sizeof_cmd_maintenance_action", 8),
+        ("off_cmd_maint_distance", 4),
         ("sizeof_cmd_usb_update", 1),
         ("sizeof_cmd_night_trim", 4),
         ("sizeof_cmd_set_backlight_scale", 4),
@@ -2978,6 +3285,75 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     );
     assert_frame_parity(
         &mut records,
+        "evt_energy_economy",
+        HalFrame::Event(HalEvent::EnergyEconomy(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_PULSES
+                | EEM_VALID_CLUSTER_AVG
+                | EEM_VALID_IELOOP_BARS
+                | EEM_VALID_IELOOP_TOTALS
+                | EEM_VALID_IELOOP_FLOW
+                | EEM_VALID_IELOOP_WARN
+                | EEM_VALID_ISTOP_STATE
+                | EEM_VALID_ISTOP_READINESS
+                | EEM_VALID_CYL_DEACT
+                | EEM_VALID_UNITS
+                | EEM_VALID_EQUIP_FLAGS
+                | EEM_VALID_OIL_DETERIOR,
+            odo_pulse_total: 25_000,
+            fuel_pulse_total: 1_750,
+            cluster_avg_fuel_raw: 793,
+            svd_fuel_rate_raw: 32_500,
+            svd_fuel_ieloop_raw: 1_125,
+            regen_power_iel_raw: 900,
+            elec_load_iel_raw: 578,
+            istop_flags: ISTOP_FLAG_READY
+                | ISTOP_FLAG_PT_READY
+                | ISTOP_FLAG_DENY_AC
+                | ISTOP_FLAG_LAMP_GREEN,
+            regen_bar_lvl: 6,
+            cap_charge_bar_lvl: 2,
+            cap_to_elec_active: 1,
+            energy_flow_state: 3,
+            cap_soc_level: 5,
+            cap_soc_pct_warn: 74,
+            siss_status: 1,
+            siss_engine_state: 3,
+            cyl_state: 2,
+            dist_unit_cfg: 2,
+            fuel_unit_cfg: 1,
+            regen_type: 1,
+            bisg_type: 0,
+            fuel_type: 1,
+            oil_deteriorate_lvl: 8,
+            trip_reset_sync_mode: 1,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
+        "evt_maintenance",
+        HalFrame::Event(HalEvent::Maintenance(MaintenanceEvent {
+            valid_mask: MAINT_VALID_OIL_DTR_PCT
+                | MAINT_VALID_OIL_DTR_WARN
+                | MAINT_VALID_OIL_DTR_ACTIVE
+                | MAINT_VALID_OIL_DTR_RESET_ECHO
+                | MAINT_VALID_OIL_LEVEL_MONITOR
+                | MAINT_VALID_OIL_LEVEL_SENS_WARN
+                | MAINT_VALID_MAINT_WRENCH
+                | MAINT_VALID_FUEL_TYPE
+                | MAINT_VALID_OLS_VARIANT,
+            oil_deterioration_pct: 70,
+            oil_deterioration_warn: 0,
+            oil_deterioration_active: 1,
+            oil_deterioration_reset_echo: 0,
+            oil_level_monitor: 5,
+            oil_level_sens_warn: 0,
+            maint_wrench_active: 1,
+            fuel_type: 1,
+            ols_variant: 2,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
         "evt_flight_recorder",
         HalFrame::Event(HalEvent::FlightRecorder {
             chunk_index: 0,
@@ -3158,6 +3534,16 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 value: VehicleSettingValue::Bool(true),
             },
         ),
+        (
+            "cmd_maintenance_action",
+            49,
+            true,
+            HalCommand::MaintenanceAction(MaintenanceAction {
+                action: MAINT_ACTION_SET_SCHEDULED_DIST,
+                value_u8: 0,
+                distance_u32: 12_000,
+            }),
+        ),
         ("cmd_bt_pair", 22, true, HalCommand::BtStartPairing),
         ("cmd_bt_cancel", 23, true, HalCommand::BtCancelPairing),
         (
@@ -3228,6 +3614,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             true,
             HalCommand::GuestReady {
                 caps: GUEST_CAP_BOOT_UI,
+            },
+        ),
+        (
+            "cmd_guest_ready_ext_telemetry",
+            50,
+            true,
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY,
             },
         ),
         ("cmd_powerdown_ready", 33, true, HalCommand::PowerdownReady),

@@ -298,6 +298,8 @@ struct mzd_input_event {
 #define MZD_OP_EVT_USB_BUNDLE_READY   0x0015u
 #define MZD_OP_EVT_POWERTRAIN         0x0016u
 #define MZD_OP_EVT_GNSS_FIX           0x0017u
+#define MZD_OP_EVT_ENERGY_ECONOMY     0x001Eu
+#define MZD_OP_EVT_MAINTENANCE        0x0021u
 #define MZD_OP_ACK                    0x00FFu
 
 /* Commands (Guest -> mzdd) */
@@ -323,6 +325,7 @@ struct mzd_input_event {
 #define MZD_OP_CMD_SET_HUD_BRIGHTNESS 0x0131u
 #define MZD_OP_CMD_CLEAR_HUD          0x0132u
 #define MZD_OP_CMD_SET_VEH_SETTING    0x0140u
+#define MZD_OP_CMD_MAINTENANCE_ACTION 0x0142u
 #define MZD_OP_CMD_BT_START_PAIRING   0x0150u
 #define MZD_OP_CMD_BT_CANCEL_PAIRING  0x0151u
 #define MZD_OP_CMD_BT_RESPOND_SSP     0x0152u
@@ -475,8 +478,9 @@ struct mzd_input_event {
 #define MZD_REGION_JAPAN         3u
 
 /* GuestReady capability bitmask (fail-safe default: 0) */
-#define MZD_GUEST_CAP_REVERSE_RENDER (1u << 0) /* Guest owns Reverse rendering (zero interference) */
-#define MZD_GUEST_CAP_BOOT_UI        (1u << 1) /* Guest owns USB OS bundle prompt (zero interference) */
+#define MZD_GUEST_CAP_REVERSE_RENDER     (1u << 0) /* Guest owns Reverse rendering (zero interference) */
+#define MZD_GUEST_CAP_BOOT_UI            (1u << 1) /* Guest owns USB OS bundle prompt (zero interference) */
+#define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtEnergyEconomy (0x001E) & EvtMaintenance (0x0021) */
 
 /* EvtYieldDrmMaster reasons */
 #define MZD_DRM_YIELD_REVERSE     1u
@@ -538,6 +542,56 @@ struct mzd_input_event {
 
 #define MZD_GNSS_MAX_NMEA_SENTENCES  4u
 #define MZD_GNSS_MAX_NMEA_BYTES      120u
+
+/* EvtEnergyEconomy (0x001E) presence bitmask (`valid_mask`) */
+#define MZD_EEM_VALID_PULSES          (1u << 0)  /* 0x0107 payload[2..4] odo_roll_count + fuel_pulse */
+#define MZD_EEM_VALID_CLUSTER_AVG     (1u << 1)  /* 0x0124 payload[11..13] cmlt_avg_fuel_raw */
+#define MZD_EEM_VALID_UNITS           (1u << 2)  /* 0x0124 payload[3] dist_unit + 0x0134 payload[13] fuel_unit */
+#define MZD_EEM_VALID_IELOOP_BARS     (1u << 3)  /* 0x0147 payload[1..4] regen_lvl, cap_lvl, cap_to_elec */
+#define MZD_EEM_VALID_IELOOP_TOTALS   (1u << 4)  /* 0x0149 payload[1..9] svd_fuel_rate, svd_iel, rgn_pwr, pwr_cons */
+#define MZD_EEM_VALID_IELOOP_FLOW     (1u << 5)  /* 0x0179 payload[1..3] energy_flow_state, cap_soc_level */
+#define MZD_EEM_VALID_IELOOP_WARN     (1u << 6)  /* 0x0112 (mask=0x02) payload[1..3] regen_ctl_stat, capa_soc_pct */
+#define MZD_EEM_VALID_ISTOP_STATE     (1u << 7)  /* 0x0108 (mask=0x01) payload[1..6] siss_status, engine_state, lamps */
+#define MZD_EEM_VALID_ISTOP_READINESS (1u << 8)  /* 0x0159 + 0x0108 (mask=0x01) readiness/inhibit bitmask */
+#define MZD_EEM_VALID_CYL_DEACT       (1u << 9)  /* 0x0175 b1:0xD802 cyl_state */
+#define MZD_EEM_VALID_EQUIP_FLAGS     (1u << 10) /* 0x0123 BF10 + 0x0121 regen_type, bisg_type, fuel_type */
+#define MZD_EEM_VALID_OIL_DETERIOR    (1u << 11) /* 0x011E (mask=0x02) payload[6] oil_deteriorate_lvl */
+
+/* EvtEnergyEconomy::istop_flags bitmask (uint16_t) */
+#define MZD_ISTOP_FLAG_READY          (1u << 0)  /* 0x0159 b11 iStpReady_Rq */
+#define MZD_ISTOP_FLAG_PT_READY       (1u << 1)  /* 0x0159 b8  PTiStp_Rdy_B_Actl */
+#define MZD_ISTOP_FLAG_DENY_BATT      (1u << 2)  /* 0x0159 b2  iStp_Deny_Batt_B_Actl */
+#define MZD_ISTOP_FLAG_DENY_AC        (1u << 3)  /* 0x0159 b4  iStp_Deny_AC_B_Actl */
+#define MZD_ISTOP_FLAG_DENY_KEY_CABIN (1u << 4)  /* 0x0159 b5  iStp_KeySta_B_Actl */
+#define MZD_ISTOP_FLAG_DENY_STEER     (1u << 5)  /* 0x0159 b6  iStp_DenyPwStr_B_Actl */
+#define MZD_ISTOP_FLAG_DENY_BRAKE     (1u << 6)  /* 0x0159 b7  iStp_DenyBrk_B_Actl */
+#define MZD_ISTOP_FLAG_DENY_DPF       (1u << 7)  /* 0x0108 (mask=0x01) payload[6] iStp_Deny_DPF_B_Actl */
+#define MZD_ISTOP_FLAG_DENY_NRANGE    (1u << 8)  /* 0x0108 (mask=0x01) payload[7] iStp_Deny_Nrange_B_Actl */
+#define MZD_ISTOP_FLAG_LAMP_GREEN     (1u << 9)  /* 0x0108 (mask=0x01) payload[3] SISS_WarningLamp_G */
+#define MZD_ISTOP_FLAG_LAMP_AMBER     (1u << 10) /* 0x0108 (mask=0x01) payload[4] SISS_WarningLamp_R */
+#define MZD_ISTOP_FLAG_HEC_AVG_RESET  (1u << 11) /* 0x0124 payload[7] AvgFuelEco_Rst_HEC edge */
+
+/* EvtMaintenance (0x0021) presence bitmask (`valid_mask`) */
+#define MZD_MAINT_VALID_OIL_DTR_PCT         (1u << 0)
+#define MZD_MAINT_VALID_OIL_DTR_WARN        (1u << 1)
+#define MZD_MAINT_VALID_OIL_DTR_ACTIVE      (1u << 2)
+#define MZD_MAINT_VALID_OIL_DTR_RESET_ECHO  (1u << 3)
+#define MZD_MAINT_VALID_OIL_LEVEL_MONITOR   (1u << 4)
+#define MZD_MAINT_VALID_OIL_LEVEL_SENS_WARN (1u << 5)
+#define MZD_MAINT_VALID_MAINT_WRENCH        (1u << 6)
+#define MZD_MAINT_VALID_FUEL_TYPE           (1u << 7)
+#define MZD_MAINT_VALID_OLS_VARIANT         (1u << 8)
+
+/* CmdMaintenanceAction (0x0142) action codes (`action: uint8_t`) */
+#define MZD_MAINT_ACTION_POLL_ENGINE_CONF        0u /* 0x01D5 [21 01] (read-only poll) */
+#define MZD_MAINT_ACTION_RESET_OIL_DETERIORATION 1u /* 0x0131 [DD 4A 03] (NEVER 0x01!) */
+#define MZD_MAINT_ACTION_SET_SCHEDULED_DIST      2u /* 0x0145 [D9 30 u32 LE] (0x0001FFFF sentinel) */
+#define MZD_MAINT_ACTION_SET_SCHEDULED_PERIOD    3u /* 0x0145 [D9 31 u8] (<= 67 && != 31) */
+#define MZD_MAINT_ACTION_RESET_SCHEDULED_MAINT   4u /* 0x0131 [DD 52 value_u8] */
+#define MZD_MAINT_ACTION_RESET_TIRE_ROTATION     5u /* 0x0131 [DD 53 value_u8] */
+#define MZD_MAINT_ACTION_RESET_OIL_CHANGE        6u /* 0x0131 [DD 54 value_u8] */
+#define MZD_MAINT_ACTION_RESET_AVG_FUEL          7u /* 0x0131 [DD 4F value_u8] */
+#define MZD_MAINT_ACTION_SET_OIL_MONITOR_MODE    8u /* 0x0131 [DD 4A 01=Fixed | 02=Flexible] */
 
 #define MZD_HELLO_CAP_BACKUP_CAMERA (1u << 0)
 #define MZD_HELLO_CAP_CARPLAY       (1u << 1)
@@ -774,6 +828,56 @@ struct mzd_evt_gnss_fix {
     uint8_t  satellites;         /* 47     satellites in use (0..=255) */
 };
 /* Optional trailing TLVs (0..=4): MZD_TLV_NMEA_SENTENCE (<= 120 B verified ASCII NMEA each) */
+
+struct mzd_evt_energy_economy {
+    uint32_t valid_mask;            /*  0..4  MZD_EEM_VALID_* */
+    uint32_t odo_pulse_total;       /*  4..8  unwrapped monotonic 0x0107 payload[2] OdoCount (mod 255, 0xFF=SNA, 0.20 m/pulse) */
+    uint32_t fuel_pulse_total;      /*  8..12 unwrapped monotonic 0x0107 payload[3] FuelPulse (mod 255, 0xFF=SNA, 200 uL/pulse) */
+    uint16_t cluster_avg_fuel_raw;  /* 12..14 0x0124 payload[11..13] CmltAvlFuelE_D_HEC (0.01 L/100km, 0xFFFD over, 0xFFFF SNA) */
+    uint16_t svd_fuel_rate_raw;     /* 14..16 0x0149 payload[1..3] SvdFuelRate_D_Actl (8 nL/s per LSB, 0xFFFF SNA) */
+    uint16_t svd_fuel_ieloop_raw;   /* 16..18 0x0149 payload[3..5] SvdFuelByIEL_D_Actl */
+    uint16_t regen_power_iel_raw;   /* 18..20 0x0149 payload[5..7] RgnGrtPwr_IEL_D_Actl (1 W/LSB) */
+    uint16_t elec_load_iel_raw;     /* 20..22 0x0149 payload[7..9] PwrCons_IEL_D_Actl (1 W/LSB) */
+    uint16_t istop_flags;           /* 22..24 MZD_ISTOP_FLAG_* */
+    uint8_t  regen_bar_lvl;         /* 24     0x0147 payload[1] RgnPwr_Lvl_D_Actl (transport 0..=15; UI valid 0..=10) */
+    uint8_t  cap_charge_bar_lvl;    /* 25     0x0147 payload[2] CpctCrg_Lvl_D_Actl (transport 0..=15; UI valid 0..=6) */
+    uint8_t  cap_to_elec_active;    /* 26     0x0147 payload[3] CapToElc_B_Actl (0..=1) */
+    uint8_t  energy_flow_state;     /* 27     0x0179 payload[1] EnergyFlowState_Req (0..=15) */
+    uint8_t  cap_soc_level;         /* 28     0x0179 payload[2] CAP_SocLevel (0..=8; 8=keep-prior sentinel) */
+    uint8_t  cap_soc_pct_warn;      /* 29     0x0112 (mask=0x02) payload[2] Warn_CapaSOC_Pc_Actl (1 %/LSB) */
+    uint8_t  siss_status;           /* 30     0x0108 (mask=0x01) payload[1] SISSStatus */
+    uint8_t  siss_engine_state;     /* 31     0x0108 (mask=0x01) payload[5] / 0x0175 b1+1 SISS_EngineState */
+    uint8_t  cyl_state;             /* 32     0x0175 b1+2 CylState (0=NONE,1=0_4,2=2_4,3=4_4) */
+    uint8_t  dist_unit_cfg;         /* 33     0x0124 payload[3] DistncUnitCnfg_D_Init (0..=2) */
+    uint8_t  fuel_unit_cfg;         /* 34     0x0134 payload[13] (b11) AVGFUELUNITCNFG_D_INIT */
+    uint8_t  regen_type;            /* 35     0x0123 BF10 payload[2] REGEN_Types (0=none, >0=i-ELOOP) */
+    uint8_t  bisg_type;             /* 36     0x0123 BF10 payload[13] BISG_Types */
+    uint8_t  fuel_type;             /* 37     0x0121 payload[1] / 0x0123 C103 payload[5] FuelType_Delivery */
+    uint8_t  oil_deteriorate_lvl;   /* 38     0x011E (mask=0x02) payload[6] EEM_OIL_DETERIORATE_LEVEL */
+    uint8_t  trip_reset_sync_mode;  /* 39     0x0139 payload[11] CstmzStat_Trip_Rst_Mde (0..=2) */
+    uint8_t  _reserved[8];          /* 40..48 zero-filled */
+};
+
+struct mzd_evt_maintenance {
+    uint32_t valid_mask;                  /*  0..4  MZD_MAINT_VALID_* */
+    uint8_t  oil_deterioration_pct;       /*  4     0..=100 (10*(raw-1) for raw 1..=11), 0xFF SNA */
+    uint8_t  oil_deterioration_warn;      /*  5     0x0157 payload[7] Oil_deteriorate_warning */
+    uint8_t  oil_deterioration_active;    /*  6     0x0157 payload[11] OilDtrWrn_Stat_B_Actl */
+    uint8_t  oil_deterioration_reset_echo;/*  7     0x0157 payload[8] OilDtrWrn_Init_B_Eco */
+    uint8_t  oil_level_monitor;           /*  8     0x011E b1+8 OilLevelStatusMonitor */
+    uint8_t  oil_level_sens_warn;         /*  9     0x011E b1+9 OilLevelSensWarn_B_Rq */
+    uint8_t  maint_wrench_active;         /* 10     0x0143 payload[3] MntSwtch_B_Actl */
+    uint8_t  fuel_type;                   /* 11     0x0121 b0 FuelType_Delivery */
+    uint8_t  ols_variant;                 /* 12     0x0121 b1 OLS_Monitor_Variants */
+    uint8_t  _reserved[11];               /* 13..24 zero-filled */
+};
+
+struct mzd_cmd_maintenance_action {
+    uint8_t  action;       /* 0    MZD_MAINT_ACTION_* (0..=8) */
+    uint8_t  value_u8;     /* 1    action-specific value byte */
+    uint8_t  _reserved[2]; /* 2..4 zero-filled */
+    uint32_t distance_u32; /* 4..8 SetScheduledDist distance (0x0001FFFF inactive sentinel) */
+};
 
 struct mzd_cmd_usb_update {
     uint8_t mode; /* 0 = MZD_USB_UPDATE_INSTALL, 1 = MZD_USB_UPDATE_TRY (0 B payload -> Install) */
@@ -1038,6 +1142,23 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, heading_mdeg) == 40, "gnss h
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, hdop_e2) == 44, "gnss hdop_e2 offset must be 44");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, fix_quality) == 46, "gnss fix_quality offset must be 46");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, satellites) == 47, "gnss satellites offset must be 47");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_energy_economy) == 48, "mzd_evt_energy_economy must be 48 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_energy_economy) == 4, "mzd_evt_energy_economy align must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, odo_pulse_total) == 4, "eem odo_pulse_total offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, fuel_pulse_total) == 8, "eem fuel_pulse_total offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, cluster_avg_fuel_raw) == 12, "eem cluster_avg_fuel_raw offset must be 12");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, istop_flags) == 22, "eem istop_flags offset must be 22");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, regen_bar_lvl) == 24, "eem regen_bar_lvl offset must be 24");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, trip_reset_sync_mode) == 39, "eem trip_reset_sync_mode offset must be 39");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, _reserved) == 40, "eem _reserved offset must be 40");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_maintenance) == 24, "mzd_evt_maintenance must be 24 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_maintenance) == 4, "mzd_evt_maintenance align must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_maintenance, oil_deterioration_pct) == 4, "maint oil_deterioration_pct offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_maintenance, ols_variant) == 12, "maint ols_variant offset must be 12");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_maintenance, _reserved) == 13, "maint _reserved offset must be 13");
+MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_maintenance_action) == 8, "mzd_cmd_maintenance_action must be 8 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_cmd_maintenance_action) == 4, "mzd_cmd_maintenance_action align must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_cmd_maintenance_action, distance_u32) == 4, "maint_action distance_u32 offset must be 4");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_usb_update) == 1, "mzd_cmd_usb_update must be 1 byte");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_set_volume) == 4, "mzd_cmd_set_volume must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_screen_off_timeout) == 4, "mzd_cmd_screen_off_timeout must be 4 bytes");

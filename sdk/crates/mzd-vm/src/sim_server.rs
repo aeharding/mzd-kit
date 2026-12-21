@@ -15,16 +15,16 @@ use mzd_protocol::{
     BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
     BluetoothDevice, CAM_SHM_FILE, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
     CameraSignalState, CapabilitySupport, DRM_YIELD_TIMEOUT_MS, DrmYieldReason, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GnssFixObservation, GuestStorageBacking,
-    GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame,
-    HalHello, HalServer, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
-    INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, IgnitionState, InputKind, InputPhase, InputServer,
-    InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MzdFlags, MzdInputEvent,
-    NightModePolicy, PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand,
-    ReverseSource, STATE_SHM_FILE, STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter,
-    StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear,
-    VehicleRegion, VideoStandard, VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent,
-    endpoint_path,
+    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS,
+    GnssFixObservation, GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck,
+    HalCommand, HalConn, HalEvent, HalFrame, HalHello, HalServer, INPUT_FLAG_REVERSE_ACTIVE,
+    INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE,
+    IgnitionState, InputKind, InputPhase, InputServer, InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV,
+    MIN_SAFE_BATTERY_MV, MaintenanceActionKind, MzdFlags, MzdInputEvent, NightModePolicy,
+    PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand, ReverseSource,
+    STATE_SHM_FILE, STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter, StateSnapshot,
+    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion,
+    VideoStandard, VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent, endpoint_path,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -122,6 +122,7 @@ struct ClientSlot {
     id: u64,
     conn: HalConn,
     peer_pid: Option<libc::pid_t>,
+    extended_telemetry_opt_in: bool,
 }
 
 struct StepEvents {
@@ -1379,6 +1380,58 @@ impl ApiMockState {
                     err_ack(AckStatus::Unsupported, "vehicle setting unsupported")
                 }
             }
+            HalCommand::MaintenanceAction(act) => match act.kind() {
+                Err(_) => err_ack(AckStatus::InvalidValue, "unknown maintenance action"),
+                Ok(kind) => {
+                    let is_write = kind != MaintenanceActionKind::PollEngineConf;
+                    if is_write && rev {
+                        err_ack(
+                            AckStatus::InhibitedByReverse,
+                            "maintenance write inhibited in reverse",
+                        )
+                    } else if is_write
+                        && (self.speed_kph_x10 > 0
+                            || !self.acc_on
+                            || self.stealth_dark
+                            || self.quiescing)
+                    {
+                        err_ack(
+                            AckStatus::BlockedByInterlock,
+                            "maintenance write requires parked ACC-ON active state",
+                        )
+                    } else if kind == MaintenanceActionKind::SetScheduledPeriod
+                        && (act.value_u8 > 67 || act.value_u8 == 31)
+                    {
+                        err_ack(
+                            AckStatus::InvalidValue,
+                            "scheduled period must be <= 67 and != 31",
+                        )
+                    } else if kind == MaintenanceActionKind::SetOilMonitorMode
+                        && act.value_u8 != 1
+                        && act.value_u8 != 2
+                    {
+                        err_ack(
+                            AckStatus::InvalidValue,
+                            "oil monitor mode must be 1 (Fixed) or 2 (Flexible)",
+                        )
+                    } else if kind == MaintenanceActionKind::ResetAvgFuel && act.value_u8 > 1 {
+                        err_ack(
+                            AckStatus::InvalidValue,
+                            "avg fuel reset value must be 0 or 1",
+                        )
+                    } else {
+                        self.log(
+                            now_ms,
+                            "maint",
+                            &format!(
+                                "maint_tx action={kind:?} val={} dist={}",
+                                act.value_u8, act.distance_u32
+                            ),
+                        );
+                        ok_ack("maintenance action queued", false)
+                    }
+                }
+            },
             HalCommand::BtStartPairing => {
                 self.bt_discoverable = true;
                 self.bt_pairable = true;
@@ -1893,9 +1946,14 @@ fn dispatch_step(
     if !step.broadcast.is_empty() {
         let mut dead_cids = Vec::new();
         for ev in step.broadcast {
+            let needs_ext = ev.requires_extended_telemetry();
             let frame = HalFrame::Event(ev);
             let mut idx = 0;
             while idx < clients.len() {
+                if needs_ext && !clients[idx].extended_telemetry_opt_in {
+                    idx += 1;
+                    continue;
+                }
                 if clients[idx].conn.send_frame(&frame).is_err() {
                     let removed = clients.remove(idx);
                     dead_cids.push(removed.id);
@@ -1912,8 +1970,12 @@ fn dispatch_step(
                 }
                 shm.publish(&st.snapshot(now_ms));
                 for ev in dstep.broadcast {
+                    let needs_ext = ev.requires_extended_telemetry();
                     let frame = HalFrame::Event(ev);
-                    clients.retain(|c| c.conn.send_frame(&frame).is_ok());
+                    clients.retain(|c| {
+                        (needs_ext && !c.extended_telemetry_opt_in)
+                            || c.conn.send_frame(&frame).is_ok()
+                    });
                 }
             }
         }
@@ -2049,6 +2111,7 @@ fn run_sim_loop(
                             id: cid,
                             conn,
                             peer_pid,
+                            extended_telemetry_opt_in: false,
                         });
                     }
                 }
@@ -2106,6 +2169,12 @@ fn run_sim_loop(
 
             for (cid, peer_pid, id, want_ack, cmd) in ready_cmds {
                 let now_cmd = monotonic_ms();
+                let guest_ready_ext = match cmd {
+                    HalCommand::GuestReady { caps } => {
+                        Some((caps & GUEST_CAP_EXTENDED_TELEMETRY) != 0)
+                    }
+                    _ => None,
+                };
                 let (ack, mut step) = st.handle_command(cmd, cid, peer_pid, now_cmd);
 
                 // Linearizable contract order: sync `healthy` + `state.shm` + `camera.shm` strictly
@@ -2117,7 +2186,12 @@ fn run_sim_loop(
                 cam_driver.sync(&st, &mut cam_shm, now_cmd);
 
                 let mut send_failed = false;
-                if let Some(slot) = clients.iter().find(|c| c.id == cid) {
+                if let Some(slot) = clients.iter_mut().find(|c| c.id == cid) {
+                    if let Some(ext) = guest_ready_ext
+                        && ack.status == AckStatus::Ok
+                    {
+                        slot.extended_telemetry_opt_in = ext;
+                    }
                     for ev in step.unicast.drain(..) {
                         if slot.conn.send_event(ev).is_err() {
                             send_failed = true;

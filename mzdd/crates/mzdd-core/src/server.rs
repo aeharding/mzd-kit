@@ -16,8 +16,8 @@ use crate::engine::{EngineStepOutput, MzdCoreEngine};
 use crate::prefs::AsyncHwPrefsWriter;
 use mzd_protocol::{
     AckStatus, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalServer, InputServer,
-    MzdInputEvent, ProtocolError, StateShmWriter, HAL_SOCK_FILE, HEALTHY_FILE, INPUT_SOCK_FILE,
-    STATE_SHM_FILE,
+    MzdInputEvent, ProtocolError, StateShmWriter, GUEST_CAP_EXTENDED_TELEMETRY, HAL_SOCK_FILE,
+    HEALTHY_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -354,6 +354,10 @@ pub struct ClientSlot {
     pub peer_pid: Option<libc::pid_t>,
     pub sent_guest_lifecycle: bool,
     pub sent_utility_cmd: bool,
+    /// Per-client opt-in for additive extended telemetry (`EvtEnergyEconomy` `0x001E`,
+    /// `EvtMaintenance` `0x0021`), enabled strictly when this peer sends `CmdGuestReady { caps }`
+    /// with `GUEST_CAP_EXTENDED_TELEMETRY` set.
+    pub extended_telemetry_opt_in: bool,
 }
 
 #[inline]
@@ -528,10 +532,17 @@ impl MzdRuntimeServer {
 
     /// Broadcast one HAL event, cleanly evicting any dead peers (removing them from `epoll` and
     /// immediately notifying `engine.on_peer_disconnected` so DRM failover NEVER misses a crash!).
+    ///
+    /// Extended telemetry events (`EvtEnergyEconomy`, `EvtMaintenance`) are strictly filtered
+    /// per client so peers without `GUEST_CAP_EXTENDED_TELEMETRY` never receive unknown opcodes.
     pub fn broadcast_event(&mut self, ev: &HalEvent) {
+        let needs_ext = ev.requires_extended_telemetry();
         let frame = HalFrame::Event(ev.clone());
         let mut dead = Vec::new();
         for (idx, c) in self.clients.iter().enumerate() {
+            if needs_ext && !c.extended_telemetry_opt_in {
+                continue;
+            }
             if c.conn.send_frame(&frame).is_err() {
                 dead.push(idx);
             }
@@ -762,6 +773,12 @@ impl MzdRuntimeServer {
                     Ok(Some(HalFrame::Command { id, want_ack, cmd })) => {
                         let is_lifecycle = is_guest_lifecycle_command(&cmd);
                         let is_sync_cmd = matches!(cmd, HalCommand::SyncGuestStorage);
+                        let guest_ready_ext = match cmd {
+                            HalCommand::GuestReady { caps } => {
+                                Some((caps & GUEST_CAP_EXTENDED_TELEMETRY) != 0)
+                            }
+                            _ => None,
+                        };
                         let cid = self.clients[idx].id;
                         let peer_pid = self.clients[idx].peer_pid;
                         let (mut ack, mut step) = self
@@ -771,6 +788,11 @@ impl MzdRuntimeServer {
                             self.clients[idx].sent_guest_lifecycle = true;
                         } else if !self.clients[idx].sent_guest_lifecycle {
                             self.clients[idx].sent_utility_cmd = true;
+                        }
+                        if let Some(ext) = guest_ready_ext {
+                            if ack.status == AckStatus::Ok {
+                                self.clients[idx].extended_telemetry_opt_in = ext;
+                            }
                         }
                         if step.drm_failover_changed == Some(false) {
                             on_yield_drm();
@@ -927,6 +949,7 @@ impl MzdRuntimeServer {
                     peer_pid,
                     sent_guest_lifecycle: false,
                     sent_utility_cmd: false,
+                    extended_telemetry_opt_in: false,
                 });
                 count_changed = true;
             }
@@ -1817,6 +1840,201 @@ mod tests {
         );
 
         drop(inp_cli);
+        drop(srv);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave28_extended_telemetry_capability_gating_shields_wave27_clients_and_replays_opt_in() {
+        use crate::bus::{EcoBusDelta, MaintBusDelta};
+        use mzd_protocol::{
+            GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
+        };
+
+        let base = unique_tmp_dir("w28-cap-gate");
+        let run_dir = base.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        // Pre-seed eco & maintenance telemetry BEFORE any client connects!
+        let _ = eng.on_bus_events(
+            &[
+                crate::bus::HwBusEvent::EcoUpdate(EcoBusDelta {
+                    regen_type: Some(1),
+                    cluster_avg_fuel_raw: Some(793),
+                    dist_unit_cfg: Some(2),
+                    ..EcoBusDelta::default()
+                }),
+                crate::bus::HwBusEvent::MaintUpdate(MaintBusDelta {
+                    oil_deteriorate_raw: Some(9), // 80%
+                    maint_wrench_active: Some(1),
+                    ..MaintBusDelta::default()
+                }),
+            ],
+            100,
+        );
+
+        let mut srv = MzdRuntimeServer::bind(&run_dir, base.join("guest"), eng).unwrap();
+        let hal_path = run_dir.join(HAL_SOCK_FILE);
+
+        // 1. Wave 27 client (caps = 0x0003) connects: initial burst MUST NOT contain 0x001E / 0x0021!
+        let mut w27 = HalClient::connect(&hal_path).unwrap();
+        let _ = srv.poll_sockets();
+        while let Ok(Some(frame)) = w27.try_recv() {
+            assert!(
+                !matches!(
+                    frame,
+                    HalFrame::Event(HalEvent::EnergyEconomy(_) | HalEvent::Maintenance(_))
+                ),
+                "Wave 27 initial_events must NEVER carry 0x001E/0x0021: {frame:?}"
+            );
+        }
+        w27.send_cmd(
+            1,
+            true,
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI,
+            },
+        )
+        .unwrap();
+        let _ = srv.poll_sockets();
+        let mut w27_ack = false;
+        while let Ok(Some(frame)) = w27.try_recv() {
+            assert!(
+                !matches!(
+                    frame,
+                    HalFrame::Event(HalEvent::EnergyEconomy(_) | HalEvent::Maintenance(_))
+                ),
+                "Wave 27 CmdGuestReady (0x0003) must NEVER receive 0x001E/0x0021: {frame:?}"
+            );
+            if matches!(frame, HalFrame::Ack { id: 1, .. }) {
+                w27_ack = true;
+            }
+        }
+        assert!(w27_ack);
+
+        // 2. Wave 28 client connects (still 0x001E/0x0021-free on initial connect), then opts in
+        //    with GUEST_CAP_EXTENDED_TELEMETRY (0x0007) -> receives BOTH snapshots BEFORE Ack::Ok!
+        let mut w28 = HalClient::connect(&hal_path).unwrap();
+        let _ = srv.poll_sockets();
+        while let Ok(Some(frame)) = w28.try_recv() {
+            assert!(
+                !matches!(
+                    frame,
+                    HalFrame::Event(HalEvent::EnergyEconomy(_) | HalEvent::Maintenance(_))
+                ),
+                "pre-opt-in connect must not emit 0x001E/0x0021: {frame:?}"
+            );
+        }
+        w28.send_cmd(
+            2,
+            true,
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+        )
+        .unwrap();
+        let _ = srv.poll_sockets();
+
+        let mut saw_eco_replay = false;
+        let mut saw_maint_replay = false;
+        let mut saw_w28_ack = false;
+        while let Ok(Some(frame)) = w28.try_recv() {
+            match frame {
+                HalFrame::Event(HalEvent::EnergyEconomy(e)) => {
+                    assert!(!saw_w28_ack, "Eco replay must arrive BEFORE Ack::Ok");
+                    assert_eq!(e.cluster_avg_fuel_raw, 793);
+                    assert_eq!(e.regen_type, 1);
+                    saw_eco_replay = true;
+                }
+                HalFrame::Event(HalEvent::Maintenance(m)) => {
+                    assert!(!saw_w28_ack, "Maint replay must arrive BEFORE Ack::Ok");
+                    assert_eq!(m.oil_deterioration_pct, 80);
+                    assert_eq!(m.maint_wrench_active, 1);
+                    saw_maint_replay = true;
+                }
+                HalFrame::Ack { id: 2, ack } => {
+                    assert_eq!(ack.status, AckStatus::Ok);
+                    saw_w28_ack = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_eco_replay,
+            "opted-in client must receive EvtEnergyEconomy replay"
+        );
+        assert!(
+            saw_maint_replay,
+            "opted-in client must receive EvtMaintenance replay"
+        );
+        assert!(saw_w28_ack);
+
+        // Drain any non-extended events (none expected on w27).
+        while let Ok(Some(frame)) = w27.try_recv() {
+            assert!(!matches!(
+                frame,
+                HalFrame::Event(HalEvent::EnergyEconomy(_) | HalEvent::Maintenance(_))
+            ));
+        }
+
+        // 3. Live broadcast reaches ONLY w28 and NEVER leaks to w27!
+        let mut live_out = srv.engine.on_bus_events(
+            &[
+                crate::bus::HwBusEvent::EcoUpdate(EcoBusDelta {
+                    regen_bar_lvl: Some(7),
+                    ..EcoBusDelta::default()
+                }),
+                crate::bus::HwBusEvent::MaintUpdate(MaintBusDelta {
+                    maint_wrench_active: Some(0),
+                    ..MaintBusDelta::default()
+                }),
+            ],
+            500,
+        );
+        srv.dispatch_outputs(&mut live_out);
+
+        assert_eq!(
+            w27.try_recv().unwrap(),
+            None,
+            "Wave 27 client (0x0003) must receive ZERO live 0x001E/0x0021 broadcasts"
+        );
+        let mut live_eco = false;
+        let mut live_maint = false;
+        while let Ok(Some(frame)) = w28.try_recv() {
+            match frame {
+                HalFrame::Event(HalEvent::EnergyEconomy(e)) if e.regen_bar_lvl == 7 => {
+                    live_eco = true;
+                }
+                HalFrame::Event(HalEvent::Maintenance(m)) if m.maint_wrench_active == 0 => {
+                    live_maint = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            live_eco && live_maint,
+            "opted-in client must receive live broadcasts"
+        );
+
+        // 4. Re-sending CmdGuestReady without bit 2 revokes extended telemetry delivery cleanly.
+        w28.send_cmd(3, true, HalCommand::GuestReady { caps: 0x0003 })
+            .unwrap();
+        let _ = srv.poll_sockets();
+        while matches!(w28.try_recv(), Ok(Some(_))) {}
+        let mut post_opt_out = srv.engine.on_bus_events(
+            &[crate::bus::HwBusEvent::EcoUpdate(EcoBusDelta {
+                regen_bar_lvl: Some(9),
+                ..EcoBusDelta::default()
+            })],
+            900,
+        );
+        srv.dispatch_outputs(&mut post_opt_out);
+        assert_eq!(w28.try_recv().unwrap(), None);
+
+        drop(w28);
+        drop(w27);
         drop(srv);
         let _ = fs::remove_dir_all(&base);
     }

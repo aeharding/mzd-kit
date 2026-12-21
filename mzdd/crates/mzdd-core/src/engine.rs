@@ -6,6 +6,7 @@ use crate::audio::{
 };
 use crate::backlight::BacklightController;
 use crate::bus::{AmpStatus1Snapshot, HwBusCommand, HwBusEvent};
+use crate::eco::{EcoMaintenanceState, EcoStepOutput};
 use crate::flight::{FlightRecorder, FLIGHT_RECORDER_CHUNK_BYTES};
 use crate::hud::HudTxController;
 use crate::power::{
@@ -20,13 +21,14 @@ use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
 use mzd_protocol::{
     AckStatus, AudioStream, BluetoothDevice, CameraSignalState, CapabilitySupport, CarKey,
     DrmYieldReason, GnssFixObservation, GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand,
-    HalEvent, HalHello, InputKind, InputPhase, InterlockBlock, MzdFlags, MzdInputEvent,
-    PowertrainTelemetry, ReverseSource, RotaryId, SimInject, StateSnapshot, TimeObservation,
-    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VideoStandard,
-    VolumeEventOrigin, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
+    HalEvent, HalHello, InputKind, InputPhase, InterlockBlock, MaintenanceActionKind, MzdFlags,
+    MzdInputEvent, PowertrainTelemetry, ReverseSource, RotaryId, SimInject, StateSnapshot,
+    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion,
+    VideoStandard, VolumeEventOrigin, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
     BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
-    DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER,
-    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY,
+    GUEST_CAP_REVERSE_RENDER, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
+    INPUT_FLAG_WAKE_CONSUMED,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -301,6 +303,7 @@ pub struct MzdCoreEngine {
     pub early_boot_back: EarlyBootBackTrigger,
     pub flight: FlightRecorder,
     pub time_sources: TimeSourceRegistry,
+    pub eco: EcoMaintenanceState,
 
     bus_last_rx_ms: Option<u64>,
     speed_kph_x10: u16,
@@ -444,6 +447,7 @@ impl MzdCoreEngine {
             early_boot_back,
             flight,
             time_sources: TimeSourceRegistry::default(),
+            eco: EcoMaintenanceState::new(),
             bus_last_rx_ms: None,
             speed_kph_x10: 0,
             steering_deg_x10: 0,
@@ -872,6 +876,9 @@ impl MzdCoreEngine {
                 self.activate_boot_menu_handover(now_ms, &mut out);
             }
         }
+        let eco_step = self.eco.tick(now_ms);
+        self.apply_eco_step(eco_step, now_ms, &mut out);
+
         self.evaluate_drm_failover(now_ms, &mut out);
         out
     }
@@ -956,6 +963,9 @@ impl MzdCoreEngine {
             self.boot_menu_yield_deadline_ms = None;
             self.activate_boot_menu_handover(now_ms, &mut out);
         }
+
+        let eco_step = self.eco.tick(now_ms);
+        self.apply_eco_step(eco_step, now_ms, &mut out);
 
         self.evaluate_drm_failover(now_ms, &mut out);
         out
@@ -1389,6 +1399,9 @@ impl MzdCoreEngine {
                 "mzd-boot menu exited -> restored drm handover",
             );
         }
+        let eco_step = self.eco.tick(now_ms);
+        self.apply_eco_step(eco_step, now_ms, &mut out);
+
         self.evaluate_drm_failover(now_ms, &mut out);
         out
     }
@@ -1594,6 +1607,9 @@ impl MzdCoreEngine {
             | BootPromptOutcome::Preempted
             | BootPromptOutcome::Error => {}
         }
+        let eco_step = self.eco.tick(now_ms);
+        self.apply_eco_step(eco_step, now_ms, &mut out);
+
         self.evaluate_drm_failover(now_ms, &mut out);
         out
     }
@@ -2407,12 +2423,42 @@ impl MzdCoreEngine {
                     }
                     out.hal_events.push(self.time_sources.record(normalized));
                 }
+                HwBusEvent::EcoPulses {
+                    odo_roll_count,
+                    fuel_pulse,
+                } => {
+                    let eco_step = self.eco.on_pulses(*odo_roll_count, *fuel_pulse, now_ms);
+                    self.apply_eco_step(eco_step, now_ms, &mut out);
+                }
+                HwBusEvent::EcoUpdate(delta) => {
+                    let eco_step = self.eco.on_eco_delta(delta, now_ms);
+                    self.apply_eco_step(eco_step, now_ms, &mut out);
+                }
+                HwBusEvent::MaintUpdate(delta) => {
+                    let eco_step = self.eco.on_maint_delta(delta);
+                    self.apply_eco_step(eco_step, now_ms, &mut out);
+                }
             }
         }
         if need_lifecycle {
             out.hal_events.push(self.lifecycle_event(now_ms));
         }
         out
+    }
+
+    fn apply_eco_step(&mut self, eco_step: EcoStepOutput, now_ms: u64, out: &mut EngineStepOutput) {
+        if let Some(ev) = eco_step.emit_eco {
+            out.hal_events.push(HalEvent::EnergyEconomy(ev));
+        }
+        if let Some(ev) = eco_step.emit_maint {
+            out.hal_events.push(HalEvent::Maintenance(ev));
+        }
+        if let Some(line) = eco_step.eco_flight_log {
+            self.flight.record(now_ms, "eco", &line);
+        }
+        if let Some(line) = eco_step.maint_flight_log {
+            self.flight.record(now_ms, "maint", &line);
+        }
     }
 
     /// Record a completed onboard GNSS epoch (`EvtGnssFix` `0x0017` + optional `EvtTimeObservation`
@@ -2866,6 +2912,9 @@ impl MzdCoreEngine {
                 self.activate_boot_menu_handover(now_ms, &mut out);
             }
         }
+
+        let eco_step = self.eco.tick(now_ms);
+        self.apply_eco_step(eco_step, now_ms, &mut out);
 
         self.evaluate_drm_failover(now_ms, &mut out);
         out
@@ -3425,6 +3474,64 @@ impl MzdCoreEngine {
                     Err(status) => err_ack(status, "vehicle setting rejected"),
                 }
             }
+            HalCommand::MaintenanceAction(act) => match act.kind() {
+                Err(_) => err_ack(AckStatus::InvalidValue, "unknown maintenance action"),
+                Ok(kind) => {
+                    let is_write = kind != MaintenanceActionKind::PollEngineConf;
+                    if is_write && rev {
+                        err_ack(
+                            AckStatus::InhibitedByReverse,
+                            "maintenance write inhibited in reverse",
+                        )
+                    } else if is_write
+                        && (self.speed_kph_x10 > 0
+                            || !self.power.acc_on
+                            || self.power.stealth_dark
+                            || self.power.quiescing)
+                    {
+                        err_ack(
+                            AckStatus::BlockedByInterlock,
+                            "maintenance write requires parked ACC-ON active state",
+                        )
+                    } else if kind == MaintenanceActionKind::SetScheduledPeriod
+                        && (act.value_u8 > 67 || act.value_u8 == 31)
+                    {
+                        err_ack(
+                            AckStatus::InvalidValue,
+                            "scheduled period must be <= 67 and != 31",
+                        )
+                    } else if kind == MaintenanceActionKind::SetOilMonitorMode
+                        && act.value_u8 != 1
+                        && act.value_u8 != 2
+                    {
+                        err_ack(
+                            AckStatus::InvalidValue,
+                            "oil monitor mode must be 1 (Fixed) or 2 (Flexible)",
+                        )
+                    } else if kind == MaintenanceActionKind::ResetAvgFuel && act.value_u8 > 1 {
+                        err_ack(
+                            AckStatus::InvalidValue,
+                            "avg fuel reset value must be 0 or 1",
+                        )
+                    } else {
+                        let bus_cmd = HwBusCommand::MaintenanceAction(act);
+                        let wire = match self.cfg.bus_tx_wire_fmt {
+                            Some(fmt_fn) => fmt_fn(bus_cmd),
+                            None => format!(
+                                "action={} val={} dist={}",
+                                act.action, act.value_u8, act.distance_u32
+                            ),
+                        };
+                        self.flight.record(
+                            now_ms,
+                            "maint",
+                            &format!("maint_tx action={kind:?} wire={wire}"),
+                        );
+                        out.bus_tx.push(bus_cmd);
+                        ok_ack("maintenance action queued", false)
+                    }
+                }
+            },
             HalCommand::BtStartPairing => {
                 let had_fault = self.bt_fault.take().is_some();
                 if self.cfg.allow_sim_inject {
@@ -3604,6 +3711,16 @@ impl MzdCoreEngine {
                         self.primary_guest_pid
                     ),
                 );
+                // Replay cached extended telemetry strictly to clients that opted in via
+                // `GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2`), keeping older Guests 100% shielded.
+                if (caps & GUEST_CAP_EXTENDED_TELEMETRY) != 0 {
+                    if let Some(eem) = self.eco.eco_snapshot() {
+                        out.unicast_events.push(HalEvent::EnergyEconomy(eem));
+                    }
+                    if let Some(maint) = self.eco.maint_snapshot() {
+                        out.unicast_events.push(HalEvent::Maintenance(maint));
+                    }
+                }
                 // If HW Reverse is already active, immediately enforce Fork C policy!
                 self.evaluate_drm_failover(now_ms, &mut out);
                 ok_ack("normal mode signaled", false)
@@ -7731,5 +7848,165 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave28_maintenance_action_safety_interlocks_and_flight_logging() {
+        use mzd_protocol::{
+            MaintenanceAction, MAINT_ACTION_POLL_ENGINE_CONF, MAINT_ACTION_RESET_AVG_FUEL,
+            MAINT_ACTION_RESET_OIL_DETERIORATION, MAINT_ACTION_SET_OIL_MONITOR_MODE,
+            MAINT_ACTION_SET_SCHEDULED_DIST, MAINT_ACTION_SET_SCHEDULED_PERIOD,
+        };
+
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+
+        // 1. Unknown action fails closed with InvalidValue and ZERO bus TX.
+        let (ack_unk, out_unk) = eng.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction {
+                action: 9,
+                value_u8: 0,
+                distance_u32: 0,
+            }),
+            100,
+        );
+        assert_eq!(ack_unk.status, AckStatus::InvalidValue);
+        assert!(out_unk.bus_tx.is_empty());
+
+        // 2. Reverse inhibits write actions (`InhibitedByReverse`) while allowing read-only poll.
+        let _ = eng.on_gpio43_edge(true, 200);
+        let (ack_rev_w, out_rev_w) = eng.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction {
+                action: MAINT_ACTION_RESET_OIL_DETERIORATION,
+                value_u8: 0,
+                distance_u32: 0,
+            }),
+            210,
+        );
+        assert_eq!(ack_rev_w.status, AckStatus::InhibitedByReverse);
+        assert!(out_rev_w.bus_tx.is_empty());
+
+        let (ack_rev_poll, out_rev_poll) = eng.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction {
+                action: MAINT_ACTION_POLL_ENGINE_CONF,
+                value_u8: 0,
+                distance_u32: 0,
+            }),
+            220,
+        );
+        assert_eq!(ack_rev_poll.status, AckStatus::Ok);
+        assert_eq!(
+            out_rev_poll.bus_tx,
+            vec![HwBusCommand::MaintenanceAction(MaintenanceAction {
+                action: MAINT_ACTION_POLL_ENGINE_CONF,
+                value_u8: 0,
+                distance_u32: 0,
+            })]
+        );
+        let _ = eng.on_gpio43_edge(false, 250);
+
+        // 3. Moving (`speed_kph_x10 > 0`) blocks writes with `BlockedByInterlock` (poll still allowed).
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 50,
+                gear: mzd_protocol::VehicleGear::Drive,
+            }],
+            300,
+        );
+        let (ack_mv, out_mv) = eng.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction {
+                action: MAINT_ACTION_SET_SCHEDULED_DIST,
+                value_u8: 0,
+                distance_u32: 10_000,
+            }),
+            310,
+        );
+        assert_eq!(ack_mv.status, AckStatus::BlockedByInterlock);
+        assert!(out_mv.bus_tx.is_empty());
+
+        let (ack_mv_poll, out_mv_poll) = eng.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction {
+                action: MAINT_ACTION_POLL_ENGINE_CONF,
+                value_u8: 0,
+                distance_u32: 0,
+            }),
+            320,
+        );
+        assert_eq!(ack_mv_poll.status, AckStatus::Ok);
+        assert_eq!(out_mv_poll.bus_tx.len(), 1);
+
+        // Stop vehicle -> parked!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 0,
+                gear: mzd_protocol::VehicleGear::Park,
+            }],
+            350,
+        );
+
+        // 4. ACC-OFF / stealth_dark / quiescing block writes with `BlockedByInterlock`.
+        let _ = eng.on_gpio106_acc(false, 400);
+        let (ack_acc, out_acc) = eng.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction {
+                action: MAINT_ACTION_RESET_OIL_DETERIORATION,
+                value_u8: 0,
+                distance_u32: 0,
+            }),
+            410,
+        );
+        assert_eq!(ack_acc.status, AckStatus::BlockedByInterlock);
+        assert!(out_acc.bus_tx.is_empty());
+        let _ = eng.on_gpio106_acc(true, 450);
+
+        // 5. Invalid parameter values rejected fail-closed (`period == 31 || > 67`, `oil_mode != 1|2`, `avg_fuel > 1`).
+        for bad in [
+            MaintenanceAction {
+                action: MAINT_ACTION_SET_SCHEDULED_PERIOD,
+                value_u8: 31,
+                distance_u32: 0,
+            },
+            MaintenanceAction {
+                action: MAINT_ACTION_SET_SCHEDULED_PERIOD,
+                value_u8: 68,
+                distance_u32: 0,
+            },
+            MaintenanceAction {
+                action: MAINT_ACTION_SET_OIL_MONITOR_MODE,
+                value_u8: 0,
+                distance_u32: 0,
+            },
+            MaintenanceAction {
+                action: MAINT_ACTION_SET_OIL_MONITOR_MODE,
+                value_u8: 3,
+                distance_u32: 0,
+            },
+            MaintenanceAction {
+                action: MAINT_ACTION_RESET_AVG_FUEL,
+                value_u8: 2,
+                distance_u32: 0,
+            },
+        ] {
+            let (ack_bad, out_bad) = eng.handle_command(HalCommand::MaintenanceAction(bad), 500);
+            assert_eq!(ack_bad.status, AckStatus::InvalidValue, "for {bad:?}");
+            assert!(out_bad.bus_tx.is_empty(), "for {bad:?}");
+        }
+
+        // 6. Valid parked ACC-ON write queues bus TX and logs loudly in FlightRecorder!
+        let (ack_ok, out_ok) = eng.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction {
+                action: MAINT_ACTION_RESET_OIL_DETERIORATION,
+                value_u8: 0,
+                distance_u32: 0,
+            }),
+            600,
+        );
+        assert_eq!(ack_ok.status, AckStatus::Ok);
+        assert_eq!(out_ok.bus_tx.len(), 1);
+
+        let log = dump_flight_log(&mut eng, 650);
+        assert!(
+            log.contains("maint_tx action=ResetOilDeterioration"),
+            "flight log must record executed maintenance TX:\n{log}"
+        );
     }
 }
