@@ -209,6 +209,32 @@ fn strip_heading_markdown(raw: &str) -> String {
     out
 }
 
+/// Advance past a CommonMark §6.1 inline code span starting at `bytes[start] == b'`'`.
+/// If no closing backtick run of identical length exists before EOL, treats the opening run as
+/// literal text and returns `start + ticks`.
+fn advance_inline_code_span(bytes: &[u8], start: usize) -> usize {
+    let mut ticks = 0;
+    while start + ticks < bytes.len() && bytes[start + ticks] == b'`' {
+        ticks += 1;
+    }
+    let mut j = start + ticks;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let mut close_ticks = 0;
+            while j + close_ticks < bytes.len() && bytes[j + close_ticks] == b'`' {
+                close_ticks += 1;
+            }
+            j += close_ticks;
+            if close_ticks == ticks {
+                return j;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    start + ticks
+}
+
 fn parse_inline_link_label(s: &str, open_bracket: usize) -> Option<(String, usize)> {
     let bytes = s.as_bytes();
     if bytes.get(open_bracket) != Some(&b'[') {
@@ -218,25 +244,7 @@ fn parse_inline_link_label(s: &str, open_bracket: usize) -> Option<(String, usiz
     let mut depth = 1usize;
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            let mut ticks = 0;
-            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
-                ticks += 1;
-            }
-            i += ticks;
-            while i < bytes.len() {
-                if bytes[i] == b'`' {
-                    let mut close_ticks = 0;
-                    while i + close_ticks < bytes.len() && bytes[i + close_ticks] == b'`' {
-                        close_ticks += 1;
-                    }
-                    i += close_ticks;
-                    if close_ticks == ticks {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+            i = advance_inline_code_span(bytes, i);
             continue;
         }
         match bytes[i] {
@@ -385,27 +393,9 @@ fn extract_markdown_links(md: &str) -> Vec<(usize, String)> {
         let bytes = line.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            // Skip inline code spans (`...`, ``...``, etc.).
+            // Skip inline code spans (`...`, ``...``, etc.); unclosed backtick runs are literal.
             if bytes[i] == b'`' {
-                let mut ticks = 0;
-                while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
-                    ticks += 1;
-                }
-                i += ticks;
-                while i < bytes.len() {
-                    if bytes[i] == b'`' {
-                        let mut close_ticks = 0;
-                        while i + close_ticks < bytes.len() && bytes[i + close_ticks] == b'`' {
-                            close_ticks += 1;
-                        }
-                        i += close_ticks;
-                        if close_ticks == ticks {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
+                i = advance_inline_code_span(bytes, i);
                 continue;
             }
             if bytes[i] == b'[' {
@@ -414,27 +404,7 @@ fn extract_markdown_links(md: &str) -> Vec<(usize, String)> {
                 let mut depth = 1usize;
                 while j < bytes.len() && depth > 0 {
                     if bytes[j] == b'`' {
-                        let mut ticks = 0;
-                        while j + ticks < bytes.len() && bytes[j + ticks] == b'`' {
-                            ticks += 1;
-                        }
-                        j += ticks;
-                        while j < bytes.len() {
-                            if bytes[j] == b'`' {
-                                let mut close_ticks = 0;
-                                while j + close_ticks < bytes.len()
-                                    && bytes[j + close_ticks] == b'`'
-                                {
-                                    close_ticks += 1;
-                                }
-                                j += close_ticks;
-                                if close_ticks == ticks {
-                                    break;
-                                }
-                            } else {
-                                j += 1;
-                            }
-                        }
+                        j = advance_inline_code_span(bytes, j);
                         continue;
                     }
                     match bytes[j] {
@@ -532,28 +502,67 @@ fn resolve_repo_relative_path(
     Ok(resolved)
 }
 
+fn collect_md_in_dir(root: &Path, rel_dir: &str) -> Result<Vec<PathBuf>, Vec<String>> {
+    let dir = root.join(rel_dir);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let entries =
+        fs::read_dir(&dir).map_err(|e| vec![format!("failed to read {}: {e}", dir.display())])?;
+    let mut found = Vec::new();
+    for ent in entries {
+        let ent = ent.map_err(|e| vec![format!("failed reading {rel_dir}/ entry: {e}")])?;
+        let path = ent.path();
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+            if let Some(name) = path.file_name() {
+                found.push(PathBuf::from(rel_dir).join(name));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn collect_nested_readmes(root: &Path, rel_parent: &str) -> Result<Vec<PathBuf>, Vec<String>> {
+    let parent = root.join(rel_parent);
+    if !parent.is_dir() {
+        return Ok(Vec::new());
+    }
+    let entries = fs::read_dir(&parent)
+        .map_err(|e| vec![format!("failed to read {}: {e}", parent.display())])?;
+    let mut found = Vec::new();
+    for ent in entries {
+        let ent = ent.map_err(|e| vec![format!("failed reading {rel_parent}/ entry: {e}")])?;
+        let path = ent.path();
+        if path.is_dir() && path.join("README.md").is_file() {
+            if let Some(name) = path.file_name() {
+                found.push(PathBuf::from(rel_parent).join(name).join("README.md"));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 fn collect_doc_markdown_files(root: &Path) -> Result<Vec<PathBuf>, Vec<String>> {
     let mut rels = Vec::new();
-    for top in ["README.md", "AGENTS.md"] {
+    for top in ["README.md", "AGENTS.md", "boot/stage1/README.md"] {
         if root.join(top).is_file() {
             rels.push(PathBuf::from(top));
         }
     }
     let docs_dir = root.join("docs");
-    let entries = fs::read_dir(&docs_dir)
-        .map_err(|e| vec![format!("failed to read {}: {e}", docs_dir.display())])?;
-    let mut doc_files = Vec::new();
-    for ent in entries {
-        let ent = ent.map_err(|e| vec![format!("failed reading docs/ entry: {e}")])?;
-        let path = ent.path();
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
-            if let Some(name) = path.file_name() {
-                doc_files.push(PathBuf::from("docs").join(name));
-            }
-        }
+    if !docs_dir.is_dir() {
+        return Err(vec![format!(
+            "missing docs directory {}",
+            docs_dir.display()
+        )]);
     }
-    doc_files.sort();
-    rels.extend(doc_files);
+    rels.extend(collect_md_in_dir(root, "docs")?);
+    rels.extend(collect_md_in_dir(root, "boot/docs")?);
+    rels.extend(collect_nested_readmes(root, "boot/crates")?);
+    rels.extend(collect_nested_readmes(root, "sdk/crates")?);
+    rels.extend(collect_nested_readmes(root, "sdk/templates")?);
     Ok(rels)
 }
 
@@ -2029,6 +2038,8 @@ mod tests {
         fs::write(
             tmp.0.join("docs/bad.md"),
             "```inline``` see [after-inline](still-missing.md)\n\
+             literal ` then [after-odd-tick](odd-tick.md)\n\
+             ``unclosed` [after-mismatch-tick](mismatch-tick.md)\n\
              [missing](nope.md)\n\
              [escape](../../etc/passwd)\n\
              [bad-anchor](target.md#alpha-2)\n",
@@ -2042,11 +2053,13 @@ mod tests {
             ],
         )
         .unwrap_err();
-        assert_eq!(errs.len(), 4, "expected 4 link errors, got: {errs:?}");
+        assert_eq!(errs.len(), 6, "expected 6 link errors, got: {errs:?}");
         assert!(errs[0].contains("still-missing.md"));
-        assert!(errs[1].contains("broken relative link"));
-        assert!(errs[2].contains("escapes repository root"));
-        assert!(errs[3].contains("broken heading anchor"));
+        assert!(errs[1].contains("odd-tick.md"));
+        assert!(errs[2].contains("mismatch-tick.md"));
+        assert!(errs[3].contains("broken relative link"));
+        assert!(errs[4].contains("escapes repository root"));
+        assert!(errs[5].contains("broken heading anchor"));
     }
 
     #[test]

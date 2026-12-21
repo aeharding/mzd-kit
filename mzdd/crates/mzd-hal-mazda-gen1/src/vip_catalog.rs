@@ -3468,23 +3468,9 @@ mod tests {
                 panic!("vip.rs constant {name} (0x{id:04X}) is missing from VIP_MSG_CATALOG")
             });
 
-            // Check RX match-arm / struct-pattern usage (`MSG_* ... =>` or `msg_id: MSG_*`).
-            let mut used_rx = false;
-            for line in prod_vip.lines() {
-                let code = line.split("//").next().unwrap_or("");
-                if let Some((lhs, _)) = code.split_once("=>") {
-                    if contains_ident(lhs, name) && !lhs.contains("VipMessage::") {
-                        used_rx = true;
-                        break;
-                    }
-                }
-                if let Some((_, rhs)) = code.split_once("msg_id:") {
-                    if contains_ident(rhs, name) {
-                        used_rx = true;
-                        break;
-                    }
-                }
-            }
+            // Check RX match-arm / struct-pattern usage (including multi-line `MSG_A |\n MSG_B =>`
+            // arms and `msg_id: MSG_*` patterns).
+            let used_rx = is_msg_used_as_rx(prod_vip, name);
 
             // Check TX construction usage (`VipMessage::{new,empty,ascii_bool}(MSG_*` or `_TX` suffix).
             let mut used_tx = name.ends_with("_TX");
@@ -3525,6 +3511,62 @@ mod tests {
                 );
             }
         }
+
+        // Regression check for multi-line RX match arms (`MSG_A |\n MSG_B =>` & `MSG_A\n | MSG_B =>`).
+        let multi = "\
+match id {\n\
+    MSG_FIRST |\n\
+    MSG_SECOND => handle(),\n\
+    MSG_THIRD\n\
+        | MSG_FOURTH => handle(),\n\
+}\n";
+        assert!(is_msg_used_as_rx(multi, "MSG_FIRST"));
+        assert!(is_msg_used_as_rx(multi, "MSG_SECOND"));
+        assert!(is_msg_used_as_rx(multi, "MSG_THIRD"));
+        assert!(is_msg_used_as_rx(multi, "MSG_FOURTH"));
+        assert!(!is_msg_used_as_rx(multi, "MSG_ABSENT"));
+    }
+
+    fn is_msg_used_as_rx(src: &str, name: &str) -> bool {
+        let mut pending_arm = String::new();
+        for line in src.lines() {
+            let code = line.split("//").next().unwrap_or("").trim();
+            if code.is_empty() {
+                continue;
+            }
+            if let Some((_, rhs)) = code.split_once("msg_id:") {
+                if contains_ident(rhs, name) {
+                    return true;
+                }
+            }
+            if let Some((lhs, _)) = code.split_once("=>") {
+                if !pending_arm.is_empty() {
+                    pending_arm.push(' ');
+                }
+                pending_arm.push_str(lhs);
+                let matched =
+                    contains_ident(&pending_arm, name) && !pending_arm.contains("VipMessage::");
+                pending_arm.clear();
+                if matched {
+                    return true;
+                }
+            } else if code.starts_with('|')
+                || code.ends_with('|')
+                || (!code.contains(';')
+                    && !code.contains('{')
+                    && !code.contains('}')
+                    && !code.contains('=')
+                    && code.starts_with("MSG_"))
+            {
+                if !pending_arm.is_empty() {
+                    pending_arm.push(' ');
+                }
+                pending_arm.push_str(code);
+            } else {
+                pending_arm.clear();
+            }
+        }
+        false
     }
 
     fn contains_ident(haystack: &str, ident: &str) -> bool {
