@@ -3426,4 +3426,123 @@ mod tests {
         assert_eq!(lookup_vip_msg(0x00a9).unwrap().name, "KeyFavorites");
         assert_eq!(lookup_vip_msg(0x00b6).unwrap().name, "KeyFavoritesCompat");
     }
+
+    #[test]
+    fn vip_rs_msg_constants_match_catalog_and_direction() {
+        let vip_src = include_str!("vip.rs");
+        let prod_vip = vip_src
+            .split_once("#[cfg(test)]")
+            .map_or(vip_src, |(head, _)| head);
+
+        let mut consts: Vec<(&str, u16)> = Vec::new();
+        for line in prod_vip.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("pub const MSG_") else {
+                continue;
+            };
+            let Some((suffix, after_colon)) = rest.split_once(": u16 = ") else {
+                continue;
+            };
+            let name_len = "MSG_".len() + suffix.len();
+            let name = &trimmed["pub const ".len().."pub const ".len() + name_len];
+            let hex_str = after_colon
+                .trim()
+                .trim_end_matches(';')
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            let id = u16::from_str_radix(hex_str, 16)
+                .unwrap_or_else(|e| panic!("bad hex constant for {name}: {after_colon} ({e})"));
+            consts.push((name, id));
+        }
+
+        assert!(
+            consts.len() >= 80,
+            "expected >= 80 MSG_* constants in vip.rs, found {}",
+            consts.len()
+        );
+
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let bytes = prod_vip.as_bytes();
+
+        for (name, id) in consts {
+            let entry = lookup_vip_msg(id).unwrap_or_else(|| {
+                panic!("vip.rs constant {name} (0x{id:04X}) is missing from VIP_MSG_CATALOG")
+            });
+
+            // Check RX match-arm / struct-pattern usage (`MSG_* ... =>` or `msg_id: MSG_*`).
+            let mut used_rx = false;
+            for line in prod_vip.lines() {
+                let code = line.split("//").next().unwrap_or("");
+                if let Some((lhs, _)) = code.split_once("=>") {
+                    if contains_ident(lhs, name) && !lhs.contains("VipMessage::") {
+                        used_rx = true;
+                        break;
+                    }
+                }
+                if let Some((_, rhs)) = code.split_once("msg_id:") {
+                    if contains_ident(rhs, name) {
+                        used_rx = true;
+                        break;
+                    }
+                }
+            }
+
+            // Check TX construction usage (`VipMessage::{new,empty,ascii_bool}(MSG_*` or `_TX` suffix).
+            let mut used_tx = name.ends_with("_TX");
+            for ctor in [
+                "VipMessage::new(",
+                "VipMessage::empty(",
+                "VipMessage::ascii_bool(",
+            ] {
+                let mut pos = 0;
+                while let Some(rel) = prod_vip[pos..].find(ctor) {
+                    let arg_start = pos + rel + ctor.len();
+                    let rest = prod_vip[arg_start..].trim_start();
+                    if let Some(after) = rest.strip_prefix(name) {
+                        if after.as_bytes().first().is_none_or(|&b| !is_ident(b)) {
+                            used_tx = true;
+                            break;
+                        }
+                    }
+                    pos = arg_start;
+                }
+                if used_tx {
+                    break;
+                }
+            }
+            let _ = bytes;
+
+            if used_rx {
+                assert!(
+                    matches!(entry.dir, VipDirection::Rx | VipDirection::BiDi),
+                    "vip.rs decodes {name} (0x{id:04X}) as RX, but VIP_MSG_CATALOG marks it {:?}",
+                    entry.dir
+                );
+            }
+            if used_tx {
+                assert!(
+                    matches!(entry.dir, VipDirection::Tx | VipDirection::BiDi),
+                    "vip.rs transmits {name} (0x{id:04X}) as TX, but VIP_MSG_CATALOG marks it {:?}",
+                    entry.dir
+                );
+            }
+        }
+    }
+
+    fn contains_ident(haystack: &str, ident: &str) -> bool {
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let bytes = haystack.as_bytes();
+        let mut pos = 0;
+        while let Some(rel) = haystack[pos..].find(ident) {
+            let start = pos + rel;
+            let end = start + ident.len();
+            let left_ok = start == 0 || !is_ident(bytes[start - 1]);
+            let right_ok = end == bytes.len() || !is_ident(bytes[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+            pos = end;
+        }
+        false
+    }
 }

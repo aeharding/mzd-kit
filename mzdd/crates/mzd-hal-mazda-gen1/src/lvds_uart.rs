@@ -7,7 +7,7 @@
 //! - Multi-touch poll frame (11 bytes) & checksummed 4-slot decoder emitting zero-alloc
 //!   16-byte `mzd_protocol::MzdInputEvent` packets directly!
 //!
-//! Half-duplex MAX9259/MAX9265 UART1 safety (`bsp/mazda-gen1/patches/0002-imx-uart-honor-cread-rxen-for-half-duplex.patch`):
+//! Half-duplex MAX9259/MAX9264 UART1 safety (`bsp/mazda-gen1/patches/0002-imx-uart-honor-cread-rxen-for-half-duplex.patch`):
 //! - `CREAD` stays CLEARED (`UCR2_RXEN=0`, `UCR1_RRDYEN=0`) at idle, during `send_cold_wake()`,
 //!   during `set_brightness()`, and across `LVDS_TOUCH_POLL_CMD` TX so periodic 49.94 Hz display
 //!   reverse-channel sync pulses never trigger the i.MX6 UART1 0xFF-flood soft reset.
@@ -25,7 +25,7 @@ use mzdd_core::backlight::LVDS_BRIGHTNESS_MAX;
 use std::time::Duration;
 
 pub const LVDS_UART_DEV: &str = "/dev/ttymxc0";
-pub const LVDS_INT_GPIO: u32 = 164; // GPIO6_IO04 (DI_LVDS_INT)
+pub const LVDS_INT_GPIO: u32 = 165; // GPIO6_IO05 (DI_LVDS_INT)
 pub const LVDS_POLL_DEADLINE: Duration = Duration::from_micros(4_500);
 /// Failsafe lift release timeout (ms) when UART polls drop/time out while any touch slot is held.
 pub const LVDS_TOUCH_FAILSAFE_RELEASE_MS: u32 = 250;
@@ -51,7 +51,7 @@ pub const LVDS_TOUCH_POLL_CMD: [u8; 11] = [
     0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x03, 0x00, 0x00, 0x00, 0x88,
 ];
 
-/// Compute any remaining cold-boot settle delay (ms) so MAX9265/MAX9268 link-lock has at least
+/// Compute any remaining cold-boot settle delay (ms) so MAX9264/MAX9268 link-lock has at least
 /// `150 ms` of kernel uptime after `reg_lvds_ser` (`gpio-148 = 1`) before UART1 wake frames are
 /// transmitted. Returns `0` on any boot already past `150 ms`.
 pub fn cold_link_settle_delay_ms(proc_uptime: &str) -> u64 {
@@ -1568,5 +1568,10 @@ mod tests {
         unsafe {
             libc::close(master);
         }
+    }
+
+    #[test]
+    fn lvds_int_gpio_matches_imx6_gpio6_io05() {
+        assert_eq!(LVDS_INT_GPIO, (6 - 1) * 32 + 5);
     }
 }

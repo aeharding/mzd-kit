@@ -1,25 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `cargo xtask docs [--check]` — Single-source-of-truth documentation generator & drift checker.
+//! `cargo xtask docs [--check]` — Single-source-of-truth documentation generator, drift checker & hygiene linter.
 //!
-//! Reads the compiler-enforced capability and wire-ABI metadata from `mzd_protocol::catalog` and:
+//! Reads the compiler-enforced capability and wire-ABI metadata from `mzd_protocol::catalog` plus
+//! the Renesas VIP SPI catalog from `mzd_hal_mazda_gen1::vip_catalog` and:
 //! 1. Verifies every `VerifiedOnCar` / `VerifiedOnBench` claim references a real file & verbatim
 //!    symbol in this repository, and every `WireRef` points to an existing doc/site target.
 //! 2. Rewrites only the content between `<!-- generated:<region>:start -->` and
 //!    `<!-- generated:<region>:end -->` markers in:
 //!    - `docs/CAPABILITIES.md`
 //!    - `docs/PROTOCOL_V1.md`
+//!    - `docs/VIP_SPI_MAP.md`
 //!    - `docs/site/index.html`
-//! 3. With `--check`, fails non-zero on any drift with a concise hint to run `cargo xtask docs`.
+//! 3. Enforces global Markdown relative link & GitHub heading-anchor integrity, retired/wrong
+//!    hardware token bans, and inclusive wire-range notation (`..=`) across VIP/bus specs.
+//! 4. With `--check`, fails non-zero on any drift or hygiene violation.
 
 #![forbid(unsafe_code)]
 
+use mzd_hal_mazda_gen1::vip_catalog::{VipDirection, VipDomain, VipProvenance, VIP_MSG_CATALOG};
 use mzd_protocol::{
     audio_eq_param_meta, capability_entry, hal_opcode_meta, state_shm_field_meta,
     state_shm_flag_meta, vehicle_setting_key_meta, CapabilityDomain, CapabilityEntry,
     VerificationStatus, WireRef, ALL_AUDIO_EQ_PARAMS, ALL_CAPABILITIES, ALL_HAL_OPCODES,
     ALL_STATE_SHM_FIELDS, ALL_STATE_SHM_FLAGS, ALL_VEHICLE_SETTING_KEYS,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -69,21 +74,8 @@ fn run_docs(check_only: bool) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match sync_generated_docs(&root, check_only) {
-        Ok(changed) => {
-            if check_only {
-                println!(
-                    "xtask docs --check: OK (all evidence verified; 0 drifted regions across 3 files)"
-                );
-            } else if changed.is_empty() {
-                println!("xtask docs: already up to date (0 files modified)");
-            } else {
-                for rel in changed {
-                    println!("xtask docs: updated {rel}");
-                }
-            }
-            ExitCode::SUCCESS
-        }
+    let changed = match sync_generated_docs(&root, check_only) {
+        Ok(changed) => changed,
         Err(errs) => {
             for e in errs {
                 eprintln!("xtask docs error: {e}");
@@ -91,9 +83,29 @@ fn run_docs(check_only: bool) -> ExitCode {
             if check_only {
                 eprintln!("hint: run `cargo xtask docs` to regenerate synced doc regions");
             }
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(errs) = verify_doc_hygiene(&root) {
+        for e in errs {
+            eprintln!("xtask docs hygiene error: {e}");
+        }
+        return ExitCode::FAILURE;
+    }
+
+    if check_only {
+        println!(
+            "xtask docs --check: OK (all evidence, links, anchors & hygiene lints verified; 0 drifted regions across 4 files)"
+        );
+    } else if changed.is_empty() {
+        println!("xtask docs: already up to date (0 files modified)");
+    } else {
+        for rel in changed {
+            println!("xtask docs: updated {rel}");
         }
     }
+    ExitCode::SUCCESS
 }
 
 fn is_safe_rel_path(rel: &str) -> bool {
@@ -105,9 +117,166 @@ fn is_safe_rel_path(rel: &str) -> bool {
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+fn strip_heading_markdown(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // Strip optional ATX closing hash sequence preceded by whitespace.
+    let without_closing = {
+        let stripped = trimmed.trim_end_matches('#');
+        if stripped.len() < trimmed.len()
+            && (stripped.is_empty() || stripped.ends_with(char::is_whitespace))
+        {
+            stripped.trim_end()
+        } else {
+            trimmed
+        }
+    };
+
+    // Strip markdown links `[label](url)` -> `label`, inline HTML tags `<...>`, backticks, and
+    // emphasis tokens (`**`, `~~`, `*`) while preserving literal contents inside inline code spans
+    // (e.g. `` `/var/lib/mzd/guest/<id>/` `` keeps `id`) and underscores inside identifiers.
+    let bytes = without_closing.as_bytes();
+    let mut out = String::with_capacity(without_closing.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            i += ticks;
+            let content_start = i;
+            let mut found_close = false;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let mut close_ticks = 0;
+                    while i + close_ticks < bytes.len() && bytes[i + close_ticks] == b'`' {
+                        close_ticks += 1;
+                    }
+                    if close_ticks == ticks {
+                        out.push_str(&without_closing[content_start..i]);
+                        i += close_ticks;
+                        found_close = true;
+                        break;
+                    }
+                    i += close_ticks;
+                } else {
+                    i += 1;
+                }
+            }
+            if !found_close {
+                out.push_str(&without_closing[content_start..]);
+            }
+            continue;
+        }
+        if bytes[i] == b'[' {
+            if let Some((label, after_link)) = parse_inline_link_label(without_closing, i) {
+                out.push_str(&strip_heading_markdown(&label));
+                i = after_link;
+                continue;
+            }
+        }
+        if bytes[i] == b'<' {
+            if let Some(rel_close) = without_closing[i + 1..].find('>') {
+                let inner = &without_closing[i + 1..i + 1 + rel_close];
+                let looks_like_tag = inner
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '/');
+                if looks_like_tag {
+                    i += rel_close + 2;
+                    continue;
+                }
+            }
+        }
+        if i + 1 < bytes.len()
+            && ((bytes[i] == b'*' && bytes[i + 1] == b'*')
+                || (bytes[i] == b'~' && bytes[i + 1] == b'~'))
+        {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'*' {
+            i += 1;
+            continue;
+        }
+        let ch = without_closing[i..]
+            .chars()
+            .next()
+            .expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_inline_link_label(s: &str, open_bracket: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_bracket) != Some(&b'[') {
+        return None;
+    }
+    let mut i = open_bracket + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            i += ticks;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let mut close_ticks = 0;
+                    while i + close_ticks < bytes.len() && bytes[i + close_ticks] == b'`' {
+                        close_ticks += 1;
+                    }
+                    i += close_ticks;
+                    if close_ticks == ticks {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    let label = s[open_bracket + 1..i].to_string();
+                    if bytes.get(i + 1) != Some(&b'(') {
+                        return None;
+                    }
+                    let mut j = i + 2;
+                    let mut paren_depth = 1usize;
+                    while j < bytes.len() {
+                        match bytes[j] {
+                            b'(' => paren_depth += 1,
+                            b')' => {
+                                paren_depth -= 1;
+                                if paren_depth == 0 {
+                                    return Some((label, j + 1));
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn github_slug(heading: &str) -> String {
-    let mut slug = String::with_capacity(heading.len());
-    for ch in heading.trim().chars() {
+    let cleaned = strip_heading_markdown(heading);
+    let mut slug = String::with_capacity(cleaned.len());
+    for ch in cleaned.trim().chars() {
         if ch.is_alphanumeric() || ch == '-' || ch == '_' {
             for lc in ch.to_lowercase() {
                 slug.push(lc);
@@ -119,26 +288,507 @@ fn github_slug(heading: &str) -> String {
     slug
 }
 
+fn parse_fence_marker(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count >= 3 {
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
 fn collect_markdown_anchors(md: &str) -> HashSet<String> {
     let mut anchors = HashSet::new();
-    let mut in_fence = false;
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut active_fence: Option<(u8, usize)> = None;
+
     for line in md.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+        if let Some((fch, flen)) = active_fence {
+            if let Some((c, n)) = parse_fence_marker(trimmed) {
+                if c == fch && n >= flen && trimmed[n..].trim().is_empty() {
+                    active_fence = None;
+                }
+            }
             continue;
         }
-        if in_fence {
+        if let Some(fence) = parse_fence_marker(trimmed) {
+            active_fence = Some(fence);
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix('#') {
-            let heading = rest.trim_start_matches('#');
-            if heading.starts_with(' ') {
-                anchors.insert(github_slug(heading.trim()));
+            let hashes = 1 + rest.bytes().take_while(|&b| b == b'#').count();
+            let after_hashes = &trimmed[hashes..];
+            if hashes <= 6 && after_hashes.starts_with(' ') {
+                let base = github_slug(after_hashes.trim());
+                if !base.is_empty() {
+                    let seen = counts.entry(base.clone()).or_insert(0);
+                    let final_slug = if *seen == 0 {
+                        base
+                    } else {
+                        format!("{base}-{}", *seen)
+                    };
+                    *seen += 1;
+                    anchors.insert(final_slug);
+                }
+            }
+        }
+        // Also collect explicit HTML anchor ids/names if present (e.g. `<a id="foo">`).
+        for attr in ["id=\"", "name=\""] {
+            let mut search = line;
+            while let Some(pos) = search.find(attr) {
+                let rest = &search[pos + attr.len()..];
+                if let Some(end) = rest.find('"') {
+                    let val = &rest[..end];
+                    if !val.is_empty() && !val.contains(char::is_whitespace) {
+                        anchors.insert(val.to_string());
+                    }
+                    search = &rest[end + 1..];
+                } else {
+                    break;
+                }
             }
         }
     }
     anchors
+}
+
+fn extract_markdown_links(md: &str) -> Vec<(usize, String)> {
+    let mut links = Vec::new();
+    let mut active_fence: Option<(u8, usize)> = None;
+
+    for (idx, line) in md.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim_start();
+        if let Some((fch, flen)) = active_fence {
+            if let Some((c, n)) = parse_fence_marker(trimmed) {
+                if c == fch && n >= flen && trimmed[n..].trim().is_empty() {
+                    active_fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some(fence) = parse_fence_marker(trimmed) {
+            active_fence = Some(fence);
+            continue;
+        }
+
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            // Skip inline code spans (`...`, ``...``, etc.).
+            if bytes[i] == b'`' {
+                let mut ticks = 0;
+                while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                    ticks += 1;
+                }
+                i += ticks;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        let mut close_ticks = 0;
+                        while i + close_ticks < bytes.len() && bytes[i + close_ticks] == b'`' {
+                            close_ticks += 1;
+                        }
+                        i += close_ticks;
+                        if close_ticks == ticks {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if bytes[i] == b'[' {
+                // Find matching `]` respecting nested brackets and inline code spans.
+                let mut j = i + 1;
+                let mut depth = 1usize;
+                while j < bytes.len() && depth > 0 {
+                    if bytes[j] == b'`' {
+                        let mut ticks = 0;
+                        while j + ticks < bytes.len() && bytes[j + ticks] == b'`' {
+                            ticks += 1;
+                        }
+                        j += ticks;
+                        while j < bytes.len() {
+                            if bytes[j] == b'`' {
+                                let mut close_ticks = 0;
+                                while j + close_ticks < bytes.len()
+                                    && bytes[j + close_ticks] == b'`'
+                                {
+                                    close_ticks += 1;
+                                }
+                                j += close_ticks;
+                                if close_ticks == ticks {
+                                    break;
+                                }
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    match bytes[j] {
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 && bytes.get(j) == Some(&b'(') {
+                    let target_start = j + 1;
+                    let mut k = target_start;
+                    let mut paren_depth = 1usize;
+                    while k < bytes.len() && paren_depth > 0 {
+                        match bytes[k] {
+                            b'(' => paren_depth += 1,
+                            b')' => paren_depth -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if paren_depth == 0 {
+                        let raw_target = line[target_start..k - 1].trim();
+                        let cleaned = clean_markdown_link_target(raw_target);
+                        if !cleaned.is_empty() && !is_external_link(&cleaned) {
+                            links.push((line_no, cleaned));
+                        }
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    links
+}
+
+fn clean_markdown_link_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('<') {
+        if let Some(end) = inner.find('>') {
+            return inner[..end].trim().to_string();
+        }
+    }
+    // Strip optional Markdown link title after whitespace (`path/to/file.md "title"`).
+    trimmed.split_whitespace().next().unwrap_or("").to_string()
+}
+
+fn is_external_link(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+}
+
+fn resolve_repo_relative_path(
+    root: &Path,
+    source_rel: &Path,
+    target_file: &str,
+) -> Result<PathBuf, String> {
+    if target_file.starts_with('/') {
+        return Err(format!(
+            "absolute link path `{target_file}` is not portable"
+        ));
+    }
+    let mut stack: Vec<String> = Vec::new();
+    if let Some(parent) = source_rel.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(seg) = comp {
+                stack.push(seg.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for seg in target_file.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err(format!(
+                        "relative link `{target_file}` escapes repository root"
+                    ));
+                }
+            }
+            other => stack.push(other.to_string()),
+        }
+    }
+    let mut resolved = root.to_path_buf();
+    for seg in stack {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
+fn collect_doc_markdown_files(root: &Path) -> Result<Vec<PathBuf>, Vec<String>> {
+    let mut rels = Vec::new();
+    for top in ["README.md", "AGENTS.md"] {
+        if root.join(top).is_file() {
+            rels.push(PathBuf::from(top));
+        }
+    }
+    let docs_dir = root.join("docs");
+    let entries = fs::read_dir(&docs_dir)
+        .map_err(|e| vec![format!("failed to read {}: {e}", docs_dir.display())])?;
+    let mut doc_files = Vec::new();
+    for ent in entries {
+        let ent = ent.map_err(|e| vec![format!("failed reading docs/ entry: {e}")])?;
+        let path = ent.path();
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+            if let Some(name) = path.file_name() {
+                doc_files.push(PathBuf::from("docs").join(name));
+            }
+        }
+    }
+    doc_files.sort();
+    rels.extend(doc_files);
+    Ok(rels)
+}
+
+fn verify_markdown_links_and_anchors(root: &Path, md_files: &[PathBuf]) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    let mut anchor_cache: BTreeMap<PathBuf, HashSet<String>> = BTreeMap::new();
+    let mut text_cache: BTreeMap<PathBuf, String> = BTreeMap::new();
+
+    for rel in md_files {
+        let full = root.join(rel);
+        let content = match fs::read_to_string(&full) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(format!("failed to read {}: {e}", rel.display()));
+                continue;
+            }
+        };
+        anchor_cache
+            .entry(full.clone())
+            .or_insert_with(|| collect_markdown_anchors(&content));
+        text_cache.insert(full, content);
+    }
+
+    for rel in md_files {
+        let full = root.join(rel);
+        let Some(content) = text_cache.get(&full) else {
+            continue;
+        };
+        for (line_no, target) in extract_markdown_links(content) {
+            let mut parts = target.splitn(2, '#');
+            let file_part = parts.next().unwrap_or("");
+            let frag = parts.next();
+
+            let target_path = if file_part.is_empty() {
+                full.clone()
+            } else {
+                match resolve_repo_relative_path(root, rel, file_part) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        errors.push(format!("{}:{line_no}: {msg}", rel.display()));
+                        continue;
+                    }
+                }
+            };
+
+            if !target_path.exists() {
+                errors.push(format!(
+                    "{}:{line_no}: broken relative link `{target}` (target `{}` does not exist)",
+                    rel.display(),
+                    target_path
+                        .strip_prefix(root)
+                        .unwrap_or(&target_path)
+                        .display()
+                ));
+                continue;
+            }
+
+            if let Some(anchor) = frag {
+                if anchor.is_empty() {
+                    continue;
+                }
+                let is_md = target_path.extension().and_then(|s| s.to_str()) == Some("md");
+                if is_md && target_path.is_file() {
+                    let anchors = anchor_cache.entry(target_path.clone()).or_insert_with(|| {
+                        fs::read_to_string(&target_path)
+                            .map(|s| collect_markdown_anchors(&s))
+                            .unwrap_or_default()
+                    });
+                    if !anchors.contains(anchor) {
+                        errors.push(format!(
+                            "{}:{line_no}: broken heading anchor `#{anchor}` in `{}`",
+                            rel.display(),
+                            target_path
+                                .strip_prefix(root)
+                                .unwrap_or(&target_path)
+                                .display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn check_retired_tokens_in_text(rel_path: &str, text: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("quad-core") {
+            errors.push(format!(
+                "{rel_path}:{line_no}: retired/wrong hardware token `quad-core` (Mazda Gen-1 i.MX6Q is fused dual-core cpu0/cpu1)"
+            ));
+        }
+        if lower.contains("max9260") {
+            errors.push(format!(
+                "{rel_path}:{line_no}: retired/wrong silicon token `MAX9260` (Gen-1 GMSL deserializer dev_id=0x06 is `MAX9264`)"
+            ));
+        }
+        if lower.contains("max9265") {
+            errors.push(format!(
+                "{rel_path}:{line_no}: retired/wrong silicon token `MAX9265` (serializer ID 0x07; Gen-1 deserializer dev_id=0x06 is `MAX9264`)"
+            ));
+        }
+        if lower.contains("5 s escape hatch") || lower.contains("5s escape hatch") {
+            errors.push(format!(
+                "{rel_path}:{line_no}: retired token `5 s escape hatch` (replaced by `Hold Back while booting`)"
+            ));
+        }
+        if line.contains("VehicleSettingKey") && line.contains("0..=10") {
+            errors.push(format!(
+                "{rel_path}:{line_no}: stale schema range `VehicleSettingKey` `0..=10` (current schema is `0..=31`)"
+            ));
+        }
+    }
+    errors
+}
+
+fn check_ambiguous_wire_ranges_in_text(rel_path: &str, text: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            // Pattern 1: `p[<digits>..<digits>]` (must use `..=`, whereas `p[2..]` stays valid).
+            if bytes[i] == b'p'
+                && bytes.get(i + 1) == Some(&b'[')
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                let mut j = i + 2;
+                let start_digits = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start_digits
+                    && bytes.get(j) == Some(&b'.')
+                    && bytes.get(j + 1) == Some(&b'.')
+                    && bytes.get(j + 2) != Some(&b'=')
+                    && bytes.get(j + 2) != Some(&b'.')
+                {
+                    let mut k = j + 2;
+                    let end_digits = k;
+                    while k < bytes.len() && bytes[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    if k > end_digits && bytes.get(k) == Some(&b']') {
+                        let snippet = &line[i..=k];
+                        errors.push(format!(
+                            "{rel_path}:{line_no}: ambiguous wire range `{snippet}` (use inclusive `..=` for payload byte spans)"
+                        ));
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+            // Pattern 2: `0x<hex>..0x<hex>` (must use inclusive `0xAAAA..=0xBBBB`).
+            if bytes[i] == b'0'
+                && matches!(bytes.get(i + 1), Some(b'x' | b'X'))
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                let mut j = i + 2;
+                let h1 = j;
+                while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                if j > h1
+                    && bytes.get(j) == Some(&b'.')
+                    && bytes.get(j + 1) == Some(&b'.')
+                    && bytes.get(j + 2) == Some(&b'0')
+                    && matches!(bytes.get(j + 3), Some(b'x' | b'X'))
+                {
+                    let mut k = j + 4;
+                    let h2 = k;
+                    while k < bytes.len() && bytes[k].is_ascii_hexdigit() {
+                        k += 1;
+                    }
+                    if k > h2 {
+                        let snippet = &line[i..k];
+                        errors.push(format!(
+                            "{rel_path}:{line_no}: ambiguous hex range `{snippet}` (use inclusive `..=`)"
+                        ));
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    errors
+}
+
+fn verify_doc_hygiene(root: &Path) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    let md_files = collect_doc_markdown_files(root)?;
+
+    if let Err(mut link_errs) = verify_markdown_links_and_anchors(root, &md_files) {
+        errors.append(&mut link_errs);
+    }
+
+    // Retired / wrong hardware token lint across README.md, docs/*.md, and docs/site/index.html.
+    let mut token_targets: Vec<PathBuf> = md_files
+        .iter()
+        .filter(|p| p.as_path() != Path::new("AGENTS.md"))
+        .cloned()
+        .collect();
+    token_targets.push(PathBuf::from("docs/site/index.html"));
+    for rel in &token_targets {
+        let full = root.join(rel);
+        match fs::read_to_string(&full) {
+            Ok(text) => errors.extend(check_retired_tokens_in_text(&rel.to_string_lossy(), &text)),
+            Err(e) => errors.push(format!("failed to read {}: {e}", rel.display())),
+        }
+    }
+
+    // Ambiguous inclusive wire-range lint across VIP/bus specs & machine-readable catalog.
+    for rel in [
+        "docs/VIP_SPI_MAP.md",
+        "docs/BOARD_BUS_MAP.md",
+        "mzdd/crates/mzd-hal-mazda-gen1/src/vip_catalog.rs",
+    ] {
+        let full = root.join(rel);
+        match fs::read_to_string(&full) {
+            Ok(text) => errors.extend(check_ambiguous_wire_ranges_in_text(rel, &text)),
+            Err(e) => errors.push(format!("failed to read {rel}: {e}")),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
 }
 
 fn verify_all_evidence_and_links(root: &Path) -> Result<(), Vec<String>> {
@@ -320,7 +970,7 @@ fn verify_all_evidence_and_links(root: &Path) -> Result<(), Vec<String>> {
 }
 
 fn sync_generated_docs(root: &Path, check_only: bool) -> Result<Vec<String>, Vec<String>> {
-    let targets: [(&str, Vec<(&str, String)>); 3] = [
+    let targets: [(&str, Vec<(&str, String)>); 4] = [
         (
             "docs/CAPABILITIES.md",
             vec![
@@ -343,6 +993,10 @@ fn sync_generated_docs(root: &Path, check_only: bool) -> Result<Vec<String>, Vec
                     render_protocol_vehicle_settings_md(),
                 ),
             ],
+        ),
+        (
+            "docs/VIP_SPI_MAP.md",
+            vec![("vip-catalog-summary", render_vip_catalog_summary_md())],
         ),
         (
             "docs/site/index.html",
@@ -773,6 +1427,94 @@ fn render_protocol_vehicle_settings_md() -> String {
             escape_md_cell(m.meaning),
         );
     }
+    out
+}
+
+fn render_vip_catalog_summary_md() -> String {
+    let total = VIP_MSG_CATALOG.len();
+    let mut rx = 0usize;
+    let mut tx = 0usize;
+    let mut bidi = 0usize;
+    let mut verified = 0usize;
+    let mut observed = 0usize;
+    let mut decoded_static = 0usize;
+    let mut unknown = 0usize;
+    let mut car_observed = 0usize;
+
+    for e in VIP_MSG_CATALOG {
+        match e.dir {
+            VipDirection::Rx => rx += 1,
+            VipDirection::Tx => tx += 1,
+            VipDirection::BiDi => bidi += 1,
+        }
+        match e.provenance {
+            VipProvenance::VerifiedOnCar => verified += 1,
+            VipProvenance::ObservedOnCarUnverified => observed += 1,
+            VipProvenance::DecodedStaticUnverified => decoded_static += 1,
+            VipProvenance::ObservedUnknown => unknown += 1,
+        }
+        if e.car_observed {
+            car_observed += 1;
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "**Machine-readable catalog totals (`VIP_MSG_CATALOG`, synced via `cargo xtask docs`):** `{total}` entries — Direction: `Rx` `{rx}`, `Tx` `{tx}`, `BiDi` `{bidi}` (`{}` `Rx+BiDi`, `{}` `Tx+BiDi`) · Provenance: `VerifiedOnCar` `{verified}`, `ObservedOnCarUnverified` `{observed}`, `DecodedStaticUnverified` `{decoded_static}`, `ObservedUnknown` `{unknown}` · `car_observed`: `{car_observed}`.\n",
+        rx + bidi,
+        tx + bidi,
+    );
+
+    out.push_str(
+        "| Domain (`VipDomain`) | Total | Rx | Tx | BiDi | Verified | Observed | Static | Unknown | Car Observed |\n",
+    );
+    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+
+    let domains = [
+        (VipDomain::System, "System"),
+        (VipDomain::Input, "Input"),
+        (VipDomain::PublicCan, "PublicCan"),
+        (VipDomain::PrivateCan, "PrivateCan"),
+        (VipDomain::Audio, "Audio"),
+        (VipDomain::Diagnostics, "Diagnostics"),
+    ];
+    for (dom, label) in domains {
+        let mut d_total = 0usize;
+        let mut d_rx = 0usize;
+        let mut d_tx = 0usize;
+        let mut d_bidi = 0usize;
+        let mut d_ver = 0usize;
+        let mut d_obs = 0usize;
+        let mut d_sta = 0usize;
+        let mut d_unk = 0usize;
+        let mut d_car = 0usize;
+        for e in VIP_MSG_CATALOG.iter().filter(|e| e.domain == dom) {
+            d_total += 1;
+            match e.dir {
+                VipDirection::Rx => d_rx += 1,
+                VipDirection::Tx => d_tx += 1,
+                VipDirection::BiDi => d_bidi += 1,
+            }
+            match e.provenance {
+                VipProvenance::VerifiedOnCar => d_ver += 1,
+                VipProvenance::ObservedOnCarUnverified => d_obs += 1,
+                VipProvenance::DecodedStaticUnverified => d_sta += 1,
+                VipProvenance::ObservedUnknown => d_unk += 1,
+            }
+            if e.car_observed {
+                d_car += 1;
+            }
+        }
+        let _ = writeln!(
+            out,
+            "| `{label}` | `{d_total}` | `{d_rx}` | `{d_tx}` | `{d_bidi}` | `{d_ver}` | `{d_obs}` | `{d_sta}` | `{d_unk}` | `{d_car}` |"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "| **Total** | **`{total}`** | **`{rx}`** | **`{tx}`** | **`{bidi}`** | **`{verified}`** | **`{observed}`** | **`{decoded_static}`** | **`{unknown}`** | **`{car_observed}`** |"
+    );
     out
 }
 
@@ -1217,5 +1959,122 @@ mod tests {
             render_inline_html("Use `$MZD_DRM_DEVICE` (`< 50 ns`) & **never** `<script>`"),
             "Use <code>$MZD_DRM_DEVICE</code> (<code>&lt; 50 ns</code>) &amp; <strong>never</strong> <code>&lt;script&gt;</code>"
         );
+    }
+
+    #[test]
+    fn repo_doc_hygiene_passes_cleanly() {
+        let root = repo_root();
+        if let Err(errs) = verify_doc_hygiene(&root) {
+            panic!("doc hygiene verification failed:\n{}", errs.join("\n"));
+        }
+    }
+
+    #[test]
+    fn markdown_anchor_slugger_handles_formatting_and_duplicates() {
+        let md = "\
+# Intro\n\
+## [`Foo` & **Bar**](README.md)\n\
+## Intro\n\
+## Intro\n\
+```markdown\n\
+# Not A Heading\n\
+```\n";
+        let anchors = collect_markdown_anchors(md);
+        assert!(anchors.contains("intro"));
+        assert!(anchors.contains("intro-1"));
+        assert!(anchors.contains("intro-2"));
+        assert!(anchors.contains("foo--bar"));
+        assert!(!anchors.contains("not-a-heading"));
+    }
+
+    #[test]
+    fn markdown_link_checker_catches_bad_paths_escapes_and_anchors() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp = TempDirGuard(
+            std::env::temp_dir().join(format!("mzd-xtask-links-test-{}", std::process::id())),
+        );
+        let _ = fs::remove_dir_all(&tmp.0);
+        fs::create_dir_all(tmp.0.join("docs")).unwrap();
+        fs::write(
+            tmp.0.join("docs/target.md"),
+            "# Alpha\n\n## Alpha\n\n## `Beta` Section\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.0.join("docs/good.md"),
+            "See [ok](target.md#alpha), [dup](target.md#alpha-1), [fmt](target.md#beta-section), \
+             [ext](https://example.com/x), and `[ignored](missing.md#nope)`.\n\
+             ```\n[fenced](missing.md#nope)\n```\n",
+        )
+        .unwrap();
+        assert!(verify_markdown_links_and_anchors(
+            &tmp.0,
+            &[
+                PathBuf::from("docs/good.md"),
+                PathBuf::from("docs/target.md")
+            ]
+        )
+        .is_ok());
+
+        fs::write(
+            tmp.0.join("docs/bad.md"),
+            "[missing](nope.md)\n[escape](../../etc/passwd)\n[bad-anchor](target.md#alpha-2)\n",
+        )
+        .unwrap();
+        let errs = verify_markdown_links_and_anchors(
+            &tmp.0,
+            &[
+                PathBuf::from("docs/bad.md"),
+                PathBuf::from("docs/target.md"),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 3, "expected 3 link errors, got: {errs:?}");
+        assert!(errs[0].contains("broken relative link"));
+        assert!(errs[1].contains("escapes repository root"));
+        assert!(errs[2].contains("broken heading anchor"));
+    }
+
+    #[test]
+    fn retired_token_lint_catches_banned_tokens_and_passes_clean_text() {
+        assert!(check_retired_tokens_in_text(
+            "docs/clean.md",
+            "i.MX6Q fused dual-core, MAX9259 + MAX9264, Hold Back while booting, VehicleSettingKey 0..=31"
+        )
+        .is_empty());
+
+        let bad = "\
+line1: quad-core Cortex-A9\n\
+line2: paired with MAX9260 deserializer\n\
+line3: MAX9265 deserializer\n\
+line4: legacy 5 s escape hatch\n\
+line5: VehicleSettingKey 0..=10\n";
+        let errs = check_retired_tokens_in_text("docs/bad.md", bad);
+        assert_eq!(
+            errs.len(),
+            5,
+            "expected 5 retired-token errors, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn wire_range_lint_catches_ambiguous_ranges_and_allows_valid_slices() {
+        let valid = "\
+frame[0..2], payload[0..len], lane[0..8], text[0..5], b[0..10], buf[0..2]\n\
+p[1..=5], p[2..], 0x0100..=0x0120, tcp[0..4]\n";
+        assert!(check_ambiguous_wire_ranges_in_text("docs/clean.md", valid).is_empty());
+
+        let bad = "\
+bad1: p[1..5] payload span\n\
+bad2: 0x0100..0x0120 hex span\n";
+        let errs = check_ambiguous_wire_ranges_in_text("docs/bad.md", bad);
+        assert_eq!(errs.len(), 2, "expected 2 range errors, got: {errs:?}");
+        assert!(errs[0].contains("p[1..5]"));
+        assert!(errs[1].contains("0x0100..0x0120"));
     }
 }

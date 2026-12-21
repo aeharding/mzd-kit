@@ -989,7 +989,8 @@ while IFS= read -r manifest; do
   [[ -z "${manifest}" ]] && continue
   rel="${manifest#"${ROOT_DIR}/"}"
   case "${rel}" in
-    mzdd/crates/mzdd/Cargo.toml|mzdd/crates/mzd-hal-*/Cargo.toml) continue ;;
+    # mzdd, board HAL crates, and host-only xtask doc automation may reference mzd-hal-*.
+    mzdd/crates/mzdd/Cargo.toml|mzdd/crates/mzd-hal-*/Cargo.toml|xtask/Cargo.toml) continue ;;
   esac
   MANIFESTS_SCANNED=$((MANIFESTS_SCANNED + 1))
   BAD_DEP="$(awk '

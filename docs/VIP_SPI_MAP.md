@@ -41,6 +41,20 @@ Every entry in this document and [`vip_catalog.rs`](../mzdd/crates/mzd-hal-mazda
 - **Decoded statically (`DecodedStaticUnverified`)** — Framing and field layout determined via clean-room protocol analysis; `0` frames captured on the baseline vehicle (unequipped option, event-triggered, or TX-only).
 - **Observed unknown (`ObservedUnknown`)** — **`0` entries remain** across all `116` live-vehicle RX MsgIDs in the baseline corpus (`0x0039`, `0x0153`, and `0x01AF` are all resolved below; the enum variant is retained for future unknown observations).
 
+<!-- generated:vip-catalog-summary:start -->
+**Machine-readable catalog totals (`VIP_MSG_CATALOG`, synced via `cargo xtask docs`):** `310` entries — Direction: `Rx` `217`, `Tx` `80`, `BiDi` `13` (`230` `Rx+BiDi`, `93` `Tx+BiDi`) · Provenance: `VerifiedOnCar` `84`, `ObservedOnCarUnverified` `62`, `DecodedStaticUnverified` `164`, `ObservedUnknown` `0` · `car_observed`: `129`.
+
+| Domain (`VipDomain`) | Total | Rx | Tx | BiDi | Verified | Observed | Static | Unknown | Car Observed |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `System` | `35` | `13` | `17` | `5` | `17` | `0` | `18` | `0` | `15` |
+| `Input` | `30` | `30` | `0` | `0` | `24` | `0` | `6` | `0` | `10` |
+| `PublicCan` | `124` | `104` | `15` | `5` | `32` | `42` | `50` | `0` | `74` |
+| `PrivateCan` | `78` | `50` | `26` | `2` | `0` | `18` | `60` | `0` | `18` |
+| `Audio` | `16` | `8` | `8` | `0` | `11` | `1` | `4` | `0` | `11` |
+| `Diagnostics` | `27` | `12` | `14` | `1` | `0` | `1` | `26` | `0` | `1` |
+| **Total** | **`310`** | **`217`** | **`80`** | **`13`** | **`84`** | **`62`** | **`164`** | **`0`** | **`129`** |
+<!-- generated:vip-catalog-summary:end -->
+
 ### 1.4 Critical Wire-Level Quirks & Hardware Footguns
 
 1. **`0x0119` (`EPAS_Control`) uninitialized stack leak:** VIP hardcodes `p[0] = 0x7E` (bit 0 steering-wheel angle is never populated — HS-CAN `0x086`/`0x082` are absent from the Gen-1 VIP RX table) and sets `len = 10` while writing only `p[0..=6]`. Trailing bytes **`p[7..=9]` leak uninitialized stack bytes verbatim from the preceding `0x0116[7..=9]`** (hydraulic brake pressure + QF, matching in `2,330 / 2,331` live frames). Always ignore `0x0119[7..=9]`.

@@ -624,6 +624,8 @@ struct mzd_input_event {
 #define MZD_MAINT_ACTION_RESET_OIL_CHANGE        6u /* 0x0131 [DD 54 value_u8] */
 #define MZD_MAINT_ACTION_RESET_AVG_FUEL          7u /* 0x0131 [DD 4F value_u8] */
 #define MZD_MAINT_ACTION_SET_OIL_MONITOR_MODE    8u /* 0x0131 [DD 4A 01=Fixed | 02=Flexible] */
+#define MZD_MAINT_SCHED_DIST_MAX                 0x0001FFFFu /* max 17-bit distance / inactive sentinel */
+#define MZD_MAINT_SCHED_PERIOD_INACTIVE          67u         /* inactive sentinel for SetScheduledPeriod */
 
 #define MZD_HELLO_CAP_BACKUP_CAMERA (1u << 0)
 #define MZD_HELLO_CAP_CARPLAY       (1u << 1)

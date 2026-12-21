@@ -8,4 +8,5 @@ publish = false
 description = "Workspace automation & single-source-of-truth doc generation/drift checks for mzd-kit"
 
 [dependencies]
+mzd-hal-mazda-gen1 = { path = "../mzdd/crates/mzd-hal-mazda-gen1" }
 mzd-protocol = { path = "../sdk/crates/mzd-protocol" }

@@ -1025,6 +1025,57 @@ impl HalHello {
     pub const fn has_camera(&self) -> bool {
         self.has_backup_camera
     }
+
+    /// Look up the [`AudioEqDescriptor`] advertised for `param`, if present.
+    #[inline]
+    pub fn eq_descriptor(&self, param: AudioEqParam) -> Option<&AudioEqDescriptor> {
+        self.audio_eq.iter().find(|d| d.param == param)
+    }
+
+    /// Returns `true` if `param` is verified and accepts live TX writes on this vehicle.
+    ///
+    /// When `audio_eq` descriptors are present, requires `support == Verified && live_tx`.
+    /// When `audio_eq` is empty, falls back to `verified_eq_mask`.
+    #[inline]
+    pub fn is_eq_live(&self, param: AudioEqParam) -> bool {
+        if let Some(d) = self.eq_descriptor(param) {
+            d.support == CapabilitySupport::Verified && d.live_tx
+        } else if self.audio_eq.is_empty() {
+            (self.verified_eq_mask & param.mask_bit()) != 0
+        } else {
+            false
+        }
+    }
+
+    /// Look up the [`VehicleSettingDescriptor`] advertised for a typed [`VehicleSettingKey`]
+    /// (`1..=31`). Always returns `None` for [`VehicleSettingKey::Custom`].
+    #[inline]
+    pub fn setting_descriptor(&self, key: VehicleSettingKey) -> Option<&VehicleSettingDescriptor> {
+        if key == VehicleSettingKey::Custom {
+            return None;
+        }
+        self.vehicle_settings.iter().find(|d| d.key_id == key)
+    }
+
+    /// Returns `true` if a typed [`VehicleSettingKey`] (`1..=31`) is verified and accepts live TX
+    /// writes on this vehicle.
+    ///
+    /// Always returns `false` for [`VehicleSettingKey::Custom`]. When `vehicle_settings`
+    /// descriptors are present, requires `support == Verified && live_tx`. When `vehicle_settings`
+    /// is empty, falls back to `verified_bcm_mask`.
+    #[inline]
+    pub fn is_setting_live(&self, key: VehicleSettingKey) -> bool {
+        if key == VehicleSettingKey::Custom {
+            return false;
+        }
+        if let Some(d) = self.setting_descriptor(key) {
+            d.support == CapabilitySupport::Verified && d.live_tx
+        } else if self.vehicle_settings.is_empty() {
+            (self.verified_bcm_mask & key.mask_bit()) != 0
+        } else {
+            false
+        }
+    }
 }
 
 #[repr(u16)]
@@ -1845,6 +1896,15 @@ pub const ISTOP_FLAG_LAMP_GREEN: u16 = 1 << 9;
 pub const ISTOP_FLAG_LAMP_AMBER: u16 = 1 << 10;
 pub const ISTOP_FLAG_HEC_AVG_RESET: u16 = 1 << 11;
 
+/// Display fuel economy unit derived from cluster distance & fuel-unit configuration.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FuelEconomyUnit {
+    MpgUs = 0,
+    LPer100Km = 1,
+    KmPerL = 2,
+}
+
 /// Normalized i-ELOOP, fuel economy, i-stop (SISS), and cylinder deactivation telemetry snapshot
 /// (`EvtEnergyEconomy`, `0x001E`, fixed 48 B C-ABI `struct mzd_evt_energy_economy`).
 ///
@@ -1965,6 +2025,119 @@ impl EnergyEconomyEvent {
             None
         }
     }
+
+    /// Resolve the active display [`FuelEconomyUnit`] from cluster unit configuration.
+    ///
+    /// Imperial distance (`dist_unit_cfg == 2` or `imperial_distance_override == Some(true)`)
+    /// selects [`FuelEconomyUnit::MpgUs`]; metric distance selects [`FuelEconomyUnit::KmPerL`]
+    /// when `fuel_unit_cfg == 2` under [`EEM_VALID_UNITS`], otherwise [`FuelEconomyUnit::LPer100Km`].
+    #[inline]
+    pub const fn fuel_unit(&self, imperial_distance_override: Option<bool>) -> FuelEconomyUnit {
+        let imperial = match imperial_distance_override {
+            Some(v) => v,
+            None => (self.valid_mask & EEM_VALID_UNITS) != 0 && self.dist_unit_cfg == 2,
+        };
+        if imperial {
+            FuelEconomyUnit::MpgUs
+        } else if (self.valid_mask & EEM_VALID_UNITS) != 0 && self.fuel_unit_cfg == 2 {
+            FuelEconomyUnit::KmPerL
+        } else {
+            FuelEconomyUnit::LPer100Km
+        }
+    }
+
+    /// Validated cluster cumulative average fuel consumption in `0.01 L/100km` units (`0..=16_100`).
+    ///
+    /// Returns `None` if [`EEM_VALID_CLUSTER_AVG`] is clear or the raw value is over-range
+    /// (`0xFFFD`) / SNA (`0xFFFF`).
+    #[inline]
+    pub const fn cluster_avg_fuel_l_per_100km_x100(&self) -> Option<u16> {
+        if (self.valid_mask & EEM_VALID_CLUSTER_AVG) != 0 && self.cluster_avg_fuel_raw <= 16_100 {
+            Some(self.cluster_avg_fuel_raw)
+        } else {
+            None
+        }
+    }
+
+    /// Validated cluster cumulative average fuel economy in **`0.1 US MPG`** (tenths of US MPG).
+    ///
+    /// Applies Mazda Gen-1's exact integer rounding formula with div-by-zero protection and a
+    /// `99.9 US MPG` (`999`) clamp whenever `cluster_avg_fuel_raw <= 235` (`<= 2.35 L/100km`).
+    #[inline]
+    pub const fn cluster_avg_fuel_us_mpg_x10(&self) -> Option<u16> {
+        match self.cluster_avg_fuel_l_per_100km_x100() {
+            Some(x) if x <= 235 => Some(999),
+            Some(x) => Some(((2_351_808u32 / (x as u32) + 5) / 10) as u16),
+            None => None,
+        }
+    }
+
+    /// Capacitor charge bar count (`0..=6`), preferring authoritative `0x0147` (`EEM_VALID_IELOOP_BARS`,
+    /// `cap_charge_bar_lvl <= 6`) and falling back to `0x0179` (`EEM_VALID_IELOOP_FLOW`,
+    /// `cap_soc_level in 1..=6`, rejecting `0` not-applicable, `7` reserved, and `8` keep-prior).
+    #[inline]
+    pub const fn cap_charge_bars(&self) -> Option<u8> {
+        if (self.valid_mask & EEM_VALID_IELOOP_BARS) != 0 && self.cap_charge_bar_lvl <= 6 {
+            Some(self.cap_charge_bar_lvl)
+        } else if (self.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
+            && self.cap_soc_level >= 1
+            && self.cap_soc_level <= 6
+        {
+            Some(self.cap_soc_level)
+        } else {
+            None
+        }
+    }
+
+    /// Validated raw capacitor state-of-charge percentage (`0..=100%`) from `0x0112`, rejecting
+    /// `0xFF` SNA values.
+    #[inline]
+    pub const fn cap_soc_pct(&self) -> Option<u8> {
+        if (self.valid_mask & EEM_VALID_IELOOP_WARN) != 0 && self.cap_soc_pct_warn <= 100 {
+            Some(self.cap_soc_pct_warn)
+        } else {
+            None
+        }
+    }
+
+    /// Live i-ELOOP regenerative generation power in Watts (`1 W/LSB`), rejecting `0xFFFF` SNA.
+    #[inline]
+    pub const fn regen_watts(&self) -> Option<u16> {
+        if (self.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0 && self.regen_power_iel_raw != 0xFFFF {
+            Some(self.regen_power_iel_raw)
+        } else {
+            None
+        }
+    }
+
+    /// Live i-ELOOP electrical load power in Watts (`1 W/LSB`), rejecting `0xFFFF` SNA.
+    #[inline]
+    pub const fn elec_load_watts(&self) -> Option<u16> {
+        if (self.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0 && self.elec_load_iel_raw != 0xFFFF {
+            Some(self.elec_load_iel_raw)
+        } else {
+            None
+        }
+    }
+
+    /// Whether deceleration regeneration is currently active.
+    ///
+    /// Live `0x0149` Watts (`EEM_VALID_IELOOP_TOTALS`, `!= 0xFFFF`) takes strict precedence over
+    /// `0x0147` regen bars (preventing stale latched bar levels from faking active regen after
+    /// generation drops to `0 W`), falling back to `0x0147` (`regen_bar_lvl in 1..=10`) and then
+    /// `0x0112` (`regen_ctl_stat == 2`).
+    #[inline]
+    pub const fn is_regen_active(&self) -> bool {
+        if (self.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0 && self.regen_power_iel_raw != 0xFFFF {
+            self.regen_power_iel_raw > 0
+        } else if (self.valid_mask & EEM_VALID_IELOOP_BARS) != 0 && self.regen_bar_lvl <= 10 {
+            self.regen_bar_lvl > 0
+        } else if (self.valid_mask & EEM_VALID_IELOOP_WARN) != 0 {
+            self.regen_ctl_stat == 2
+        } else {
+            false
+        }
+    }
 }
 
 /// Presence bitmask bits for [`MaintenanceEvent`] (`MZD_MAINT_VALID_*` in `sdk/include/mzd.h`).
@@ -2016,8 +2189,11 @@ pub const MAINT_ACTION_RESET_AVG_FUEL: u8 = 7;
 pub const MAINT_ACTION_SET_OIL_MONITOR_MODE: u8 = 8;
 
 /// Maximum valid 17-bit scheduled maintenance distance / inactive sentinel for
-/// `MAINT_ACTION_SET_SCHEDULED_DIST` (`0x0145 [D9 30 u32 LE]`, `svcjcivwm.so @ 0x18c3c`).
+/// `MAINT_ACTION_SET_SCHEDULED_DIST` (`0x0145 [D9 30 u32 LE]`).
 pub const MAINT_SCHED_DIST_MAX: u32 = 0x0001_FFFF;
+
+/// Inactive sentinel for `MAINT_ACTION_SET_SCHEDULED_PERIOD` (`0x0145 [D9 31 u8]`).
+pub const MAINT_SCHED_PERIOD_INACTIVE: u8 = 67;
 
 /// Typed maintenance action enum (`0..=8`) matching `MZD_MAINT_ACTION_*` in `sdk/include/mzd.h`.
 #[repr(u8)]
@@ -2082,7 +2258,7 @@ impl MaintenanceAction {
                 }
             }
             MaintenanceActionKind::SetScheduledPeriod => {
-                if self.value_u8 > 67 || self.value_u8 == 31 {
+                if self.value_u8 > MAINT_SCHED_PERIOD_INACTIVE || self.value_u8 == 31 {
                     Err("scheduled period must be <= 67 and != 31")
                 } else {
                     Ok(kind)
@@ -2138,6 +2314,135 @@ impl MaintenanceAction {
             value_u8: period_u8,
             distance_u32: 0,
         }
+    }
+
+    /// Encode remaining days until scheduled maintenance into Mazda's `0x0145 [D9 31]` wire byte.
+    ///
+    /// - `None` or `> 1080` days -> [`MAINT_SCHED_PERIOD_INACTIVE`] (`67`)
+    /// - `<= 0` days -> `0`
+    /// - `1..=30` days -> literal `1..=30`
+    /// - `31..=1080` days -> `ceil(days / 30)` clamped to `2..=36` months plus `30` (`32..=66`)
+    ///
+    /// Never emits the invalid wire value `31`.
+    #[inline]
+    pub const fn encode_scheduled_period_days(remaining_days: Option<i32>) -> u8 {
+        match remaining_days {
+            None => MAINT_SCHED_PERIOD_INACTIVE,
+            Some(d) if d > 1_080 => MAINT_SCHED_PERIOD_INACTIVE,
+            Some(d) if d <= 0 => 0,
+            Some(d) if d <= 30 => d as u8,
+            Some(d) => {
+                let months = (d + 29) / 30;
+                let clamped = if months < 2 {
+                    2
+                } else if months > 36 {
+                    36
+                } else {
+                    months
+                };
+                (clamped + 30) as u8
+            }
+        }
+    }
+
+    /// Set scheduled maintenance period from remaining days (never emits invalid wire value `31`).
+    #[inline]
+    pub const fn set_scheduled_period_days(remaining_days: Option<i32>) -> Self {
+        Self::set_scheduled_period(Self::encode_scheduled_period_days(remaining_days))
+    }
+
+    /// Clear / disable the cluster scheduled maintenance distance reminder (`MAINT_SCHED_DIST_MAX`).
+    #[inline]
+    pub const fn clear_scheduled_dist() -> Self {
+        Self::set_scheduled_dist(MAINT_SCHED_DIST_MAX)
+    }
+
+    /// Clear / disable the cluster scheduled maintenance time reminder (`MAINT_SCHED_PERIOD_INACTIVE`).
+    #[inline]
+    pub const fn clear_scheduled_period() -> Self {
+        Self::set_scheduled_period(MAINT_SCHED_PERIOD_INACTIVE)
+    }
+
+    /// Clear the cluster scheduled-maintenance due flag (`0x0131 [DD 52 00]`).
+    #[inline]
+    pub const fn clear_scheduled_maint() -> Self {
+        Self {
+            action: MAINT_ACTION_RESET_SCHEDULED_MAINT,
+            value_u8: 0,
+            distance_u32: 0,
+        }
+    }
+
+    /// Mark the cluster scheduled-maintenance flag due (`0x0131 [DD 52 01]`).
+    #[inline]
+    pub const fn set_scheduled_maint_due() -> Self {
+        Self {
+            action: MAINT_ACTION_RESET_SCHEDULED_MAINT,
+            value_u8: 1,
+            distance_u32: 0,
+        }
+    }
+
+    /// Clear the cluster tire-rotation due flag (`0x0131 [DD 53 00]`).
+    #[inline]
+    pub const fn clear_tire_rotation() -> Self {
+        Self {
+            action: MAINT_ACTION_RESET_TIRE_ROTATION,
+            value_u8: 0,
+            distance_u32: 0,
+        }
+    }
+
+    /// Mark the cluster tire-rotation flag due (`0x0131 [DD 53 01]`).
+    #[inline]
+    pub const fn set_tire_rotation_due() -> Self {
+        Self {
+            action: MAINT_ACTION_RESET_TIRE_ROTATION,
+            value_u8: 1,
+            distance_u32: 0,
+        }
+    }
+
+    /// Clear the cluster oil-change due flag (`0x0131 [DD 54 00]`).
+    #[inline]
+    pub const fn clear_oil_change() -> Self {
+        Self {
+            action: MAINT_ACTION_RESET_OIL_CHANGE,
+            value_u8: 0,
+            distance_u32: 0,
+        }
+    }
+
+    /// Mark the cluster oil-change flag due (`0x0131 [DD 54 01]`).
+    #[inline]
+    pub const fn set_oil_change_due() -> Self {
+        Self {
+            action: MAINT_ACTION_RESET_OIL_CHANGE,
+            value_u8: 1,
+            distance_u32: 0,
+        }
+    }
+
+    /// Reset cluster average fuel economy (`0x0131 [DD 4F 01]`).
+    #[inline]
+    pub const fn reset_avg_fuel() -> Self {
+        Self {
+            action: MAINT_ACTION_RESET_AVG_FUEL,
+            value_u8: 1,
+            distance_u32: 0,
+        }
+    }
+
+    /// Set PCM oil monitor mode to Fixed (`0x0131 [DD 4A 01]` — disables Flexible oil life).
+    #[inline]
+    pub const fn set_oil_monitor_fixed() -> Self {
+        Self::set_oil_monitor_mode(1)
+    }
+
+    /// Set PCM oil monitor mode to Flexible (`0x0131 [DD 4A 02]`).
+    #[inline]
+    pub const fn set_oil_monitor_flexible() -> Self {
+        Self::set_oil_monitor_mode(2)
     }
 
     pub const fn set_oil_monitor_mode(mode: u8) -> Self {
@@ -6855,5 +7160,383 @@ mod tests {
         assert_eq!(wire.len(), MZD_HAL_HDR_SIZE + 4 + 48);
         assert_eq!(wire[MZD_HAL_HDR_SIZE], 15);
         assert_eq!(HalFrame::decode(&wire).unwrap(), sim_frame);
+    }
+
+    #[test]
+    fn hello_eq_and_setting_liveness_helpers_respect_descriptors_and_mask_fallback() {
+        let mut hello = HalHello {
+            board_id: "mazda-gen1".into(),
+            display: [800, 480],
+            has_backup_camera: true,
+            has_carplay: true,
+            has_tuner: true,
+            has_hud: false,
+            hud_support: CapabilitySupport::Unsupported,
+            hud_live_tx_enabled: false,
+            bose_amp: true,
+            max_volume: 63,
+            region: VehicleRegion::NorthAmerica,
+            boot1_bytes: 2 * 1024 * 1024,
+            verified_eq_mask: AudioEqParam::verified_mask(true),
+            verified_bcm_mask: VehicleSettingKey::WalkAwayLock.mask_bit()
+                | VehicleSettingKey::RainSensingWipers.mask_bit(),
+            audio_eq: Vec::new(),
+            vehicle_settings: Vec::new(),
+            guest_storage: GuestStorageInfo {
+                path: "/var/lib/mzd/guest/test".into(),
+                backing: GuestStorageBacking::Memory,
+                quota_bytes: 1024,
+            },
+        };
+
+        // Empty descriptor lists fall back to masks (`Custom` is always false).
+        assert!(hello.eq_descriptor(AudioEqParam::Bass).is_none());
+        assert!(hello.is_eq_live(AudioEqParam::Bass));
+        assert!(hello.is_eq_live(AudioEqParam::Audiopilot));
+        assert!(!hello.is_eq_live(AudioEqParam::SpeedVolume));
+        assert!(hello
+            .setting_descriptor(VehicleSettingKey::Custom)
+            .is_none());
+        assert!(!hello.is_setting_live(VehicleSettingKey::Custom));
+        assert!(hello.is_setting_live(VehicleSettingKey::WalkAwayLock));
+        assert!(!hello.is_setting_live(VehicleSettingKey::HudHeight));
+
+        // Populated descriptors take strict precedence over raw masks (`live_tx` required!).
+        hello.audio_eq = AudioEqParam::canonical_descriptors(true, true);
+        hello.audio_eq[0].live_tx = false; // Bass policy-disabled even though bit set in mask.
+        assert_eq!(
+            hello.eq_descriptor(AudioEqParam::Bass).unwrap().param,
+            AudioEqParam::Bass
+        );
+        assert!(!hello.is_eq_live(AudioEqParam::Bass));
+        assert!(hello.is_eq_live(AudioEqParam::Treble));
+        assert!(!hello.is_eq_live(AudioEqParam::SpeedVolume));
+
+        hello.vehicle_settings = vec![
+            VehicleSettingKey::WalkAwayLock.verified_descriptor(true),
+            VehicleSettingKey::RainSensingWipers.verified_descriptor(false),
+            VehicleSettingDescriptor {
+                key_id: VehicleSettingKey::Custom,
+                key: "custom_key".into(),
+                support: CapabilitySupport::Verified,
+                value_kind: 0,
+                live_tx: true,
+            },
+        ];
+        assert_eq!(
+            hello
+                .setting_descriptor(VehicleSettingKey::WalkAwayLock)
+                .unwrap()
+                .key_id,
+            VehicleSettingKey::WalkAwayLock
+        );
+        assert!(hello.is_setting_live(VehicleSettingKey::WalkAwayLock));
+        assert!(!hello.is_setting_live(VehicleSettingKey::RainSensingWipers));
+        assert!(!hello.is_setting_live(VehicleSettingKey::HudHeight));
+        assert!(hello
+            .setting_descriptor(VehicleSettingKey::Custom)
+            .is_none());
+        assert!(!hello.is_setting_live(VehicleSettingKey::Custom));
+    }
+
+    #[test]
+    fn energy_economy_ergonomic_helpers_cover_units_mpg_bars_and_regen_precedence() {
+        let empty = EnergyEconomyEvent::default();
+        assert_eq!(empty.fuel_unit(None), FuelEconomyUnit::LPer100Km);
+        assert_eq!(empty.fuel_unit(Some(true)), FuelEconomyUnit::MpgUs);
+        assert_eq!(empty.cluster_avg_fuel_l_per_100km_x100(), None);
+        assert_eq!(empty.cluster_avg_fuel_us_mpg_x10(), None);
+        assert_eq!(empty.cap_charge_bars(), None);
+        assert_eq!(empty.cap_soc_pct(), None);
+        assert_eq!(empty.regen_watts(), None);
+        assert_eq!(empty.elec_load_watts(), None);
+        assert!(!empty.is_regen_active());
+
+        // Cluster fuel unit selection (MpgUs vs KmPerL vs LPer100Km) & override.
+        let jp_metric = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_UNITS,
+            dist_unit_cfg: 1,
+            fuel_unit_cfg: 2,
+            ..EnergyEconomyEvent::default()
+        };
+        assert_eq!(jp_metric.fuel_unit(None), FuelEconomyUnit::KmPerL);
+        assert_eq!(jp_metric.fuel_unit(Some(true)), FuelEconomyUnit::MpgUs);
+
+        let us_imperial = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_UNITS,
+            dist_unit_cfg: 2,
+            fuel_unit_cfg: 2,
+            ..EnergyEconomyEvent::default()
+        };
+        assert_eq!(us_imperial.fuel_unit(None), FuelEconomyUnit::MpgUs);
+        assert_eq!(us_imperial.fuel_unit(Some(false)), FuelEconomyUnit::KmPerL);
+
+        // Cluster avg fuel L/100km & exact 0.1 US MPG conversion + clamp + div-by-zero safety.
+        for (raw, expected_l100, expected_mpg_x10) in [
+            (0u16, Some(0), Some(999)),
+            (235, Some(235), Some(999)),
+            (236, Some(236), Some(997)),
+            (793, Some(793), Some(297)),
+            (16_100, Some(16_100), Some(15)),
+            (16_101, None, None),
+            (0xFFFD, None, None),
+            (0xFFFF, None, None),
+        ] {
+            let ev = EnergyEconomyEvent {
+                valid_mask: EEM_VALID_CLUSTER_AVG,
+                cluster_avg_fuel_raw: raw,
+                ..EnergyEconomyEvent::default()
+            };
+            assert_eq!(ev.cluster_avg_fuel_l_per_100km_x100(), expected_l100);
+            assert_eq!(ev.cluster_avg_fuel_us_mpg_x10(), expected_mpg_x10);
+        }
+
+        // Capacitor bars: 0x0147 (0..=6) takes precedence over 0x0179 (1..=6; 0/7/8 -> None).
+        let bars_0147 = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_FLOW,
+            cap_charge_bar_lvl: 4,
+            cap_soc_level: 0,
+            ..EnergyEconomyEvent::default()
+        };
+        assert_eq!(bars_0147.cap_charge_bars(), Some(4));
+        for (soc, expect) in [
+            (0u8, None),
+            (1, Some(1)),
+            (6, Some(6)),
+            (7, None),
+            (8, None),
+        ] {
+            let ev = EnergyEconomyEvent {
+                valid_mask: EEM_VALID_IELOOP_FLOW,
+                cap_soc_level: soc,
+                ..EnergyEconomyEvent::default()
+            };
+            assert_eq!(ev.cap_charge_bars(), expect);
+        }
+
+        // Capacitor SOC % (0..=100; 0xFF SNA -> None) and live Watts (0xFFFF SNA -> None).
+        assert_eq!(
+            EnergyEconomyEvent {
+                valid_mask: EEM_VALID_IELOOP_WARN,
+                cap_soc_pct_warn: 82,
+                ..EnergyEconomyEvent::default()
+            }
+            .cap_soc_pct(),
+            Some(82)
+        );
+        assert_eq!(
+            EnergyEconomyEvent {
+                valid_mask: EEM_VALID_IELOOP_WARN,
+                cap_soc_pct_warn: 0xFF,
+                ..EnergyEconomyEvent::default()
+            }
+            .cap_soc_pct(),
+            None
+        );
+
+        let live_w = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_TOTALS,
+            regen_power_iel_raw: 1_850,
+            elec_load_iel_raw: 420,
+            ..EnergyEconomyEvent::default()
+        };
+        assert_eq!(live_w.regen_watts(), Some(1_850));
+        assert_eq!(live_w.elec_load_watts(), Some(420));
+        assert!(live_w.is_regen_active());
+
+        let sna_w = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_TOTALS,
+            regen_power_iel_raw: 0xFFFF,
+            elec_load_iel_raw: 0xFFFF,
+            ..EnergyEconomyEvent::default()
+        };
+        assert_eq!(sna_w.regen_watts(), None);
+        assert_eq!(sna_w.elec_load_watts(), None);
+
+        // Drive-30 precedence: live 0x0149 == 0 W overrides stale latched 0x0147 regen_bar_lvl=6!
+        let stale_bar = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_TOTALS | EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_WARN,
+            regen_power_iel_raw: 0,
+            regen_bar_lvl: 6,
+            regen_ctl_stat: 2,
+            ..EnergyEconomyEvent::default()
+        };
+        assert!(!stale_bar.is_regen_active());
+
+        // Fallback to 0x0147 when 0x0149 is absent or SNA, and 0x0112 when both absent/SNA.
+        assert!(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_TOTALS | EEM_VALID_IELOOP_BARS,
+            regen_power_iel_raw: 0xFFFF,
+            regen_bar_lvl: 3,
+            ..EnergyEconomyEvent::default()
+        }
+        .is_regen_active());
+        assert!(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_WARN,
+            regen_ctl_stat: 2,
+            ..EnergyEconomyEvent::default()
+        }
+        .is_regen_active());
+        assert!(!EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_WARN,
+            regen_ctl_stat: 1,
+            ..EnergyEconomyEvent::default()
+        }
+        .is_regen_active());
+    }
+
+    #[test]
+    fn maintenance_action_typed_constructors_and_period_encoder_all_validate() {
+        // Exhaustive day-to-period checks across negative, 0..=30, 31..=1080, overflow & None.
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(None),
+            MAINT_SCHED_PERIOD_INACTIVE
+        );
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(Some(i32::MIN)),
+            0
+        );
+        assert_eq!(MaintenanceAction::encode_scheduled_period_days(Some(-1)), 0);
+        assert_eq!(MaintenanceAction::encode_scheduled_period_days(Some(0)), 0);
+        assert_eq!(MaintenanceAction::encode_scheduled_period_days(Some(1)), 1);
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(Some(30)),
+            30
+        );
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(Some(31)),
+            32
+        );
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(Some(60)),
+            32
+        );
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(Some(61)),
+            33
+        );
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(Some(1_050)),
+            65
+        );
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(Some(1_051)),
+            66
+        );
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(Some(1_080)),
+            66
+        );
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(Some(1_081)),
+            MAINT_SCHED_PERIOD_INACTIVE
+        );
+        assert_eq!(
+            MaintenanceAction::encode_scheduled_period_days(Some(i32::MAX)),
+            MAINT_SCHED_PERIOD_INACTIVE
+        );
+        for d in -5..=1_100 {
+            let enc = MaintenanceAction::encode_scheduled_period_days(Some(d));
+            assert_ne!(enc, 31, "days={d} must never encode invalid wire value 31");
+            assert!(
+                MaintenanceAction::set_scheduled_period_days(Some(d))
+                    .validate()
+                    .is_ok(),
+                "days={d} encoded {enc} failed validate()"
+            );
+        }
+
+        // Every typed constructor must pass validate() with exact wire fields.
+        let cases = [
+            (
+                MaintenanceAction::poll_engine_conf(),
+                MaintenanceActionKind::PollEngineConf,
+                0,
+                0,
+            ),
+            (
+                MaintenanceAction::reset_oil_deterioration(),
+                MaintenanceActionKind::ResetOilDeterioration,
+                0,
+                0,
+            ),
+            (
+                MaintenanceAction::clear_scheduled_dist(),
+                MaintenanceActionKind::SetScheduledDist,
+                0,
+                MAINT_SCHED_DIST_MAX,
+            ),
+            (
+                MaintenanceAction::clear_scheduled_period(),
+                MaintenanceActionKind::SetScheduledPeriod,
+                MAINT_SCHED_PERIOD_INACTIVE,
+                0,
+            ),
+            (
+                MaintenanceAction::set_scheduled_period_days(None),
+                MaintenanceActionKind::SetScheduledPeriod,
+                MAINT_SCHED_PERIOD_INACTIVE,
+                0,
+            ),
+            (
+                MaintenanceAction::clear_scheduled_maint(),
+                MaintenanceActionKind::ResetScheduledMaint,
+                0,
+                0,
+            ),
+            (
+                MaintenanceAction::set_scheduled_maint_due(),
+                MaintenanceActionKind::ResetScheduledMaint,
+                1,
+                0,
+            ),
+            (
+                MaintenanceAction::clear_tire_rotation(),
+                MaintenanceActionKind::ResetTireRotation,
+                0,
+                0,
+            ),
+            (
+                MaintenanceAction::set_tire_rotation_due(),
+                MaintenanceActionKind::ResetTireRotation,
+                1,
+                0,
+            ),
+            (
+                MaintenanceAction::clear_oil_change(),
+                MaintenanceActionKind::ResetOilChange,
+                0,
+                0,
+            ),
+            (
+                MaintenanceAction::set_oil_change_due(),
+                MaintenanceActionKind::ResetOilChange,
+                1,
+                0,
+            ),
+            (
+                MaintenanceAction::reset_avg_fuel(),
+                MaintenanceActionKind::ResetAvgFuel,
+                1,
+                0,
+            ),
+            (
+                MaintenanceAction::set_oil_monitor_fixed(),
+                MaintenanceActionKind::SetOilMonitorMode,
+                1,
+                0,
+            ),
+            (
+                MaintenanceAction::set_oil_monitor_flexible(),
+                MaintenanceActionKind::SetOilMonitorMode,
+                2,
+                0,
+            ),
+        ];
+        for (act, expected_kind, expected_v, expected_d) in cases {
+            assert_eq!(act.validate(), Ok(expected_kind));
+            assert_eq!(act.value_u8, expected_v);
+            assert_eq!(act.distance_u32, expected_d);
+        }
     }
 }
