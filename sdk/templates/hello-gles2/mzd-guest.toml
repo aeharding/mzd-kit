@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# mzd-kit Guest Application Manifest (v1) — 60 fps GLES 2.0 Starter
+
+[guest]
+id = "hello-gles2"
+name = "Hello GLES2"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+entrypoint = "/usr/bin/hello-gles2"
+binary = "target/armv7-unknown-linux-gnueabihf/release/hello-gles2"
+
+[runtime]
+protocol_version = 1
+healthy_timeout_ms = 5000
+quiesce_budget_ms = 250
+
+[display]
+width = 800
+height = 480
+refresh_hz = 60
+drm_required = true
+
+[storage]
+quota_mib = 4

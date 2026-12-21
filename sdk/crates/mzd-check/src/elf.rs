@@ -57,6 +57,50 @@ impl Default for ElfCheckOptions {
     }
 }
 
+/// Single-source-of-truth specification for one static ARMv7 ELF check enforced by `mzd-check elf`.
+///
+/// Consumed by `xtask docs` to generate the ABI enforcement reference in `docs/BUILD_AN_OS.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElfRuleDoc {
+    pub rule: &'static str,
+    pub requirement: &'static str,
+    pub common_pitfall: &'static str,
+}
+
+/// Complete set of static ARMv7 ELF rules audited by [`check_elf_bytes_with_options`].
+pub const ELF_CHECK_RULES: &[ElfRuleDoc] = &[
+    ElfRuleDoc {
+        rule: "ELF class & endianness",
+        requirement: "`ELFCLASS32` + `ELFDATA2LSB` + `EM_ARM` (`40`), ARM `EABI5` (`0x05000000`), hard-float `EF_ARM_ABI_FLOAT_HARD` (`0x00000400`).",
+        common_pitfall: "Passing a host x86_64/aarch64 binary or `arm-linux-gnueabi` soft-float binary instead of `armv7-unknown-linux-gnueabihf`.",
+    },
+    ElfRuleDoc {
+        rule: "ARM EABI attributes",
+        requirement: "`Tag_CPU_arch >= 10` (ARMv7), `Tag_CPU_name` ARMv7-A / Cortex-A9, `Tag_FP_arch` in `3..=8` (VFPv3/VFPv3-D16), `Tag_ABI_VFP_args == 1`.",
+        common_pitfall: "Compiling with ARMv6/softfp flags or incompatible FPU targets instead of `armv7-unknown-linux-gnueabihf`.",
+    },
+    ElfRuleDoc {
+        rule: "GLIBC symbol ceiling",
+        requirement: "All `SHT_GNU_VERNEED` `GLIBC_*` entries must be `<= GLIBC_2.34` (default; overridable via `--max-glibc`).",
+        common_pitfall: "Building on Debian Bookworm/Ubuntu 24.04 (`GLIBC_2.38+`) instead of `rust:1-bullseye` (GLIBC 2.31), or calling `f32::hypot` / `f64::hypot` on newer glibc (`hypotf@GLIBC_2.35`).",
+    },
+    ElfRuleDoc {
+        rule: "Zero 64-bit `libatomic`",
+        requirement: "Zero `DT_NEEDED` `libatomic.so*` and zero undefined `__atomic_*_8` symbols in `.dynsym`/`.symtab`.",
+        common_pitfall: "Using `AtomicU64` / `AtomicI64` directly on 32-bit ARMv7 (use `AtomicU32` or a 32-bit seqlock instead).",
+    },
+    ElfRuleDoc {
+        rule: "Zero X11 / XCB linkage",
+        requirement: "Zero `DT_NEEDED` matching `libX11*`, `libxcb*`, `libXext*`, `libXcursor*`, `libXi*`, `libXrandr*`, `libXfixes*`, `libXrender*`, `libXau*`, `libXdmcp*`, `libXinerama*`, `libXxf86vm*`, `libXcomposite*`, or `libXdamage*`.",
+        common_pitfall: "Pulling a desktop GUI toolkit (`winit`, `sdl2`, `egui` default features) without disabling X11 backends; render via `mzd-display` DRM/GBM/GLES2 instead.",
+    },
+    ElfRuleDoc {
+        rule: "Banned raw hardware paths",
+        requirement: "Layer-2 Guests must not embed raw `/dev/spidev*`, `/dev/mtd*`, `/dev/mmcblk*`, `/dev/ffx00`, `/dev/mem`, or hardcoded `/dev/dri/card0` literals (`--layer1` still forbids SPI-NOR bus 0 and `/dev/dri/card0`).",
+        common_pitfall: "Hardcoding `/dev/dri/card0` (on i.MX6Q `etnaviv` probes `card0` and `imx-drm` binds `card1` — always use `mzd-display` or `$MZD_DRM_DEVICE`) or touching raw car buses instead of `/run/mzd/*`.",
+    },
+];
+
 /// Detailed audit report for an ARMv7 guest ELF binary.
 #[derive(Debug, Clone)]
 pub struct ElfCheckReport {

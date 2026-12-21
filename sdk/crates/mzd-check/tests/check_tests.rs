@@ -519,5 +519,66 @@ fn cli_package_binary_resolution_and_compat_warnings() {
         "expected BASE_PRE_PROTOCOL_V1 warning, got: {stderr_ov}"
     );
 
+    // 4. `mzd-check package --lock` fails closed when a required `[[layers]]` is not pinned in mzd-kit.lock,
+    //    and passes once the layer is pinned (or marked `optional = true`).
+    let layer_manifest = dir.join("mzd-guest-layers.toml");
+    fs::write(
+        &layer_manifest,
+        format!(
+            "[guest]\nid = \"amber-os\"\nname = \"Amber OS\"\nentrypoint = \"/usr/bin/amber-os\"\nbinary = \"{rel_bin}\"\n\n[runtime]\nprotocol_version = 1\n\n[[layers]]\nid = \"cprxd\"\n\n[[layers]]\nid = \"opt-layer\"\noptional = true\n"
+        ),
+    )
+    .unwrap();
+    let unpinned_lock = dir.join("unpinned.lock");
+    fs::write(
+        &unpinned_lock,
+        "schema = 1\nkit_version = \"0.4.0\"\nprofile = \"fastboot-emmc-boot1\"\nbase_bundle = \"mzd-kit-base-0.4.0.tar.zst\"\nbase_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+    )
+    .unwrap();
+    let out_missing_layer = Command::new(bin)
+        .args([
+            "package",
+            layer_manifest.to_str().unwrap(),
+            "--lock",
+            unpinned_lock.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_missing_layer.status.success());
+    let stderr_ml = String::from_utf8_lossy(&out_missing_layer.stderr);
+    assert!(
+        stderr_ml.contains("MZD_CHECK_PKG_FAIL: required [[layers]] `cprxd`"),
+        "got: {stderr_ml}"
+    );
+    assert!(
+        stderr_ml.contains("--layer cprxd=<PATH>"),
+        "got: {stderr_ml}"
+    );
+    assert!(
+        !stderr_ml.contains("opt-layer"),
+        "optional layer must not fail check: {stderr_ml}"
+    );
+
+    let pinned_lock = dir.join("pinned.lock");
+    fs::write(
+        &pinned_lock,
+        "schema = 1\nkit_version = \"0.4.0\"\nprofile = \"fastboot-emmc-boot1\"\nbase_bundle = \"mzd-kit-base-0.4.0.tar.zst\"\nbase_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n\n[[layers]]\nid = \"cprxd\"\nbundle = \"cprxd-0.4.0.tar.zst\"\nsha256 = \"1111111111111111111111111111111111111111111111111111111111111111\"\n",
+    )
+    .unwrap();
+    let out_pinned = Command::new(bin)
+        .args([
+            "package",
+            layer_manifest.to_str().unwrap(),
+            "--lock",
+            pinned_lock.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_pinned.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_pinned.stderr)
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

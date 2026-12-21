@@ -55,7 +55,8 @@ Valid `PROTOCOL_V1` pairings produce **zero warnings**. Incompatible or drifted 
 | `BASE_SCHEMA_MISMATCH` | `mzd-guest.toml` `protocol_version` / `schema` differs from the base bundle's `schema_version`. |
 | `BASE_PRE_PROTOCOL_V1` | `mzd-kit-base` `< 0.2.0` predates finalized `PROTOCOL_V1`. Upgrade `mzd-kit-base` to `>= 0.2.0`. |
 | `BASE_NEWER_THAN_TOOL` | `mzd-kit-base` is newer than the active `mzd-pack`/`mzd-check` toolchain. Upgrade host SDK tools and check this matrix. |
-| `CRATE_PRE_PROTOCOL_V1` | Guest depends on `mzd-protocol` or `mzd-dmabuf-egl` `< 0.2.0`. Upgrade to `0.3.x`. |
+| `CRATE_PRE_PROTOCOL_V1` | Guest depends on `mzd-protocol` or `mzd-dmabuf-egl` `< 0.2.0`. Upgrade to `0.3.x` / `0.4.x`. |
+| `CRATE_BASE_MINOR_DRIFT` | Guest depends on `mzd-protocol >= 0.4.0` while `mzd-kit-base` is `< 0.4.0` (for example `0.2.0`). Core `PROTOCOL_V1` stays wire-compatible, but additive `0.4.0` extended telemetry (`EvtEnergyEconomy`, `EvtMaintenance`, `CmdMaintenanceAction`, and expanded `VehicleSettingKey` `11..=31`) requires `mzd-kit-base >= 0.4.0` on the car. |
 | `CRATE_MAJOR_MISMATCH` | Guest SDK crate major version differs from `mzd-kit-base` / toolchain major version. |
 | `CRATE_NEWER_THAN_TOOL` | Guest SDK crate minor (`0.X.y`) is newer than this `mzd-pack`/`mzd-check` release. Upgrade host SDK tools and check this matrix. |
 | `UNPARSABLE_KIT_VERSION` | `kit_version` in `mzd-kit.lock` is not standard `X.Y.Z` SemVer. |

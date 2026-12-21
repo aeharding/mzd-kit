@@ -207,6 +207,23 @@ impl Display {
     }
 }
 
+impl crate::DrmMasterControl for Display {
+    #[inline]
+    fn is_master(&self) -> bool {
+        Display::is_master(self)
+    }
+
+    #[inline]
+    fn drop_master(&mut self) -> Result<(), DisplayError> {
+        Display::drop_master(self)
+    }
+
+    #[inline]
+    fn reclaim_master(&mut self) -> Result<(), DisplayError> {
+        Display::reclaim_master(self)
+    }
+}
+
 struct SimShmDisplay {
     guest: DisplayShmGuest,
     path: PathBuf,

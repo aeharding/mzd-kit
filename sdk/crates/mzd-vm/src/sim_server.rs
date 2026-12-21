@@ -22,14 +22,16 @@ use mzd_protocol::{
     GUEST_QUIESCE_BUDGET_MS, GnssFixObservation, GuestStorageBacking, GuestStorageInfo,
     HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalHello,
     HalServer, HudGuidanceSource, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
-    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, IgnitionState, InputKind,
-    InputPhase, InputServer, InterlockBlock, MAINT_VALID_FUEL_TYPE, MAINT_VALID_OIL_DTR_PCT,
-    MAINT_VALID_OLS_VARIANT, MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MaintenanceActionKind,
-    MaintenanceEvent, MzdFlags, MzdInputEvent, NightModePolicy, PROMPT_MIN_VOLUME, PowerPhase,
-    PowertrainTelemetry, ProtocolError, RadioBand, ReverseSource, STATE_SHM_FILE, STICKY_LATCH_MS,
-    ShutdownReason, SimInject, StateShmWriter, StateSnapshot, TimeObservation, TimeSource,
-    UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, ISTOP_FLAG_HEC_AVG_RESET,
+    IgnitionState, InputKind, InputPhase, InputServer, InterlockBlock, MAINT_VALID_FUEL_TYPE,
+    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+    MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OLS_VARIANT,
+    MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MaintenanceActionKind, MaintenanceEvent,
+    MzdFlags, MzdInputEvent, NightModePolicy, PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry,
+    ProtocolError, RadioBand, ReverseSource, STATE_SHM_FILE, STICKY_LATCH_MS, ShutdownReason,
+    SimInject, StateShmWriter, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo,
+    UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
+    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
     brightness_step_to_percent, endpoint_path,
 };
 use std::collections::BTreeMap;
@@ -50,6 +52,19 @@ const CAM_SHM_FRAME_INTERVAL_MS: u64 = 33;
 /// instead of flashing black (`active = 0`) on the exact millisecond Reverse toggles off.
 pub const CAM_SHM_POST_REVERSE_COAST_MS: u64 = 500;
 
+/// Startup configuration for [`SimServerHandle::start_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimServerOptions {
+    /// Initial amplifier trim advertised in `HalHello` / `EvtAudio` (`true` = Bose, `false` = Standard).
+    pub bose_amp: bool,
+}
+
+impl Default for SimServerOptions {
+    fn default() -> Self {
+        Self { bose_amp: true }
+    }
+}
+
 /// Handle to a running virtual CMU `PROTOCOL_V1` API-level mock thread.
 /// Automatically signals clean stop and joins on `Drop`.
 pub struct SimServerHandle {
@@ -61,12 +76,25 @@ pub struct SimServerHandle {
 impl SimServerHandle {
     /// Start the virtual CMU mock bound to `run_dir` (`state.shm`, `hal.sock`, `input.sock`).
     pub fn start(run_dir: &Path) -> io::Result<Self> {
-        Self::start_with_clock(run_dir, Arc::new(AtomicU64::new(0)))
+        Self::start_with_options(
+            run_dir,
+            Arc::new(AtomicU64::new(0)),
+            SimServerOptions::default(),
+        )
     }
 
     /// Start the virtual CMU mock with an injectable monotonic clock offset (for deterministic
     /// conformance testing of watchdog and sticky-latch deadlines without wall-clock sleeps).
     pub fn start_with_clock(run_dir: &Path, clock_offset_ms: Arc<AtomicU64>) -> io::Result<Self> {
+        Self::start_with_options(run_dir, clock_offset_ms, SimServerOptions::default())
+    }
+
+    /// Start the virtual CMU mock with explicit clock offset and [`SimServerOptions`].
+    pub fn start_with_options(
+        run_dir: &Path,
+        clock_offset_ms: Arc<AtomicU64>,
+        opts: SimServerOptions,
+    ) -> io::Result<Self> {
         fs::create_dir_all(run_dir)?;
         let _ = fs::set_permissions(run_dir, fs::Permissions::from_mode(0o750));
 
@@ -75,7 +103,7 @@ impl SimServerHandle {
         let hal_path = endpoint_path(run_dir, HAL_SOCK_FILE);
         let input_path = endpoint_path(run_dir, INPUT_SOCK_FILE);
 
-        let st = ApiMockState::new(run_dir.to_path_buf());
+        let st = ApiMockState::new_with_options(run_dir.to_path_buf(), opts);
         let initial = st.snapshot(0);
         let shm_writer = StateShmWriter::create(&shm_path, &initial)?;
         let cam_shm = CameraShmPublisher::create(&cam_shm_path)?;
@@ -132,6 +160,7 @@ struct ClientSlot {
 }
 
 struct StepEvents {
+    broadcast_hello: bool,
     broadcast: Vec<HalEvent>,
     unicast: Vec<HalEvent>,
     input: Vec<MzdInputEvent>,
@@ -141,6 +170,7 @@ struct StepEvents {
 impl StepEvents {
     fn new() -> Self {
         Self {
+            broadcast_hello: false,
             broadcast: Vec::new(),
             unicast: Vec::new(),
             input: Vec::new(),
@@ -305,7 +335,7 @@ fn default_sim_maintenance() -> MaintenanceEvent {
 
 fn default_sim_vehicle_settings() -> BTreeMap<VehicleSettingKey, VehicleSettingValue> {
     let mut m = BTreeMap::new();
-    // Mirrors a real 2016 Mazda3 Grand Touring (AT5 + Mono ADD HUD; BsmEnabled/HudTilt/DRL/AFS absent).
+    // Mirrors a real 2016 Mazda3 Grand Touring (AT6 + Mono ADD HUD; BsmEnabled/HudTilt/DRL/AFS absent).
     m.insert(
         VehicleSettingKey::WalkAwayLock,
         VehicleSettingValue::Bool(true),
@@ -398,10 +428,15 @@ fn default_sim_vehicle_settings() -> BTreeMap<VehicleSettingKey, VehicleSettingV
 }
 
 impl ApiMockState {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(run_dir: PathBuf) -> Self {
+        Self::new_with_options(run_dir, SimServerOptions::default())
+    }
+
+    fn new_with_options(run_dir: PathBuf, opts: SimServerOptions) -> Self {
         let mut eq = BTreeMap::new();
         for p in AudioEqParam::ALL {
-            if p.is_supported_on(true) {
+            if p.is_supported_on(opts.bose_amp) {
                 eq.insert(p, p.default_value());
             }
         }
@@ -441,7 +476,7 @@ impl ApiMockState {
             auto_off_timeout_s: 0,
             wake_for_nav: true,
             last_wake: None,
-            bose_amp: true,
+            bose_amp: opts.bose_amp,
             media_vol: 24,
             nav_vol: 28,
             call_vol: 30,
@@ -1623,7 +1658,7 @@ impl ApiMockState {
                             AckStatus::BlockedByInterlock,
                             "vehicle setting requires parked vehicle",
                         )
-                    } else if let Err(reason) = resolved_id.validate_value(value, Some(4)) {
+                    } else if let Err(reason) = resolved_id.validate_value(value, Some(5)) {
                         err_ack(AckStatus::InvalidValue, reason)
                     } else {
                         self.vehicle_settings.insert(resolved_id, value);
@@ -1638,6 +1673,14 @@ impl ApiMockState {
                             key: key_str,
                             value,
                         });
+                        if resolved_id == VehicleSettingKey::DistanceUnitMiles
+                            && let VehicleSettingValue::Bool(miles) = value
+                        {
+                            self.energy_economy.dist_unit_cfg = if miles { 2 } else { 1 };
+                            self.energy_economy.valid_mask |= EEM_VALID_UNITS;
+                            out.broadcast
+                                .push(HalEvent::EnergyEconomy(self.energy_economy));
+                        }
                         ok_ack("vehicle setting updated", true)
                     }
                 }
@@ -1673,6 +1716,46 @@ impl ApiMockState {
                                 act.value_u8, act.distance_u32
                             ),
                         );
+                        match kind {
+                            MaintenanceActionKind::PollEngineConf => {
+                                if !self.maintenance.is_empty() {
+                                    out.broadcast.push(HalEvent::Maintenance(self.maintenance));
+                                }
+                            }
+                            MaintenanceActionKind::ResetOilDeterioration => {
+                                self.maintenance.oil_deterioration_pct = 100;
+                                self.maintenance.oil_deterioration_warn = 0;
+                                self.maintenance.oil_deterioration_reset_echo = 1;
+                                self.maintenance.valid_mask |= MAINT_VALID_OIL_DTR_PCT
+                                    | MAINT_VALID_OIL_DTR_WARN
+                                    | MAINT_VALID_OIL_DTR_RESET_ECHO;
+                                out.broadcast.push(HalEvent::Maintenance(self.maintenance));
+                            }
+                            MaintenanceActionKind::ResetScheduledMaint
+                            | MaintenanceActionKind::ResetTireRotation
+                            | MaintenanceActionKind::ResetOilChange => {
+                                self.maintenance.maint_wrench_active = act.value_u8;
+                                self.maintenance.valid_mask |= MAINT_VALID_MAINT_WRENCH;
+                                out.broadcast.push(HalEvent::Maintenance(self.maintenance));
+                            }
+                            MaintenanceActionKind::ResetAvgFuel => {
+                                if act.value_u8 == 1 {
+                                    self.energy_economy.cluster_avg_fuel_raw = 0xFFFF;
+                                    self.energy_economy.istop_flags |= ISTOP_FLAG_HEC_AVG_RESET;
+                                    self.energy_economy.valid_mask |= EEM_VALID_CLUSTER_AVG;
+                                    out.broadcast
+                                        .push(HalEvent::EnergyEconomy(self.energy_economy));
+                                }
+                            }
+                            MaintenanceActionKind::SetOilMonitorMode => {
+                                self.maintenance.oil_deterioration_active =
+                                    u8::from(act.value_u8 == 2);
+                                self.maintenance.valid_mask |= MAINT_VALID_OIL_DTR_ACTIVE;
+                                out.broadcast.push(HalEvent::Maintenance(self.maintenance));
+                            }
+                            MaintenanceActionKind::SetScheduledDist
+                            | MaintenanceActionKind::SetScheduledPeriod => {}
+                        }
                         ok_ack("maintenance action queued", false)
                     }
                 }
@@ -2066,6 +2149,7 @@ impl ApiMockState {
                     self.eq.remove(&AudioEqParam::Audiopilot);
                     self.eq.entry(AudioEqParam::SpeedVolume).or_insert(0);
                 }
+                out.broadcast_hello = true;
                 out.broadcast.push(self.audio_event(now_ms));
                 ok_ack("sim injected", false)
             }
@@ -2143,10 +2227,47 @@ impl ApiMockState {
                 ok_ack("sim injected", false)
             }
             SimInject::EnergyEconomy(ev) => {
-                self.energy_economy = ev;
-                if !ev.is_empty() {
-                    out.broadcast.push(HalEvent::EnergyEconomy(ev));
+                if ev.is_empty() {
+                    self.energy_economy = EnergyEconomyEvent::default();
+                } else {
+                    self.energy_economy.merge_from(&ev);
+                    out.broadcast
+                        .push(HalEvent::EnergyEconomy(self.energy_economy));
                 }
+                ok_ack("sim injected", false)
+            }
+            SimInject::Maintenance(ev) => {
+                if ev.is_empty() {
+                    self.maintenance = MaintenanceEvent {
+                        oil_deterioration_pct: 0xFF,
+                        ..MaintenanceEvent::default()
+                    };
+                } else {
+                    self.maintenance.merge_from(&ev);
+                    out.broadcast.push(HalEvent::Maintenance(self.maintenance));
+                }
+                ok_ack("sim injected", false)
+            }
+            SimInject::BtSsp {
+                address,
+                name,
+                passkey,
+                clear,
+            } => {
+                if clear {
+                    out.broadcast.push(HalEvent::BtSspCleared);
+                } else {
+                    out.broadcast.push(HalEvent::BtSspRequest {
+                        address,
+                        name,
+                        passkey,
+                    });
+                }
+                ok_ack("sim injected", false)
+            }
+            SimInject::BtDevices(devices) => {
+                self.bt_devices = devices;
+                out.broadcast.push(self.bluetooth_event());
                 ok_ack("sim injected", false)
             }
         }
@@ -2204,8 +2325,20 @@ fn dispatch_step(
         let _ = input_server.accept_ready();
         input_server.broadcast(ev);
     }
-    if !step.broadcast.is_empty() {
+    if step.broadcast_hello || !step.broadcast.is_empty() {
         let mut dead_cids = Vec::new();
+        if step.broadcast_hello {
+            let hello_frame = HalFrame::Hello(Box::new(st.build_hello()));
+            let mut idx = 0;
+            while idx < clients.len() {
+                if clients[idx].conn.send_frame(&hello_frame).is_err() {
+                    let removed = clients.remove(idx);
+                    dead_cids.push(removed.id);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
         for ev in step.broadcast {
             let needs_ext = ev.requires_extended_telemetry();
             let frame = HalFrame::Event(ev);
@@ -2499,7 +2632,11 @@ fn run_sim_loop(
         // 3. Advance watchdog / pairing timers and 30 fps simulated `camera.shm` cadence
         let tick_now = monotonic_ms();
         let tstep = st.tick(tick_now);
-        if tstep.healthy_state.is_some() || !tstep.broadcast.is_empty() || !tstep.input.is_empty() {
+        if tstep.healthy_state.is_some()
+            || tstep.broadcast_hello
+            || !tstep.broadcast.is_empty()
+            || !tstep.input.is_empty()
+        {
             dispatch_step(
                 &mut st,
                 &mut shm,
@@ -2838,7 +2975,7 @@ mod tests {
             }
         )));
 
-        // Invalid discrete LUT value (12 s) & AT5 out-of-range DoorLockMode (5) -> InvalidValue
+        // Invalid discrete LUT value (12 s) -> InvalidValue; AT6 DoorLockMode 5 succeeds while 6 -> InvalidValue
         let (ack_bad_lut, _) = st.handle_command(
             HalCommand::SetVehicleSetting {
                 key_id: VehicleSettingKey::InteriorLightTimeoutSec,
@@ -2850,11 +2987,22 @@ mod tests {
             110,
         );
         assert_eq!(ack_bad_lut.status, AckStatus::InvalidValue);
-        let (ack_bad_dl, _) = st.handle_command(
+        let (ack_ok_dl5, _) = st.handle_command(
             HalCommand::SetVehicleSetting {
                 key_id: VehicleSettingKey::DoorLockMode,
                 key: String::new(),
                 value: VehicleSettingValue::Int(5),
+            },
+            1,
+            None,
+            118,
+        );
+        assert_eq!(ack_ok_dl5.status, AckStatus::Ok);
+        let (ack_bad_dl, _) = st.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::DoorLockMode,
+                key: String::new(),
+                value: VehicleSettingValue::Int(6),
             },
             1,
             None,
@@ -3023,7 +3171,7 @@ mod tests {
             "opt-in guest must receive default EvtMaintenance"
         );
 
-        // 3. SimInject::EnergyEconomy updates cached snapshot and broadcasts 0x0153 changes.
+        // 3. SimInject::EnergyEconomy merges into cached snapshot without wiping existing defaults.
         let injected = EnergyEconomyEvent {
             valid_mask: EEM_VALID_DCDC
                 | EEM_VALID_REGEN_EQUIP
@@ -3043,12 +3191,18 @@ mod tests {
             120,
         );
         assert_eq!(ack_inj.status, AckStatus::Ok);
-        assert!(
-            step_inj
-                .broadcast
-                .iter()
-                .any(|e| matches!(e, HalEvent::EnergyEconomy(v) if *v == injected))
-        );
+        let merged = step_inj
+            .broadcast
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::EnergyEconomy(v) => Some(*v),
+                _ => None,
+            })
+            .expect("SimInject::EnergyEconomy must broadcast merged EvtEnergyEconomy");
+        assert_eq!(merged.cluster_avg_fuel_raw, 793);
+        assert_eq!(merged.cap_charge_bar_lvl, 4);
+        assert!(merged.dcdc_charging_12v_recovery());
+        assert_eq!(merged.dcdc_direct_connect_relay(), Some(true));
         assert!(st.energy_economy.dcdc_charging_12v_recovery());
         assert_eq!(st.energy_economy.dcdc_direct_connect_relay(), Some(true));
 
@@ -3087,9 +3241,11 @@ mod tests {
             );
         }
 
-        // Parked IG-ON succeeds!
+        // Parked IG-ON succeeds and mutates oil_deterioration_pct -> 100 + reset_echo -> 1 + broadcasts EvtMaintenance!
         st.ignition = IgnitionState::Run;
-        let (ack_ok, _) = st.handle_command(
+        st.maintenance.oil_deterioration_pct = 20;
+        st.maintenance.oil_deterioration_warn = 1;
+        let (ack_ok, step_reset) = st.handle_command(
             HalCommand::MaintenanceAction(MaintenanceAction {
                 action: MAINT_ACTION_RESET_OIL_DETERIORATION,
                 value_u8: 0,
@@ -3100,5 +3256,183 @@ mod tests {
             140,
         );
         assert_eq!(ack_ok.status, AckStatus::Ok);
+        let reset_m = step_reset
+            .broadcast
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::Maintenance(m) => Some(*m),
+                _ => None,
+            })
+            .expect("ResetOilDeterioration must emit EvtMaintenance");
+        assert_eq!(reset_m.oil_life_pct(), Some(100));
+        assert!(!reset_m.is_oil_warning_active());
+        assert_eq!(reset_m.oil_deterioration_reset_echo, 1);
+
+        // ResetScheduledMaint updates maint_wrench_active & emits EvtMaintenance.
+        let (ack_due, step_due) = st.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction::set_scheduled_maint_due()),
+            2,
+            None,
+            145,
+        );
+        assert_eq!(ack_due.status, AckStatus::Ok);
+        assert!(step_due.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::Maintenance(m) if m.is_wrench_active()
+        )));
+
+        // ResetAvgFuel clears cluster_avg_fuel_raw to SNA and broadcasts EvtEnergyEconomy.
+        let (ack_avg, step_avg) = st.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction::reset_avg_fuel()),
+            2,
+            None,
+            150,
+        );
+        assert_eq!(ack_avg.status, AckStatus::Ok);
+        assert!(step_avg.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::EnergyEconomy(e) if e.cluster_avg_fuel_l_per_100km_x100().is_none()
+        )));
+
+        // DistanceUnitMiles toggle syncs energy_economy.dist_unit_cfg (1 km / 2 miles) and emits EvtEnergyEconomy.
+        let (ack_km, step_km) = st.handle_command(
+            HalCommand::SetVehicleSetting {
+                key_id: VehicleSettingKey::DistanceUnitMiles,
+                key: String::new(),
+                value: VehicleSettingValue::Bool(false),
+            },
+            2,
+            None,
+            155,
+        );
+        assert_eq!(ack_km.status, AckStatus::Ok);
+        assert!(step_km.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::EnergyEconomy(e) if e.dist_unit_cfg == 1
+        )));
+
+        // SimInject::AmpProfile flips Bose -> Standard and flags broadcast_hello BEFORE EvtAudio.
+        let (ack_bose, step_bose) = st.handle_command(
+            HalCommand::SimInject(SimInject::AmpProfile { bose_amp: false }),
+            2,
+            None,
+            160,
+        );
+        assert_eq!(ack_bose.status, AckStatus::Ok);
+        assert!(step_bose.broadcast_hello);
+        let updated_hello = st.build_hello();
+        assert!(!updated_hello.bose_amp);
+        assert!(updated_hello.is_eq_live(AudioEqParam::SpeedVolume));
+        assert!(!updated_hello.is_eq_live(AudioEqParam::Centerpoint));
+
+        // SimInject::Maintenance, BtSsp, BtDevices all work cleanly.
+        let (ack_m, step_m) = st.handle_command(
+            HalCommand::SimInject(SimInject::Maintenance(MaintenanceEvent {
+                valid_mask: MAINT_VALID_OIL_DTR_PCT,
+                oil_deterioration_pct: 50,
+                ..MaintenanceEvent::default()
+            })),
+            2,
+            None,
+            165,
+        );
+        assert_eq!(ack_m.status, AckStatus::Ok);
+        assert!(step_m.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::Maintenance(m) if m.oil_life_pct() == Some(50)
+        )));
+
+        let (ack_ssp, step_ssp) = st.handle_command(
+            HalCommand::SimInject(SimInject::BtSsp {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+                name: "Test Phone".to_string(),
+                passkey: 123_456,
+                clear: false,
+            }),
+            2,
+            None,
+            170,
+        );
+        assert_eq!(ack_ssp.status, AckStatus::Ok);
+        assert!(step_ssp.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::BtSspRequest {
+                passkey: 123_456,
+                ..
+            }
+        )));
+
+        let (ack_dev, step_dev) = st.handle_command(
+            HalCommand::SimInject(SimInject::BtDevices(vec![BluetoothDevice {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+                name: "Test Phone".to_string(),
+                connected: true,
+                connecting: false,
+            }])),
+            2,
+            None,
+            175,
+        );
+        assert_eq!(ack_dev.status, AckStatus::Ok);
+        assert!(step_dev.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth { devices, .. } if devices.len() == 1 && devices[0].connected
+        )));
+    }
+
+    #[test]
+    fn sim_server_options_bose_off_and_dynamic_bose_rebroadcasts_hello() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/mzd-sim-bose-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _srv = SimServerHandle::start_with_options(
+            &dir,
+            Arc::new(AtomicU64::new(0)),
+            SimServerOptions { bose_amp: false },
+        )
+        .expect("start standard-amp sim server");
+
+        let mut cli =
+            mzd_protocol::HalClient::connect(&endpoint_path(&dir, HAL_SOCK_FILE)).unwrap();
+        // Initial Hello reflects --bose off (Standard trim).
+        let first = cli.recv().unwrap();
+        match first {
+            HalFrame::Hello(h) => {
+                assert!(!h.bose_amp);
+                assert!(h.is_eq_live(AudioEqParam::SpeedVolume));
+                assert!(!h.is_eq_live(AudioEqParam::Centerpoint));
+            }
+            other => panic!("expected initial Hello, got {other:?}"),
+        }
+
+        // Inject `bose on` -> client MUST receive fresh HalFrame::Hello BEFORE EvtAudio!
+        cli.send_cmd(
+            77,
+            true,
+            HalCommand::SimInject(SimInject::AmpProfile { bose_amp: true }),
+        )
+        .unwrap();
+        let mut saw_hello = false;
+        let mut saw_audio_after_hello = false;
+        for _ in 0..64 {
+            match cli.recv().unwrap() {
+                HalFrame::Hello(h) if h.bose_amp => {
+                    assert!(h.is_eq_live(AudioEqParam::Centerpoint));
+                    assert!(!h.is_eq_live(AudioEqParam::SpeedVolume));
+                    saw_hello = true;
+                }
+                HalFrame::Event(HalEvent::Audio { bose_amp: true, .. }) if saw_hello => {
+                    saw_audio_after_hello = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_hello, "bose on must re-broadcast HalFrame::Hello");
+        assert!(
+            saw_audio_after_hello,
+            "EvtAudio must follow updated HalFrame::Hello"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

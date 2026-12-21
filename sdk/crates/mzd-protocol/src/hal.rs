@@ -20,7 +20,7 @@ use std::fmt;
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -771,6 +771,78 @@ impl VehicleSettingKey {
             | Self::LdwsVolume => (0, 2),
             Self::HudCalibration => (-2, 2),
         }
+    }
+
+    /// Discrete allowed integer values for non-contiguous settings, or `None` for booleans and
+    /// contiguous integer ranges (which use [`Self::default_bounds`]).
+    pub const fn discrete_values(self) -> Option<&'static [i32]> {
+        match self {
+            Self::InteriorLightTimeoutSec => Some(&[7, 15, 30, 60]),
+            Self::AutoRelockTimeSec => Some(&[30, 60, 90]),
+            Self::InteriorLightDoorOpenMin => Some(&[10, 30, 60]),
+            Self::HeadlightOffTimerSec | Self::ComingHomeLightSec => Some(&[0, 30, 60, 90, 120]),
+            _ => None,
+        }
+    }
+
+    /// Step `current` by `delta` steps (clamped at endpoints), always returning a value that
+    /// satisfies [`Self::validate_value`] for typed keys (`1..=31`).
+    ///
+    /// - For boolean keys (`is_bool()`): toggles whenever `delta != 0`.
+    /// - For discrete integer keys ([`Self::discrete_values`]): snaps to the nearest valid entry
+    ///   if `current` is off-grid, then shifts the index by `delta` clamped to `0..len`.
+    /// - For contiguous integer keys: steps by `delta` clamped to [`Self::default_bounds`]
+    ///   (honoring `door_lock_max` clamped to `0..=5` for [`Self::DoorLockMode`]).
+    /// - For [`Self::Custom`]: toggles `Bool` on `delta != 0` or saturating-adds `delta` to `Int`.
+    pub fn step_value(
+        self,
+        current: VehicleSettingValue,
+        delta: i32,
+        door_lock_max: Option<i32>,
+    ) -> VehicleSettingValue {
+        if self == Self::Custom {
+            return match current {
+                VehicleSettingValue::Bool(b) => {
+                    VehicleSettingValue::Bool(if delta != 0 { !b } else { b })
+                }
+                VehicleSettingValue::Int(v) => VehicleSettingValue::Int(v.saturating_add(delta)),
+            };
+        }
+        if self.is_bool() {
+            let cur = match current {
+                VehicleSettingValue::Bool(b) => b,
+                VehicleSettingValue::Int(v) => v != 0,
+            };
+            return VehicleSettingValue::Bool(if delta != 0 { !cur } else { cur });
+        }
+        let cur_i = match current {
+            VehicleSettingValue::Int(v) => v,
+            VehicleSettingValue::Bool(b) => i32::from(b),
+        };
+        if let Some(vals) = self.discrete_values() {
+            let mut idx = 0usize;
+            let mut best_dist = cur_i.abs_diff(vals[0]);
+            for (i, &val) in vals.iter().enumerate().skip(1) {
+                let d = cur_i.abs_diff(val);
+                if d < best_dist {
+                    best_dist = d;
+                    idx = i;
+                }
+            }
+            let next_idx = if delta >= 0 {
+                idx.saturating_add(delta as usize).min(vals.len() - 1)
+            } else {
+                idx.saturating_sub(delta.unsigned_abs() as usize)
+            };
+            return VehicleSettingValue::Int(vals[next_idx]);
+        }
+        let (min_v, mut max_v) = self.default_bounds();
+        if self == Self::DoorLockMode {
+            max_v = door_lock_max.unwrap_or(5).clamp(0, 5);
+        }
+        let clamped_cur = cur_i.clamp(min_v, max_v);
+        let next = clamped_cur.saturating_add(delta).clamp(min_v, max_v);
+        VehicleSettingValue::Int(next)
     }
 
     /// Validate a [`VehicleSettingValue`] against this key's canonical kind, bounds, and discrete
@@ -2072,6 +2144,159 @@ impl EnergyEconomyEvent {
         }
     }
 
+    /// Validated cluster cumulative average fuel economy in **`0.1 km/L`** (tenths of km/L).
+    ///
+    /// Applies Mazda Gen-1's exact integer rounding formula (`(1_000_000 / x + 5) / 10`) with
+    /// div-by-zero protection and Mazda's factory `60.0 km/L` (`600`) ceiling whenever
+    /// `cluster_avg_fuel_raw <= 166` (`<= 1.66 L/100km`).
+    #[inline]
+    pub const fn cluster_avg_fuel_km_per_l_x10(&self) -> Option<u16> {
+        match self.cluster_avg_fuel_l_per_100km_x100() {
+            Some(x) if x <= 166 => Some(600),
+            Some(x) => Some(((1_000_000u32 / (x as u32) + 5) / 10) as u16),
+            None => None,
+        }
+    }
+
+    /// Merge all fields covered by `delta.valid_mask` into `self` without wiping unrelated
+    /// already-populated fields.
+    pub fn merge_from(&mut self, delta: &Self) {
+        let m = delta.valid_mask;
+        if m == 0 {
+            return;
+        }
+        if (m & EEM_VALID_PULSES) != 0 {
+            self.odo_pulse_total = delta.odo_pulse_total;
+            self.fuel_pulse_total = delta.fuel_pulse_total;
+        }
+        if (m & EEM_VALID_CLUSTER_AVG) != 0 {
+            self.cluster_avg_fuel_raw = delta.cluster_avg_fuel_raw;
+            if (delta.istop_flags & ISTOP_FLAG_HEC_AVG_RESET) != 0 {
+                self.istop_flags |= ISTOP_FLAG_HEC_AVG_RESET;
+            } else {
+                self.istop_flags &= !ISTOP_FLAG_HEC_AVG_RESET;
+            }
+        }
+        if (m & EEM_VALID_UNITS) != 0 {
+            if delta.dist_unit_cfg != 0 || (self.valid_mask & EEM_VALID_UNITS) == 0 {
+                self.dist_unit_cfg = delta.dist_unit_cfg;
+            }
+            if delta.fuel_unit_cfg != 0 || (self.valid_mask & EEM_VALID_UNITS) == 0 {
+                self.fuel_unit_cfg = delta.fuel_unit_cfg;
+            }
+        }
+        if (m & EEM_VALID_IELOOP_BARS) != 0 {
+            let had = (self.valid_mask & EEM_VALID_IELOOP_BARS) != 0;
+            if delta.regen_bar_lvl != 0xFF {
+                self.regen_bar_lvl = delta.regen_bar_lvl;
+            } else if !had {
+                self.regen_bar_lvl = 0;
+            }
+            if delta.cap_charge_bar_lvl != 0xFF {
+                self.cap_charge_bar_lvl = delta.cap_charge_bar_lvl;
+            } else if !had {
+                self.cap_charge_bar_lvl = 0;
+            }
+            if delta.cap_to_elec_active != 0xFF {
+                self.cap_to_elec_active = delta.cap_to_elec_active;
+            } else if !had {
+                self.cap_to_elec_active = 0;
+            }
+        }
+        if (m & EEM_VALID_IELOOP_TOTALS) != 0 {
+            let had = (self.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0;
+            if delta.svd_fuel_rate_raw != 0xFFFF || !had {
+                self.svd_fuel_rate_raw = delta.svd_fuel_rate_raw;
+            }
+            if delta.svd_fuel_ieloop_raw != 0xFFFF || !had {
+                self.svd_fuel_ieloop_raw = delta.svd_fuel_ieloop_raw;
+            }
+            if delta.regen_power_iel_raw != 0xFFFF || !had {
+                self.regen_power_iel_raw = delta.regen_power_iel_raw;
+            }
+            if delta.elec_load_iel_raw != 0xFFFF || !had {
+                self.elec_load_iel_raw = delta.elec_load_iel_raw;
+            }
+        }
+        if (m & EEM_VALID_IELOOP_FLOW) != 0 {
+            let had = (self.valid_mask & EEM_VALID_IELOOP_FLOW) != 0;
+            if delta.energy_flow_state != 0xFF {
+                self.energy_flow_state = delta.energy_flow_state;
+            } else if !had {
+                self.energy_flow_state = 0;
+            }
+            if delta.cap_soc_level != 8 && delta.cap_soc_level != 0xFF {
+                self.cap_soc_level = delta.cap_soc_level;
+            } else if !had {
+                self.cap_soc_level = if delta.cap_soc_level == 0xFF {
+                    0
+                } else {
+                    delta.cap_soc_level
+                };
+            }
+        }
+        if (m & EEM_VALID_IELOOP_WARN) != 0 {
+            let had = (self.valid_mask & EEM_VALID_IELOOP_WARN) != 0;
+            if delta.cap_soc_pct_warn <= 100 || !had {
+                self.cap_soc_pct_warn = delta.cap_soc_pct_warn;
+            }
+            if delta.regen_ctl_stat != 0xFF {
+                self.regen_ctl_stat = delta.regen_ctl_stat;
+            } else if !had {
+                self.regen_ctl_stat = 0;
+            }
+        }
+        if (m & EEM_VALID_ISTOP_STATE) != 0 {
+            self.siss_status = delta.siss_status;
+            self.siss_engine_state = delta.siss_engine_state;
+            let lamp_mask = ISTOP_FLAG_LAMP_GREEN | ISTOP_FLAG_LAMP_AMBER;
+            self.istop_flags = (self.istop_flags & !lamp_mask) | (delta.istop_flags & lamp_mask);
+        }
+        if (m & EEM_VALID_ISTOP_READINESS) != 0 {
+            let rdy_mask = ISTOP_FLAG_READY
+                | ISTOP_FLAG_PT_READY
+                | ISTOP_FLAG_DENY_BATT
+                | ISTOP_FLAG_DENY_AC
+                | ISTOP_FLAG_DENY_KEY_CABIN
+                | ISTOP_FLAG_DENY_STEER
+                | ISTOP_FLAG_DENY_BRAKE
+                | ISTOP_FLAG_DENY_DPF
+                | ISTOP_FLAG_DENY_NRANGE;
+            self.istop_flags = (self.istop_flags & !rdy_mask) | (delta.istop_flags & rdy_mask);
+        }
+        if (m & EEM_VALID_CYL_DEACT) != 0 {
+            self.cyl_state = delta.cyl_state;
+        }
+        if (m & EEM_VALID_REGEN_EQUIP) != 0 {
+            self.regen_type = delta.regen_type;
+            self.valid_mask |= EEM_VALID_EQUIP_FLAGS;
+        }
+        if (m & EEM_VALID_FUEL_EQUIP) != 0 {
+            self.fuel_type = delta.fuel_type;
+            self.valid_mask |= EEM_VALID_EQUIP_FLAGS;
+        }
+        if (m & EEM_VALID_EQUIP_FLAGS) != 0 && delta.bisg_type != 0 {
+            self.bisg_type = delta.bisg_type;
+        }
+        if (m & EEM_VALID_OIL_DETERIOR) != 0 {
+            self.oil_deteriorate_lvl = delta.oil_deteriorate_lvl;
+        }
+        if (m & EEM_VALID_DCDC) != 0 {
+            let had = (self.valid_mask & EEM_VALID_DCDC) != 0;
+            self.dcdc_flags = delta.dcdc_flags;
+            if delta.dcdc_out_u_rq != 0 || !had {
+                self.dcdc_out_u_rq = delta.dcdc_out_u_rq;
+            }
+            if delta.dcdc_soc_chrg_over_u_rq != 0 || !had {
+                self.dcdc_soc_chrg_over_u_rq = delta.dcdc_soc_chrg_over_u_rq;
+            }
+        }
+        if delta.trip_reset_sync_mode != 0 {
+            self.trip_reset_sync_mode = delta.trip_reset_sync_mode;
+        }
+        self.valid_mask |= m;
+    }
+
     /// Capacitor charge bar count (`0..=6`), preferring authoritative `0x0147` (`EEM_VALID_IELOOP_BARS`,
     /// `cap_charge_bar_lvl <= 6`) and falling back to `0x0179` (`EEM_VALID_IELOOP_FLOW`,
     /// `cap_soc_level in 1..=6`, rejecting `0` not-applicable, `7` reserved, and `8` keep-prior).
@@ -2157,9 +2382,15 @@ pub const MAINT_VALID_OLS_VARIANT: u32 = 1 << 8;
 ///
 /// Delivered strictly to clients that opt in via `CmdGuestReady { caps }` with
 /// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+///
+/// **Important semantics:** `oil_deterioration_pct` reports **oil life remaining** (`100` = fresh
+/// oil right after reset, `0` = oil change due, `0xFF` = SNA). Prefer [`Self::oil_life_pct`],
+/// [`Self::is_oil_warning_active`], and [`Self::is_wrench_active`] instead of inspecting raw
+/// `valid_mask` bits directly.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MaintenanceEvent {
     pub valid_mask: u32,
+    /// Oil life remaining percentage (`100` = fresh oil, `0` = oil change due, `0xFF` = SNA).
     pub oil_deterioration_pct: u8,
     pub oil_deterioration_warn: u8,
     pub oil_deterioration_active: u8,
@@ -2175,6 +2406,65 @@ impl MaintenanceEvent {
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.valid_mask == 0
+    }
+
+    /// Validated oil life remaining percentage (`0..=100`, where `100` is fresh oil and `0` is
+    /// oil change due), gated on [`MAINT_VALID_OIL_DTR_PCT`] and rejecting `0xFF` / `> 100` SNA.
+    #[inline]
+    pub const fn oil_life_pct(&self) -> Option<u8> {
+        if (self.valid_mask & MAINT_VALID_OIL_DTR_PCT) != 0 && self.oil_deterioration_pct <= 100 {
+            Some(self.oil_deterioration_pct)
+        } else {
+            None
+        }
+    }
+
+    /// True when the flexible oil-life warning (`MAINT_VALID_OIL_DTR_WARN`) is valid and active.
+    #[inline]
+    pub const fn is_oil_warning_active(&self) -> bool {
+        (self.valid_mask & MAINT_VALID_OIL_DTR_WARN) != 0 && self.oil_deterioration_warn != 0
+    }
+
+    /// True when the cluster maintenance wrench indicator (`MAINT_VALID_MAINT_WRENCH`) is valid and active.
+    #[inline]
+    pub const fn is_wrench_active(&self) -> bool {
+        (self.valid_mask & MAINT_VALID_MAINT_WRENCH) != 0 && self.maint_wrench_active != 0
+    }
+
+    /// Merge all fields covered by `delta.valid_mask` into `self` without wiping unrelated fields.
+    pub fn merge_from(&mut self, delta: &Self) {
+        let m = delta.valid_mask;
+        if m == 0 {
+            return;
+        }
+        if (m & MAINT_VALID_OIL_DTR_PCT) != 0 {
+            self.oil_deterioration_pct = delta.oil_deterioration_pct;
+        }
+        if (m & MAINT_VALID_OIL_DTR_WARN) != 0 {
+            self.oil_deterioration_warn = delta.oil_deterioration_warn;
+        }
+        if (m & MAINT_VALID_OIL_DTR_ACTIVE) != 0 {
+            self.oil_deterioration_active = delta.oil_deterioration_active;
+        }
+        if (m & MAINT_VALID_OIL_DTR_RESET_ECHO) != 0 {
+            self.oil_deterioration_reset_echo = delta.oil_deterioration_reset_echo;
+        }
+        if (m & MAINT_VALID_OIL_LEVEL_MONITOR) != 0 {
+            self.oil_level_monitor = delta.oil_level_monitor;
+        }
+        if (m & MAINT_VALID_OIL_LEVEL_SENS_WARN) != 0 {
+            self.oil_level_sens_warn = delta.oil_level_sens_warn;
+        }
+        if (m & MAINT_VALID_MAINT_WRENCH) != 0 {
+            self.maint_wrench_active = delta.maint_wrench_active;
+        }
+        if (m & MAINT_VALID_FUEL_TYPE) != 0 {
+            self.fuel_type = delta.fuel_type;
+        }
+        if (m & MAINT_VALID_OLS_VARIANT) != 0 {
+            self.ols_variant = delta.ols_variant;
+        }
+        self.valid_mask |= m;
     }
 }
 
@@ -2645,6 +2935,14 @@ pub enum SimInject {
     Powertrain(PowertrainTelemetry),
     GnssFix(GnssFixObservation),
     EnergyEconomy(EnergyEconomyEvent),
+    Maintenance(MaintenanceEvent),
+    BtSsp {
+        address: String,
+        name: String,
+        passkey: u32,
+        clear: bool,
+    },
+    BtDevices(Vec<BluetoothDevice>),
 }
 
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
@@ -3112,6 +3410,48 @@ fn decode_energy_economy(payload: &[u8]) -> Result<EnergyEconomyEvent, ProtocolE
         dcdc_out_u_rq: payload[41],
         dcdc_soc_chrg_over_u_rq: payload[42],
         regen_ctl_stat: payload[43],
+    })
+}
+
+fn push_bt_device_tlv(p: &mut Vec<u8>, dev: &BluetoothDevice) -> Result<(), ProtocolError> {
+    let addr_len = u8::try_from(dev.address.len())
+        .map_err(|_| ProtocolError::InvalidField("bt_device.address"))?;
+    let name_len =
+        u16::try_from(dev.name.len()).map_err(|_| ProtocolError::InvalidField("bt_device.name"))?;
+    let mut dflags = 0u8;
+    if dev.connected {
+        dflags |= 1 << 0;
+    }
+    if dev.connecting {
+        dflags |= 1 << 1;
+    }
+    let mut item = Vec::with_capacity(4 + dev.address.len() + dev.name.len());
+    item.push(dflags);
+    item.push(addr_len);
+    item.extend_from_slice(&name_len.to_le_bytes());
+    item.extend_from_slice(dev.address.as_bytes());
+    item.extend_from_slice(dev.name.as_bytes());
+    push_tlv(p, tlv_tags::BT_DEVICE, &item)?;
+    Ok(())
+}
+
+fn decode_bt_device_tlv(val: &[u8]) -> Result<BluetoothDevice, ProtocolError> {
+    if val.len() < 4 {
+        return Err(ProtocolError::Truncated);
+    }
+    let dflags = val[0];
+    let addr_len = usize::from(val[1]);
+    let name_len = usize::from(u16::from_le_bytes([val[2], val[3]]));
+    let end_addr = 4usize.saturating_add(addr_len);
+    let end_name = end_addr.saturating_add(name_len);
+    if val.len() < end_name {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(BluetoothDevice {
+        address: tlv_as_str(&val[4..end_addr])?.to_owned(),
+        name: tlv_as_str(&val[end_addr..end_name])?.to_owned(),
+        connected: (dflags & (1 << 0)) != 0,
+        connecting: (dflags & (1 << 1)) != 0,
     })
 }
 
@@ -3913,24 +4253,7 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             p.extend_from_slice(&[0, 0, 0, 0]);
             push_tlv_str(&mut p, tlv_tags::BT_ADAPTER_NAME, adapter_name)?;
             for dev in devices {
-                let addr_len = u8::try_from(dev.address.len())
-                    .map_err(|_| ProtocolError::InvalidField("bt_device.address"))?;
-                let name_len = u16::try_from(dev.name.len())
-                    .map_err(|_| ProtocolError::InvalidField("bt_device.name"))?;
-                let mut dflags = 0u8;
-                if dev.connected {
-                    dflags |= 1 << 0;
-                }
-                if dev.connecting {
-                    dflags |= 1 << 1;
-                }
-                let mut item = Vec::with_capacity(4 + dev.address.len() + dev.name.len());
-                item.push(dflags);
-                item.push(addr_len);
-                item.extend_from_slice(&name_len.to_le_bytes());
-                item.extend_from_slice(dev.address.as_bytes());
-                item.extend_from_slice(dev.name.as_bytes());
-                push_tlv(&mut p, tlv_tags::BT_DEVICE, &item)?;
+                push_bt_device_tlv(&mut p, dev)?;
             }
             if let Some(f) = fault {
                 push_tlv_str(&mut p, tlv_tags::BT_FAULT, f)?;
@@ -4234,23 +4557,7 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
                 match tag {
                     tlv_tags::BT_ADAPTER_NAME => adapter_name = tlv_as_str(val)?.to_owned(),
                     tlv_tags::BT_DEVICE => {
-                        if val.len() < 4 {
-                            return Err(ProtocolError::Truncated);
-                        }
-                        let dflags = val[0];
-                        let addr_len = usize::from(val[1]);
-                        let name_len = usize::from(u16::from_le_bytes([val[2], val[3]]));
-                        let end_addr = 4usize.saturating_add(addr_len);
-                        let end_name = end_addr.saturating_add(name_len);
-                        if val.len() < end_name {
-                            return Err(ProtocolError::Truncated);
-                        }
-                        devices.push(BluetoothDevice {
-                            address: tlv_as_str(&val[4..end_addr])?.to_owned(),
-                            name: tlv_as_str(&val[end_addr..end_name])?.to_owned(),
-                            connected: (dflags & (1 << 0)) != 0,
-                            connecting: (dflags & (1 << 1)) != 0,
-                        });
+                        devices.push(decode_bt_device_tlv(val)?);
                     }
                     tlv_tags::BT_FAULT => fault = Some(tlv_as_str(val)?.to_owned()),
                     _ => {}
@@ -4700,6 +5007,32 @@ fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
             p.extend_from_slice(&[15, 0, 0, 0]);
             p.extend_from_slice(&encode_energy_economy(eem));
         }
+        SimInject::Maintenance(maint) => {
+            p.extend_from_slice(&[16, 0, 0, 0]);
+            p.extend_from_slice(&encode_maintenance_event(maint));
+        }
+        SimInject::BtSsp {
+            address,
+            name,
+            passkey,
+            clear,
+        } => {
+            p.extend_from_slice(&[17, 0, 0, 0]);
+            p.extend_from_slice(&passkey.to_le_bytes());
+            p.extend_from_slice(&[u8::from(*clear), 0, 0, 0]);
+            if !address.is_empty() {
+                push_tlv_str(&mut p, tlv_tags::BT_ADDRESS, address)?;
+            }
+            if !name.is_empty() {
+                push_tlv_str(&mut p, tlv_tags::BT_NAME, name)?;
+            }
+        }
+        SimInject::BtDevices(devices) => {
+            p.extend_from_slice(&[18, 0, 0, 0]);
+            for dev in devices {
+                push_bt_device_tlv(&mut p, dev)?;
+            }
+        }
     }
     Ok(p)
 }
@@ -4826,6 +5159,40 @@ fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolError> {
         13 => Ok(SimInject::Powertrain(decode_powertrain_telemetry(body)?)),
         14 => Ok(SimInject::GnssFix(decode_gnss_fix(body)?)),
         15 => Ok(SimInject::EnergyEconomy(decode_energy_economy(body)?)),
+        16 => Ok(SimInject::Maintenance(decode_maintenance_event(body)?)),
+        17 => {
+            if body.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            let passkey = read_u32_le(body, 0)?;
+            let clear = body[4] != 0;
+            let mut address = String::new();
+            let mut name = String::new();
+            for item in TlvIter::new(&body[8..]) {
+                let (tag, val) = item?;
+                match tag {
+                    tlv_tags::BT_ADDRESS => address = tlv_as_str(val)?.to_owned(),
+                    tlv_tags::BT_NAME => name = tlv_as_str(val)?.to_owned(),
+                    _ => {}
+                }
+            }
+            Ok(SimInject::BtSsp {
+                address,
+                name,
+                passkey,
+                clear,
+            })
+        }
+        18 => {
+            let mut devices = Vec::new();
+            for item in TlvIter::new(body) {
+                let (tag, val) = item?;
+                if tag == tlv_tags::BT_DEVICE {
+                    devices.push(decode_bt_device_tlv(val)?);
+                }
+            }
+            Ok(SimInject::BtDevices(devices))
+        }
         _ => Err(ProtocolError::InvalidField("sim.kind")),
     }
 }
@@ -5116,10 +5483,22 @@ fn make_sockaddr_un(path: &Path) -> io::Result<libc::sockaddr_un> {
     let bytes = path.as_os_str().as_encoded_bytes();
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
+    let max_len = addr.sun_path.len().saturating_sub(1);
+    if bytes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "invalid Unix socket path length",
+            "Unix socket path must not be empty",
+        ));
+    }
+    if bytes.len() > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Unix socket path too long ({} bytes > {} byte sun_path limit): {} — hint: use a shorter path such as `--run-dir /tmp/mzd-vm`",
+                bytes.len(),
+                max_len,
+                path.display()
+            ),
         ));
     }
     for (dst, &b) in addr.sun_path.iter_mut().zip(bytes.iter()) {
@@ -5497,6 +5876,13 @@ impl HalConn {
     }
 }
 
+#[cfg(unix)]
+impl AsRawFd for HalConn {
+    fn as_raw_fd(&self) -> RawFd {
+        self.raw_fd()
+    }
+}
+
 impl Drop for HalConn {
     fn drop(&mut self) {
         unsafe { libc::close(self.fd) };
@@ -5568,6 +5954,13 @@ impl HalClient {
 
     pub fn recv(&mut self) -> Result<HalFrame, ProtocolError> {
         self.conn.recv()
+    }
+}
+
+#[cfg(unix)]
+impl AsRawFd for HalClient {
+    fn as_raw_fd(&self) -> RawFd {
+        self.raw_fd()
     }
 }
 
@@ -7562,6 +7955,243 @@ mod tests {
             assert_eq!(act.validate(), Ok(expected_kind));
             assert_eq!(act.value_u8, expected_v);
             assert_eq!(act.distance_u32, expected_d);
+        }
+    }
+
+    #[test]
+    fn maintenance_event_helpers_enforce_valid_bits_and_sna() {
+        let mut m = MaintenanceEvent::default();
+        assert_eq!(m.oil_life_pct(), None);
+        assert!(!m.is_oil_warning_active());
+        assert!(!m.is_wrench_active());
+
+        // oil_deterioration_pct == 0xFF (SNA) or > 100 rejected even with valid bit set.
+        m.valid_mask = MAINT_VALID_OIL_DTR_PCT;
+        m.oil_deterioration_pct = 0xFF;
+        assert_eq!(m.oil_life_pct(), None);
+        m.oil_deterioration_pct = 101;
+        assert_eq!(m.oil_life_pct(), None);
+
+        // 100 = fresh oil, 0 = oil change due.
+        m.oil_deterioration_pct = 100;
+        assert_eq!(m.oil_life_pct(), Some(100));
+        m.oil_deterioration_pct = 0;
+        assert_eq!(m.oil_life_pct(), Some(0));
+
+        // Warning / wrench strictly gated by valid bits.
+        m.oil_deterioration_warn = 1;
+        m.maint_wrench_active = 1;
+        assert!(!m.is_oil_warning_active());
+        assert!(!m.is_wrench_active());
+        m.valid_mask |= MAINT_VALID_OIL_DTR_WARN | MAINT_VALID_MAINT_WRENCH;
+        assert!(m.is_oil_warning_active());
+        assert!(m.is_wrench_active());
+    }
+
+    #[test]
+    fn energy_economy_km_per_l_helper_matches_factory_formula_and_clamp() {
+        let mut e = EnergyEconomyEvent::default();
+        assert_eq!(e.cluster_avg_fuel_km_per_l_x10(), None);
+
+        e.valid_mask = EEM_VALID_CLUSTER_AVG;
+        // <= 166 clamps to 60.0 km/L (600) with div-by-zero protection.
+        for raw in [0u16, 1, 100, 166] {
+            e.cluster_avg_fuel_raw = raw;
+            assert_eq!(e.cluster_avg_fuel_km_per_l_x10(), Some(600), "raw={raw}");
+        }
+        // Strictly monotonic across boundary: 167 -> 59.9 km/L (599).
+        e.cluster_avg_fuel_raw = 167;
+        assert_eq!(e.cluster_avg_fuel_km_per_l_x10(), Some(599));
+        // Real-car sample: 7.93 L/100km -> 12.6 km/L (126).
+        e.cluster_avg_fuel_raw = 793;
+        assert_eq!(e.cluster_avg_fuel_km_per_l_x10(), Some(126));
+        // Upper bound 161.00 L/100km -> 0.6 km/L (6).
+        e.cluster_avg_fuel_raw = 16_100;
+        assert_eq!(e.cluster_avg_fuel_km_per_l_x10(), Some(6));
+        // Over-range & SNA return None.
+        for raw in [16_101u16, 0xFFFD, 0xFFFF] {
+            e.cluster_avg_fuel_raw = raw;
+            assert_eq!(e.cluster_avg_fuel_km_per_l_x10(), None, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn vehicle_setting_discrete_values_and_step_value_always_validate() {
+        assert_eq!(
+            VehicleSettingKey::InteriorLightTimeoutSec.discrete_values(),
+            Some(&[7, 15, 30, 60][..])
+        );
+        assert_eq!(
+            VehicleSettingKey::AutoRelockTimeSec.discrete_values(),
+            Some(&[30, 60, 90][..])
+        );
+        assert_eq!(
+            VehicleSettingKey::InteriorLightDoorOpenMin.discrete_values(),
+            Some(&[10, 30, 60][..])
+        );
+        assert_eq!(
+            VehicleSettingKey::HeadlightOffTimerSec.discrete_values(),
+            Some(&[0, 30, 60, 90, 120][..])
+        );
+        assert_eq!(
+            VehicleSettingKey::ComingHomeLightSec.discrete_values(),
+            Some(&[0, 30, 60, 90, 120][..])
+        );
+        assert_eq!(VehicleSettingKey::HudHeight.discrete_values(), None);
+        assert_eq!(VehicleSettingKey::WalkAwayLock.discrete_values(), None);
+
+        // Discrete step + clamp + off-grid snap.
+        assert_eq!(
+            VehicleSettingKey::InteriorLightTimeoutSec.step_value(
+                VehicleSettingValue::Int(7),
+                1,
+                None
+            ),
+            VehicleSettingValue::Int(15)
+        );
+        assert_eq!(
+            VehicleSettingKey::InteriorLightTimeoutSec.step_value(
+                VehicleSettingValue::Int(15),
+                -5,
+                None
+            ),
+            VehicleSettingValue::Int(7)
+        );
+        assert_eq!(
+            VehicleSettingKey::InteriorLightTimeoutSec.step_value(
+                VehicleSettingValue::Int(30),
+                10,
+                None
+            ),
+            VehicleSettingValue::Int(60)
+        );
+        // Off-grid 20 snaps to nearest (15), then +1 -> 30.
+        assert_eq!(
+            VehicleSettingKey::InteriorLightTimeoutSec.step_value(
+                VehicleSettingValue::Int(20),
+                1,
+                None
+            ),
+            VehicleSettingValue::Int(30)
+        );
+
+        // DoorLockMode honors dynamic door_lock_max (MT=2, AT5=4, AT6=5).
+        assert_eq!(
+            VehicleSettingKey::DoorLockMode.step_value(VehicleSettingValue::Int(2), 1, Some(2)),
+            VehicleSettingValue::Int(2)
+        );
+        assert_eq!(
+            VehicleSettingKey::DoorLockMode.step_value(VehicleSettingValue::Int(4), 1, None),
+            VehicleSettingValue::Int(5)
+        );
+
+        // Exhaustive check across all 31 typed keys & extreme deltas (incl. i32::MIN / i32::MAX).
+        for id in 1u16..=31 {
+            let key = VehicleSettingKey::try_from(id).unwrap();
+            for door_max in [None, Some(2), Some(4), Some(5)] {
+                let starts = [
+                    VehicleSettingValue::Bool(false),
+                    VehicleSettingValue::Bool(true),
+                    VehicleSettingValue::Int(-999),
+                    VehicleSettingValue::Int(0),
+                    VehicleSettingValue::Int(17),
+                    VehicleSettingValue::Int(999),
+                ];
+                for cur in starts {
+                    for delta in [i32::MIN, -100, -1, 0, 1, 100, i32::MAX] {
+                        let next = key.step_value(cur, delta, door_max);
+                        assert!(
+                            key.validate_value(next, door_max).is_ok(),
+                            "step_value({key:?}, {cur:?}, {delta}, {door_max:?}) = {next:?} failed validation"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlong_hal_socket_path_reports_limit_and_hint() {
+        let long_path = PathBuf::from(format!("/tmp/{}/hal.sock", "b".repeat(120)));
+        let err = HalClient::connect(&long_path).err().expect("must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let msg = err.to_string();
+        assert!(msg.contains("sun_path limit"), "got: {msg}");
+        assert!(msg.contains("--run-dir /tmp/mzd-vm"), "got: {msg}");
+        assert!(msg.contains(&long_path.display().to_string()), "got: {msg}");
+    }
+
+    #[test]
+    fn hal_client_implements_as_raw_fd_and_new_sim_inject_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("mzd-hal-asrawfd-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("hal.sock");
+        let srv = HalServer::bind(&sock_path).unwrap();
+        let cli = HalClient::connect(&sock_path).unwrap();
+        assert_eq!(cli.as_raw_fd(), cli.raw_fd());
+        drop(cli);
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let frames = [
+            HalFrame::Command {
+                id: 1,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::Maintenance(MaintenanceEvent {
+                    valid_mask: MAINT_VALID_OIL_DTR_PCT | MAINT_VALID_MAINT_WRENCH,
+                    oil_deterioration_pct: 40,
+                    maint_wrench_active: 1,
+                    ..MaintenanceEvent::default()
+                })),
+            },
+            HalFrame::Command {
+                id: 2,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::BtSsp {
+                    address: "11:22:33:44:55:66".to_owned(),
+                    name: "Roadster".to_owned(),
+                    passkey: 654_321,
+                    clear: false,
+                }),
+            },
+            HalFrame::Command {
+                id: 3,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::BtSsp {
+                    address: String::new(),
+                    name: String::new(),
+                    passkey: 0,
+                    clear: true,
+                }),
+            },
+            HalFrame::Command {
+                id: 4,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::BtDevices(vec![
+                    BluetoothDevice {
+                        address: "11:22:33:44:55:66".to_owned(),
+                        name: "Roadster".to_owned(),
+                        connected: true,
+                        connecting: false,
+                    },
+                    BluetoothDevice {
+                        address: "AA:BB:CC:DD:EE:FF".to_owned(),
+                        name: "Backup".to_owned(),
+                        connected: false,
+                        connecting: true,
+                    },
+                ])),
+            },
+            HalFrame::Command {
+                id: 5,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::BtDevices(Vec::new())),
+            },
+        ];
+        for f in frames {
+            let raw = f.encode().unwrap();
+            let dec = HalFrame::decode(&raw).unwrap();
+            assert_eq!(dec, f);
         }
     }
 }

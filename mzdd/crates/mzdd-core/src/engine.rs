@@ -4116,6 +4116,7 @@ impl MzdCoreEngine {
             }
             SimInject::AmpProfile { bose_amp } => {
                 self.audio.set_bose_amp(bose_amp);
+                out.broadcast_hello = true;
                 out.hal_events.push(self.audio.to_hal_event(now_ms));
             }
             SimInject::CameraSignal {
@@ -4162,10 +4163,36 @@ impl MzdCoreEngine {
                 out.hal_events.push(HalEvent::GnssFix(fix));
             }
             SimInject::EnergyEconomy(ev) => {
-                self.eco.set_sim_eco(ev);
-                if !ev.is_empty() {
-                    out.hal_events.push(HalEvent::EnergyEconomy(ev));
+                let merged = self.eco.set_sim_eco(ev);
+                if !merged.is_empty() {
+                    out.hal_events.push(HalEvent::EnergyEconomy(merged));
                 }
+            }
+            SimInject::Maintenance(ev) => {
+                let merged = self.eco.set_sim_maint(ev);
+                if !merged.is_empty() {
+                    out.hal_events.push(HalEvent::Maintenance(merged));
+                }
+            }
+            SimInject::BtSsp {
+                address,
+                name,
+                passkey,
+                clear,
+            } => {
+                if clear {
+                    out.hal_events.push(HalEvent::BtSspCleared);
+                } else {
+                    out.hal_events.push(HalEvent::BtSspRequest {
+                        address,
+                        name,
+                        passkey,
+                    });
+                }
+            }
+            SimInject::BtDevices(devices) => {
+                self.bt_devices = devices;
+                out.hal_events.push(self.bluetooth_event());
             }
         }
     }

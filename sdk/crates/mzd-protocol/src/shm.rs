@@ -172,6 +172,16 @@ impl MzdStateShm {
     }
 
     #[inline]
+    pub fn is_muted(&self) -> bool {
+        self.has_flag(MzdFlags::MUTED)
+    }
+
+    #[inline]
+    pub fn is_bose_amp(&self) -> bool {
+        self.has_flag(MzdFlags::BOSE_AMP)
+    }
+
+    #[inline]
     pub fn is_guest_ready(&self) -> bool {
         self.has_flag(MzdFlags::GUEST_READY)
     }
@@ -715,5 +725,24 @@ mod tests {
         assert_eq!(words[2].to_ne_bytes(), 0x0102_0304u32.to_le_bytes());
         assert_eq!(words[3].to_ne_bytes(), 0xAABB_CCDDu32.to_le_bytes());
         assert_eq!(MzdStateShm::from_words(&words), snap);
+    }
+
+    #[test]
+    fn state_shm_flag_helpers_cover_muted_and_bose_amp() {
+        let mut snap = StateSnapshot::default();
+        assert!(!snap.is_muted());
+        assert!(!snap.is_bose_amp());
+
+        snap.flags |= MzdFlags::MUTED;
+        assert!(snap.is_muted());
+        assert!(!snap.is_bose_amp());
+
+        snap.flags = MzdFlags::BOSE_AMP;
+        assert!(!snap.is_muted());
+        assert!(snap.is_bose_amp());
+
+        snap.flags = MzdFlags::MUTED | MzdFlags::BOSE_AMP;
+        assert!(snap.is_muted());
+        assert!(snap.is_bose_amp());
     }
 }

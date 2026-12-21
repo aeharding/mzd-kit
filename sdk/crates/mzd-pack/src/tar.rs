@@ -190,7 +190,16 @@ fn run_decompressor(bin: &str, input: &[u8]) -> Result<Vec<u8>, TarError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| TarError(format!("failed to invoke `{bin} -dc`: {e}")))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound && bin == "zstd" {
+                TarError(
+                    "failed to invoke `zstd -dc`: executable not found on PATH — install zstd (macOS: `brew install zstd`; Debian/Ubuntu: `apt install zstd`)"
+                        .to_string(),
+                )
+            } else {
+                TarError(format!("failed to invoke `{bin} -dc`: {e}"))
+            }
+        })?;
 
     let mut stdin = child
         .stdin

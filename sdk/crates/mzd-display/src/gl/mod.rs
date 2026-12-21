@@ -476,7 +476,26 @@ impl GlDisplay {
             }
         }
     }
+}
 
+impl crate::DrmMasterControl for GlDisplay {
+    #[inline]
+    fn is_master(&self) -> bool {
+        GlDisplay::is_master(self)
+    }
+
+    #[inline]
+    fn drop_master(&mut self) -> Result<(), DisplayError> {
+        GlDisplay::drop_master(self)
+    }
+
+    #[inline]
+    fn reclaim_master(&mut self) -> Result<(), DisplayError> {
+        GlDisplay::reclaim_master(self)
+    }
+}
+
+impl GlDisplay {
     /// Returns `true` iff hardware zero-GPU atomic overlay scanout (e.g. i.MX6Q IPU1 `DP-FG`
     /// supporting linear `DRM_FORMAT_NV12`) is available on the active CRTC.
     ///

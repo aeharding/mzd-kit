@@ -1,0 +1,15 @@
+[package]
+name = "hello-gles2"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+rust-version = "1.75"
+description = "Minimal 60 fps OpenGL ES 2.0 + zero-copy DMABUF starter for mzd-kit"
+
+[dependencies]
+libc = "0.2"
+mzd-display = { path = "../../crates/mzd-display" }
+mzd-protocol = { path = "../../crates/mzd-protocol" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mzd-dmabuf-egl = { path = "../../crates/mzd-dmabuf-egl" }

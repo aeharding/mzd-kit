@@ -68,10 +68,22 @@ fn make_sockaddr_un(path: &Path) -> io::Result<libc::sockaddr_un> {
     let bytes = path.as_os_str().as_encoded_bytes();
     let mut addr: libc::sockaddr_un = unsafe { zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
+    let max_len = addr.sun_path.len().saturating_sub(1);
+    if bytes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid unix socket path length: {}", path.display()),
+            "Unix socket path must not be empty",
+        ));
+    }
+    if bytes.len() > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Unix socket path too long ({} bytes > {} byte sun_path limit): {} — hint: use a shorter path such as `--run-dir /tmp/mzd-vm`",
+                bytes.len(),
+                max_len,
+                path.display()
+            ),
         ));
     }
     for (i, &b) in bytes.iter().enumerate() {

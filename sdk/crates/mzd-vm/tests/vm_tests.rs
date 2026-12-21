@@ -287,6 +287,7 @@ fn run_vm_executes_guest_with_contract_env_and_exits_cleanly() {
         ],
         docker: None,
         dry_run: false,
+        bose_amp: true,
     };
 
     let rc = run_vm(&cfg).expect("run_vm");
@@ -558,6 +559,7 @@ fn gui_launch_plan_never_spawns_native_guest_under_docker_and_sets_reapable_name
         guest_cmd: vec!["/work/hello-cmu".to_string()],
         docker: Some(dspec),
         dry_run: false,
+        bose_amp: true,
     };
     match plan_gui_launch(&cfg_docker).expect("plan_gui_launch docker") {
         GuiLaunchPlan::DockerContainer {
@@ -708,6 +710,7 @@ fn script_wait_ready_and_exit_after_script_captures_live_screenshot_before_teard
         ],
         docker: None,
         dry_run: false,
+        bose_amp: true,
     };
     let rc = run_vm(&crash_cfg).expect("run_vm early crash");
     assert_eq!(rc, 42);

@@ -7,7 +7,7 @@
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -259,10 +259,22 @@ fn make_sockaddr_un(path: &Path) -> io::Result<libc::sockaddr_un> {
     let bytes = path.as_os_str().as_encoded_bytes();
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
+    let max_len = addr.sun_path.len().saturating_sub(1);
+    if bytes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "invalid Unix socket path length",
+            "Unix socket path must not be empty",
+        ));
+    }
+    if bytes.len() > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Unix socket path too long ({} bytes > {} byte sun_path limit): {} — hint: use a shorter path such as `--run-dir /tmp/mzd-vm`",
+                bytes.len(),
+                max_len,
+                path.display()
+            ),
         ));
     }
     for (dst, &b) in addr.sun_path.iter_mut().zip(bytes.iter()) {
@@ -486,6 +498,26 @@ impl InputClient {
         self.fd
     }
 
+    /// Toggle `O_NONBLOCK` on the underlying `input.sock` file descriptor (symmetric with
+    /// [`crate::HalClient::set_nonblocking`]).
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        unsafe {
+            let fl = libc::fcntl(self.fd, libc::F_GETFL);
+            if fl < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let new_fl = if nonblocking {
+                fl | libc::O_NONBLOCK
+            } else {
+                fl & !libc::O_NONBLOCK
+            };
+            if libc::fcntl(self.fd, libc::F_SETFL, new_fl) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     /// Non-blocking read of one 16-byte [`MzdInputEvent`].
     /// Returns `Ok(None)` when no event is queued, or `Err(UnexpectedEof)` on server disconnect.
     /// On Linux `SOCK_SEQPACKET`, fails closed with `InvalidData` on any packet != 16 bytes.
@@ -566,6 +598,13 @@ impl InputClient {
     }
 }
 
+#[cfg(unix)]
+impl AsRawFd for InputClient {
+    fn as_raw_fd(&self) -> RawFd {
+        self.raw_fd()
+    }
+}
+
 impl Drop for InputClient {
     fn drop(&mut self) {
         unsafe { libc::close(self.fd) };
@@ -618,8 +657,23 @@ mod tests {
         assert!(!MzdInputEvent::button(0, CarKey::Home, true, 0).is_l1_volume_control());
         assert!(!MzdInputEvent::touch(0, 0, InputPhase::Down, 100, 100, 0).is_l1_volume_control());
 
+        assert_eq!(cli.as_raw_fd(), cli.raw_fd());
+        cli.set_nonblocking(false).unwrap();
+        cli.set_nonblocking(true).unwrap();
+
         drop(cli);
         drop(srv);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlong_input_socket_path_reports_limit_and_hint() {
+        let long_path = PathBuf::from(format!("/tmp/{}/input.sock", "a".repeat(120)));
+        let err = InputClient::connect(&long_path).err().expect("must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let msg = err.to_string();
+        assert!(msg.contains("sun_path limit"), "got: {msg}");
+        assert!(msg.contains("--run-dir /tmp/mzd-vm"), "got: {msg}");
+        assert!(msg.contains(&long_path.display().to_string()), "got: {msg}");
     }
 }

@@ -130,10 +130,30 @@ impl EcoMaintenanceState {
         self.eco.valid_mask |= EEM_VALID_REGEN_EQUIP | EEM_VALID_EQUIP_FLAGS;
     }
 
-    /// Replace the cached `EvtEnergyEconomy` snapshot in simulator mode (`CmdSimInject`).
-    pub fn set_sim_eco(&mut self, ev: EnergyEconomyEvent) {
-        self.eco = ev;
+    /// Merge (or replace if `ev.is_empty()`) the cached `EvtEnergyEconomy` snapshot in simulator
+    /// mode (`CmdSimInject`).
+    pub fn set_sim_eco(&mut self, ev: EnergyEconomyEvent) -> EnergyEconomyEvent {
+        if ev.is_empty() {
+            self.eco = EnergyEconomyEvent::default();
+        } else {
+            self.eco.merge_from(&ev);
+        }
         self.eco_dirty = false;
+        self.eco
+    }
+
+    /// Merge (or reset if `ev.is_empty()`) the cached `EvtMaintenance` snapshot in simulator mode
+    /// (`CmdSimInject`).
+    pub fn set_sim_maint(&mut self, ev: MaintenanceEvent) -> MaintenanceEvent {
+        if ev.is_empty() {
+            self.maint = MaintenanceEvent {
+                oil_deterioration_pct: 0xFF,
+                ..MaintenanceEvent::default()
+            };
+        } else {
+            self.maint.merge_from(&ev);
+        }
+        self.maint
     }
 
     /// Latest non-empty `EvtEnergyEconomy` snapshot (for unicast replay on opt-in `CmdGuestReady`).

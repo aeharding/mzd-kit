@@ -17,8 +17,11 @@ Write **one** renderer that runs identically both on physical Mazda Connect Gen-
    - Raw escape hatches for zero-copy `mzd-dmabuf-egl` & arbitrary GLSL ES 1.00 shaders/FBOs: `drm_fd()`, `egl_display()`, `gbm_device()`, `get_proc_address()`.
    - **Non-blocking VSync page-flip primitives:** `drm_fd()` + `begin_flip()` + `poll_flip()` so callers can `poll()` touch/Commander input (`input.sock`), HAL (`hal.sock`), and VSync together without blocking (preserving `3.3 ms` touch latency & `60.0 fps / 0 missed_vsync`).
    - Convenience `swap_buffers()` and clean `drop_master()` / `reclaim_master()`.
-   - On Mazda Linux: direct `imx-drm` + GBM + Vivante GC2000 EGL/GLES 2.0 (zero double-compositor).
-   - Under `mzd-vm`: macOS offscreen CGL (`OpenGL.framework`) and Linux surfaceless EGL (`EGL_PLATFORM_SURFACELESS_MESA` / `EGL_PLATFORM_DEVICE_EXT`, **strictly zero X11**!) presenting `800×480` directly into `DisplayShmGuest`.
+   - On Mazda Linux: direct `imx-drm` + GBM + Vivante GC2000 EGL/GLES 2.0 (zero double-compositor, `is_gles() == true`).
+   - Under `mzd-vm`: macOS offscreen CGL (`OpenGL.framework`, OpenGL 2.1 with `is_gles() == false` — guard GLSL `precision` qualifiers with `#ifdef GL_ES` so one shader runs identically on macOS CGL and GC2000!) and Linux surfaceless EGL (`EGL_PLATFORM_SURFACELESS_MESA` / `EGL_PLATFORM_DEVICE_EXT`, **strictly zero X11**!) presenting `800×480` directly into `DisplayShmGuest`.
+
+3. **`CooperativeDrmYield` & `DrmMasterControl` — Zero-Alloc FMVSS 111 / BootPrompt Handover:**
+   - Implemented for both `Display` and `GlDisplay`. Handles `EvtYieldDrmMaster -> drop_master() -> CmdDrmYielded -> poll_reclaim() -> CmdClaimDrmMaster -> reclaim_master()` cleanly in ~10 lines (see [`docs/RUST_SDK.md`](../../../docs/RUST_SDK.md#13-cooperative-fmvss-111-reverse--bootprompt-drm-handover-10-lines)).
 
 ## Quick Examples
 
@@ -63,6 +66,8 @@ match display.begin_flip()? {
 # Ok::<(), mzd_display::DisplayError>(())
 ```
 
-## License
+## Documentation & License
 
-GPL-3.0-or-later.
+- **Compiler-synced Rust API reference & cookbook:** [`docs/RUST_SDK.md`](../../../docs/RUST_SDK.md)
+- **Developer onboarding & starters:** [`docs/BUILD_AN_OS.md`](../../../docs/BUILD_AN_OS.md), [`sdk/templates/hello-cmu/`](../../templates/hello-cmu/), [`sdk/templates/hello-gles2/`](../../templates/hello-gles2/)
+- **License:** GPL-3.0-or-later.

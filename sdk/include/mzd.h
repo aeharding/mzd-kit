@@ -363,6 +363,9 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_POWERTRAIN     13u
 #define MZD_SIM_INJECT_GNSS_FIX       14u
 #define MZD_SIM_INJECT_ENERGY_ECONOMY 15u
+#define MZD_SIM_INJECT_MAINTENANCE    16u
+#define MZD_SIM_INJECT_BT_SSP         17u
+#define MZD_SIM_INJECT_BT_DEVICES     18u
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -898,7 +901,7 @@ struct mzd_evt_energy_economy {
 
 struct mzd_evt_maintenance {
     uint32_t valid_mask;                  /*  0..4  MZD_MAINT_VALID_* */
-    uint8_t  oil_deterioration_pct;       /*  4     0..=100 (10*(raw-1) for raw 1..=11), 0xFF SNA */
+    uint8_t  oil_deterioration_pct;       /*  4     oil life remaining 0..=100 (100=fresh, 0=due; 10*(raw-1) for raw 1..=11), 0xFF SNA */
     uint8_t  oil_deterioration_warn;      /*  5     0x0157 payload[7] Oil_deteriorate_warning */
     uint8_t  oil_deterioration_active;    /*  6     0x0157 payload[11] OilDtrWrn_Stat_B_Actl */
     uint8_t  oil_deterioration_reset_echo;/*  7     0x0157 payload[8] OilDtrWrn_Init_B_Eco */
@@ -972,6 +975,13 @@ struct mzd_cmd_hud_nav {
 struct mzd_sim_inject_hdr {
     uint8_t kind;    /* 0    MZD_SIM_INJECT_* */
     uint8_t _pad[3]; /* 1..4 0 */
+};
+
+/* Followed by optional TLVs: MZD_TLV_BT_ADDRESS, MZD_TLV_BT_NAME (when clear == 0) */
+struct mzd_sim_inject_bt_ssp {
+    uint32_t passkey; /* 0..4 6-digit SSP numeric comparison passkey */
+    uint8_t  clear;   /* 4    0=emit EvtBtSspRequest, 1=emit EvtBtSspCleared */
+    uint8_t  _pad[3]; /* 5..8 0 */
 };
 
 /* ── 4. /run/mzd/camera.shm & /run/mzd/{camera,video}.sock (DMABUF C-ABI) ── */
@@ -1213,6 +1223,8 @@ MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_guest_ready) == 4, "mzd_cmd_guest_ready 
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_tune_radio) == 8, "mzd_cmd_tune_radio must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_hud_nav) == 8, "mzd_cmd_hud_nav must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_sim_inject_hdr) == 4, "mzd_sim_inject_hdr must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_sim_inject_bt_ssp) == 8, "mzd_sim_inject_bt_ssp must be 8 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_sim_inject_bt_ssp, clear) == 4, "sim_inject_bt_ssp clear offset must be 4");
 
 MZD_STATIC_ASSERT(sizeof(struct mzd_cam_shm_hdr) == 64, "mzd_cam_shm_hdr must be 64 bytes");
 MZD_STATIC_ASSERT(offsetof(struct mzd_cam_shm_hdr, provider_kind) == 24, "cam_shm provider_kind offset must be 24");

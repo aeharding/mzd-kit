@@ -16,6 +16,7 @@ members = [
     "sdk/crates/mzd-vm",
     "sdk/crates/mzd-conformance",
     "sdk/templates/hello-cmu",
+    "sdk/templates/hello-gles2",
     "mzdd/crates/mzdd-core",
     "mzdd/crates/mzd-hal-mazda-gen1",
     "mzdd/crates/mzdd",

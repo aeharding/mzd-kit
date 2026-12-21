@@ -4,7 +4,7 @@
 
 `mzd-kit` encapsulates Mazda Connect Gen-1's hardware quirks — Renesas VIP SPI, Stock `74.00.324A` LVDS PWM curves (`100..=9800` Day / `10..=1500` Night / Reverse floors), Bose vs. non-Bose TAU routing, `0x004b` camera keep-warm, `MSG_MIC_PWR_EN` mic bias, GPIO43/VIP Reverse fusion, 400 ms `DO_WDI` watchdog, ADV7182/IPU2 60p VDIC capture, CODA960 H.264 decode, MFi 2.0C, WL1285Q single-writer coex, and Mazda's 410 ms ACC-OFF power-cut window — behind a **pure binary C-ABI + Netlink-style TLV** `/run/mzd/` interface.
 
-> **Looking for a plain-English overview of what your OS and your Mazda can exchange?** Start with the human-scannable [**Capability Catalog (`docs/CAPABILITIES.md`)**](CAPABILITIES.md).
+> **Looking for a plain-English overview of what your OS and your Mazda can exchange?** Start with the human-scannable [**Capability Catalog (`docs/CAPABILITIES.md`)**](CAPABILITIES.md). For exact compiler-synced Rust signatures, helpers, and cookbook patterns (`mzd-protocol`, `mzd-display`, `mzd-dmabuf-egl`), see [**Rust SDK Reference (`docs/RUST_SDK.md`)**](RUST_SDK.md).
 >
 > **Zero JSON, zero `serde`, zero external crates beyond `libc`:** every `/run/mzd/` endpoint uses identical little-endian C-ABI structs shared 1:1 between [`sdk/include/mzd.h`](../sdk/include/mzd.h) (C11/C++17) and [`sdk/crates/mzd-protocol`](../sdk/crates/mzd-protocol) (Rust). Tables marked `<!-- generated:... -->` are generated from `mzd-protocol::catalog` and drift-checked by `cargo xtask docs --check`.
 
@@ -34,6 +34,8 @@ When the default optional `mzdd` daemon is enabled, Layer-1 daemons bind every `
 ---
 
 ## 2. 10-Second Quickstart
+
+> Full compiler-synced Rust API signatures (`HalClient`, `InputClient`, `StateShmReader`, `CooperativeDrmYield`, `EnergyEconomyEvent`, `MaintenanceEvent`, `VehicleSettingKey`, etc.): [`docs/RUST_SDK.md`](RUST_SDK.md).
 
 ```sh
 mzdctl status
@@ -129,7 +131,7 @@ Open `O_RDONLY`, `mmap(64, PROT_READ, MAP_SHARED)` (`struct mzd_state_shm`, `#[r
 `0` `REVERSE_GPIO` · `1` `REVERSE_VIP` · `2` `REVERSE_ACTIVE` (fused FMVSS 111) · `3` `ACC_ON` · `4` `STEALTH_DARK` · `5` `NIGHT_MODE` · `6` `SCREEN_OFF` · `7` `MUTED` · `8` `BOSE_AMP` · `9` `DRM_FAILOVER` · `10` `PREWAKE_ACTIVE` · `11` `QUIESCING` · `12` `HAL_READY` · `13` `PARKING_BRAKE` · `14` `DUCKED` · `15` `CAMERA_LOCKED` · `16` `GUEST_READY` · `17` `BT_PAIRING_ACTIVE` · `18` `CRASH_RECOVERY` · `19` `POWER_HOLD_ACTIVE` · `20` `BATTERY_FRESH` · `21` `LIVE_USB` (Live-USB Try mode).
 <!-- generated:protocol-state-shm-flags:end -->
 
-**UB-free seqlock reader (`< 50 ns`):** Loop: `s1 = seq.load(Acquire)`; if `s1 & 1 != 0` retry; copy 16 × `u32` words via relaxed atomic loads (`[AtomicU32; 16]`); `fence(Acquire)`; `s2 = seq.load(Relaxed)`; accept when `s1 == s2`.
+**UB-free seqlock reader (`< 50 ns`):** Loop: `s1 = seq.load(Acquire)`; if `s1 & 1 != 0` retry; copy 16 × `u32` words via relaxed atomic loads (`[AtomicU32; 16]`); `fence(Acquire)`; `s2 = seq.load(Relaxed)`; accept when `s1 == s2`. In Rust, [`StateShmReader::read()`](RUST_SDK.md#2-mzd-protocol-api-reference) provides this lock-free read plus typed flag accessors (`is_reverse()`, `is_muted()`, `is_bose_amp()`, `is_night_mode()`, `is_drm_failover()`, etc.).
 
 ---
 
@@ -153,11 +155,13 @@ Open `O_RDONLY`, `mmap(64, PROT_READ, MAP_SHARED)` (`struct mzd_state_shm`, `#[r
 **`CarKey` codes (`kind == 2`, `0..=17`):**
 `0` `Nav` · `1` `Home` · `2` `Music` · `3` `Back` · `4` `Favorites` · `5` `CommanderPush` · `6` `CommanderUp` · `7` `CommanderDown` · `8` `CommanderLeft` · `9` `CommanderRight` · `10` `SwcVolUp` *(L1-consumed)* · `11` `SwcVolDown` *(L1-consumed)* · `12` `SwcMute` *(L1-consumed)* · `13` `SwcTrackNext` · `14` `SwcTrackPrev` · `15` `SwcVoice` · `16` `SwcCallAnswer` · `17` `SwcCallHangup`.
 
+In Rust, [`InputClient`](RUST_SDK.md#2-mzd-protocol-api-reference) implements `AsRawFd` and `set_nonblocking(bool)` for zero-spin `poll(2)` / `epoll(7)` loops alongside `HalClient` and `GlDisplay::drm_fd()`.
+
 ---
 
 ## 6. `/run/mzd/hal.sock` — Binary C-ABI + Netlink-Style TLV (`v1`)
 
-Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel data**. Max `4` concurrent clients; max payload **`16,384 B`**.
+Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel data**. Max `4` concurrent clients; max payload **`16,384 B`**. For the exact Rust enum/struct signatures and helper methods matching every opcode below, see [`docs/RUST_SDK.md`](RUST_SDK.md#2-mzd-protocol-api-reference).
 
 ### 6.1 Frame Header (`MzdHalHdr` / `struct mzd_hal_hdr`, 16 B LE) & TLV Framing
 
@@ -388,14 +392,15 @@ Additive fixed `48 B` C-ABI event (`struct mzd_evt_gnss_fix` in `sdk/include/mzd
 
 ### 6.12 Extended Energy Economy & Maintenance Telemetry (`0x001E`, `0x0021`, `0x0142`)
 
-Additive fixed-size C-ABI telemetry & fail-closed maintenance controls gated strictly behind client capability opt-in so older Guests (such as Wave 27 Guests sending `caps = 0x0003`) **never** receive unknown opcodes:
+Additive fixed-size C-ABI telemetry & fail-closed maintenance controls gated strictly behind client capability opt-in so earlier Guests sending `caps = 0x0003` **never** receive unknown opcodes:
 
 - **Capability Opt-In (`MZD_GUEST_CAP_EXTENDED_TELEMETRY = 1 << 2`):** `mzdd` and `mzd-vm` deliver `EvtEnergyEconomy` (`0x001E`, `48 B`) and `EvtMaintenance` (`0x0021`, `24 B`) **exclusively** to `hal.sock` clients that pass `MZD_GUEST_CAP_EXTENDED_TELEMETRY` in `CmdGuestReady { caps }` (`0x0161`). On opt-in, Layer 1 immediately unicasts any non-empty cached `EvtEnergyEconomy` and `EvtMaintenance` snapshots before replying `AckStatus::Ok`.
 - **`EvtEnergyEconomy` (`0x001E`, fixed `48 B` `struct mzd_evt_energy_economy`):**
   - `valid_mask: u32` (`MZD_EEM_VALID_*`, bits `0..=14`) guards every signal group: unwrapped monotonic mod-`255` `0x0107` `odo_pulse_total` (`0.20 m/pulse`) and `fuel_pulse_total` (`200 µL/pulse`, `0xFF` SNA ignored), `0x0124` `cluster_avg_fuel_raw` (`0.01 L/100km`, `0xFFFD` over-range, `0xFFFF` SNA) + `AvgFuelEco_Rst_HEC` edge, `0x0124`/`0x0134` cluster distance & fuel units, `0x0147` i-ELOOP regen/capacitor bars, `0x0149` saved fuel & i-ELOOP Watts (`1 W/LSB`), `0x0179` energy flow enum & capacitor SOC level (`8` = VDM keep-prior sentinel), `0x0112` (`mask=0x02`) `regen_ctl_stat` (`0`=off, `1`=standby, `2`=active decel regen) & capacitor SOC `%`, `0x0153` (`CAN 0x20A`, `MZD_EEM_VALID_DCDC = 1 << 12`) DC-DC converter & bypass relay (`dcdc_flags`: `MZD_DCDC_FLAG_*` bits `0..=4`, `dcdc_out_u_rq`, `dcdc_soc_chrg_over_u_rq` `17`=12 V recovery cap / `31`=full 25 V EDLC regen), `0x0108` (`mask=0x01` only, ignoring `mask=0x02` EATC HVAC) & `0x0159` i-stop readiness/inhibit flags (`MZD_ISTOP_FLAG_*`, bits `0..=11`), `0x0175` (`b1:0xD802`) cylinder deactivation state, race-free equipment validity bits `MZD_EEM_VALID_REGEN_EQUIP (1 << 13)` (`regen_type == 2` = i-ELOOP via `0x0123 BF10`, `hw-prefs.cfg`, or live passive hardware proof from `0x0153`/`0x0112`/`0x0147`/`0x0149`) & `MZD_EEM_VALID_FUEL_EQUIP (1 << 14)` (`fuel_type ∈ {10, 11}` = i-stop via `0x0121`/`0x0123 C103`, matching Stock `svcjcieem.so`; legacy `MZD_EEM_VALID_EQUIP_FLAGS = 1 << 10` remains set whenever either is set), `0x011E` (`mask=0x02`) raw oil deterioration level, and `0x0139` `trip_reset_sync_mode`.
-  - Continuous `0x0149` / `0x0107` / `0x0153` (`dcdc_out_u_rq`-only) updates are rate-limited to `<= 5 Hz` (`200 ms`); discrete state transitions (i-ELOOP flow/bars, `0x0153` `dcdc_flags` / `dcdc_soc_chrg_over_u_rq`, `regen_ctl_stat`, i-stop readiness/lamps, cylinder deactivation, equipment/unit changes) emit immediately. Rust Guests can use the safe semantic helpers on `EnergyEconomyEvent` (`fuel_unit`, `cluster_avg_fuel_l_per_100km_x100`, `cluster_avg_fuel_us_mpg_x10`, `cap_charge_bars`, `cap_soc_pct`, `regen_watts`, `elec_load_watts`, `is_regen_active`) to handle Mazda SNA sentinels, `x <= 235` `99.9 US MPG` clamping, and `0x0149`-over-`0x0147` active-regen precedence without duplicating edge cases. Simulator injection uses `CmdSimInject` kind `15` (`MZD_SIM_INJECT_ENERGY_ECONOMY`).
+  - Continuous `0x0149` / `0x0107` / `0x0153` (`dcdc_out_u_rq`-only) updates are rate-limited to `<= 5 Hz` (`200 ms`); discrete state transitions (i-ELOOP flow/bars, `0x0153` `dcdc_flags` / `dcdc_soc_chrg_over_u_rq`, `regen_ctl_stat`, i-stop readiness/lamps, cylinder deactivation, equipment/unit changes) emit immediately. Rust Guests can use the safe semantic helpers on `EnergyEconomyEvent` (`fuel_unit`, `cluster_avg_fuel_l_per_100km_x100`, `cluster_avg_fuel_us_mpg_x10`, `cluster_avg_fuel_km_per_l_x10`, `cap_charge_bars`, `cap_soc_pct`, `regen_watts`, `elec_load_watts`, `is_regen_active`, `merge_from`) to handle Mazda SNA sentinels, `x <= 235` `99.9 US MPG` / `x <= 166` `60.0 km/L` clamping, and `0x0149`-over-`0x0147` active-regen precedence without duplicating edge cases. Simulator injection uses `CmdSimInject` kind `15` (`MZD_SIM_INJECT_ENERGY_ECONOMY`).
 - **`EvtMaintenance` (`0x0021`, fixed `24 B` `struct mzd_evt_maintenance`):**
-  - `valid_mask: u32` (`MZD_MAINT_VALID_*`, bits `0..=8`) reports flexible oil deterioration percentage (`0x011E b1+5`: `10 * (raw - 1)` for `raw in 1..=11`, `0xFF` SNA), PCM oil deterioration warning / active / reset-echo (`0x0157 p[7, 11, 8]`), oil level status monitor & sensor fault (`0x011E b1+8..9`), cluster maintenance wrench (`0x0143 p[3]`), and engine configuration (`0x0121 b0/b1` `fuel_type` & `ols_variant`).
+  - `valid_mask: u32` (`MZD_MAINT_VALID_*`, bits `0..=8`) reports flexible oil life (`0x011E b1+5`: `10 * (raw - 1)` for `raw in 1..=11`, `0xFF` SNA), PCM oil deterioration warning / active / reset-echo (`0x0157 p[7, 11, 8]`), oil level status monitor & sensor fault (`0x011E b1+8..9`), cluster maintenance wrench (`0x0143 p[3]`), and engine configuration (`0x0121 b0/b1` `fuel_type` & `ols_variant`).
+  - **Polarity note:** Despite the CAN signal name, `oil_deterioration_pct` reports **oil life remaining** (`100` = fresh oil after reset, `0` = oil change due, `0xFF` = SNA). Rust Guests should prefer `MaintenanceEvent::oil_life_pct()`, `is_oil_warning_active()`, `is_wrench_active()`, and `merge_from()`. Simulator injection uses `CmdSimInject` kind `16` (`MZD_SIM_INJECT_MAINTENANCE`); Bluetooth SSP and bonded-device simulation use kinds `17` (`MZD_SIM_INJECT_BT_SSP`) and `18` (`MZD_SIM_INJECT_BT_DEVICES`).
 - **`CmdMaintenanceAction` (`0x0142`, fixed `8 B` `struct mzd_cmd_maintenance_action`):**
   - `action: u8`: `0`=`PollEngineConf` (`0x01D5 [21 01]`, read-only), `1`=`ResetOilDeterioration` (`0x0131 [DD 4A 03]` — **always `0x03`, never `0x01`**), `2`=`SetScheduledDist` (`0x0145 [D9 30 u32 LE]`, `MZD_MAINT_SCHED_DIST_MAX = 0x0001FFFF` inactive sentinel), `3`=`SetScheduledPeriod` (`0x0145 [D9 31 period_u8]`, `<= 67 && != 31`, `MZD_MAINT_SCHED_PERIOD_INACTIVE = 67`), `4`=`ResetScheduledMaint` (`0x0131 [DD 52 val]`: `0`=clear, `1`=due), `5`=`ResetTireRotation` (`0x0131 [DD 53 val]`: `0`=clear, `1`=due), `6`=`ResetOilChange` (`0x0131 [DD 54 val]`: `0`=clear, `1`=due), `7`=`ResetAvgFuel` (`0x0131 [DD 4F val]`: `1`=reset), `8`=`SetOilMonitorMode` (`0x0131 [DD 4A 01=Fixed | 02=Flexible]`).
   - **Typed Rust constructors (avoid polarity & period-`31` traps):** Prefer `MaintenanceAction::set_scheduled_period_days`, `clear_scheduled_dist`, `clear_scheduled_period`, `clear_scheduled_maint`/`set_scheduled_maint_due`, `clear_tire_rotation`/`set_tire_rotation_due`, `clear_oil_change`/`set_oil_change_due`, `reset_avg_fuel` (note `0 = clear / 1 = due` on `DD 52/53/54` vs `1 = reset` on `DD 4F`), and `set_oil_monitor_fixed`/`set_oil_monitor_flexible`.
@@ -448,33 +453,28 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
 
 [`aeharding/cprxd`](https://github.com/aeharding/cprxd) is a standalone, head-unit-agnostic GPL-3.0 Wireless CarPlay receiver packaged as an optional pinned `mzd-pack` layer (`[[layers]]` / `/etc/mzd/services.d/`). It stays strictly outside `/run/mzd/` and binds its own namespace (`CPRX_RUN_DIR=/run/cprxd`, `0750`):
 
-- **`/run/cprxd/control.sock`** (`AF_UNIX` `SOCK_STREAM`, `0660`, NDJSON `v: 1`, `<= 16 KiB` / line): Bound by `cprxd`; CarPlay-aware Guests `connect()` to exchange `hello`, `session_state`, `modes_changed`, `route_guidance`, `call_state`, `alt_audio_state`, `radio_priority`, `set_night_mode`, `set_pairing_mode`, `disconnect_session`, `forget_device`, and `clear_pairings`.
-- **`/run/cprxd/hid.sock`** (`AF_UNIX` `SOCK_DGRAM`, `0660`, `<= 128 B` ASCII; loopback UDP `:49876` retired except opt-in `--debug-udp`): Bound by `cprxd`; receives `T`/`MT` touch, `K` Commander knob, and `M` mode/keyframe datagrams.
-- **Video & Radio Coex:** `cprxd` connects as a client to `/run/mzd/vpu-stream.sock` for zero-copy CODA960 decode. On `mzd-kit`, `cprxd` runs with `--bt-coex-path=none` so `mzdd` remains the sole writer of `wl12xx/bt_coex_state` via `CmdSetRadioCoex` (while `cprxd` also watches BlueZ `Adapter1.Discoverable` for headless `mzdctl bt pair` defense-in-depth).
+- **Authoritative `cprxd` wire schemas:** Do not duplicate or guess `/run/cprxd/{control,hid}.sock` JSON/ASCII schemas here — read [**`aeharding/cprxd/docs/IPC_V1.md`**](https://github.com/aeharding/cprxd/blob/main/docs/IPC_V1.md) as the single source of truth for `control.sock` NDJSON (`v: 1`) commands/events (including `change_modes`, `request_keyframe`, `set_pairing_mode`, `set_night_mode`, `time_observation`, etc.) and `hid.sock` `AF_UNIX` `SOCK_DGRAM` touch/knob datagrams.
+- **Video & Radio Coex:** `cprxd` connects as a client to `/run/mzd/vpu-stream.sock` for zero-copy CODA960 decode (which `mzd-vpu` publishes to your Guest on `/run/mzd/video.sock`). On `mzd-kit`, `cprxd` runs with `--bt-coex-path=none` so `mzdd` remains the sole writer of `wl12xx/bt_coex_state` via `CmdSetRadioCoex` (while `cprxd` also watches BlueZ `Adapter1.Discoverable` for headless `mzdctl bt pair` defense-in-depth).
 
-### 8.1 Wireless CarPlay Sidecar Wire Recipe
+### 8.1 `mzd-kit` ↔ `cprxd` Integration Seam
 
-1. **Declare the optional layer in `mzd-guest.toml`** (pin with `mzd-pack lock ... --layer cprxd=<path>`):
+1. **Declare and pin the layer in `mzd-guest.toml`** (pass `--layer cprxd=<PATH>` to **both** `mzd-pack lock` and `mzd-pack pack`):
    ```toml
    [[layers]]
    id = "cprxd"
    optional = false
    ```
-2. **Bridge `/run/cprxd/control.sock` to `mzdd`:** Connect `AF_UNIX` `SOCK_STREAM` `/run/cprxd/control.sock` (`{"v":1,"ts_ms":...,"event":{"type":...}}`). Forward `radio_priority { wifi_priority }` straight to `HalCommand::SetRadioCoex { wifi_priority }` (`0x0157`), and `alt_audio_state { active }` to `HalCommand::SetAudioFocus { stream: AudioStream::Nav, active }` (`0x0103`).
-3. **Forward touch & Commander knob to `/run/cprxd/hid.sock` (`AF_UNIX` `SOCK_DGRAM`, `<= 128 B` ASCII):**
-   - Touch: `T <down:0|1> <x:0..=800> <y:0..=480>` (or `MT <count:1..=4> <slot0> <down0> <x0> <y0> ...`)
-   - Commander knob: `K <sel:0|1> <back:0|1> <home:0|1> <dx:i8> <dy:i8> <wheel:i8>` (neutral release `K 0 0 0 0 0 0`)
-   - Mode / IDR keyframe: `M take` · `M untake` · `M keyframe`
-4. **Bind zero-copy decoded frames from `/run/mzd/video.sock` with [`sdk/crates/mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md):**
-   ```rust
-   let importer = unsafe { mzd_dmabuf_egl::EglDmabufImporter::from_current_egl()? };
-   let mut stream = mzd_dmabuf_egl::DmabufTextureStream::connect_video(importer, tex_id)?;
-   if let Some(frame) = stream.poll_and_bind()? {
-       // Sample tex_id with frame.texture_target (ExternalOes -> shaders::EXTERNAL_OES_FRAG)
-       // using UV bounds frame.crop.normalized_uv(frame.width, frame.height)
-   }
-   stream.on_post_vsync_swap(); // release previous buffer after eglSwapBuffers / VSYNC
-   ```
+2. **Bridge `cprxd` events & lifecycle to `mzdd` (`/run/mzd/hal.sock`):**
+   - `radio_priority` → `HalCommand::SetRadioCoex { wifi_priority }` (`0x0157`) so `mzdd` stays sole writer of `wl12xx/bt_coex_state`.
+   - `alt_audio_state` → `HalCommand::SetAudioFocus { stream: AudioStream::Nav, active }` (`0x0103`).
+   - `call_state` → `HalCommand::SetAudioFocus { stream: AudioStream::Call, active }` (`0x0103`) — automatically asserts `MSG_MIC_PWR_EN`.
+   - **Bluetooth pairing order:** Send `set_pairing_mode` to `/run/cprxd/control.sock` **before** sending `HalCommand::BtStartPairing` (`0x0150`) to `mzdd` so `cprxd` yields Wi-Fi priority cleanly before BlueZ enters discoverable mode.
+   - **Mid-CarPlay Reverse (`EvtYieldDrmMaster`):** Send `change_modes` (screen borrow) on `/run/cprxd/control.sock` when yielding DRM master for Reverse, and send `change_modes` (unborrow) + `request_keyframe` on `/run/cprxd/control.sock` after reclaiming DRM master so CODA960 resumes immediately on a fresh IDR frame.
+   - **Night-mode sync on reconnect:** Replay `set_night_mode` whenever `cprxd` sends its `hello` banner on `/run/cprxd/control.sock` (as well as whenever `state.shm.is_night_mode()` changes).
+3. **Bind zero-copy decoded frames from `/run/mzd/video.sock` with [`sdk/crates/mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md):**
+   - Gate Linux EGL/DMABUF binding under `#[cfg(target_os = "linux")]` and construct with `DmabufTextureStream::new_disconnected(resolve_video_sock_path(), importer, tex_id)` so your OS boots cleanly even before `mzd-vpu` binds `/run/mzd/video.sock` (see [`sdk/templates/hello-gles2/src/main.rs`](../sdk/templates/hello-gles2/src/main.rs) and [`docs/RUST_SDK.md`](RUST_SDK.md#14-cross-platform-glsl-macos-cgl-vs-gc2000-gles-20--zero-copy-dmabuf)).
+   - Reference shaders (`mzd_dmabuf_egl::shaders::{FULLSCREEN_QUAD_VERT, EXTERNAL_OES_FRAG, TEXTURE_2D_FRAG}`) use attributes `aPos`, `aUv` and uniforms `uUvCrop`, `uTex`, `uFlipY`, `uAlpha`.
+   - **Strict drop order:** Always drop `DmabufTextureStream` / `EglDmabufImporter` **before** dropping `GlDisplay` so `eglDestroyImageKHR` runs while the `EGLDisplay` is still valid.
 
 ---
 

@@ -19,12 +19,15 @@ mzd-check elf target/armv7-unknown-linux-gnueabihf/release/<your-guest> --max-gl
 # Vivante GC2000 GLSL ES 1.00 shader hygiene & resource budget check
 mzd-check glsl shaders/*.frag shaders/*.vert
 
-# Validate mzd-guest.toml + compiled Guest binary + PROTOCOL_V1 version compatibility
-mzd-check package mzd-guest.toml \
+# Validate mzd-guest.toml schema & safety constraints standalone
+mzd-check manifest mzd-guest.toml
+
+# Validate mzd-guest.toml + compiled Guest binary + PROTOCOL_V1 version compatibility + required lock layers
+mzd-check package mzd-guest.toml --lock mzd-kit.lock \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> --max-glibc 2.34
 
 # Live /run/mzd/* binary C-ABI conformance (seqlock latency, input.sock, hal.sock, Reverse interlocks)
 mzd-check live --run-dir "$MZD_RUN_DIR" --test-sim-interlocks
 ```
 
-Licensed under **GPL-3.0-or-later**. See [`docs/BUILD_AN_OS.md`](https://github.com/aeharding/mzd-kit/blob/main/docs/BUILD_AN_OS.md) and [`docs/VERSIONING.md`](https://github.com/aeharding/mzd-kit/blob/main/docs/VERSIONING.md).
+Licensed under **GPL-3.0-or-later**. See [`docs/BUILD_AN_OS.md`](../../../docs/BUILD_AN_OS.md) and [`docs/VERSIONING.md`](../../../docs/VERSIONING.md).

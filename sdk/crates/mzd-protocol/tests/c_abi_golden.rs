@@ -691,6 +691,9 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_PT_VALID_EPAS_POWER", MZD_PT_VALID_EPAS_POWER);
     ADD_U64("MZD_SIM_INJECT_GNSS_FIX", MZD_SIM_INJECT_GNSS_FIX);
     ADD_U64("MZD_SIM_INJECT_ENERGY_ECONOMY", MZD_SIM_INJECT_ENERGY_ECONOMY);
+    ADD_U64("MZD_SIM_INJECT_MAINTENANCE", MZD_SIM_INJECT_MAINTENANCE);
+    ADD_U64("MZD_SIM_INJECT_BT_SSP", MZD_SIM_INJECT_BT_SSP);
+    ADD_U64("MZD_SIM_INJECT_BT_DEVICES", MZD_SIM_INJECT_BT_DEVICES);
     ADD_U64("MZD_GNSS_FIX_INVALID", MZD_GNSS_FIX_INVALID);
     ADD_U64("MZD_GNSS_FIX_GPS", MZD_GNSS_FIX_GPS);
     ADD_U64("MZD_GNSS_FIX_DGPS", MZD_GNSS_FIX_DGPS);
@@ -1641,6 +1644,52 @@ static void emit_hal_commands(void) {
     buf_append(p, sizeof(p), &pos, &she, sizeof(she));
     buf_append(p, sizeof(p), &pos, &seem, sizeof(seem));
     emit_hal_frame("cmd_sim_inject_energy_economy", MZD_OP_CMD_SIM_INJECT, cack, 0u, 49u, p, pos);
+
+    /* 0x0F00 CmdSimInject (Maintenance variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shm_inj = { MZD_SIM_INJECT_MAINTENANCE, { 0u, 0u, 0u } };
+    struct mzd_evt_maintenance smaint;
+    memset(&smaint, 0, sizeof(smaint));
+    smaint.valid_mask = MZD_MAINT_VALID_OIL_DTR_PCT | MZD_MAINT_VALID_OIL_DTR_WARN
+                      | MZD_MAINT_VALID_MAINT_WRENCH | MZD_MAINT_VALID_FUEL_TYPE;
+    smaint.oil_deterioration_pct = 70u;
+    smaint.oil_deterioration_warn = 0u;
+    smaint.maint_wrench_active = 1u;
+    smaint.fuel_type = 1u;
+    buf_append(p, sizeof(p), &pos, &shm_inj, sizeof(shm_inj));
+    buf_append(p, sizeof(p), &pos, &smaint, sizeof(smaint));
+    emit_hal_frame("cmd_sim_inject_maintenance", MZD_OP_CMD_SIM_INJECT, cack, 0u, 50u, p, pos);
+
+    /* 0x0F00 CmdSimInject (BtSsp variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shssp = { MZD_SIM_INJECT_BT_SSP, { 0u, 0u, 0u } };
+    struct mzd_sim_inject_bt_ssp sssp = { 123456u, 0u, { 0u, 0u, 0u } };
+    buf_append(p, sizeof(p), &pos, &shssp, sizeof(shssp));
+    buf_append(p, sizeof(p), &pos, &sssp, sizeof(sssp));
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BT_ADDRESS, "AA:BB:CC:DD:EE:FF");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BT_NAME, "Test Phone");
+    emit_hal_frame("cmd_sim_inject_bt_ssp", MZD_OP_CMD_SIM_INJECT, cack, 0u, 51u, p, pos);
+
+    /* 0x0F00 CmdSimInject (BtDevices variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shdev = { MZD_SIM_INJECT_BT_DEVICES, { 0u, 0u, 0u } };
+    buf_append(p, sizeof(p), &pos, &shdev, sizeof(shdev));
+    {
+        const char *addr = "AA:BB:CC:DD:EE:FF";
+        const char *dname = "Test Phone";
+        uint8_t dev_tlv[64];
+        size_t dpos = 0u;
+        uint8_t dflags = 1u; /* connected */
+        uint8_t alen = (uint8_t)strlen(addr);
+        uint16_t nlen = (uint16_t)strlen(dname);
+        buf_append(dev_tlv, sizeof(dev_tlv), &dpos, &dflags, 1u);
+        buf_append(dev_tlv, sizeof(dev_tlv), &dpos, &alen, 1u);
+        buf_append(dev_tlv, sizeof(dev_tlv), &dpos, &nlen, 2u);
+        buf_append(dev_tlv, sizeof(dev_tlv), &dpos, addr, alen);
+        buf_append(dev_tlv, sizeof(dev_tlv), &dpos, dname, nlen);
+        buf_push_tlv(p, sizeof(p), &pos, MZD_TLV_BT_DEVICE, dev_tlv, dpos);
+    }
+    emit_hal_frame("cmd_sim_inject_bt_devices", MZD_OP_CMD_SIM_INJECT, cack, 0u, 52u, p, pos);
 }
 
 int main(int argc, char **argv) {
@@ -2713,6 +2762,9 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("MZD_PT_VALID_EPAS_POWER", u64::from(PT_VALID_EPAS_POWER)),
         ("MZD_SIM_INJECT_GNSS_FIX", 14),
         ("MZD_SIM_INJECT_ENERGY_ECONOMY", 15),
+        ("MZD_SIM_INJECT_MAINTENANCE", 16),
+        ("MZD_SIM_INJECT_BT_SSP", 17),
+        ("MZD_SIM_INJECT_BT_DEVICES", 18),
         ("MZD_GNSS_FIX_INVALID", GnssFixQuality::Invalid as u64),
         ("MZD_GNSS_FIX_GPS", GnssFixQuality::Gps as u64),
         ("MZD_GNSS_FIX_DGPS", GnssFixQuality::Dgps as u64),
@@ -3947,6 +3999,44 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 regen_ctl_stat: 1,
                 ..EnergyEconomyEvent::default()
             })),
+        ),
+        (
+            "cmd_sim_inject_maintenance",
+            50,
+            true,
+            HalCommand::SimInject(SimInject::Maintenance(MaintenanceEvent {
+                valid_mask: MAINT_VALID_OIL_DTR_PCT
+                    | MAINT_VALID_OIL_DTR_WARN
+                    | MAINT_VALID_MAINT_WRENCH
+                    | MAINT_VALID_FUEL_TYPE,
+                oil_deterioration_pct: 70,
+                oil_deterioration_warn: 0,
+                maint_wrench_active: 1,
+                fuel_type: 1,
+                ..MaintenanceEvent::default()
+            })),
+        ),
+        (
+            "cmd_sim_inject_bt_ssp",
+            51,
+            true,
+            HalCommand::SimInject(SimInject::BtSsp {
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+                name: "Test Phone".to_owned(),
+                passkey: 123_456,
+                clear: false,
+            }),
+        ),
+        (
+            "cmd_sim_inject_bt_devices",
+            52,
+            true,
+            HalCommand::SimInject(SimInject::BtDevices(vec![BluetoothDevice {
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+                name: "Test Phone".to_owned(),
+                connected: true,
+                connecting: false,
+            }])),
         ),
     ];
 

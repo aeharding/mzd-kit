@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use mzd_vm::docker::DockerRunSpec;
-use mzd_vm::inject::{parse_command, parse_script, run_actions, send_action};
+use mzd_vm::inject::{SCRIPT_COMMANDS, parse_command, parse_script, run_actions, send_action};
 use mzd_vm::render::capture_screenshot;
 use mzd_vm::{VmConfig, read_state_summary, run_vm};
 use std::env;
@@ -23,6 +23,7 @@ fn usage() {
          \x20 --run-dir <DIR>             Runtime IPC dir (default: $MZD_RUN_DIR or temp dir)\n\
          \x20 --data-dir <DIR>            Persistent guest dir (default: <run-dir>/guest-data)\n\
          \x20 --guest-id <ID>             Guest ID (default: demo-guest)\n\
+         \x20 --bose <on|off>             Initial amplifier profile (default: on = Bose; off = Standard)\n\
          \x20 --mzdd-sim <BIN>            Use external mzdd-sim binary instead of built-in simulator\n\
          \x20 --script <FILE>             Scenario file with inject commands (wait-ready, reverse, dial, ...)\n\
          \x20 --exit-after-script         Stop Guest & exit cleanly once --script completes (captures --screenshot-on-end before teardown)\n\
@@ -34,18 +35,11 @@ fn usage() {
          \x20 --platform <PLAT>           Optional Docker platform (e.g. linux/arm/v7)\n\
          \x20 --work-dir <DIR>            Optional host dir mounted read-only at /work in Docker\n\
          \x20 --dry-run                   Print Docker invocation without executing\n\n\
-         INJECT / SCRIPT COMMANDS:\n\
-         \x20 wait-ready [timeout_ms]             Wait for Guest CmdGuestReady / healthy (default 10000 ms)\n\
-         \x20 reverse <on|off> [gpio|vip|both]    acc <on|off> [off|acc|on|start]\n\
-         \x20 door-wake                           battery <millivolts>\n\
-         \x20 vehicle <kph> <steer> <gear> [brake] night <on|off> [dimmer_0_100]\n\
-         \x20 dial <commander|volume> <delta>     button <key> [down|up|tap]\n\
-         \x20 touch <down|move|up> <x> <y> [slot] bose <on|off>\n\
-         \x20 camera <unknown|no-signal|locked>   tuner <fm|am> <freq_khz> [station]\n\
-         \x20 time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [off_min] [dst_min] [unc_ms]\n\
-         \x20 usb-bundle <insert [name] [--dir PATH] [--sha256 HEX] [--no-install] | remove>\n\
-         \x20 screenshot <FILE.png>               sleep <ms>"
+         INJECT / SCRIPT COMMANDS:"
     );
+    for doc in SCRIPT_COMMANDS {
+        eprintln!("  {:<44} {}", doc.syntax, doc.summary);
+    }
 }
 
 fn default_run_dir() -> PathBuf {
@@ -61,6 +55,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mut run_dir: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut guest_id = "demo-guest".to_string();
+    let mut bose_amp = true;
     let mut mzdd_sim_bin: Option<PathBuf> = None;
     let mut script_path: Option<PathBuf> = None;
     let mut exit_after_script = false;
@@ -94,6 +89,18 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
             "--guest-id" => {
                 i += 1;
                 guest_id = args.get(i).ok_or("--guest-id requires value")?.clone();
+            }
+            "--bose" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .map(String::as_str)
+                    .ok_or("--bose requires on|off")?;
+                bose_amp = match v {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    other => return Err(format!("invalid --bose '{other}' (expected on|off)")),
+                };
             }
             "--mzdd-sim" => {
                 i += 1;
@@ -181,6 +188,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         guest_cmd,
         docker,
         dry_run,
+        bose_amp,
     };
     run_vm(&cfg)
 }

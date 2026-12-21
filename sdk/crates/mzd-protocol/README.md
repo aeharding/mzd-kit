@@ -5,6 +5,8 @@ Zero-dependency binary C-ABI + Netlink-style TLV protocol crate for [`mzd-kit`](
 - **Pure binary C-ABI, zero JSON:** Zero `serde`, zero `serde_json`, and zero external dependencies beyond `libc`.
 - **1:1 C11/C++17 wire parity:** Byte-for-byte identical to [`sdk/include/mzd.h`](https://github.com/aeharding/mzd-kit/blob/main/sdk/include/mzd.h) on 32-bit ARMv7 (`armv7-unknown-linux-gnueabihf`), ARM64, and x86_64.
 - **Cross-platform simulator transport:** Uses `AF_UNIX` `SOCK_SEQPACKET` on Linux (in-car CMU & `mzd-vm`) and transparently frames identical wire bytes over `AF_UNIX` `SOCK_STREAM` on macOS dev hosts.
+- **Zero-spin event loops:** Both `HalClient` and `InputClient` implement `std::os::unix::io::AsRawFd` and `.set_nonblocking(bool)` so Guests can `poll(2)` / `epoll(7)` input, HAL, and DRM VSync together.
+- **Safe telemetry & settings helpers:** `MzdStateShm` typed flag helpers (`is_reverse()`, `is_muted()`, `is_bose_amp()`, `is_night_mode()`, `is_drm_failover()`), `EnergyEconomyEvent` (`fuel_unit`, `cluster_avg_fuel_us_mpg_x10`, `cluster_avg_fuel_km_per_l_x10`, `cap_charge_bars`, `is_regen_active`, `merge_from`), `MaintenanceEvent` (`oil_life_pct`, `is_oil_warning_active`, `is_wrench_active`, `merge_from`), `MaintenanceAction` typed constructors, and `VehicleSettingKey::discrete_values()` / `step_value()`.
 
 ## `/run/mzd/*` Endpoints
 
@@ -51,6 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Documentation & License
 
-- **Full wire specification:** [`docs/PROTOCOL_V1.md`](https://github.com/aeharding/mzd-kit/blob/main/docs/PROTOCOL_V1.md)
-- **C11/C++17 header:** [`sdk/include/mzd.h`](https://github.com/aeharding/mzd-kit/blob/main/sdk/include/mzd.h)
-- **License:** [`GPL-3.0-or-later`](https://github.com/aeharding/mzd-kit/blob/main/LICENSE)
+- **Compiler-synced Rust API reference & cookbook:** [`docs/RUST_SDK.md`](../../../docs/RUST_SDK.md)
+- **Developer onboarding:** [`docs/BUILD_AN_OS.md`](../../../docs/BUILD_AN_OS.md)
+- **Full wire specification:** [`docs/PROTOCOL_V1.md`](../../../docs/PROTOCOL_V1.md)
+- **C11/C++17 header:** [`sdk/include/mzd.h`](../../include/mzd.h)
+- **License:** [`GPL-3.0-or-later`](../../../LICENSE)

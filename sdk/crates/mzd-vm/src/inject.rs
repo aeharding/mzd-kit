@@ -7,13 +7,18 @@
 
 use crate::render::capture_screenshot;
 use mzd_protocol::{
-    AckStatus, CameraSignalState, CarKey, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START,
-    DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, EEM_VALID_DCDC,
-    EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
-    EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient,
-    HalCommand, HalFrame, IgnitionState, InputPhase, MzdInputEvent, RadioBand, ReverseSource,
-    RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, TimeObservation, TimeSource,
-    UsbBundleInfo, VehicleGear, VideoStandard, endpoint_path,
+    AckStatus, BluetoothDevice, CameraSignalState, CarKey, DCDC_FLAG_CAPA_DCHRG,
+    DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH,
+    EEM_VALID_CLUSTER_AVG, EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP,
+    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP,
+    EEM_VALID_UNITS, EnergyEconomyEvent, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient,
+    HalCommand, HalFrame, IgnitionState, InputPhase, MAINT_VALID_FUEL_TYPE,
+    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+    MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
+    MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT, MaintenanceEvent, MzdInputEvent,
+    PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject,
+    StateShmReader, TimeObservation, TimeSource, UsbBundleInfo, VehicleGear, VideoStandard,
+    endpoint_path,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +28,131 @@ use std::time::{Duration, Instant};
 
 /// Default timeout (`10 s`) for script `wait-ready` when no explicit `timeout_ms` is given.
 pub const DEFAULT_WAIT_READY_TIMEOUT_MS: u64 = 10_000;
+
+/// Single-source-of-truth specification for one `mzd-vm inject` / `--script` DSL command.
+///
+/// Consumed directly by `mzd-vm --help` and `xtask docs` (`docs/BUILD_AN_OS.md`) so the CLI
+/// help output, parser, and documentation stay mechanically synchronized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptCommandDoc {
+    pub command: &'static str,
+    pub syntax: &'static str,
+    pub summary: &'static str,
+}
+
+/// Complete `mzd-vm inject` / `--script` command reference (single source of truth).
+pub const SCRIPT_COMMANDS: &[ScriptCommandDoc] = &[
+    ScriptCommandDoc {
+        command: "wait-ready",
+        syntax: "wait-ready [timeout_ms]",
+        summary: "Wait for Guest CmdGuestReady / healthy (default 10000 ms)",
+    },
+    ScriptCommandDoc {
+        command: "reverse",
+        syntax: "reverse <on|off> [gpio|vip|sim|both]",
+        summary: "Toggle FMVSS 111 Reverse signal & trigger DRM failover",
+    },
+    ScriptCommandDoc {
+        command: "acc",
+        syntax: "acc <on|off> [off|acc|run|on|start]",
+        summary: "Set ACC power rail and ignition state (ACC off triggers EvtShutdownRequested)",
+    },
+    ScriptCommandDoc {
+        command: "door-wake",
+        syntax: "door-wake",
+        summary: "Emit Door-Open Stealth Pre-Wake (EvtDoorUnlockWake)",
+    },
+    ScriptCommandDoc {
+        command: "battery",
+        syntax: "battery <millivolts>",
+        summary: "Inject 12 V automotive battery voltage (0..=20000 mV)",
+    },
+    ScriptCommandDoc {
+        command: "vehicle",
+        syntax: "vehicle <kph> <steer_deg> <park|reverse|neutral|drive|low> [brake_on|brake_off]",
+        summary: "Inject vehicle speed, steering angle, gear, and parking brake",
+    },
+    ScriptCommandDoc {
+        command: "powertrain",
+        syntax: "powertrain [--rpm N] [--speed KPH] [--pedal N] [--coolant C] [--baro KPA] [--odo KM] [--ambient C] [--batt-mv MV] [--fuel N] [--torque N] [--epas N] [--reset]",
+        summary: "Merge (or --reset) EvtPowertrain fields (RPM, PCM speed, temps, odometer)",
+    },
+    ScriptCommandDoc {
+        command: "night",
+        syntax: "night <on|off> [dimmer_0_100]",
+        summary: "Set CAN illumination night mode and dimmer level (0..=100)",
+    },
+    ScriptCommandDoc {
+        command: "dial",
+        syntax: "dial <commander|volume> <delta>",
+        summary: "Rotate Commander or Volume dial by signed detent delta",
+    },
+    ScriptCommandDoc {
+        command: "button",
+        syntax: "button <key> [down|up|tap]",
+        summary: "Press/release/tap a CarKey (nav|home|music|back|fav|select|up|down|left|right|swc-*)",
+    },
+    ScriptCommandDoc {
+        command: "touch",
+        syntax: "touch <down|move|up|cancel> <x> <y> [slot]",
+        summary: "Inject 800x480 touchscreen event (slot 0..=3)",
+    },
+    ScriptCommandDoc {
+        command: "bose",
+        syntax: "bose <on|off>",
+        summary: "Switch Bose vs Standard amp profile (re-broadcasts HalHello + EvtAudio)",
+    },
+    ScriptCommandDoc {
+        command: "camera",
+        syntax: "camera <unknown|no-signal|locked> [ntsc|pal]",
+        summary: "Set backup camera decoder lock state & video standard",
+    },
+    ScriptCommandDoc {
+        command: "tuner",
+        syntax: "tuner <fm|am> <freq_khz> [station]",
+        summary: "Inject FM/AM tuner frequency and optional RDS PS station name",
+    },
+    ScriptCommandDoc {
+        command: "time",
+        syntax: "time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [utc_off_min] [dst_min] [unc_ms]",
+        summary: "Inject a normalized EvtTimeObservation sample",
+    },
+    ScriptCommandDoc {
+        command: "eco",
+        syntax: "eco [--bars 0..6] [--regen-bar 0..10] [--cap-to-elec on|off] [--avg-fuel RAW] [--dist-unit km|mi|1|2] [--fuel-unit l100km|kml|1|2] [--soc 0..100] [--regen-ctl 0..2] [--regen-w W] [--load-w W] [--regen-type N] [--fuel-type N] [--ctl-start|--dir-rly|--forced-term|--rstrt-swtch|--capa-dchrg on|off] [--out-u N] [--over-u N] [--reset]",
+        summary: "Merge (or --reset) i-ELOOP / Fuel Economy / DC-DC EvtEnergyEconomy fields",
+    },
+    ScriptCommandDoc {
+        command: "maintenance",
+        syntax: "maintenance [--oil-life 0..100|sna] [--oil-warn on|off] [--oil-active on|off] [--oil-reset-echo on|off] [--oil-level N] [--oil-level-warn on|off] [--wrench on|off] [--fuel-type N] [--ols-variant N] [--reset]",
+        summary: "Merge (or --reset) oil-life & wrench EvtMaintenance fields",
+    },
+    ScriptCommandDoc {
+        command: "bt-ssp",
+        syntax: "bt-ssp <clear | <address> <passkey> [name...]>",
+        summary: "Emit EvtBtSspRequest pairing prompt or clear with EvtBtSspCleared",
+    },
+    ScriptCommandDoc {
+        command: "bt-device",
+        syntax: "bt-device <clear | <address> <name> [connected|connecting|paired]>",
+        summary: "Replace simulated Bluetooth paired-device list and emit EvtBluetooth",
+    },
+    ScriptCommandDoc {
+        command: "usb-bundle",
+        syntax: "usb-bundle <insert [name] [--version V] [--dir PATH] [--sha256 HEX] [--no-install] | remove>",
+        summary: "Simulate inserting or removing a verified USB OS bundle",
+    },
+    ScriptCommandDoc {
+        command: "screenshot",
+        syntax: "screenshot <FILE.png>",
+        summary: "Capture current 800x480 framebuffer (display.shm / camera.shm) to PNG",
+    },
+    ScriptCommandDoc {
+        command: "sleep",
+        syntax: "sleep <ms>",
+        summary: "Pause script execution for <ms> milliseconds",
+    },
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimAction {
@@ -412,23 +542,102 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
         }
         "energy-economy" | "energy_economy" | "eco" => {
             let mut eem = EnergyEconomyEvent {
-                valid_mask: EEM_VALID_DCDC
-                    | EEM_VALID_REGEN_EQUIP
-                    | EEM_VALID_FUEL_EQUIP
-                    | EEM_VALID_EQUIP_FLAGS
-                    | EEM_VALID_IELOOP_WARN,
-                regen_type: 2,
-                fuel_type: 1,
-                dcdc_flags: DCDC_FLAG_CTL_START,
-                dcdc_out_u_rq: 160,
-                dcdc_soc_chrg_over_u_rq: 31,
-                regen_ctl_stat: 1,
-                cap_soc_pct_warn: 72,
+                regen_bar_lvl: 0xFF,
+                cap_charge_bar_lvl: 0xFF,
+                cap_to_elec_active: 0xFF,
+                energy_flow_state: 0xFF,
+                cap_soc_level: 0xFF,
+                cap_soc_pct_warn: 0xFF,
+                regen_ctl_stat: 0xFF,
+                svd_fuel_rate_raw: 0xFFFF,
+                svd_fuel_ieloop_raw: 0xFFFF,
+                regen_power_iel_raw: 0xFFFF,
+                elec_load_iel_raw: 0xFFFF,
                 ..EnergyEconomyEvent::default()
             };
+            let mut reset = false;
             let mut i = 1;
             while i < tokens.len() {
                 match tokens[i] {
+                    "--reset" => reset = true,
+                    "--bars" | "--cap-bar" => {
+                        i += 1;
+                        let v = tokens
+                            .get(i)
+                            .ok_or_else(|| "--bars requires 0..=6".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --bars".to_string())?;
+                        if v > 6 {
+                            return Err(format!("--bars out of range (0..=6): {v}"));
+                        }
+                        eem.cap_charge_bar_lvl = v;
+                        eem.valid_mask |= EEM_VALID_IELOOP_BARS;
+                    }
+                    "--regen-bar" => {
+                        i += 1;
+                        let v = tokens
+                            .get(i)
+                            .ok_or_else(|| "--regen-bar requires 0..=10".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --regen-bar".to_string())?;
+                        if v > 10 {
+                            return Err(format!("--regen-bar out of range (0..=10): {v}"));
+                        }
+                        eem.regen_bar_lvl = v;
+                        eem.valid_mask |= EEM_VALID_IELOOP_BARS;
+                    }
+                    "--cap-to-elec" => {
+                        i += 1;
+                        let on = parse_on_off(tokens.get(i).copied(), "--cap-to-elec")?;
+                        eem.cap_to_elec_active = u8::from(on);
+                        eem.valid_mask |= EEM_VALID_IELOOP_BARS;
+                    }
+                    "--avg-fuel" => {
+                        i += 1;
+                        let raw_s = tokens
+                            .get(i)
+                            .ok_or_else(|| "--avg-fuel requires 0..=16100 or sna".to_string())?;
+                        eem.cluster_avg_fuel_raw = if raw_s.eq_ignore_ascii_case("sna") {
+                            0xFFFF
+                        } else {
+                            raw_s
+                                .parse::<u16>()
+                                .map_err(|_| format!("invalid --avg-fuel '{raw_s}'"))?
+                        };
+                        eem.valid_mask |= EEM_VALID_CLUSTER_AVG;
+                    }
+                    "--dist-unit" => {
+                        i += 1;
+                        let raw_s = tokens
+                            .get(i)
+                            .ok_or_else(|| "--dist-unit requires km|mi|1|2".to_string())?;
+                        eem.dist_unit_cfg = match *raw_s {
+                            "1" | "km" | "metric" => 1,
+                            "2" | "mi" | "miles" | "imperial" => 2,
+                            other => {
+                                return Err(format!(
+                                    "invalid --dist-unit '{other}' (expected km|mi|1|2)"
+                                ));
+                            }
+                        };
+                        eem.valid_mask |= EEM_VALID_UNITS;
+                    }
+                    "--fuel-unit" => {
+                        i += 1;
+                        let raw_s = tokens
+                            .get(i)
+                            .ok_or_else(|| "--fuel-unit requires l100km|kml|1|2".to_string())?;
+                        eem.fuel_unit_cfg = match *raw_s {
+                            "1" | "l100km" | "l/100km" => 1,
+                            "2" | "kml" | "km/l" => 2,
+                            other => {
+                                return Err(format!(
+                                    "invalid --fuel-unit '{other}' (expected l100km|kml|1|2)"
+                                ));
+                            }
+                        };
+                        eem.valid_mask |= EEM_VALID_UNITS;
+                    }
                     "--ctl-start" => {
                         i += 1;
                         let on = parse_on_off(tokens.get(i).copied(), "--ctl-start")?;
@@ -437,6 +646,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                         } else {
                             eem.dcdc_flags &= !DCDC_FLAG_CTL_START;
                         }
+                        eem.valid_mask |= EEM_VALID_DCDC;
                     }
                     "--dir-rly" => {
                         i += 1;
@@ -446,6 +656,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                         } else {
                             eem.dcdc_flags &= !DCDC_FLAG_DIR_CNNCT_RLY;
                         }
+                        eem.valid_mask |= EEM_VALID_DCDC;
                     }
                     "--forced-term" => {
                         i += 1;
@@ -455,6 +666,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                         } else {
                             eem.dcdc_flags &= !DCDC_FLAG_FORCED_TERM;
                         }
+                        eem.valid_mask |= EEM_VALID_DCDC;
                     }
                     "--rstrt-swtch" => {
                         i += 1;
@@ -464,6 +676,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                         } else {
                             eem.dcdc_flags &= !DCDC_FLAG_RSTRT_SWTCH;
                         }
+                        eem.valid_mask |= EEM_VALID_DCDC;
                     }
                     "--capa-dchrg" => {
                         i += 1;
@@ -473,6 +686,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                         } else {
                             eem.dcdc_flags &= !DCDC_FLAG_CAPA_DCHRG;
                         }
+                        eem.valid_mask |= EEM_VALID_DCDC;
                     }
                     "--out-u" => {
                         i += 1;
@@ -481,6 +695,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                             .ok_or_else(|| "--out-u requires 0..=255".to_string())?
                             .parse::<u8>()
                             .map_err(|_| "invalid --out-u".to_string())?;
+                        eem.valid_mask |= EEM_VALID_DCDC;
                     }
                     "--over-u" => {
                         i += 1;
@@ -489,6 +704,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                             .ok_or_else(|| "--over-u requires 0..=255".to_string())?
                             .parse::<u8>()
                             .map_err(|_| "invalid --over-u".to_string())?;
+                        eem.valid_mask |= EEM_VALID_DCDC;
                     }
                     "--regen-ctl" => {
                         i += 1;
@@ -497,6 +713,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                             .ok_or_else(|| "--regen-ctl requires 0..=2".to_string())?
                             .parse::<u8>()
                             .map_err(|_| "invalid --regen-ctl".to_string())?;
+                        eem.valid_mask |= EEM_VALID_IELOOP_WARN;
                     }
                     "--soc" => {
                         i += 1;
@@ -505,6 +722,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                             .ok_or_else(|| "--soc requires 0..=100".to_string())?
                             .parse::<u8>()
                             .map_err(|_| "invalid --soc".to_string())?;
+                        eem.valid_mask |= EEM_VALID_IELOOP_WARN;
                     }
                     "--regen-type" => {
                         i += 1;
@@ -513,6 +731,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                             .ok_or_else(|| "--regen-type requires u8".to_string())?
                             .parse::<u8>()
                             .map_err(|_| "invalid --regen-type".to_string())?;
+                        eem.valid_mask |= EEM_VALID_REGEN_EQUIP | EEM_VALID_EQUIP_FLAGS;
                     }
                     "--fuel-type" => {
                         i += 1;
@@ -521,6 +740,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                             .ok_or_else(|| "--fuel-type requires u8".to_string())?
                             .parse::<u8>()
                             .map_err(|_| "invalid --fuel-type".to_string())?;
+                        eem.valid_mask |= EEM_VALID_FUEL_EQUIP | EEM_VALID_EQUIP_FLAGS;
                     }
                     "--regen-w" => {
                         i += 1;
@@ -546,7 +766,310 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                 }
                 i += 1;
             }
-            Ok(SimAction::Inject(SimInject::EnergyEconomy(eem)))
+            if reset {
+                Ok(SimAction::Inject(SimInject::EnergyEconomy(
+                    EnergyEconomyEvent::default(),
+                )))
+            } else if eem.valid_mask == 0 {
+                Err("eco requires at least one flag (e.g. --bars, --avg-fuel, --soc, --regen-w, --reset)".to_string())
+            } else {
+                Ok(SimAction::Inject(SimInject::EnergyEconomy(eem)))
+            }
+        }
+        "powertrain" | "pt" => {
+            let mut pt = PowertrainTelemetry::default();
+            let mut reset = false;
+            let mut i = 1;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--reset" => reset = true,
+                    "--rpm" => {
+                        i += 1;
+                        pt.engine_rpm = Some(
+                            tokens
+                                .get(i)
+                                .ok_or_else(|| "--rpm requires u16".to_string())?
+                                .parse::<u16>()
+                                .map_err(|_| "invalid --rpm".to_string())?,
+                        );
+                    }
+                    "--speed" => {
+                        i += 1;
+                        let kph = tokens
+                            .get(i)
+                            .ok_or_else(|| "--speed requires kph".to_string())?
+                            .parse::<f32>()
+                            .map_err(|_| "invalid --speed".to_string())?;
+                        if !(0.0..=300.0).contains(&kph) {
+                            return Err(format!("--speed out of range (0..300 kph): {kph}"));
+                        }
+                        pt.pcm_speed_kph_x100 = Some((kph * 100.0).round() as u16);
+                    }
+                    "--pedal" => {
+                        i += 1;
+                        pt.accel_pedal_raw = Some(
+                            tokens
+                                .get(i)
+                                .ok_or_else(|| "--pedal requires u16".to_string())?
+                                .parse::<u16>()
+                                .map_err(|_| "invalid --pedal".to_string())?,
+                        );
+                    }
+                    "--coolant" => {
+                        i += 1;
+                        pt.coolant_temp_c = Some(
+                            tokens
+                                .get(i)
+                                .ok_or_else(|| "--coolant requires i16 deg C".to_string())?
+                                .parse::<i16>()
+                                .map_err(|_| "invalid --coolant".to_string())?,
+                        );
+                    }
+                    "--baro" => {
+                        i += 1;
+                        pt.baro_kpa = Some(
+                            tokens
+                                .get(i)
+                                .ok_or_else(|| "--baro requires u16 kPa".to_string())?
+                                .parse::<u16>()
+                                .map_err(|_| "invalid --baro".to_string())?,
+                        );
+                    }
+                    "--odo" => {
+                        i += 1;
+                        pt.odometer_km = Some(
+                            tokens
+                                .get(i)
+                                .ok_or_else(|| "--odo requires u32 km".to_string())?
+                                .parse::<u32>()
+                                .map_err(|_| "invalid --odo".to_string())?,
+                        );
+                    }
+                    "--ambient" => {
+                        i += 1;
+                        pt.ambient_temp_c = Some(
+                            tokens
+                                .get(i)
+                                .ok_or_else(|| "--ambient requires i16 deg C".to_string())?
+                                .parse::<i16>()
+                                .map_err(|_| "invalid --ambient".to_string())?,
+                        );
+                    }
+                    "--batt-mv" => {
+                        i += 1;
+                        pt.can_battery_mv = Some(
+                            tokens
+                                .get(i)
+                                .ok_or_else(|| "--batt-mv requires u16 mV".to_string())?
+                                .parse::<u16>()
+                                .map_err(|_| "invalid --batt-mv".to_string())?,
+                        );
+                    }
+                    "--fuel" => {
+                        i += 1;
+                        pt.fuel_level_raw = Some(
+                            tokens
+                                .get(i)
+                                .ok_or_else(|| "--fuel requires u8".to_string())?
+                                .parse::<u8>()
+                                .map_err(|_| "invalid --fuel".to_string())?,
+                        );
+                    }
+                    "--torque" => {
+                        i += 1;
+                        pt.steering_torque = Some(
+                            tokens
+                                .get(i)
+                                .ok_or_else(|| "--torque requires i8".to_string())?
+                                .parse::<i8>()
+                                .map_err(|_| "invalid --torque".to_string())?,
+                        );
+                    }
+                    "--epas" => {
+                        i += 1;
+                        pt.epas_assist_power = Some(
+                            tokens
+                                .get(i)
+                                .ok_or_else(|| "--epas requires u8".to_string())?
+                                .parse::<u8>()
+                                .map_err(|_| "invalid --epas".to_string())?,
+                        );
+                    }
+                    other => return Err(format!("unknown powertrain option '{other}'")),
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::Powertrain(
+                    PowertrainTelemetry::default(),
+                )))
+            } else if pt.is_empty() {
+                Err(
+                    "powertrain requires at least one flag (e.g. --rpm, --coolant, --odo, --reset)"
+                        .to_string(),
+                )
+            } else {
+                Ok(SimAction::Inject(SimInject::Powertrain(pt)))
+            }
+        }
+        "maintenance" | "maint" => {
+            let mut m = MaintenanceEvent::default();
+            let mut reset = false;
+            let mut i = 1;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--reset" => reset = true,
+                    "--oil-life" => {
+                        i += 1;
+                        let raw_s = tokens
+                            .get(i)
+                            .ok_or_else(|| "--oil-life requires 0..=100 or sna".to_string())?;
+                        m.oil_deterioration_pct = if raw_s.eq_ignore_ascii_case("sna") {
+                            0xFF
+                        } else {
+                            let v = raw_s
+                                .parse::<u8>()
+                                .map_err(|_| format!("invalid --oil-life '{raw_s}'"))?;
+                            if v > 100 {
+                                return Err(format!("--oil-life out of range (0..=100): {v}"));
+                            }
+                            v
+                        };
+                        m.valid_mask |= MAINT_VALID_OIL_DTR_PCT;
+                    }
+                    "--oil-warn" => {
+                        i += 1;
+                        m.oil_deterioration_warn =
+                            u8::from(parse_on_off(tokens.get(i).copied(), "--oil-warn")?);
+                        m.valid_mask |= MAINT_VALID_OIL_DTR_WARN;
+                    }
+                    "--oil-active" => {
+                        i += 1;
+                        m.oil_deterioration_active =
+                            u8::from(parse_on_off(tokens.get(i).copied(), "--oil-active")?);
+                        m.valid_mask |= MAINT_VALID_OIL_DTR_ACTIVE;
+                    }
+                    "--oil-reset-echo" => {
+                        i += 1;
+                        m.oil_deterioration_reset_echo =
+                            u8::from(parse_on_off(tokens.get(i).copied(), "--oil-reset-echo")?);
+                        m.valid_mask |= MAINT_VALID_OIL_DTR_RESET_ECHO;
+                    }
+                    "--oil-level" => {
+                        i += 1;
+                        m.oil_level_monitor = tokens
+                            .get(i)
+                            .ok_or_else(|| "--oil-level requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --oil-level".to_string())?;
+                        m.valid_mask |= MAINT_VALID_OIL_LEVEL_MONITOR;
+                    }
+                    "--oil-level-warn" => {
+                        i += 1;
+                        m.oil_level_sens_warn =
+                            u8::from(parse_on_off(tokens.get(i).copied(), "--oil-level-warn")?);
+                        m.valid_mask |= MAINT_VALID_OIL_LEVEL_SENS_WARN;
+                    }
+                    "--wrench" => {
+                        i += 1;
+                        m.maint_wrench_active =
+                            u8::from(parse_on_off(tokens.get(i).copied(), "--wrench")?);
+                        m.valid_mask |= MAINT_VALID_MAINT_WRENCH;
+                    }
+                    "--fuel-type" => {
+                        i += 1;
+                        m.fuel_type = tokens
+                            .get(i)
+                            .ok_or_else(|| "--fuel-type requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --fuel-type".to_string())?;
+                        m.valid_mask |= MAINT_VALID_FUEL_TYPE;
+                    }
+                    "--ols-variant" => {
+                        i += 1;
+                        m.ols_variant = tokens
+                            .get(i)
+                            .ok_or_else(|| "--ols-variant requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --ols-variant".to_string())?;
+                        m.valid_mask |= MAINT_VALID_OLS_VARIANT;
+                    }
+                    other => return Err(format!("unknown maintenance option '{other}'")),
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::Maintenance(
+                    MaintenanceEvent::default(),
+                )))
+            } else if m.valid_mask == 0 {
+                Err("maintenance requires at least one flag (e.g. --oil-life, --oil-warn, --wrench, --reset)".to_string())
+            } else {
+                Ok(SimAction::Inject(SimInject::Maintenance(m)))
+            }
+        }
+        "bt-ssp" | "bt_ssp" => {
+            let Some(&first) = tokens.get(1) else {
+                return Err("usage: bt-ssp <clear | <address> <passkey> [name...]>".to_string());
+            };
+            if matches!(first, "clear" | "off" | "cancel") {
+                return Ok(SimAction::Inject(SimInject::BtSsp {
+                    address: String::new(),
+                    name: String::new(),
+                    passkey: 0,
+                    clear: true,
+                }));
+            }
+            let raw_passkey = tokens
+                .get(2)
+                .ok_or_else(|| "usage: bt-ssp <address> <passkey> [name...]".to_string())?;
+            let passkey = raw_passkey
+                .parse::<u32>()
+                .map_err(|_| format!("invalid bt-ssp passkey '{raw_passkey}'"))?;
+            let name = if tokens.len() > 3 {
+                tokens[3..].join(" ")
+            } else {
+                "Simulated Phone".to_string()
+            };
+            Ok(SimAction::Inject(SimInject::BtSsp {
+                address: first.to_string(),
+                name,
+                passkey,
+                clear: false,
+            }))
+        }
+        "bt-device" | "bt_device" => {
+            let Some(&first) = tokens.get(1) else {
+                return Err(
+                    "usage: bt-device <clear | <address> <name> [connected|connecting|paired]>"
+                        .to_string(),
+                );
+            };
+            if matches!(first, "clear" | "none") {
+                return Ok(SimAction::Inject(SimInject::BtDevices(Vec::new())));
+            }
+            let name = tokens.get(2).ok_or_else(|| {
+                "usage: bt-device <address> <name> [connected|connecting|paired]".to_string()
+            })?;
+            let state = tokens.get(3).copied().unwrap_or("paired");
+            let (connected, connecting) = match state {
+                "connected" | "on" => (true, false),
+                "connecting" => (false, true),
+                "paired" | "disconnected" | "off" => (false, false),
+                other => {
+                    return Err(format!(
+                        "invalid bt-device state '{other}' (expected connected|connecting|paired)"
+                    ));
+                }
+            };
+            Ok(SimAction::Inject(SimInject::BtDevices(vec![
+                BluetoothDevice {
+                    address: first.to_string(),
+                    name: (*name).to_string(),
+                    connected,
+                    connecting,
+                },
+            ])))
         }
         "screenshot" => {
             let raw = tokens
@@ -578,9 +1101,13 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
             };
             Ok(SimAction::WaitReady { timeout_ms })
         }
-        other => Err(format!(
-            "unknown inject command '{other}' (try: wait-ready, reverse, acc, door-wake, battery, vehicle, night, dial, button, touch, bose, camera, tuner, time, usb-bundle, screenshot, sleep)"
-        )),
+        other => {
+            let names: Vec<&str> = SCRIPT_COMMANDS.iter().map(|c| c.command).collect();
+            Err(format!(
+                "unknown inject command '{other}' (try: {})",
+                names.join(", ")
+            ))
+        }
     }
 }
 
@@ -876,6 +1403,139 @@ mod tests {
                 assert_eq!(eem.regen_power_iel_raw, 950);
             }
             other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_powertrain_maintenance_bt_and_sparse_eco_commands() {
+        // Sparse eco only sets requested validity bits (never clobbers unrelated fields on merge).
+        let eco = parse_command(&[
+            "eco",
+            "--bars",
+            "5",
+            "--avg-fuel",
+            "812",
+            "--dist-unit",
+            "km",
+            "--fuel-unit",
+            "kml",
+            "--load-w",
+            "380",
+        ])
+        .expect("parse sparse eco");
+        match eco {
+            SimAction::Inject(SimInject::EnergyEconomy(e)) => {
+                assert_eq!(
+                    e.valid_mask,
+                    EEM_VALID_IELOOP_BARS
+                        | EEM_VALID_CLUSTER_AVG
+                        | EEM_VALID_UNITS
+                        | EEM_VALID_IELOOP_TOTALS
+                );
+                assert_eq!(e.cap_charge_bar_lvl, 5);
+                assert_eq!(e.cluster_avg_fuel_raw, 812);
+                assert_eq!(e.dist_unit_cfg, 1);
+                assert_eq!(e.fuel_unit_cfg, 2);
+                assert_eq!(e.elec_load_iel_raw, 380);
+                assert_eq!(e.regen_power_iel_raw, 0xFFFF);
+                assert_eq!(e.cap_soc_pct_warn, 0xFF);
+            }
+            other => panic!("unexpected eco action: {other:?}"),
+        }
+
+        let pt = parse_command(&[
+            "powertrain",
+            "--rpm",
+            "2450",
+            "--speed",
+            "88.5",
+            "--coolant",
+            "89",
+            "--odo",
+            "123456",
+            "--ambient",
+            "21",
+        ])
+        .expect("parse powertrain");
+        match pt {
+            SimAction::Inject(SimInject::Powertrain(p)) => {
+                assert_eq!(p.engine_rpm, Some(2450));
+                assert_eq!(p.pcm_speed_kph_x100, Some(8850));
+                assert_eq!(p.coolant_temp_c, Some(89));
+                assert_eq!(p.odometer_km, Some(123_456));
+                assert_eq!(p.ambient_temp_c, Some(21));
+                assert_eq!(p.fuel_level_raw, None);
+            }
+            other => panic!("unexpected powertrain action: {other:?}"),
+        }
+
+        let maint = parse_command(&[
+            "maintenance",
+            "--oil-life",
+            "30",
+            "--oil-warn",
+            "on",
+            "--wrench",
+            "on",
+        ])
+        .expect("parse maintenance");
+        match maint {
+            SimAction::Inject(SimInject::Maintenance(m)) => {
+                assert_eq!(m.oil_life_pct(), Some(30));
+                assert!(m.is_oil_warning_active());
+                assert!(m.is_wrench_active());
+            }
+            other => panic!("unexpected maintenance action: {other:?}"),
+        }
+
+        let ssp = parse_command(&["bt-ssp", "AA:BB:CC:DD:EE:FF", "654321", "Demo", "Phone"])
+            .expect("parse bt-ssp");
+        assert_eq!(
+            ssp,
+            SimAction::Inject(SimInject::BtSsp {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+                name: "Demo Phone".to_string(),
+                passkey: 654_321,
+                clear: false,
+            })
+        );
+        let ssp_clr = parse_command(&["bt-ssp", "clear"]).expect("parse bt-ssp clear");
+        assert_eq!(
+            ssp_clr,
+            SimAction::Inject(SimInject::BtSsp {
+                address: String::new(),
+                name: String::new(),
+                passkey: 0,
+                clear: true,
+            })
+        );
+
+        let dev = parse_command(&["bt-device", "AA:BB:CC:DD:EE:FF", "Pixel", "connected"])
+            .expect("parse bt-device");
+        assert_eq!(
+            dev,
+            SimAction::Inject(SimInject::BtDevices(vec![BluetoothDevice {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+                name: "Pixel".to_string(),
+                connected: true,
+                connecting: false,
+            }]))
+        );
+        assert_eq!(
+            parse_command(&["bt-device", "clear"]).expect("parse bt-device clear"),
+            SimAction::Inject(SimInject::BtDevices(Vec::new()))
+        );
+
+        // Verify every command in SCRIPT_COMMANDS is recognized by parse_command (not unknown).
+        for doc in SCRIPT_COMMANDS {
+            let err_or_ok = parse_command(&[doc.command]);
+            if let Err(msg) = err_or_ok {
+                assert!(
+                    !msg.starts_with("unknown inject command"),
+                    "SCRIPT_COMMANDS entry `{}` not handled by parse_command: {msg}",
+                    doc.command
+                );
+            }
         }
     }
 }

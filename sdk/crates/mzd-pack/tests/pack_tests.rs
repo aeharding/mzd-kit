@@ -1959,3 +1959,101 @@ protocol_version = 1
 "#;
     assert!(mzd_pack::manifest::parse_guest_manifest(bad_count_toml).is_err());
 }
+
+#[test]
+fn crate_base_minor_drift_warns_for_040_protocol_against_pre_040_base_and_missing_layer_hint() {
+    use mzd_pack::compat::{
+        BaseManifestMeta, CargoSdkDeps, CompatCheckInput, SemVer, check_compatibility,
+    };
+
+    // mzd-protocol 0.4.0 against mzd-kit-base 0.2.0 or 0.3.1 -> CRATE_BASE_MINOR_DRIFT!
+    for base_ver in ["0.2.0", "0.3.1"] {
+        let warns = check_compatibility(&CompatCheckInput {
+            tool_version: SemVer::new(0, 4, 0),
+            guest: None,
+            lock: None,
+            base_meta: Some(&BaseManifestMeta {
+                kit_version: Some(base_ver.to_string()),
+                ..BaseManifestMeta::default()
+            }),
+            cargo_deps: Some(&CargoSdkDeps {
+                source_path: Some(PathBuf::from("Cargo.lock")),
+                mzd_protocol: vec!["0.4.0".to_string()],
+                mzd_dmabuf_egl: vec!["0.4.0".to_string()],
+                mzd_display: vec!["0.4.0".to_string()],
+            }),
+        });
+        assert!(
+            warns.iter().any(|w| w.code == "CRATE_BASE_MINOR_DRIFT"),
+            "expected CRATE_BASE_MINOR_DRIFT for base {base_ver}, got: {warns:?}"
+        );
+    }
+
+    // mzd-protocol 0.4.0 against mzd-kit-base 0.4.0 -> 0 warnings!
+    let ok_040 = check_compatibility(&CompatCheckInput {
+        tool_version: SemVer::new(0, 4, 0),
+        guest: None,
+        lock: None,
+        base_meta: Some(&BaseManifestMeta {
+            kit_version: Some("0.4.0".to_string()),
+            ..BaseManifestMeta::default()
+        }),
+        cargo_deps: Some(&CargoSdkDeps {
+            source_path: Some(PathBuf::from("Cargo.lock")),
+            mzd_protocol: vec!["0.4.0".to_string()],
+            mzd_dmabuf_egl: vec!["0.4.0".to_string()],
+            mzd_display: vec!["0.4.0".to_string()],
+        }),
+    });
+    assert!(
+        ok_040.is_empty(),
+        "expected 0 warnings for 0.4.0+0.4.0: {ok_040:?}"
+    );
+
+    // Missing pinned layer archive produces actionable `--layer <id>=<PATH>` error.
+    let tmp = TempDir::new("missing-layer-hint");
+    let base_tar = make_mock_base_tar(tmp.path(), 4096);
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(&guest_dir).unwrap();
+    fs::write(guest_dir.join("carplay-os"), make_arm32_elf(1024)).unwrap();
+    let guest_toml = guest_dir.join("mzd-guest.toml");
+    fs::write(
+        &guest_toml,
+        "[guest]\nid = \"carplay-os\"\nname = \"CarPlay OS\"\nentrypoint = \"/usr/bin/carplay-os\"\n\n[runtime]\nprotocol_version = 1\n\n[[layers]]\nid = \"cprxd\"\n",
+    )
+    .unwrap();
+    let lock_path = guest_dir.join("mzd-kit.lock");
+    let fake_layer = tmp.path().join("cprxd-0.4.0.tar");
+    fs::write(&fake_layer, b"not-used-after-removal").unwrap();
+    write_lock_for_bundle_and_layers(
+        &base_tar,
+        "0.4.0",
+        "fastboot-emmc-boot1",
+        &[("cprxd".to_string(), fake_layer.clone())],
+        &lock_path,
+    )
+    .unwrap();
+    fs::remove_file(&fake_layer).unwrap();
+
+    let err = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml,
+        lock_path,
+        binary_override: None,
+        base_bundle_override: Some(base_tar),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out"),
+        format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect_err("missing layer archive must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("--layer cprxd=<PATH>"), "got: {msg}");
+    assert!(msg.contains("beside `mzd-kit.lock`"), "got: {msg}");
+}

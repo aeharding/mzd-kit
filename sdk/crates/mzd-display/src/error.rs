@@ -24,11 +24,19 @@ pub enum DisplayError {
     Drm(String),
     /// GBM, EGL, CGL, or OpenGL context / framebuffer setup or presentation failure.
     Gl(String),
+    /// Layer-1 `/run/mzd/hal.sock` protocol or socket error during cooperative DRM handover.
+    Protocol(mzd_protocol::ProtocolError),
 }
 
 impl From<io::Error> for DisplayError {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+impl From<mzd_protocol::ProtocolError> for DisplayError {
+    fn from(err: mzd_protocol::ProtocolError) -> Self {
+        Self::Protocol(err)
     }
 }
 
@@ -53,6 +61,7 @@ impl fmt::Display for DisplayError {
             Self::LibraryLoad(msg) => write!(f, "graphics library load failed: {msg}"),
             Self::Drm(msg) => write!(f, "DRM/KMS error: {msg}"),
             Self::Gl(msg) => write!(f, "GL/EGL/CGL error: {msg}"),
+            Self::Protocol(err) => write!(f, "HAL protocol error: {err}"),
         }
     }
 }
@@ -61,6 +70,7 @@ impl std::error::Error for DisplayError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
+            Self::Protocol(err) => Some(err),
             _ => None,
         }
     }

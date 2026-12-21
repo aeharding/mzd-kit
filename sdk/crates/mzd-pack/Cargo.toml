@@ -7,7 +7,7 @@ repository.workspace = true
 rust-version = "1.88"
 homepage = "https://aeharding.github.io/mzd-kit/"
 readme = "README.md"
-description = "Zero-kernel-compile ~2-second guest overlay packer for mzd-kit FAT32 Live-USB & Split-TOOB images"
+description = "Zero-kernel-compile ~2-second guest overlay packer for mzd-kit FAT32 Live-USB & Two-Stage eMMC images"
 keywords = ["mazda", "automotive", "embedded", "initramfs", "cli"]
 categories = ["command-line-utilities", "development-tools", "embedded"]
 

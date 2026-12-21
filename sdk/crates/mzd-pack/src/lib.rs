@@ -712,7 +712,22 @@ pub fn build_layers_overlay_cpio(
         };
 
         // Fail-closed SHA-256 verification BEFORE decompressing or parsing any untrusted byte!
-        let raw = read_regular_no_symlink(&archive_path, tar::MAX_BASE_TAR_BYTES)?;
+        let raw = read_regular_no_symlink(&archive_path, tar::MAX_BASE_TAR_BYTES).map_err(|e| {
+            if matches!(
+                fs::symlink_metadata(&archive_path),
+                Err(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+            ) {
+                PackError::Io(format!(
+                    "layer `{}` archive not found at {} — pass `--layer {}=<PATH>` (or place `{}` beside `mzd-kit.lock`)",
+                    spec.id,
+                    archive_path.display(),
+                    spec.id,
+                    locked.bundle.display()
+                ))
+            } else {
+                e
+            }
+        })?;
         let actual_sha = sha256_bytes(&raw);
         if actual_sha != locked.sha256 {
             return Err(PackError::Integrity(format!(

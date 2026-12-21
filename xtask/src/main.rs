@@ -10,6 +10,8 @@
 //!    - `docs/CAPABILITIES.md`
 //!    - `docs/PROTOCOL_V1.md`
 //!    - `docs/VIP_SPI_MAP.md`
+//!    - `docs/RUST_SDK.md`
+//!    - `docs/BUILD_AN_OS.md`
 //!    - `docs/site/index.html`
 //! 3. Enforces global Markdown relative link & GitHub heading-anchor integrity, retired/wrong
 //!    hardware token bans, and inclusive wire-range notation (`..=`) across VIP/bus specs.
@@ -17,13 +19,18 @@
 
 #![forbid(unsafe_code)]
 
+mod rust_sdk_doc;
+
+use mzd_check::elf::ELF_CHECK_RULES;
 use mzd_hal_mazda_gen1::vip_catalog::{VipDirection, VipDomain, VipProvenance, VIP_MSG_CATALOG};
+use mzd_pack::manifest::GUEST_TOML_SCHEMA;
 use mzd_protocol::{
     audio_eq_param_meta, capability_entry, hal_opcode_meta, state_shm_field_meta,
     state_shm_flag_meta, vehicle_setting_key_meta, CapabilityDomain, CapabilityEntry,
     VerificationStatus, WireRef, ALL_AUDIO_EQ_PARAMS, ALL_CAPABILITIES, ALL_HAL_OPCODES,
     ALL_STATE_SHM_FIELDS, ALL_STATE_SHM_FLAGS, ALL_VEHICLE_SETTING_KEYS,
 };
+use mzd_vm::inject::SCRIPT_COMMANDS;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -96,7 +103,7 @@ fn run_docs(check_only: bool) -> ExitCode {
 
     if check_only {
         println!(
-            "xtask docs --check: OK (all evidence, links, anchors & hygiene lints verified; 0 drifted regions across 4 files)"
+            "xtask docs --check: OK (all evidence, links, anchors & hygiene lints verified; 0 drifted regions across 6 files)"
         );
     } else if changed.is_empty() {
         println!("xtask docs: already up to date (0 files modified)");
@@ -653,6 +660,22 @@ fn verify_markdown_links_and_anchors(root: &Path, md_files: &[PathBuf]) -> Resul
     }
 }
 
+fn contains_exact_token(line: &str, token: &str) -> bool {
+    let bytes = line.as_bytes();
+    let tlen = token.len();
+    for (idx, _) in line.match_indices(token) {
+        let before_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let after_idx = idx + tlen;
+        let after_ok = after_idx >= bytes.len()
+            || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_retired_tokens_in_text(rel_path: &str, text: &str) -> Vec<String> {
     let mut errors = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -683,8 +706,61 @@ fn check_retired_tokens_in_text(rel_path: &str, text: &str) -> Vec<String> {
                 "{rel_path}:{line_no}: stale schema range `VehicleSettingKey` `0..=10` (current schema is `0..=31`)"
             ));
         }
+        if !rel_path.starts_with("boot/") && lower.contains("split-toob") {
+            errors.push(format!(
+                "{rel_path}:{line_no}: retired layout token `Split-TOOB` (replaced by Two-Stage `p3`/`p4` + Live-USB)"
+            ));
+        }
+        for bogus in ["M take", "M untake", "M keyframe"] {
+            if contains_exact_token(line, bogus) {
+                errors.push(format!(
+                    "{rel_path}:{line_no}: retired/bogus hid.sock token `{bogus}` (mode/keyframe commands live on `/run/cprxd/control.sock`)"
+                ));
+            }
+        }
+        if lower.contains("--debug-udp") {
+            errors.push(format!(
+                "{rel_path}:{line_no}: retired cprxd flag `--debug-udp` (removed from `cprxd`)"
+            ));
+        }
     }
     errors
+}
+
+fn check_hello_cmu_readme_dep_honesty(cargo_toml: &str, readme: &str) -> Vec<String> {
+    let mut in_deps = false;
+    let mut third_party = Vec::new();
+    for raw in cargo_toml.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = &line[1..line.len() - 1].trim();
+            in_deps = *sec == "dependencies" || sec.ends_with(".dependencies");
+            continue;
+        }
+        if in_deps {
+            if let Some((k, _)) = line.split_once('=') {
+                let dep = k.trim();
+                if dep != "libc" && !dep.starts_with("mzd-") {
+                    third_party.push(dep.to_string());
+                }
+            }
+        }
+    }
+    if third_party.is_empty() {
+        return Vec::new();
+    }
+    let normalized = readme.replace('`', "").to_ascii_lowercase();
+    if normalized.contains("zero external crates beyond libc") {
+        vec![format!(
+            "sdk/templates/hello-cmu/README.md claims `zero external crates beyond libc` while Cargo.toml depends on third-party crate(s): {}",
+            third_party.join(", ")
+        )]
+    } else {
+        Vec::new()
+    }
 }
 
 fn check_ambiguous_wire_ranges_in_text(rel_path: &str, text: &str) -> Vec<String> {
@@ -795,6 +871,20 @@ fn verify_doc_hygiene(root: &Path) -> Result<(), Vec<String>> {
         match fs::read_to_string(&full) {
             Ok(text) => errors.extend(check_ambiguous_wire_ranges_in_text(rel, &text)),
             Err(e) => errors.push(format!("failed to read {rel}: {e}")),
+        }
+    }
+
+    // Verify hello-cmu/README.md does not claim "zero external crates beyond libc" when third-party deps exist.
+    let hello_cargo = root.join("sdk/templates/hello-cmu/Cargo.toml");
+    let hello_readme = root.join("sdk/templates/hello-cmu/README.md");
+    if hello_cargo.is_file() && hello_readme.is_file() {
+        match (
+            fs::read_to_string(&hello_cargo),
+            fs::read_to_string(&hello_readme),
+        ) {
+            (Ok(c), Ok(r)) => errors.extend(check_hello_cmu_readme_dep_honesty(&c, &r)),
+            (Err(e), _) => errors.push(format!("failed to read {}: {e}", hello_cargo.display())),
+            (_, Err(e)) => errors.push(format!("failed to read {}: {e}", hello_readme.display())),
         }
     }
 
@@ -984,7 +1074,11 @@ fn verify_all_evidence_and_links(root: &Path) -> Result<(), Vec<String>> {
 }
 
 fn sync_generated_docs(root: &Path, check_only: bool) -> Result<Vec<String>, Vec<String>> {
-    let targets: [(&str, Vec<(&str, String)>); 4] = [
+    let sdk_protocol = rust_sdk_doc::render_rust_sdk_protocol_md(root).map_err(|e| vec![e])?;
+    let sdk_display = rust_sdk_doc::render_rust_sdk_display_md(root).map_err(|e| vec![e])?;
+    let sdk_dmabuf = rust_sdk_doc::render_rust_sdk_dmabuf_md(root).map_err(|e| vec![e])?;
+
+    let targets: [(&str, Vec<(&str, String)>); 6] = [
         (
             "docs/CAPABILITIES.md",
             vec![
@@ -1011,6 +1105,22 @@ fn sync_generated_docs(root: &Path, check_only: bool) -> Result<Vec<String>, Vec
         (
             "docs/VIP_SPI_MAP.md",
             vec![("vip-catalog-summary", render_vip_catalog_summary_md())],
+        ),
+        (
+            "docs/RUST_SDK.md",
+            vec![
+                ("rust-sdk-mzd-protocol", sdk_protocol),
+                ("rust-sdk-mzd-display", sdk_display),
+                ("rust-sdk-mzd-dmabuf-egl", sdk_dmabuf),
+            ],
+        ),
+        (
+            "docs/BUILD_AN_OS.md",
+            vec![
+                ("mzd-vm-script-dsl", render_mzd_vm_script_dsl_md()),
+                ("mzd-guest-toml-schema", render_mzd_guest_toml_schema_md()),
+                ("mzd-check-elf-rules", render_mzd_check_elf_rules_md()),
+            ],
         ),
         (
             "docs/site/index.html",
@@ -1062,6 +1172,20 @@ fn sync_generated_docs(root: &Path, check_only: bool) -> Result<Vec<String>, Vec
             } else {
                 changed.push(rel_path.to_string());
             }
+        }
+    }
+
+    // Verify hello-cmu/README.md does not claim "zero external crates beyond libc" when third-party deps exist.
+    let hello_cargo = root.join("sdk/templates/hello-cmu/Cargo.toml");
+    let hello_readme = root.join("sdk/templates/hello-cmu/README.md");
+    if hello_cargo.is_file() && hello_readme.is_file() {
+        match (
+            fs::read_to_string(&hello_cargo),
+            fs::read_to_string(&hello_readme),
+        ) {
+            (Ok(c), Ok(r)) => errors.extend(check_hello_cmu_readme_dep_honesty(&c, &r)),
+            (Err(e), _) => errors.push(format!("failed to read {}: {e}", hello_cargo.display())),
+            (_, Err(e)) => errors.push(format!("failed to read {}: {e}", hello_readme.display())),
         }
     }
 
@@ -1529,6 +1653,57 @@ fn render_vip_catalog_summary_md() -> String {
         out,
         "| **Total** | **`{total}`** | **`{rx}`** | **`{tx}`** | **`{bidi}`** | **`{verified}`** | **`{observed}`** | **`{decoded_static}`** | **`{unknown}`** | **`{car_observed}`** |"
     );
+    out
+}
+
+fn render_mzd_vm_script_dsl_md() -> String {
+    let mut out = String::new();
+    out.push_str("| Command | Syntax | Summary |\n");
+    out.push_str("| --- | --- | --- |\n");
+    for c in SCRIPT_COMMANDS {
+        let _ = writeln!(
+            out,
+            "| `{}` | `{}` | {} |",
+            escape_md_cell(c.command),
+            escape_md_cell(c.syntax),
+            escape_md_cell(c.summary),
+        );
+    }
+    out
+}
+
+fn render_mzd_guest_toml_schema_md() -> String {
+    let mut out = String::new();
+    out.push_str("| Section | Key | Type | Required | Description |\n");
+    out.push_str("| --- | --- | --- | --- | --- |\n");
+    for f in GUEST_TOML_SCHEMA {
+        let req = if f.required { "Yes" } else { "No" };
+        let _ = writeln!(
+            out,
+            "| `{}` | `{}` | `{}` | {} | {} |",
+            escape_md_cell(f.section),
+            escape_md_cell(f.key),
+            escape_md_cell(f.ty),
+            req,
+            escape_md_cell(f.description),
+        );
+    }
+    out
+}
+
+fn render_mzd_check_elf_rules_md() -> String {
+    let mut out = String::new();
+    out.push_str("| Rule | Enforced Requirement | Common Pitfall |\n");
+    out.push_str("| --- | --- | --- |\n");
+    for r in ELF_CHECK_RULES {
+        let _ = writeln!(
+            out,
+            "| **{}** | {} | {} |",
+            escape_md_cell(r.rule),
+            escape_md_cell(r.requirement),
+            escape_md_cell(r.common_pitfall),
+        );
+    }
     out
 }
 
@@ -2075,13 +2250,33 @@ line1: quad-core Cortex-A9\n\
 line2: paired with MAX9260 deserializer\n\
 line3: MAX9265 deserializer\n\
 line4: legacy 5 s escape hatch\n\
-line5: VehicleSettingKey 0..=10\n";
+line5: VehicleSettingKey 0..=10\n\
+line6: Split-TOOB dual-boot\n\
+line7: send `M take` on hid.sock\n\
+line8: send M untake and M keyframe\n\
+line9: pass --debug-udp to cprxd\n";
         let errs = check_retired_tokens_in_text("docs/bad.md", bad);
         assert_eq!(
             errs.len(),
-            5,
-            "expected 5 retired-token errors, got: {errs:?}"
+            10,
+            "expected 10 retired-token errors, got: {errs:?}"
         );
+        // Ensure `DRM takeover` never false-positives on `M take`.
+        assert!(check_retired_tokens_in_text("docs/ok.md", "DRM takeover active").is_empty());
+
+        // hello-cmu dependency honesty lint.
+        let cargo_with_ab =
+            "[dependencies]\nab_glyph = \"0.2\"\nlibc = \"0.2\"\nmzd-protocol = { path = \"x\" }\n";
+        assert!(!check_hello_cmu_readme_dep_honesty(
+            cargo_with_ab,
+            "Built with **zero external crates beyond `libc`**."
+        )
+        .is_empty());
+        assert!(check_hello_cmu_readme_dep_honesty(
+            cargo_with_ab,
+            "Uses `ab_glyph` for anti-aliased typography."
+        )
+        .is_empty());
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub mod drm_common;
 pub mod error;
 #[cfg(feature = "gl")]
 pub mod gl;
+pub mod yield_ctrl;
 
 pub use display::Display;
 pub use drm_common::{
@@ -45,6 +46,7 @@ pub use drm_common::{
 pub use error::DisplayError;
 #[cfg(feature = "gl")]
 pub use gl::{GlConfig, GlDisplay};
+pub use yield_ctrl::{CooperativeDrmYield, DrmMasterControl};
 
 #[cfg(test)]
 mod tests {

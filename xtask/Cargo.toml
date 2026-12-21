@@ -3,10 +3,13 @@ name = "xtask"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+rust-version = "1.88"
 publish = false
 description = "Workspace automation & single-source-of-truth doc generation/drift checks for mzd-kit"
 
 [dependencies]
+mzd-check = { path = "../sdk/crates/mzd-check" }
 mzd-hal-mazda-gen1 = { path = "../mzdd/crates/mzd-hal-mazda-gen1" }
+mzd-pack = { path = "../sdk/crates/mzd-pack" }
 mzd-protocol = { path = "../sdk/crates/mzd-protocol" }
+mzd-vm = { path = "../sdk/crates/mzd-vm", default-features = false }

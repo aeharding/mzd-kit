@@ -42,7 +42,8 @@ Paste into **Claude Code**, **Codex**, or **Antigravity**:
 | **[`docs/FACTORY_RECOVERY.md`](docs/FACTORY_RECOVERY.md)** | Power-cut impact matrix & complete 3-path recovery guide (`MZD_RECOVERY/` USB Resume, `Hold Back` → `Restore Factory`, and official Mazda `.up` firmware recovery) |
 | **[`docs/SAFETY_AND_RELIABILITY.md`](docs/SAFETY_AND_RELIABILITY.md)** | Brick-risk engineering, atomic 3-step `/dev/ffx00` cutover (`1.85 s` Stage 1), `MZB1 v2`, kernel `0010` + 4 Storage Guards (`>= 11.0 V`), honest hardware matrix & DPS-150 bench power-cut receipts |
 | **[`docs/CAPABILITIES.md`](docs/CAPABILITIES.md)** | Plain-English capability catalog — what your OS and your Mazda can exchange, with honest verification status and known gaps |
-| **[`docs/BUILD_AN_OS.md`](docs/BUILD_AN_OS.md)** | Single entry point for humans & AI agents (starter template, capability map, `mzd-vm` → `mzd-check` → `mzd-pack`) |
+| **[`docs/BUILD_AN_OS.md`](docs/BUILD_AN_OS.md)** | Single entry point for humans & AI agents (2D & GLES2 starter templates, capability map, `mzd-vm` → `mzd-check` → `mzd-pack`) |
+| **[`docs/RUST_SDK.md`](docs/RUST_SDK.md)** | Compiler-synced Rust SDK API reference & cookbook (`mzd-protocol`, `mzd-display`, `mzd-dmabuf-egl`) |
 | **[`docs/PROTOCOL_V1.md`](docs/PROTOCOL_V1.md)** | Exact zero-JSON binary `/run/mzd/*` C-ABI (`sdk/include/mzd.h` & `mzd-protocol`) |
 | **[`docs/VIP_SPI_MAP.md`](docs/VIP_SPI_MAP.md)** | Complete Renesas VIP SPI wire reference (`0x0002..=0x0245`, `310` cataloged MsgIDs) across powertrain, IMU, i-ELOOP, settings, HUD, audio/radio & diagnostics |
 | **[`docs/BOARD_BUS_MAP.md`](docs/BOARD_BUS_MAP.md)** | Complete physical bus & GPIO map: Display MCU UART1, GNSS UART3 (Teseo II vs WCP u-blox `NEO-M8L`), TAU RS-485 UART5, Audio SSI/I2C & USB FlexConnect |

@@ -22,11 +22,11 @@ use docker::{
 use inject::{parse_command, parse_script, run_actions, run_actions_cancelable, send_action};
 use mzd_protocol::{
     AckStatus, DISPLAY_SHM_FILE, DisplayShmHost, ENV_SIM_DISPLAY_SHM, HAL_SOCK_FILE, HEALTHY_FILE,
-    HalClient, HalCommand, HalEvent, HalFrame, MzdFlags, MzdStateShm, StateShmReader,
+    HalClient, HalCommand, HalEvent, HalFrame, MzdFlags, MzdStateShm, SimInject, StateShmReader,
     endpoint_path,
 };
 use render::{FrameSource, capture_screenshot};
-use sim_server::SimServerHandle;
+use sim_server::{SimServerHandle, SimServerOptions};
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -54,6 +54,8 @@ pub struct VmConfig {
     pub guest_cmd: Vec<String>,
     pub docker: Option<DockerRunSpec>,
     pub dry_run: bool,
+    /// Initial amplifier profile (`true` = Bose, `false` = Standard; CLI `--bose <on|off>`).
+    pub bose_amp: bool,
 }
 
 /// RAII child reaper: guarantees every spawned child is killed and reaped with `.wait()`.
@@ -369,10 +371,23 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             .map_err(|e| format!("failed to launch mzdd-sim ({}): {e}", sim_bin.display()))?;
         let guard = ChildGuard::new(child);
         wait_for_run_dir_ready(&cfg.run_dir, Duration::from_secs(3))?;
+        if !cfg.bose_amp {
+            send_action(
+                &cfg.run_dir,
+                &inject::SimAction::Inject(SimInject::AmpProfile { bose_amp: false }),
+                2000,
+            )?;
+        }
         SimBackend::External(guard)
     } else {
-        let handle = SimServerHandle::start(&cfg.run_dir)
-            .map_err(|e| format!("failed to start built-in virtual CMU server: {e}"))?;
+        let handle = SimServerHandle::start_with_options(
+            &cfg.run_dir,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            SimServerOptions {
+                bose_amp: cfg.bose_amp,
+            },
+        )
+        .map_err(|e| format!("failed to start built-in virtual CMU server: {e}"))?;
         SimBackend::Builtin(handle)
     };
 

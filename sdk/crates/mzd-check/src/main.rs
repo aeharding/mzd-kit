@@ -327,6 +327,24 @@ fn cmd_package(args: &[String]) -> i32 {
         eprintln!("MZD_COMPAT_WARN: {w}");
     }
 
+    if let Some(ref lock) = loaded_lock {
+        let missing_layers: Vec<&str> = guest
+            .layers
+            .iter()
+            .filter(|spec| !spec.optional && !lock.layers.iter().any(|l| l.id == spec.id))
+            .map(|spec| spec.id.as_str())
+            .collect();
+        if !missing_layers.is_empty() {
+            for id in &missing_layers {
+                eprintln!(
+                    "MZD_CHECK_PKG_FAIL: required [[layers]] `{id}` declared in {} is not pinned in mzd-kit.lock — re-run `mzd-pack lock ... --layer {id}=<PATH>`",
+                    mpath.display()
+                );
+            }
+            return 1;
+        }
+    }
+
     let resolved = match guest.resolve_binary(base_dir, binary_override.as_deref()) {
         Ok(r) => r,
         Err(e) => {
