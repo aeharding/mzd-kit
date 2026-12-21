@@ -427,7 +427,7 @@ impl MzdCoreEngine {
         }
         let mut oem = OemControls::new(oem_policy);
         if hud_equipped == Some(true) || oem.policy.hud_support == CapabilitySupport::Verified {
-            let _ = oem.sync_hud_settings(true, None);
+            let _ = oem.sync_hud_settings(true, None, 0);
         }
         let power = PowerSupervisor::new(cfg.power);
         let tuner = TunerController::with_region(cfg.region);
@@ -2404,7 +2404,9 @@ impl MzdCoreEngine {
                     let hud_effective = self.hud_equipped == Some(true)
                         || (self.cfg.hud_live_tx_forced
                             && self.oem.policy.hud_support == CapabilitySupport::Verified);
-                    let vs_hud = self.oem.sync_hud_settings(hud_effective, self.hud_type);
+                    let vs_hud = self
+                        .oem
+                        .sync_hud_settings(hud_effective, self.hud_type, now_ms);
                     if vs_hud.hello_changed
                         || (self.oem.policy.hud_support, self.oem.policy.hud_live_tx)
                             != prev_hud_caps
@@ -3501,7 +3503,7 @@ impl MzdCoreEngine {
                         AckStatus::DisabledByPolicy,
                         "hud live TX disabled by policy",
                     )
-                } else if self.power.ignition == IgnitionState::Off
+                } else if self.power.ignition != IgnitionState::Run
                     || !self.power.acc_on
                     || self.power.stealth_dark
                     || self.power.quiescing
@@ -3553,7 +3555,7 @@ impl MzdCoreEngine {
                 Err(status) => err_ack(status, "hud clear rejected"),
             },
             HalCommand::SetVehicleSetting { key_id, key, value } => {
-                let ignition_active = self.power.ignition != IgnitionState::Off
+                let ignition_active = self.power.ignition == IgnitionState::Run
                     && self.power.acc_on
                     && !self.power.stealth_dark
                     && !self.power.quiescing;

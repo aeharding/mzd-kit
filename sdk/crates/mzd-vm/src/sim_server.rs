@@ -1491,7 +1491,7 @@ impl ApiMockState {
             HalCommand::SetHudBrightness { percent } => {
                 if rev {
                     err_ack(AckStatus::InhibitedByReverse, "hud inhibited in reverse")
-                } else if self.ignition == IgnitionState::Off
+                } else if self.ignition != IgnitionState::Run
                     || !self.acc_on
                     || self.stealth_dark
                     || self.quiescing
@@ -1544,7 +1544,7 @@ impl ApiMockState {
                     } else {
                         VehicleSettingKey::from_key_str(&key)
                     };
-                    let ignition_active = self.ignition != IgnitionState::Off
+                    let ignition_active = self.ignition == IgnitionState::Run
                         && self.acc_on
                         && !self.stealth_dark
                         && !self.quiescing;
@@ -2853,6 +2853,37 @@ mod tests {
             170,
         );
         assert_eq!(ack_mm.status, AckStatus::BadRequest);
+        // IgnitionState::Acc (IG1 OFF) and IgnitionState::Start (cranking) must both fail closed!
+        st.speed_kph_x10 = 0;
+        for blocked_ign in [IgnitionState::Off, IgnitionState::Acc, IgnitionState::Start] {
+            st.ignition = blocked_ign;
+            let (ack_vs, step_vs) = st.handle_command(
+                HalCommand::SetVehicleSetting {
+                    key_id: VehicleSettingKey::HudHeight,
+                    key: String::new(),
+                    value: VehicleSettingValue::Int(0),
+                },
+                1,
+                None,
+                172,
+            );
+            assert_eq!(
+                ack_vs.status,
+                AckStatus::BlockedByInterlock,
+                "SetVehicleSetting must block in {blocked_ign:?}"
+            );
+            assert!(step_vs.broadcast.is_empty());
+            let (ack_hb_blk, step_hb_blk) =
+                st.handle_command(HalCommand::SetHudBrightness { percent: 50 }, 1, None, 174);
+            assert_eq!(
+                ack_hb_blk.status,
+                AckStatus::BlockedByInterlock,
+                "SetHudBrightness must block in {blocked_ign:?}"
+            );
+            assert!(step_hb_blk.broadcast.is_empty());
+        }
+        st.ignition = IgnitionState::Run;
+
         set_reverse(&mut st, true, 180);
         let (ack_rev, _) = st.handle_command(
             HalCommand::SetVehicleSetting {

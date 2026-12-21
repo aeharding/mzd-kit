@@ -7316,26 +7316,97 @@ mod tests {
         );
         assert_eq!(ack_mv_unit.status, AckStatus::Ok);
 
-        // Back to parked, then Ignition Off -> BlockedByInterlock for BOTH chassis and HUD!
+        // Back to parked, then Off / Acc (IG1 OFF) / Start (cranking) -> BlockedByInterlock & 0 bus_tx
+        // for BOTH SetVehicleSetting and SetHudBrightness!
         let _ = eng.on_bus_events(
-            &[
-                HwBusEvent::WheelSpeed {
-                    speed_kph_x10: 0,
-                    gear: VehicleGear::Park,
-                },
-                HwBusEvent::IgnitionChanged(IgnitionState::Off),
-            ],
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 0,
+                gear: VehicleGear::Park,
+            }],
             1_160,
         );
-        let (ack_ig_off, _) = eng.handle_command(
-            HalCommand::SetVehicleSetting {
-                key_id: VehicleSettingKey::HudHeight,
-                key: String::new(),
-                value: Int(0),
-            },
-            1_170,
+        for (idx, blocked_ign) in [IgnitionState::Off, IgnitionState::Acc, IgnitionState::Start]
+            .iter()
+            .enumerate()
+        {
+            let ts = 1_165 + idx as u64 * 4;
+            let _ = eng.on_bus_events(&[HwBusEvent::IgnitionChanged(*blocked_ign)], ts);
+            let (ack_vs, out_vs) = eng.handle_command(
+                HalCommand::SetVehicleSetting {
+                    key_id: VehicleSettingKey::HudHeight,
+                    key: String::new(),
+                    value: Int(0),
+                },
+                ts + 1,
+            );
+            assert_eq!(
+                ack_vs.status,
+                AckStatus::BlockedByInterlock,
+                "SetVehicleSetting must fail closed in {blocked_ign:?}"
+            );
+            assert!(out_vs.bus_tx.is_empty());
+            let (ack_hb_blk, out_hb_blk) =
+                eng.handle_command(HalCommand::SetHudBrightness { percent: 50 }, ts + 2);
+            assert_eq!(
+                ack_hb_blk.status,
+                AckStatus::BlockedByInterlock,
+                "SetHudBrightness must fail closed in {blocked_ign:?}"
+            );
+            assert!(out_hb_blk.bus_tx.is_empty());
+        }
+
+        // Pre-discovery 0x0134 (hud_active=false) arriving BEFORE 0x0124 (hud_equipped=true)
+        // must hydrate & emit HudActive=false when 0x0124 confirms HUD equipment!
+        let mut pre_eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let pre_134_off: [u8; 14] = [
+            0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let pre_134_evs = link.handle_rx(VipMessage::new(MSG_HEC_DISP_STATUS, &pre_134_off), 1_400);
+        let pre_step = pre_eng.on_bus_events(&pre_134_evs, 1_400);
+        assert!(!pre_step.broadcast_hello);
+        assert!(
+            pre_step
+                .hal_events
+                .iter()
+                .all(|e| !matches!(e, HalEvent::VehicleSetting { .. })),
+            "pre-discovery 0x0134 must emit zero VehicleSetting events before 0x0124"
         );
-        assert_eq!(ack_ig_off.status, AckStatus::BlockedByInterlock);
+        assert_eq!(pre_eng.build_hello().verified_bcm_mask, 0);
+        let golden_124: [u8; 16] = [
+            0xff, 0x3f, 0x04, 0x02, 0x00, 0x02, 0x00, 0x00, 0x0e, 0x01, 0x01, 0x19, 0x03, 0x00,
+            0x01, 0x00,
+        ];
+        let post_124_evs = link.handle_rx(VipMessage::new(MSG_HEC_DISP_CONFIG, &golden_124), 1_450);
+        let post_step = pre_eng.on_bus_events(&post_124_evs, 1_450);
+        assert!(post_step.broadcast_hello);
+        assert!(
+            post_step.hal_events.iter().any(|e| matches!(
+                e,
+                HalEvent::VehicleSetting {
+                    key_id: VehicleSettingKey::HudActive,
+                    value: Bool(false),
+                    ..
+                }
+            )),
+            "0x0134 hud_active=false arriving before 0x0124 must hydrate & emit once 0x0124 proves HUD"
+        );
+        // Same pre-discovery 0x0134 followed by non-HUD 0x0124 (p[9]=0) must emit ZERO HUD settings!
+        let mut no_hud_eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let _ = no_hud_eng.on_bus_events(&pre_134_evs, 1_460);
+        let mut no_hud_124 = golden_124;
+        no_hud_124[9] = 0x00;
+        let no_hud_evs = link.handle_rx(VipMessage::new(MSG_HEC_DISP_CONFIG, &no_hud_124), 1_470);
+        let no_hud_step = no_hud_eng.on_bus_events(&no_hud_evs, 1_470);
+        assert!(no_hud_step.hal_events.iter().all(|e| !matches!(
+            e,
+            HalEvent::VehicleSetting { key_id, .. } if key_id.is_hud()
+        )));
+        assert_eq!(
+            no_hud_eng.build_hello().verified_bcm_mask & VehicleSettingKey::HudActive.mask_bit(),
+            0
+        );
 
         // Reverse -> InhibitedByReverse!
         let _ = eng.on_bus_events(&[HwBusEvent::IgnitionChanged(IgnitionState::Run)], 1_180);

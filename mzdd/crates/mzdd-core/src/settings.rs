@@ -713,6 +713,11 @@ pub struct VehicleSettingsController {
     hud_equipped: bool,
     hud_type: Option<u8>,
     hud_rotation_nonzero_seen: bool,
+    last_hud_active: Option<bool>,
+    last_hud_height_raw: Option<u8>,
+    last_hud_brightness_raw: Option<u8>,
+    last_hud_calibration_raw: Option<u8>,
+    last_hud_auto_brightness_raw: Option<u8>,
     last_hud_rotation_raw: Option<u8>,
     bcm_live_tx: bool,
     hud_live_tx: bool,
@@ -738,6 +743,11 @@ impl VehicleSettingsController {
             hud_equipped: false,
             hud_type: None,
             hud_rotation_nonzero_seen: false,
+            last_hud_active: None,
+            last_hud_height_raw: None,
+            last_hud_brightness_raw: None,
+            last_hud_calibration_raw: None,
+            last_hud_auto_brightness_raw: None,
             last_hud_rotation_raw: None,
             bcm_live_tx,
             hud_live_tx,
@@ -806,13 +816,16 @@ impl VehicleSettingsController {
     ///
     /// - When `hud_equipped == true`: promotes `HudHeight`, `HudBrightness`, `HudActive`,
     ///   `HudAutoBrightness`, `HudCalibration` (plus `HudTilt` strictly when WHUD/J78
-    ///   `hud_type == Some(2)` or verified non-zero rotation RX has been seen).
+    ///   `hud_type == Some(2)` or verified non-zero rotation RX has been seen) and hydrates any
+    ///   unpopulated promoted HUD keys from cached pre-discovery RX frames (`0x0134`, `0x0115`,
+    ///   `0x0161`, `0x0177`, `0x0178`, `0x0124 b12`).
     /// - When `hud_equipped == false`: removes all HUD setting descriptors cleanly.
     pub fn sync_hud_equipment(
         &mut self,
         hud_equipped: bool,
         hud_type: Option<u8>,
         hud_live_tx: bool,
+        now_ms: u64,
     ) -> VehicleSettingsStep {
         let mut out = VehicleSettingsStep::default();
         self.hud_equipped = hud_equipped;
@@ -825,6 +838,40 @@ impl VehicleSettingsController {
             for key in HUD_BASE_KEYS {
                 self.promote_key(key, &mut out);
             }
+            if let Some(active) = self.last_hud_active {
+                if !self.values.contains_key(&VehicleSettingKey::HudActive) {
+                    self.record_rx_value(
+                        VehicleSettingKey::HudActive,
+                        VehicleSettingValue::Bool(active),
+                        now_ms,
+                        &mut out,
+                    );
+                }
+            }
+            let cached_raws: [(VehicleSettingKey, Option<u8>); 4] = [
+                (VehicleSettingKey::HudHeight, self.last_hud_height_raw),
+                (
+                    VehicleSettingKey::HudBrightness,
+                    self.last_hud_brightness_raw,
+                ),
+                (
+                    VehicleSettingKey::HudCalibration,
+                    self.last_hud_calibration_raw,
+                ),
+                (
+                    VehicleSettingKey::HudAutoBrightness,
+                    self.last_hud_auto_brightness_raw,
+                ),
+            ];
+            for (key, raw_opt) in cached_raws {
+                if let Some(raw) = raw_opt {
+                    if !self.values.contains_key(&key) {
+                        if let Some(val) = decode_setting_wire(key, raw, None) {
+                            self.record_rx_value(key, val, now_ms, &mut out);
+                        }
+                    }
+                }
+            }
             let allow_tilt = self.hud_type == Some(2) || self.hud_rotation_nonzero_seen;
             if allow_tilt {
                 self.promote_key(VehicleSettingKey::HudTilt, &mut out);
@@ -833,7 +880,7 @@ impl VehicleSettingsController {
                         if let Some(val) =
                             decode_setting_wire(VehicleSettingKey::HudTilt, raw, None)
                         {
-                            self.record_rx_value(VehicleSettingKey::HudTilt, val, 0, &mut out);
+                            self.record_rx_value(VehicleSettingKey::HudTilt, val, now_ms, &mut out);
                         }
                     }
                 }
@@ -1050,6 +1097,24 @@ impl VehicleSettingsController {
         }
 
         // 4. HUD RX fields (`0x0124 b6/b12`, `0x0134 b8/b9`, `0x0115`/`0x0161`/`0x0177`/`0x0178`)
+        // Always cache pre-discovery HUD readbacks BEFORE `if self.hud_equipped` so a change-only
+        // `0x0134` (`hud_active = false`) or 1-byte readback arriving before `0x0124` is hydrated
+        // immediately once `0x0124` confirms `hud_equipped == true` (and ignored when `false`).
+        if let Some(active) = delta.hud_active {
+            self.last_hud_active = Some(active);
+        }
+        if let Some(raw) = delta.hud_height_raw {
+            self.last_hud_height_raw = Some(raw);
+        }
+        if let Some(raw) = delta.hud_brightness_raw {
+            self.last_hud_brightness_raw = Some(raw);
+        }
+        if let Some(raw) = delta.hud_calibration_raw {
+            self.last_hud_calibration_raw = Some(raw);
+        }
+        if let Some(raw) = delta.hud_auto_brightness_raw {
+            self.last_hud_auto_brightness_raw = Some(raw);
+        }
         let mut resync_hud = false;
         if let Some(t) = delta.hud_type {
             if self.hud_type != Some(t) {
@@ -1065,7 +1130,7 @@ impl VehicleSettingsController {
             }
         }
         if resync_hud && self.hud_equipped {
-            let hud_step = self.sync_hud_equipment(true, self.hud_type, self.hud_live_tx);
+            let hud_step = self.sync_hud_equipment(true, self.hud_type, self.hud_live_tx, now_ms);
             out.hello_changed |= hud_step.hello_changed;
             out.newly_discovered.extend(hud_step.newly_discovered);
             out.events.extend(hud_step.events);
@@ -1637,7 +1702,7 @@ mod tests {
 
         // 2. WHUD HudTilt gating: hidden on Mono ADD (hud_type=0, rot=0); promoted + hydrated on hud_type=2!
         ctrl.sync_policy(true, true);
-        let h1 = ctrl.sync_hud_equipment(true, Some(0), true);
+        let h1 = ctrl.sync_hud_equipment(true, Some(0), true, 125);
         assert!(h1.hello_changed);
         assert_eq!(
             ctrl.verified_bcm_mask() & VehicleSettingKey::HudTilt.mask_bit(),
@@ -1657,7 +1722,7 @@ mod tests {
             0
         );
         // Switching to WHUD/J78 (hud_type=2) promotes HudTilt AND hydrates cached rot=0 (-3°)!
-        let r_whud = ctrl.sync_hud_equipment(true, Some(2), true);
+        let r_whud = ctrl.sync_hud_equipment(true, Some(2), true, 135);
         assert!(r_whud.hello_changed);
         assert_ne!(
             ctrl.verified_bcm_mask() & VehicleSettingKey::HudTilt.mask_bit(),
@@ -1681,5 +1746,83 @@ mod tests {
                 "vehicle setting key_id and key string mismatch"
             ))
         );
+    }
+
+    #[test]
+    fn pre_discovery_0134_and_1byte_hud_readbacks_hydrate_on_0124_equipped_and_ignore_when_unequipped(
+    ) {
+        // Case A: Change-only 0x0134 (hud_active=false) + 1-byte raw HUD readbacks arrive BEFORE 0x0124!
+        let mut ctrl = VehicleSettingsController::new(true, true);
+        let pre = ctrl.on_rx(
+            &VehicleSettingsBusDelta {
+                hud_active: Some(false),
+                hud_type: Some(0),
+                hud_height_raw: Some(11),         // 14 - 11 = +3
+                hud_brightness_raw: Some(25),     // 25 - 20 = +5
+                hud_calibration_raw: Some(3),     // 3 - 2 = +1
+                hud_auto_brightness_raw: Some(1), // 1 = Manual (false)
+                ..VehicleSettingsBusDelta::default()
+            },
+            200,
+        );
+        assert!(
+            !pre.hello_changed,
+            "pre-discovery frames must not promote HUD"
+        );
+        assert!(
+            pre.events.is_empty(),
+            "pre-discovery frames must not emit HUD events"
+        );
+        assert_eq!(ctrl.verified_bcm_mask(), 0);
+
+        // Once 0x0124 confirms hud_equipped = true, ALL cached pre-discovery HUD values hydrate & emit!
+        let prom = ctrl.sync_hud_equipment(true, None, true, 300);
+        assert!(prom.hello_changed);
+        assert_eq!(
+            ctrl.cached_value(VehicleSettingKey::HudActive),
+            Some(Bool(false))
+        );
+        assert_eq!(
+            ctrl.cached_value(VehicleSettingKey::HudHeight),
+            Some(Int(3))
+        );
+        assert_eq!(
+            ctrl.cached_value(VehicleSettingKey::HudBrightness),
+            Some(Int(5))
+        );
+        assert_eq!(
+            ctrl.cached_value(VehicleSettingKey::HudCalibration),
+            Some(Int(1))
+        );
+        assert_eq!(
+            ctrl.cached_value(VehicleSettingKey::HudAutoBrightness),
+            Some(Bool(false))
+        );
+        assert_eq!(prom.events.len(), 5);
+        assert!(prom.events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleSetting {
+                key_id: VehicleSettingKey::HudActive,
+                value: Bool(false),
+                ..
+            }
+        )));
+
+        // Case B: Non-HUD car receives pre-discovery 0x0134 (hud_active=false) then 0x0124 (hud_equipped=false)
+        // -> zero HUD keys promoted, zero HUD events emitted!
+        let mut no_hud = VehicleSettingsController::new(true, false);
+        let _ = no_hud.on_rx(
+            &VehicleSettingsBusDelta {
+                hud_active: Some(false),
+                hud_type: Some(0),
+                hud_height_raw: Some(14),
+                ..VehicleSettingsBusDelta::default()
+            },
+            400,
+        );
+        let dem = no_hud.sync_hud_equipment(false, None, false, 500);
+        assert!(!dem.hello_changed);
+        assert!(dem.events.is_empty());
+        assert_eq!(no_hud.verified_bcm_mask(), 0);
     }
 }

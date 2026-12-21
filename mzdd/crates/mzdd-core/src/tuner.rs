@@ -301,11 +301,12 @@ impl OemControls {
         &mut self,
         hud_equipped: bool,
         hud_type: Option<u8>,
+        now_ms: u64,
     ) -> VehicleSettingsStep {
         self.settings
             .sync_policy(self.policy.bcm_live_tx, self.policy.hud_live_tx);
         self.settings
-            .sync_hud_equipment(hud_equipped, hud_type, self.policy.hud_live_tx)
+            .sync_hud_equipment(hud_equipped, hud_type, self.policy.hud_live_tx, now_ms)
     }
 
     pub fn setting_descriptors(&self) -> Vec<VehicleSettingDescriptor> {
