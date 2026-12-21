@@ -919,7 +919,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "IeloopRegenControl",
-        summary: "mask=0x01 (2 B) regen state warn; mask=0x02 (6 B, CAN 0x20A) b1:0xDC11 RegenCtlStat (0=off,1=standby,2=regen), CapaSOC (1%/LSB), RegenPw bar (0..=10), DcdcWarningDisp (p[4])",
+        summary: "mask=0x01 (2 B) regen state warn; mask=0x02 (6 B, CAN 0x20A) b1:0xDC11 RegenCtlStat (0=off,1=standby,2=regen), CapaSOC (1%/LSB), RegenPw bar (0..=10), p[4..=5] DcdcWarningDisp/trail (hardcoded 0x0000 in Gen-1 VIP)",
     },
     VipMsgEntry {
         msg_id: 0x0113,
@@ -1299,7 +1299,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecCustomizeGroup2",
-        summary: "4/16 B (2B cont mask ff 7f) HEC customization snapshot (p[11]=Trip_Rst_Mde, chimes, AFS, SpeedAlarm)",
+        summary: "4/16 B (SpecialMask 80 80 / ff 7f) HEC customization snapshot (p[11]=Trip_Rst_Mde, chimes, AFS, SpeedAlarm)",
     },
     VipMsgEntry {
         msg_id: 0x013a,

@@ -167,7 +167,7 @@ Full binary framing and payload layouts live in [`docs/UART5_SDLP_RDS.md`](UART5
 | Bus / Base Addr | VBUS Enable (`active-HIGH`) | Over-Current (`active-LOW`, `50 ms` debounce) | Connected Devices |
 |---|---|---|---|
 | **Bus 1 — `USB OTG`** (`0x02184000`) | `gpio-111` (`GPIO4_IO15`, `DO_OTG_PWR`) | `gpio-110` (`GPIO4_IO14`) | Center-console USB hub (`0424:2514` legacy 4-port; **`0424:4501` / `0424:4504`** CarPlay FlexConnect hub + **`0424:2530`** FlexConnect bridge). Supports Host ↔ Device role switch for wired CarPlay. |
-| **Bus 2 — `USB Host 1`** (`0x02184200`) | `gpio-95` (`GPIO3_IO31`, `DO_HOST1_PWR`) | `gpio-94` (`GPIO3_IO30`) | Internal hub (`0424:2640`) → Navigation SD card reader (`0424:4040` or alternate OEM `0508:b000..=b002`) + auxiliary port / SiriusXM CDC-ACM (`ttyACM0`). |
+| **Bus 2 — `USB Host 1`** (`0x02184200`) | `gpio-95` (`GPIO3_IO31`, `DO_HOST1_PWR`) | `gpio-94` (`GPIO3_IO30`) | Internal hub (`0424:2640` or alternate OEM `0508:b000..=b002` class `0x09`) → Navigation SD card reader (`0424:4040` or alternate OEM `0508:b000` class `0x00`) + auxiliary port / SiriusXM CDC-ACM (`ttyACM0`). |
 
 *Note:* Switched-ACC power drops VBUS to external USB hubs and the SD slot roughly `130–486 ms` (typically `~410 ms`) after `ACC_OFF`. Never demand-page binaries from USB/SD during post-ACC power-hold.
 
