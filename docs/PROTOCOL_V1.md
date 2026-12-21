@@ -318,7 +318,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 <!-- generated:protocol-vehicle-settings:end -->
 
 - **Trim gating (`EvtHello.verified_bcm_mask`):** Bit `(1u32 << (key_id as u16))` is set **only** when a trim profile registers that setting with `CapabilitySupport::Verified`. `mzdd-core` starts fail-closed (`verified_bcm_mask = 0`, `bcm_live_tx = false`); `CmdSetVehicleSetting` (`0x0140`) rejects with `InhibitedByReverse` in Reverse, `Unsupported` when unregistered, `DisabledByPolicy` when `live_tx == false`, and `InvalidValue` on `Bool`/`Int` kind mismatch. Render only settings present in `EvtHello.verified_bcm_mask` / `EvtHello.vehicle_settings`.
-- **Maintenance Reminders & i-ELOOP:** Mazda's Stock `schedmaint` VBS / BCM maintenance intervals, cluster wrench reset, and i-ELOOP frames are not yet decoded in `PROTOCOL_V1` (tracked in `#25`). Until verified, persist oil, tire-rotation, and service intervals (date or locally tracked mileage) as plain atomic files in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`).
+- **Maintenance Reminders & i-ELOOP:** Native Mazda VIP/CAN i-ELOOP / i-stop / fuel-economy (`EvtEnergyEconomy` `0x001E`), flexible oil life & cluster maintenance wrench (`EvtMaintenance` `0x0021`), and fail-closed maintenance actions (`CmdMaintenanceAction` `0x0142`) are exposed opt-in behind `MZD_GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2`) — see **`§6.12`** below. Custom Guest-defined service schedules (date or locally tracked mileage) remain plain atomic files in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`).
 
 ### 6.8 Time Sources & Plain-Linux System Clock
 

@@ -1691,6 +1691,10 @@ pub const MAINT_ACTION_RESET_OIL_CHANGE: u8 = 6;
 pub const MAINT_ACTION_RESET_AVG_FUEL: u8 = 7;
 pub const MAINT_ACTION_SET_OIL_MONITOR_MODE: u8 = 8;
 
+/// Maximum valid 17-bit scheduled maintenance distance / inactive sentinel for
+/// `MAINT_ACTION_SET_SCHEDULED_DIST` (`0x0145 [D9 30 u32 LE]`, `svcjcivwm.so @ 0x18c3c`).
+pub const MAINT_SCHED_DIST_MAX: u32 = 0x0001_FFFF;
+
 /// Typed maintenance action enum (`0..=8`) matching `MZD_MAINT_ACTION_*` in `sdk/include/mzd.h`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1737,6 +1741,47 @@ impl MaintenanceAction {
     #[inline]
     pub fn kind(&self) -> Result<MaintenanceActionKind, u8> {
         MaintenanceActionKind::try_from(self.action)
+    }
+
+    /// Validate `action` discriminant and wire parameter bounds against Stock `vip.bin` /
+    /// `svcjcivwm.so` / `libjcimod_eem.so` invariants (single source of truth for `mzdd` & `mzd-vm`).
+    pub fn validate(&self) -> Result<MaintenanceActionKind, &'static str> {
+        let kind = self.kind().map_err(|_| "unknown maintenance action")?;
+        match kind {
+            MaintenanceActionKind::PollEngineConf
+            | MaintenanceActionKind::ResetOilDeterioration => Ok(kind),
+            MaintenanceActionKind::SetScheduledDist => {
+                if self.distance_u32 > MAINT_SCHED_DIST_MAX {
+                    Err("scheduled distance must be <= 0x0001_FFFF")
+                } else {
+                    Ok(kind)
+                }
+            }
+            MaintenanceActionKind::SetScheduledPeriod => {
+                if self.value_u8 > 67 || self.value_u8 == 31 {
+                    Err("scheduled period must be <= 67 and != 31")
+                } else {
+                    Ok(kind)
+                }
+            }
+            MaintenanceActionKind::ResetScheduledMaint
+            | MaintenanceActionKind::ResetTireRotation
+            | MaintenanceActionKind::ResetOilChange
+            | MaintenanceActionKind::ResetAvgFuel => {
+                if self.value_u8 > 1 {
+                    Err("maintenance reset value must be 0 or 1")
+                } else {
+                    Ok(kind)
+                }
+            }
+            MaintenanceActionKind::SetOilMonitorMode => {
+                if self.value_u8 != 1 && self.value_u8 != 2 {
+                    Err("oil monitor mode must be 1 (Fixed) or 2 (Flexible)")
+                } else {
+                    Ok(kind)
+                }
+            }
+        }
     }
 
     pub const fn poll_engine_conf() -> Self {
@@ -6274,6 +6319,87 @@ mod tests {
         let act_wire = act_frame.encode().unwrap();
         assert_eq!(act_wire.len(), MZD_HAL_HDR_SIZE + 8);
         assert_eq!(HalFrame::decode(&act_wire).unwrap(), act_frame);
+
+        // Single-source `MaintenanceAction::validate()` bounds coverage:
+        assert_eq!(
+            MaintenanceAction::set_scheduled_dist(MAINT_SCHED_DIST_MAX).validate(),
+            Ok(MaintenanceActionKind::SetScheduledDist)
+        );
+        assert!(
+            MaintenanceAction::set_scheduled_dist(MAINT_SCHED_DIST_MAX + 1)
+                .validate()
+                .is_err()
+        );
+        for action in [
+            MAINT_ACTION_RESET_SCHEDULED_MAINT,
+            MAINT_ACTION_RESET_TIRE_ROTATION,
+            MAINT_ACTION_RESET_OIL_CHANGE,
+            MAINT_ACTION_RESET_AVG_FUEL,
+        ] {
+            assert!(MaintenanceAction {
+                action,
+                value_u8: 0,
+                distance_u32: 0,
+            }
+            .validate()
+            .is_ok());
+            assert!(MaintenanceAction {
+                action,
+                value_u8: 1,
+                distance_u32: 0,
+            }
+            .validate()
+            .is_ok());
+            assert!(MaintenanceAction {
+                action,
+                value_u8: 2,
+                distance_u32: 0,
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(MaintenanceAction {
+            action: MAINT_ACTION_SET_SCHEDULED_PERIOD,
+            value_u8: 31,
+            distance_u32: 0,
+        }
+        .validate()
+        .is_err());
+        assert!(MaintenanceAction {
+            action: MAINT_ACTION_SET_SCHEDULED_PERIOD,
+            value_u8: 67,
+            distance_u32: 0,
+        }
+        .validate()
+        .is_ok());
+        assert!(MaintenanceAction {
+            action: MAINT_ACTION_SET_SCHEDULED_PERIOD,
+            value_u8: 68,
+            distance_u32: 0,
+        }
+        .validate()
+        .is_err());
+        assert!(MaintenanceAction {
+            action: MAINT_ACTION_SET_OIL_MONITOR_MODE,
+            value_u8: 2,
+            distance_u32: 0,
+        }
+        .validate()
+        .is_ok());
+        assert!(MaintenanceAction {
+            action: MAINT_ACTION_SET_OIL_MONITOR_MODE,
+            value_u8: 3,
+            distance_u32: 0,
+        }
+        .validate()
+        .is_err());
+        assert!(MaintenanceAction {
+            action: 9,
+            value_u8: 0,
+            distance_u32: 0,
+        }
+        .validate()
+        .is_err());
 
         // Truncated payloads fail closed.
         for (op, flags, bad_len) in [

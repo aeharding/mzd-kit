@@ -3493,26 +3493,8 @@ impl MzdCoreEngine {
                             AckStatus::BlockedByInterlock,
                             "maintenance write requires parked ACC-ON active state",
                         )
-                    } else if kind == MaintenanceActionKind::SetScheduledPeriod
-                        && (act.value_u8 > 67 || act.value_u8 == 31)
-                    {
-                        err_ack(
-                            AckStatus::InvalidValue,
-                            "scheduled period must be <= 67 and != 31",
-                        )
-                    } else if kind == MaintenanceActionKind::SetOilMonitorMode
-                        && act.value_u8 != 1
-                        && act.value_u8 != 2
-                    {
-                        err_ack(
-                            AckStatus::InvalidValue,
-                            "oil monitor mode must be 1 (Fixed) or 2 (Flexible)",
-                        )
-                    } else if kind == MaintenanceActionKind::ResetAvgFuel && act.value_u8 > 1 {
-                        err_ack(
-                            AckStatus::InvalidValue,
-                            "avg fuel reset value must be 0 or 1",
-                        )
+                    } else if let Err(reason) = act.validate() {
+                        err_ack(AckStatus::InvalidValue, reason)
                     } else {
                         let bus_cmd = HwBusCommand::MaintenanceAction(act);
                         let wire = match self.cfg.bus_tx_wire_fmt {
@@ -7854,8 +7836,10 @@ mod tests {
     fn wave28_maintenance_action_safety_interlocks_and_flight_logging() {
         use mzd_protocol::{
             MaintenanceAction, MAINT_ACTION_POLL_ENGINE_CONF, MAINT_ACTION_RESET_AVG_FUEL,
-            MAINT_ACTION_RESET_OIL_DETERIORATION, MAINT_ACTION_SET_OIL_MONITOR_MODE,
-            MAINT_ACTION_SET_SCHEDULED_DIST, MAINT_ACTION_SET_SCHEDULED_PERIOD,
+            MAINT_ACTION_RESET_OIL_CHANGE, MAINT_ACTION_RESET_OIL_DETERIORATION,
+            MAINT_ACTION_RESET_SCHEDULED_MAINT, MAINT_ACTION_RESET_TIRE_ROTATION,
+            MAINT_ACTION_SET_OIL_MONITOR_MODE, MAINT_ACTION_SET_SCHEDULED_DIST,
+            MAINT_ACTION_SET_SCHEDULED_PERIOD, MAINT_SCHED_DIST_MAX,
         };
 
         let rev = Arc::new(DualSourceReverse::new());
@@ -7958,8 +7942,14 @@ mod tests {
         assert!(out_acc.bus_tx.is_empty());
         let _ = eng.on_gpio106_acc(true, 450);
 
-        // 5. Invalid parameter values rejected fail-closed (`period == 31 || > 67`, `oil_mode != 1|2`, `avg_fuel > 1`).
+        // 5. Invalid parameter values rejected fail-closed (`distance > 0x0001_FFFF`,
+        //    `period == 31 || > 67`, `oil_mode != 1|2`, reset actions `4..=7` `> 1`).
         for bad in [
+            MaintenanceAction {
+                action: MAINT_ACTION_SET_SCHEDULED_DIST,
+                value_u8: 0,
+                distance_u32: MAINT_SCHED_DIST_MAX + 1,
+            },
             MaintenanceAction {
                 action: MAINT_ACTION_SET_SCHEDULED_PERIOD,
                 value_u8: 31,
@@ -7968,6 +7958,21 @@ mod tests {
             MaintenanceAction {
                 action: MAINT_ACTION_SET_SCHEDULED_PERIOD,
                 value_u8: 68,
+                distance_u32: 0,
+            },
+            MaintenanceAction {
+                action: MAINT_ACTION_RESET_SCHEDULED_MAINT,
+                value_u8: 2,
+                distance_u32: 0,
+            },
+            MaintenanceAction {
+                action: MAINT_ACTION_RESET_TIRE_ROTATION,
+                value_u8: 2,
+                distance_u32: 0,
+            },
+            MaintenanceAction {
+                action: MAINT_ACTION_RESET_OIL_CHANGE,
+                value_u8: 2,
                 distance_u32: 0,
             },
             MaintenanceAction {
@@ -7990,6 +7995,18 @@ mod tests {
             assert_eq!(ack_bad.status, AckStatus::InvalidValue, "for {bad:?}");
             assert!(out_bad.bus_tx.is_empty(), "for {bad:?}");
         }
+
+        // Valid 17-bit max sentinel (`0x0001_FFFF`) succeeds on parked ACC-ON!
+        let (ack_dist_max, out_dist_max) = eng.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction {
+                action: MAINT_ACTION_SET_SCHEDULED_DIST,
+                value_u8: 0,
+                distance_u32: MAINT_SCHED_DIST_MAX,
+            }),
+            550,
+        );
+        assert_eq!(ack_dist_max.status, AckStatus::Ok);
+        assert_eq!(out_dist_max.bus_tx.len(), 1);
 
         // 6. Valid parked ACC-ON write queues bus TX and logs loudly in FlightRecorder!
         let (ack_ok, out_ok) = eng.handle_command(

@@ -1399,26 +1399,8 @@ impl ApiMockState {
                             AckStatus::BlockedByInterlock,
                             "maintenance write requires parked ACC-ON active state",
                         )
-                    } else if kind == MaintenanceActionKind::SetScheduledPeriod
-                        && (act.value_u8 > 67 || act.value_u8 == 31)
-                    {
-                        err_ack(
-                            AckStatus::InvalidValue,
-                            "scheduled period must be <= 67 and != 31",
-                        )
-                    } else if kind == MaintenanceActionKind::SetOilMonitorMode
-                        && act.value_u8 != 1
-                        && act.value_u8 != 2
-                    {
-                        err_ack(
-                            AckStatus::InvalidValue,
-                            "oil monitor mode must be 1 (Fixed) or 2 (Flexible)",
-                        )
-                    } else if kind == MaintenanceActionKind::ResetAvgFuel && act.value_u8 > 1 {
-                        err_ack(
-                            AckStatus::InvalidValue,
-                            "avg fuel reset value must be 0 or 1",
-                        )
+                    } else if let Err(reason) = act.validate() {
+                        err_ack(AckStatus::InvalidValue, reason)
                     } else {
                         self.log(
                             now_ms,
