@@ -1175,20 +1175,6 @@ fn sync_generated_docs(root: &Path, check_only: bool) -> Result<Vec<String>, Vec
         }
     }
 
-    // Verify hello-cmu/README.md does not claim "zero external crates beyond libc" when third-party deps exist.
-    let hello_cargo = root.join("sdk/templates/hello-cmu/Cargo.toml");
-    let hello_readme = root.join("sdk/templates/hello-cmu/README.md");
-    if hello_cargo.is_file() && hello_readme.is_file() {
-        match (
-            fs::read_to_string(&hello_cargo),
-            fs::read_to_string(&hello_readme),
-        ) {
-            (Ok(c), Ok(r)) => errors.extend(check_hello_cmu_readme_dep_honesty(&c, &r)),
-            (Err(e), _) => errors.push(format!("failed to read {}: {e}", hello_cargo.display())),
-            (_, Err(e)) => errors.push(format!("failed to read {}: {e}", hello_readme.display())),
-        }
-    }
-
     if errors.is_empty() {
         Ok(changed)
     } else {

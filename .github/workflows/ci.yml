@@ -146,14 +146,14 @@ jobs:
       - name: Cache Cargo Build Artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Clippy & Feature-Gate Check (mzd-display, mzd-vm, hello-cmu, mzd-conformance)
+      - name: Clippy & Feature-Gate Check (mzd-display, mzd-vm, hello-cmu, hello-gles2, mzd-conformance)
         run: |
-          cargo clippy --locked -p mzd-display -p mzd-vm -p hello-cmu -p mzd-conformance --all-targets -- -D warnings
+          cargo clippy --locked -p mzd-display -p mzd-vm -p hello-cmu -p hello-gles2 -p mzd-conformance --all-targets -- -D warnings
           cargo check --locked -p mzd-display --no-default-features
 
       - name: Run macOS Cocoa / CGL, Simulator & Conformance Tests
         run: |
-          cargo test --locked -p mzd-display -p mzd-vm -p hello-cmu -p mzd-conformance
+          cargo test --locked -p mzd-display -p mzd-vm -p hello-cmu -p hello-gles2 -p mzd-conformance
 
       - name: Run Static C slot-init & Stage 1 MZB1 v2 macOS Host/ASan Gate
         run: ./scripts/test-slot-init-c.sh

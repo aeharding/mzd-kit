@@ -549,12 +549,14 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                 cap_soc_level: 0xFF,
                 cap_soc_pct_warn: 0xFF,
                 regen_ctl_stat: 0xFF,
+                dcdc_flags: 0xFF,
                 svd_fuel_rate_raw: 0xFFFF,
                 svd_fuel_ieloop_raw: 0xFFFF,
                 regen_power_iel_raw: 0xFFFF,
                 elec_load_iel_raw: 0xFFFF,
                 ..EnergyEconomyEvent::default()
             };
+            let mut dcdc_flags_explicit = false;
             let mut reset = false;
             let mut i = 1;
             while i < tokens.len() {
@@ -641,6 +643,10 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                     "--ctl-start" => {
                         i += 1;
                         let on = parse_on_off(tokens.get(i).copied(), "--ctl-start")?;
+                        if !dcdc_flags_explicit {
+                            eem.dcdc_flags = 0;
+                            dcdc_flags_explicit = true;
+                        }
                         if on {
                             eem.dcdc_flags |= DCDC_FLAG_CTL_START;
                         } else {
@@ -651,6 +657,10 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                     "--dir-rly" => {
                         i += 1;
                         let on = parse_on_off(tokens.get(i).copied(), "--dir-rly")?;
+                        if !dcdc_flags_explicit {
+                            eem.dcdc_flags = 0;
+                            dcdc_flags_explicit = true;
+                        }
                         if on {
                             eem.dcdc_flags |= DCDC_FLAG_DIR_CNNCT_RLY;
                         } else {
@@ -661,6 +671,10 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                     "--forced-term" => {
                         i += 1;
                         let on = parse_on_off(tokens.get(i).copied(), "--forced-term")?;
+                        if !dcdc_flags_explicit {
+                            eem.dcdc_flags = 0;
+                            dcdc_flags_explicit = true;
+                        }
                         if on {
                             eem.dcdc_flags |= DCDC_FLAG_FORCED_TERM;
                         } else {
@@ -671,6 +685,10 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                     "--rstrt-swtch" => {
                         i += 1;
                         let on = parse_on_off(tokens.get(i).copied(), "--rstrt-swtch")?;
+                        if !dcdc_flags_explicit {
+                            eem.dcdc_flags = 0;
+                            dcdc_flags_explicit = true;
+                        }
                         if on {
                             eem.dcdc_flags |= DCDC_FLAG_RSTRT_SWTCH;
                         } else {
@@ -681,6 +699,10 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                     "--capa-dchrg" => {
                         i += 1;
                         let on = parse_on_off(tokens.get(i).copied(), "--capa-dchrg")?;
+                        if !dcdc_flags_explicit {
+                            eem.dcdc_flags = 0;
+                            dcdc_flags_explicit = true;
+                        }
                         if on {
                             eem.dcdc_flags |= DCDC_FLAG_CAPA_DCHRG;
                         } else {
@@ -708,20 +730,28 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                     }
                     "--regen-ctl" => {
                         i += 1;
-                        eem.regen_ctl_stat = tokens
+                        let v = tokens
                             .get(i)
                             .ok_or_else(|| "--regen-ctl requires 0..=2".to_string())?
                             .parse::<u8>()
                             .map_err(|_| "invalid --regen-ctl".to_string())?;
+                        if v > 2 {
+                            return Err(format!("--regen-ctl out of range (0..=2): {v}"));
+                        }
+                        eem.regen_ctl_stat = v;
                         eem.valid_mask |= EEM_VALID_IELOOP_WARN;
                     }
                     "--soc" => {
                         i += 1;
-                        eem.cap_soc_pct_warn = tokens
+                        let v = tokens
                             .get(i)
                             .ok_or_else(|| "--soc requires 0..=100".to_string())?
                             .parse::<u8>()
                             .map_err(|_| "invalid --soc".to_string())?;
+                        if v > 100 {
+                            return Err(format!("--soc out of range (0..=100): {v}"));
+                        }
+                        eem.cap_soc_pct_warn = v;
                         eem.valid_mask |= EEM_VALID_IELOOP_WARN;
                     }
                     "--regen-type" => {
@@ -1525,6 +1555,26 @@ mod tests {
             parse_command(&["bt-device", "clear"]).expect("parse bt-device clear"),
             SimAction::Inject(SimInject::BtDevices(Vec::new()))
         );
+
+        // Verify sparse eco voltage-only command leaves dcdc_flags as 0xFF sentinel,
+        // while explicit --ctl-start off clears it to 0.
+        match parse_command(&["eco", "--over-u", "17"]).expect("parse eco --over-u") {
+            SimAction::Inject(SimInject::EnergyEconomy(e)) => {
+                assert_eq!(e.dcdc_flags, 0xFF);
+                assert_eq!(e.dcdc_soc_chrg_over_u_rq, 17);
+            }
+            other => panic!("unexpected eco action: {other:?}"),
+        }
+        match parse_command(&["eco", "--ctl-start", "off"]).expect("parse eco --ctl-start off") {
+            SimAction::Inject(SimInject::EnergyEconomy(e)) => {
+                assert_eq!(e.dcdc_flags, 0);
+            }
+            other => panic!("unexpected eco action: {other:?}"),
+        }
+        assert!(parse_command(&["eco", "--regen-ctl", "3"]).is_err());
+        assert!(parse_command(&["eco", "--regen-ctl", "255"]).is_err());
+        assert!(parse_command(&["eco", "--soc", "101"]).is_err());
+        assert!(parse_command(&["eco", "--soc", "255"]).is_err());
 
         // Verify every command in SCRIPT_COMMANDS is recognized by parse_command (not unknown).
         for doc in SCRIPT_COMMANDS {

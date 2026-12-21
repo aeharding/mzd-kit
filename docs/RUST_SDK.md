@@ -38,13 +38,13 @@ if let Some(best) = clock.select_best(snap.mono_ms) {
 
 ### 1.3 Cooperative FMVSS 111 Reverse / BootPrompt DRM Handover (10 Lines)
 
-Use `mzd_display::CooperativeDrmYield` with either `Display` or `GlDisplay` (both implement `DrmMasterControl`):
+Use `mzd_display::CooperativeDrmYield::for_startup(&snap, &display)` with either `Display` or `GlDisplay` (both implement `DrmMasterControl` and truthfully probe kernel DRM master on open — automatically handling cold-boot Reverse, startup `BootPrompt`/`CrashLoopBanner`, and mid-run yields!):
 
 ```rust
 use mzd_display::{CooperativeDrmYield, DrmMasterControl};
 use mzd_protocol::{HalClient, HalEvent, HalFrame, MzdStateShm};
 
-let mut drm_yield = CooperativeDrmYield::new();
+let mut drm_yield = CooperativeDrmYield::for_startup(&snap, &display);
 let mut cmd_id = 1u32;
 
 while let Some(frame) = hal.try_recv()? {
@@ -80,6 +80,7 @@ Inside `mzd-vm` on macOS, `GlDisplay::open()` creates an offscreen **OpenGL 2.1 
   void main() { gl_FragColor = vec4(vUv, 0.25, 1.0); }
   ```
 - Gate zero-copy `mzd-dmabuf-egl` EGL/DMABUF video binding under `#[cfg(target_os = "linux")]` (use `display.egl_display()` -> `EglDmabufImporter::for_display(egl_dpy)` -> `DmabufTextureStream::new_disconnected(resolve_video_sock_path(), importer, tex_id)` so your OS starts cleanly even before `mzd-vpu` binds `/run/mzd/video.sock`!).
+- **DMABUF orientation & macroblock crop:** CODA960/IPU2 DMABUF frames are top-down (`v = 0` at top). For standard bottom-up OpenGL quads (`aUv.y = 1` at screen top), pass `frame.uv_crop_bottom_up()` as `uUvCrop` with `uFlipY = 0.0` (instead of `uFlipY = 1.0`, which shifts macroblock-padded NV12 crops onto padding rows!).
 - **Strict GL drop order:** Always drop `DmabufTextureStream` / `EglDmabufImporter` (and delete GL programs/textures) **strictly before** dropping `GlDisplay` so `eglDestroyImageKHR` runs while the `EGLDisplay` is still alive. See [`sdk/templates/hello-gles2/src/main.rs`](../sdk/templates/hello-gles2/src/main.rs) for a complete, runnable starter.
 
 ---
@@ -2501,6 +2502,8 @@ impl Display {
 
 ### `mzd_display::gl` (`sdk/crates/mzd-display/src/gl/mod.rs`)
 
+> Gated by `#[cfg(feature = "gl")]`.
+
 #### `GlConfig` (struct)
 
 ```rust
@@ -2620,6 +2623,8 @@ impl CooperativeDrmYield {
     pub const fn new() -> Self;
     /// Create a controller starting in the already-yielded state (`is_yielded() == true`),
     pub fn new_yielded() -> Self;
+    /// Create a controller initialized from startup `state.shm` and `display.is_master()`.
+    pub fn for_startup<D: DrmMasterControl>(snap: &MzdStateShm, display: &D) -> Self;
     /// Returns `true` while DRM master is yielded or reclaim is still in flight.
     pub const fn is_yielded(&self) -> bool;
     /// Handle an incoming `HalEvent::YieldDrmMaster`: drops DRM master on `display` and sends
@@ -2854,6 +2859,13 @@ pub struct BoundTextureFrame {
     pub fps_x10: u32,
     pub right_edge_luma: Option<u8>,
     pub camera_signal_state: Option<CameraSignalState>,
+}
+
+impl BoundTextureFrame {
+    /// Normalized crop `[u0, v0, u_scale, v_scale]` for top-down UV quads (`aUv.y = 0` at screen top).
+    pub fn uv_crop_top_down(&self) -> [f32; 4];
+    /// Normalized crop `[u0, v0 + v_scale, u_scale, -v_scale]` mapping top-down CODA960/IPU2
+    pub fn uv_crop_bottom_up(&self) -> [f32; 4];
 }
 ```
 

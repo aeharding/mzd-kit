@@ -2283,7 +2283,11 @@ impl EnergyEconomyEvent {
         }
         if (m & EEM_VALID_DCDC) != 0 {
             let had = (self.valid_mask & EEM_VALID_DCDC) != 0;
-            self.dcdc_flags = delta.dcdc_flags;
+            if delta.dcdc_flags != 0xFF {
+                self.dcdc_flags = delta.dcdc_flags;
+            } else if !had {
+                self.dcdc_flags = 0;
+            }
             if delta.dcdc_out_u_rq != 0 || !had {
                 self.dcdc_out_u_rq = delta.dcdc_out_u_rq;
             }
@@ -8193,5 +8197,52 @@ mod tests {
             let dec = HalFrame::decode(&raw).unwrap();
             assert_eq!(dec, f);
         }
+    }
+
+    #[test]
+    fn energy_economy_merge_from_preserves_dcdc_flags_on_ff_sentinel() {
+        // Fresh state with sentinel 0xFF initializes dcdc_flags to 0 (never leaking 0xFF).
+        let mut fresh = EnergyEconomyEvent::default();
+        fresh.merge_from(&EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC,
+            dcdc_flags: 0xFF,
+            dcdc_out_u_rq: 145,
+            dcdc_soc_chrg_over_u_rq: 17,
+            ..EnergyEconomyEvent::default()
+        });
+        assert_eq!(fresh.dcdc_flags, 0);
+        assert_eq!(fresh.dcdc_out_u_rq, 145);
+        assert_eq!(fresh.dcdc_soc_chrg_over_u_rq, 17);
+
+        // Existing DCDC_FLAG_CTL_START stays intact across sparse voltage-only merge (dcdc_flags=0xFF).
+        let mut live = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC,
+            dcdc_flags: DCDC_FLAG_CTL_START,
+            dcdc_out_u_rq: 160,
+            dcdc_soc_chrg_over_u_rq: 31,
+            ..EnergyEconomyEvent::default()
+        };
+        live.merge_from(&EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC,
+            dcdc_flags: 0xFF,
+            dcdc_out_u_rq: 0,
+            dcdc_soc_chrg_over_u_rq: 17,
+            ..EnergyEconomyEvent::default()
+        });
+        assert_eq!(live.dcdc_flags, DCDC_FLAG_CTL_START);
+        assert_eq!(live.dcdc_out_u_rq, 160);
+        assert_eq!(live.dcdc_soc_chrg_over_u_rq, 17);
+
+        // Explicit dcdc_flags = 0 clears DCDC_FLAG_CTL_START cleanly.
+        live.merge_from(&EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC,
+            dcdc_flags: 0,
+            dcdc_out_u_rq: 0,
+            dcdc_soc_chrg_over_u_rq: 0,
+            ..EnergyEconomyEvent::default()
+        });
+        assert_eq!(live.dcdc_flags, 0);
+        assert_eq!(live.dcdc_out_u_rq, 160);
+        assert_eq!(live.dcdc_soc_chrg_over_u_rq, 17);
     }
 }

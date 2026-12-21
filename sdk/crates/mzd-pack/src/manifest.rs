@@ -69,7 +69,7 @@ pub const GUEST_TOML_SCHEMA: &[GuestTomlFieldDoc] = &[
         key: "id",
         ty: "string",
         required: true,
-        description: "Unique slug (`[a-z0-9._-]`, 1..=42 chars); scopes persistent vault & asset directory.",
+        description: "Unique slug (`[a-z0-9][a-z0-9_-]*`, 1..=42 chars, non-FAT32-reserved); scopes persistent vault & asset directory.",
     },
     GuestTomlFieldDoc {
         section: "[guest]",

@@ -949,4 +949,52 @@ mod tests {
             assert!(!src.contains("pow("));
         }
     }
+
+    #[test]
+    fn bound_texture_frame_uv_crop_bottom_up_preserves_macroblock_padded_window() {
+        let make_frame = |w: u32, h: u32, crop: CropRect| BoundTextureFrame {
+            texture_id: 1,
+            texture_target: TextureTarget::ExternalOes,
+            width: w,
+            height: h,
+            crop,
+            fourcc: DRM_FORMAT_NV12,
+            generation: 1,
+            slot_index: 0,
+            seq: 1,
+            fps_x10: 600,
+            right_edge_luma: None,
+            camera_signal_state: None,
+        };
+
+        // Full 800x480 frame: top (aUv.y=1) -> v=0.0 (DMABUF top); bottom (aUv.y=0) -> v=1.0.
+        let full = make_frame(800, 480, CropRect::full(800, 480));
+        assert_eq!(full.uv_crop_top_down(), [0.0, 0.0, 1.0, 1.0]);
+        let full_bu = full.uv_crop_bottom_up();
+        assert!((full_bu[1] + 1.0 * full_bu[3] - 0.0).abs() < 1e-6);
+        assert!((full_bu[1] + 0.0 * full_bu[3] - 1.0).abs() < 1e-6);
+
+        // Macroblock-padded CODA960 800x480 active window inside 800x496 surface:
+        // screen top (aUv.y=1) -> v=0.0, screen bottom (aUv.y=0) -> v=480/496 (never bottom padding!).
+        let padded = make_frame(
+            800,
+            496,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 480,
+            },
+        );
+        let v_scale = 480.0 / 496.0;
+        let td = padded.uv_crop_top_down();
+        assert!((td[1] - 0.0).abs() < 1e-6);
+        assert!((td[3] - v_scale).abs() < 1e-6);
+
+        let bu = padded.uv_crop_bottom_up();
+        assert!((bu[0] - 0.0).abs() < 1e-6);
+        assert!((bu[2] - 1.0).abs() < 1e-6);
+        assert!((bu[1] + 1.0 * bu[3] - 0.0).abs() < 1e-6);
+        assert!((bu[1] + 0.0 * bu[3] - v_scale).abs() < 1e-6);
+    }
 }

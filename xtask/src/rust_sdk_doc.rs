@@ -115,6 +115,33 @@ pub fn render_rust_sdk_dmabuf_md(repo_root: &Path) -> Result<String, String> {
     render_crate_md(repo_root, &DMABUF_SPEC)
 }
 
+fn extract_mod_cfgs(lib_src: &str) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut pending_cfgs: Vec<String> = Vec::new();
+    for raw in lib_src.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with("#[cfg(") {
+            pending_cfgs.push(line.to_string());
+            continue;
+        }
+        if line.starts_with("#[") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("pub mod ") {
+            let name = parse_ident(rest.trim_start());
+            if !name.is_empty() && !pending_cfgs.is_empty() {
+                map.insert(name.to_string(), std::mem::take(&mut pending_cfgs));
+                continue;
+            }
+        }
+        pending_cfgs.clear();
+    }
+    map
+}
+
 fn render_crate_md(repo_root: &Path, spec: &CrateSpec) -> Result<String, String> {
     let mut out = String::new();
     let _ = writeln!(
@@ -122,6 +149,11 @@ fn render_crate_md(repo_root: &Path, spec: &CrateSpec) -> Result<String, String>
         "> Extracted directly from `{}/` by `cargo xtask docs`. All primary types and constants are re-exported at the `{}` crate root unless nested under a submodule.",
         spec.src_root, spec.crate_name
     );
+
+    let lib_path = repo_root.join(spec.src_root).join("lib.rs");
+    let mod_cfgs = fs::read_to_string(&lib_path)
+        .map(|s| extract_mod_cfgs(&s))
+        .unwrap_or_default();
 
     for &(mod_title, rel_file) in spec.modules {
         let full = repo_root.join(spec.src_root).join(rel_file);
@@ -136,6 +168,11 @@ fn render_crate_md(repo_root: &Path, spec: &CrateSpec) -> Result<String, String>
             "\n### `{mod_title}` (`{}/{rel_file}`)\n",
             spec.src_root
         );
+        if let Some(short_mod) = mod_title.strip_prefix(&format!("{}::", spec.crate_name)) {
+            if let Some(cfgs) = mod_cfgs.get(short_mod) {
+                let _ = writeln!(out, "> Gated by `{}`.\n", cfgs.join(" "));
+            }
+        }
         render_module_body(&mut out, &api);
     }
 

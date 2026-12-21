@@ -238,7 +238,7 @@ Generated directly from `mzd_pack::manifest::GUEST_TOML_SCHEMA` and drift-checke
 | Section | Key | Type | Required | Description |
 | --- | --- | --- | --- | --- |
 | `[guest]` | `schema` | `u32` | No | Manifest schema version (`1`); required unless `[runtime] protocol_version = 1` is set. |
-| `[guest]` | `id` | `string` | Yes | Unique slug (`[a-z0-9._-]`, 1..=42 chars); scopes persistent vault & asset directory. |
+| `[guest]` | `id` | `string` | Yes | Unique slug (`[a-z0-9][a-z0-9_-]*`, 1..=42 chars, non-FAT32-reserved); scopes persistent vault & asset directory. |
 | `[guest]` | `name` | `string` | Yes | Human-readable OS display name (1..=80 chars, shown in USB install/boot UI). |
 | `[guest]` | `version` | `string` | No | Optional Guest release version string (1..=32 non-whitespace ASCII chars). |
 | `[guest]` | `license` | `string` | No | Optional SPDX license identifier (1..=64 printable chars). |

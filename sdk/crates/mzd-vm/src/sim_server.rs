@@ -3435,4 +3435,34 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn sparse_eco_over_u_preserves_dcdc_ctl_start_until_explicitly_cleared() {
+        let mut st = ApiMockState::new(PathBuf::from("/tmp/mzd-sim-eco-dcdc-test"));
+        assert_eq!(st.energy_economy.dcdc_flags, DCDC_FLAG_CTL_START);
+        assert_eq!(st.energy_economy.dcdc_out_u_rq, 160);
+        assert_eq!(st.energy_economy.dcdc_soc_chrg_over_u_rq, 31);
+
+        // `eco --over-u 17` must preserve DCDC_FLAG_CTL_START & dcdc_out_u_rq=160!
+        let over_u = match crate::inject::parse_command(&["eco", "--over-u", "17"]).unwrap() {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected action: {other:?}"),
+        };
+        let (ack1, _) = st.handle_command(HalCommand::SimInject(over_u), 2, None, 100);
+        assert_eq!(ack1.status, AckStatus::Ok);
+        assert_eq!(st.energy_economy.dcdc_flags, DCDC_FLAG_CTL_START);
+        assert_eq!(st.energy_economy.dcdc_out_u_rq, 160);
+        assert_eq!(st.energy_economy.dcdc_soc_chrg_over_u_rq, 17);
+
+        // Explicit `eco --ctl-start off` clears DCDC_FLAG_CTL_START while keeping voltages intact.
+        let ctl_off = match crate::inject::parse_command(&["eco", "--ctl-start", "off"]).unwrap() {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected action: {other:?}"),
+        };
+        let (ack2, _) = st.handle_command(HalCommand::SimInject(ctl_off), 2, None, 110);
+        assert_eq!(ack2.status, AckStatus::Ok);
+        assert_eq!(st.energy_economy.dcdc_flags, 0);
+        assert_eq!(st.energy_economy.dcdc_out_u_rq, 160);
+        assert_eq!(st.energy_economy.dcdc_soc_chrg_over_u_rq, 17);
+    }
 }

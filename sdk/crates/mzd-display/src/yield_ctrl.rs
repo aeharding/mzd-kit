@@ -35,13 +35,20 @@ enum YieldPhase {
     Yielded {
         acked_at: Instant,
         saw_failover: bool,
+        /// True ONLY when constructed via [`CooperativeDrmYield::for_startup`] outside Reverse so
+        /// startup `BootPrompt` / `CrashLoopBanner` failover is claimed immediately via
+        /// `CmdClaimDrmMaster`, while mid-run cooperative `EvtYieldDrmMaster(BootPrompt)` yields
+        /// wait cleanly until Layer 1 clears `DRM_FAILOVER`.
+        claim_through_non_reverse_failover: bool,
     },
     WaitingClaimAck {
         ack_id: u32,
         sent_at: Instant,
+        claim_through_non_reverse_failover: bool,
     },
     Reclaiming {
         since: Instant,
+        claim_through_non_reverse_failover: bool,
     },
 }
 
@@ -111,15 +118,40 @@ impl CooperativeDrmYield {
     /// waiting for Layer 1 to clear `MzdFlags::DRM_FAILOVER` and `MzdFlags::REVERSE_ACTIVE`
     /// before sending `CmdClaimDrmMaster` and calling `reclaim_master()`.
     ///
-    /// Use this when a Guest cold-boots while `state.shm` already reports `is_drm_failover() &&
-    /// is_reverse()`.
+    /// Prefer [`Self::for_startup`] to automatically handle normal startup, cold-boot Reverse
+    /// failover, and non-Reverse `BootPrompt` / `CrashLoopBanner` takeover alike.
     #[inline]
     pub fn new_yielded() -> Self {
         Self {
             phase: YieldPhase::Yielded {
                 acked_at: Instant::now(),
                 saw_failover: true,
+                claim_through_non_reverse_failover: false,
             },
+        }
+    }
+
+    /// Create a controller initialized from startup `state.shm` and `display.is_master()`.
+    ///
+    /// - If `snap.is_drm_failover() || !display.is_master()`: starts yielded (`is_yielded() == true`):
+    ///   - In Reverse (`snap.is_reverse()`): waits for Layer 1 to clear both `REVERSE_ACTIVE` and
+    ///     `DRM_FAILOVER`, then sends `CmdClaimDrmMaster` and invokes `display.reclaim_master()`.
+    ///   - Outside Reverse (`BootPrompt`, `CrashLoopBanner`, or non-master startup): claims DRM
+    ///     master immediately on the first [`Self::poll_reclaim`] tick via `CmdClaimDrmMaster`
+    ///     followed by `display.reclaim_master()`.
+    /// - Otherwise: starts holding (`is_yielded() == false`).
+    #[inline]
+    pub fn for_startup<D: DrmMasterControl>(snap: &MzdStateShm, display: &D) -> Self {
+        if snap.is_drm_failover() || !display.is_master() {
+            Self {
+                phase: YieldPhase::Yielded {
+                    acked_at: Instant::now(),
+                    saw_failover: true,
+                    claim_through_non_reverse_failover: !snap.is_reverse(),
+                },
+            }
+        } else {
+            Self::new()
         }
     }
 
@@ -189,6 +221,7 @@ impl CooperativeDrmYield {
         self.phase = YieldPhase::Yielded {
             acked_at: now,
             saw_failover: false,
+            claim_through_non_reverse_failover: false,
         };
         hal.send_cmd(cmd_id, true, HalCommand::DrmYielded)?;
         self.phase = YieldPhase::WaitingYieldAck {
@@ -213,29 +246,43 @@ impl CooperativeDrmYield {
                     self.phase = YieldPhase::Yielded {
                         acked_at: now,
                         saw_failover: true,
+                        claim_through_non_reverse_failover: false,
                     };
                 } else if now.saturating_duration_since(yielded_at) >= ACK_TIMEOUT {
                     self.phase = YieldPhase::Yielded {
                         acked_at: now,
                         saw_failover: false,
+                        claim_through_non_reverse_failover: false,
                     };
                 }
                 Ok(false)
             }
-            YieldPhase::WaitingClaimAck { sent_at, .. } => {
+            YieldPhase::WaitingClaimAck {
+                sent_at,
+                claim_through_non_reverse_failover,
+                ..
+            } => {
                 if now.saturating_duration_since(sent_at) >= ACK_TIMEOUT {
                     self.phase = YieldPhase::Yielded {
                         acked_at: now,
                         saw_failover: snap.is_drm_failover(),
+                        claim_through_non_reverse_failover: claim_through_non_reverse_failover
+                            && !snap.is_reverse(),
                     };
                 }
                 Ok(false)
             }
-            YieldPhase::Reclaiming { since } => {
-                if snap.is_drm_failover() || snap.is_reverse() {
+            YieldPhase::Reclaiming {
+                since,
+                claim_through_non_reverse_failover,
+            } => {
+                if snap.is_reverse()
+                    || (snap.is_drm_failover() && !claim_through_non_reverse_failover)
+                {
                     self.phase = YieldPhase::Yielded {
                         acked_at: now,
                         saw_failover: snap.is_drm_failover(),
+                        claim_through_non_reverse_failover: false,
                     };
                     return Ok(false);
                 }
@@ -249,6 +296,8 @@ impl CooperativeDrmYield {
                             self.phase = YieldPhase::Yielded {
                                 acked_at: now,
                                 saw_failover: false,
+                                claim_through_non_reverse_failover:
+                                    claim_through_non_reverse_failover && !snap.is_reverse(),
                             };
                         }
                         Err(err)
@@ -258,21 +307,30 @@ impl CooperativeDrmYield {
             YieldPhase::Yielded {
                 acked_at,
                 ref mut saw_failover,
+                ref mut claim_through_non_reverse_failover,
             } => {
-                if snap.is_drm_failover() {
-                    *saw_failover = true;
+                if snap.is_reverse() {
+                    *claim_through_non_reverse_failover = false;
+                    if snap.is_drm_failover() {
+                        *saw_failover = true;
+                    }
                     return Ok(false);
                 }
-                if snap.is_reverse() {
-                    return Ok(false);
+                if snap.is_drm_failover() {
+                    *saw_failover = true;
+                    if !*claim_through_non_reverse_failover {
+                        return Ok(false);
+                    }
                 }
                 if !*saw_failover && now.saturating_duration_since(acked_at) < FAILOVER_ARM_GRACE {
                     return Ok(false);
                 }
+                let startup_claim = *claim_through_non_reverse_failover;
                 hal.send_cmd(cmd_id, true, HalCommand::ClaimDrmMaster)?;
                 self.phase = YieldPhase::WaitingClaimAck {
                     ack_id: cmd_id,
                     sent_at: now,
+                    claim_through_non_reverse_failover: startup_claim,
                 };
                 Ok(true)
             }
@@ -291,10 +349,15 @@ impl CooperativeDrmYield {
                 self.phase = YieldPhase::Yielded {
                     acked_at: now,
                     saw_failover: false,
+                    claim_through_non_reverse_failover: false,
                 };
                 Ok(false)
             }
-            YieldPhase::WaitingClaimAck { ack_id, .. } if id == ack_id => {
+            YieldPhase::WaitingClaimAck {
+                ack_id,
+                claim_through_non_reverse_failover,
+                ..
+            } if id == ack_id => {
                 if ack.status == AckStatus::Ok {
                     match display.reclaim_master() {
                         Ok(()) => {
@@ -302,7 +365,10 @@ impl CooperativeDrmYield {
                             Ok(true)
                         }
                         Err(err) => {
-                            self.phase = YieldPhase::Reclaiming { since: now };
+                            self.phase = YieldPhase::Reclaiming {
+                                since: now,
+                                claim_through_non_reverse_failover,
+                            };
                             Err(err)
                         }
                     }
@@ -310,6 +376,7 @@ impl CooperativeDrmYield {
                     self.phase = YieldPhase::Yielded {
                         acked_at: now,
                         saw_failover: false,
+                        claim_through_non_reverse_failover: false,
                     };
                     Ok(false)
                 }
@@ -661,6 +728,106 @@ mod tests {
         };
         assert!(ctrl.on_ack_at(2, &ok, &mut disp, t0).unwrap());
         assert!(!ctrl.is_yielded());
+        assert!(disp.is_master());
+    }
+
+    #[test]
+    fn for_startup_handles_normal_reverse_boot_prompt_and_non_master() {
+        let mut lb = LoopbackHal::new("for-startup");
+        let t0 = Instant::now();
+        let ok = HalAck {
+            status: AckStatus::Ok,
+            detail: String::new(),
+            persisted: false,
+        };
+
+        // 1. Normal startup (master held, no failover) -> Holding immediately.
+        let mut disp = MockDisplay::new();
+        let clear = snap_with_flags(0);
+        let ctrl_ok = CooperativeDrmYield::for_startup(&clear, &disp);
+        assert!(!ctrl_ok.is_yielded());
+
+        // 2. Cold-boot Reverse (DRM_FAILOVER | REVERSE_ACTIVE, master=false) -> waits for BOTH to clear.
+        disp.master = false;
+        let rev_failover = snap_with_flags(MzdFlags::REVERSE_ACTIVE | MzdFlags::DRM_FAILOVER);
+        let mut ctrl_rev = CooperativeDrmYield::for_startup(&rev_failover, &disp);
+        assert!(ctrl_rev.is_yielded());
+        assert!(!ctrl_rev
+            .poll_reclaim_at(&rev_failover, &mut disp, &lb.cli, 10, t0)
+            .unwrap());
+        let failover_only = snap_with_flags(MzdFlags::DRM_FAILOVER);
+        assert!(!ctrl_rev
+            .poll_reclaim_at(&failover_only, &mut disp, &lb.cli, 10, t0)
+            .unwrap());
+        assert!(ctrl_rev
+            .poll_reclaim_at(&clear, &mut disp, &lb.cli, 11, t0)
+            .unwrap());
+        assert_eq!(
+            lb.peer.recv().unwrap(),
+            HalFrame::Command {
+                id: 11,
+                want_ack: true,
+                cmd: HalCommand::ClaimDrmMaster,
+            }
+        );
+        assert!(ctrl_rev.on_ack_at(11, &ok, &mut disp, t0).unwrap());
+        assert!(!ctrl_rev.is_yielded());
+        assert!(disp.is_master());
+
+        // 3. Startup during non-Reverse BootPrompt / CrashLoopBanner (DRM_FAILOVER, !REVERSE, master=false)
+        //    -> immediately claims master on first poll_reclaim tick and reclaims on ACK Ok!
+        disp.master = false;
+        let mut ctrl_bp = CooperativeDrmYield::for_startup(&failover_only, &disp);
+        assert!(ctrl_bp.is_yielded());
+        assert!(ctrl_bp
+            .poll_reclaim_at(&failover_only, &mut disp, &lb.cli, 20, t0)
+            .unwrap());
+        assert_eq!(
+            lb.peer.recv().unwrap(),
+            HalFrame::Command {
+                id: 20,
+                want_ack: true,
+                cmd: HalCommand::ClaimDrmMaster,
+            }
+        );
+        assert!(ctrl_bp.on_ack_at(20, &ok, &mut disp, t0).unwrap());
+        assert!(!ctrl_bp.is_yielded());
+        assert!(disp.is_master());
+
+        // 4. Mid-run BootPrompt yield (on_yield_requested) must NOT steal active BootPrompt failover!
+        ctrl_bp
+            .on_yield_requested_at(&mut disp, &lb.cli, 30, t0)
+            .unwrap();
+        let _ = lb.peer.recv().unwrap();
+        assert!(!ctrl_bp.on_ack_at(30, &ok, &mut disp, t0).unwrap());
+        assert!(!ctrl_bp
+            .poll_reclaim_at(
+                &failover_only,
+                &mut disp,
+                &lb.cli,
+                31,
+                t0 + Duration::from_secs(1)
+            )
+            .unwrap());
+        assert_eq!(lb.peer.try_recv().unwrap(), None);
+
+        // 5. Startup where DRM master wasn't acquired (!is_master(), no failover) -> claims immediately.
+        disp.master = false;
+        let mut ctrl_nomaster = CooperativeDrmYield::for_startup(&clear, &disp);
+        assert!(ctrl_nomaster.is_yielded());
+        assert!(ctrl_nomaster
+            .poll_reclaim_at(&clear, &mut disp, &lb.cli, 40, t0)
+            .unwrap());
+        assert_eq!(
+            lb.peer.recv().unwrap(),
+            HalFrame::Command {
+                id: 40,
+                want_ack: true,
+                cmd: HalCommand::ClaimDrmMaster,
+            }
+        );
+        assert!(ctrl_nomaster.on_ack_at(40, &ok, &mut disp, t0).unwrap());
+        assert!(!ctrl_nomaster.is_yielded());
         assert!(disp.is_master());
     }
 }

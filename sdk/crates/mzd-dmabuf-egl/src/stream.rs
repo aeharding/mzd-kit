@@ -35,6 +35,28 @@ pub struct BoundTextureFrame {
     pub camera_signal_state: Option<CameraSignalState>,
 }
 
+impl BoundTextureFrame {
+    /// Normalized crop `[u0, v0, u_scale, v_scale]` for top-down UV quads (`aUv.y = 0` at screen top).
+    #[inline]
+    pub fn uv_crop_top_down(&self) -> [f32; 4] {
+        self.crop.normalized_uv(self.width, self.height)
+    }
+
+    /// Normalized crop `[u0, v0 + v_scale, u_scale, -v_scale]` mapping top-down CODA960/IPU2
+    /// DMABUF frames right-side-up onto standard bottom-up OpenGL quads (`aUv.y = 1` at screen
+    /// top -> `v0`, `aUv.y = 0` at screen bottom -> `v0 + v_scale`).
+    ///
+    /// Pass this as `uUvCrop` with `uFlipY = 0.0` when using [`crate::shaders::FULLSCREEN_QUAD_VERT`]
+    /// and [`crate::shaders::EXTERNAL_OES_FRAG`] / [`crate::shaders::TEXTURE_2D_FRAG`] so both
+    /// unpadded and macroblock-padded (e.g. `800×480` cropped out of `800×496`) buffers sample the
+    /// exact active window without bottom padding rows.
+    #[inline]
+    pub fn uv_crop_bottom_up(&self) -> [f32; 4] {
+        let [u0, v0, u_scale, v_scale] = self.crop.normalized_uv(self.width, self.height);
+        [u0, v0 + v_scale, u_scale, -v_scale]
+    }
+}
+
 /// Errors returned by [`DmabufTextureStream`].
 #[derive(Debug)]
 pub enum StreamError {

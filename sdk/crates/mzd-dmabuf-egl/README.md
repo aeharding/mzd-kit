@@ -34,7 +34,9 @@ if let Some(frame) = stream.poll_and_bind()? {
         TextureTarget::ExternalOes => { /* draw with shaders::EXTERNAL_OES_FRAG */ }
         TextureTarget::Texture2d => { /* draw with shaders::TEXTURE_2D_FRAG */ }
     }
-    let _uv_crop = frame.crop.normalized_uv(frame.width, frame.height);
+    // For standard bottom-up OpenGL quads (aUv.y = 1 at top), pass `uv_crop_bottom_up()` with
+    // `uFlipY = 0.0` so macroblock-padded NV12 crops (e.g. 800x480 in 800x496) stay crop-exact:
+    let _uv_crop = frame.uv_crop_bottom_up();
 }
 // After eglSwapBuffers() / DRM page-flip VSYNC completion:
 stream.on_post_vsync_swap();

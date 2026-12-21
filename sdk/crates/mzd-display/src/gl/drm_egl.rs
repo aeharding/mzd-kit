@@ -1179,7 +1179,16 @@ impl DrmEglDisplay {
             )));
         }
 
-        let saved_crtc = unsafe { (libs.drm.get_crtc)(fd, card.crtc_id) };
+        // Probe kernel DRM master truthfully on open: `SET_MASTER` is a harmless no-op when
+        // already held or acquires master if free, and returns EACCES/EBUSY without disturbing
+        // Layer 1 when `mzdd` currently holds `DRM_FAILOVER` (e.g. cold-boot Reverse).
+        let master_held = drm_ioctl_noarg(fd, DRM_IOCTL_SET_MASTER).is_ok();
+
+        let saved_crtc = if master_held {
+            unsafe { (libs.drm.get_crtc)(fd, card.crtc_id) }
+        } else {
+            ptr::null_mut()
+        };
 
         let gbm_device = unsafe { (libs.gbm.create_device)(fd) };
         if gbm_device.is_null() {
@@ -1257,7 +1266,7 @@ impl DrmEglDisplay {
             last_vsync_us: None,
             last_swap_instant: None,
             modeset_done: false,
-            master_held: true,
+            master_held,
             width,
             height,
             card_path,

@@ -633,11 +633,17 @@ mod linux_drm {
                 )));
             }
 
+            // Probe kernel DRM master truthfully on open: `SET_MASTER` is a harmless no-op when
+            // already held or acquires master if free, and returns EACCES/EBUSY without disturbing
+            // Layer 1 when `mzdd` currently holds `DRM_FAILOVER` (e.g. cold-boot Reverse).
+            let master_held = drm_ioctl_noarg(fd, DRM_IOCTL_SET_MASTER).is_ok();
+
             let mut saved = DrmModeCrtc {
                 crtc_id: card.crtc_id,
                 ..Default::default()
             };
-            let saved_crtc = if drm_ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &mut saved).is_ok()
+            let saved_crtc = if master_held
+                && drm_ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &mut saved).is_ok()
                 && saved.mode_valid != 0
                 && saved.fb_id != 0
             {
@@ -666,7 +672,7 @@ mod linux_drm {
                 saved_crtc,
                 bufs: [b0, b1],
                 front: 0,
-                master_held: true,
+                master_held,
             })
         }
 

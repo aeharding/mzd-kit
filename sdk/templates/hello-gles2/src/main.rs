@@ -12,7 +12,7 @@
 //!    `#[cfg(target_os = "linux")]`) with strict teardown ordering before dropping `GlDisplay`.
 
 use core::ffi::{c_char, c_float, c_int, c_uint, c_void};
-use mzd_display::{CooperativeDrmYield, GlDisplay};
+use mzd_display::{CooperativeDrmYield, DisplayError, DrmMasterControl, GlDisplay};
 use mzd_protocol::{
     endpoint_path, runtime_dir, AckStatus, HalClient, HalCommand, HalEvent, HalFrame, InputClient,
     InputKind, MzdStateShm, ProtocolError, RotaryId, StateShmReader, HAL_SOCK_FILE,
@@ -280,12 +280,36 @@ impl GlProcs {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct VideoProgram {
+    prog: c_uint,
+    u_uv_crop: c_int,
+    u_flip_y: c_int,
+    u_alpha: c_int,
+    u_tex: c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl VideoProgram {
+    fn compile(procs: &GlProcs, vert_src: &str, frag_src: &str) -> Result<Self, String> {
+        let prog = procs.compile_program(vert_src, frag_src)?;
+        Ok(Self {
+            prog,
+            u_uv_crop: procs.uniform_loc(prog, "uUvCrop"),
+            u_flip_y: procs.uniform_loc(prog, "uFlipY"),
+            u_alpha: procs.uniform_loc(prog, "uAlpha"),
+            u_tex: procs.uniform_loc(prog, "uTex"),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct VideoOverlay {
     // Dropped first (field order) so `eglDestroyImageKHR` runs strictly before `glDeleteTextures`
     // and before `GlDisplay` tears down `EGLDisplay`.
     stream: mzd_dmabuf_egl::DmabufTextureStream,
-    oes_prog: Option<c_uint>,
-    tex2d_prog: c_uint,
+    oes_prog: Option<VideoProgram>,
+    tex2d_prog: VideoProgram,
     video_tex: c_uint,
     last_reconnect: Option<Instant>,
 }
@@ -318,7 +342,8 @@ impl VideoOverlay {
                 return None;
             }
         };
-        let tex2d_prog = match procs.compile_program(
+        let tex2d_prog = match VideoProgram::compile(
+            procs,
             mzd_dmabuf_egl::shaders::FULLSCREEN_QUAD_VERT,
             mzd_dmabuf_egl::shaders::TEXTURE_2D_FRAG,
         ) {
@@ -330,12 +355,12 @@ impl VideoOverlay {
                 return None;
             }
         };
-        let oes_prog = procs
-            .compile_program(
-                mzd_dmabuf_egl::shaders::FULLSCREEN_QUAD_VERT,
-                mzd_dmabuf_egl::shaders::EXTERNAL_OES_FRAG,
-            )
-            .ok();
+        let oes_prog = VideoProgram::compile(
+            procs,
+            mzd_dmabuf_egl::shaders::FULLSCREEN_QUAD_VERT,
+            mzd_dmabuf_egl::shaders::EXTERNAL_OES_FRAG,
+        )
+        .ok();
         Some(Self {
             stream,
             oes_prog,
@@ -439,17 +464,19 @@ impl GlRenderer {
                         (Some(video.tex2d_prog), mzd_dmabuf_egl::GL_TEXTURE_2D)
                     }
                 };
-                if let Some(prog) = prog {
-                    let uv = frame.crop.normalized_uv(frame.width, frame.height);
+                if let Some(vp) = prog {
+                    // Top-down DMABUF -> bottom-up GL quad (crop-exact on macroblock-padded NV12).
+                    let uv = frame.uv_crop_bottom_up();
                     unsafe {
-                        (p.use_program)(prog);
-                        (p.uniform4f)(p.uniform_loc(prog, "uUvCrop"), uv[0], uv[1], uv[2], uv[3]);
-                        (p.uniform1f)(p.uniform_loc(prog, "uFlipY"), 0.0);
-                        (p.uniform1f)(p.uniform_loc(prog, "uAlpha"), 1.0);
+                        (p.use_program)(vp.prog);
+                        (p.uniform4f)(vp.u_uv_crop, uv[0], uv[1], uv[2], uv[3]);
+                        (p.uniform1f)(vp.u_flip_y, 0.0);
+                        (p.uniform1f)(vp.u_alpha, 1.0);
                         (p.active_texture)(GL_TEXTURE0);
                         (p.bind_texture)(target, frame.texture_id);
-                        (p.uniform1i)(p.uniform_loc(prog, "uTex"), 0);
+                        (p.uniform1i)(vp.u_tex, 0);
                         (p.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                        (p.bind_texture)(target, 0);
                     }
                     drew_video = true;
                 }
@@ -499,10 +526,10 @@ impl Drop for GlRenderer {
             drop(stream);
             unsafe {
                 (self.procs.delete_textures)(1, &video_tex);
-                if let Some(prog) = oes_prog {
-                    (self.procs.delete_program)(prog);
+                if let Some(vp) = oes_prog {
+                    (self.procs.delete_program)(vp.prog);
                 }
-                (self.procs.delete_program)(tex2d_prog);
+                (self.procs.delete_program)(tex2d_prog.prog);
             }
         }
         unsafe {
@@ -517,6 +544,7 @@ fn send_cmd_checked(
     next_id: &mut u32,
     cmd: HalCommand,
     timeout: Duration,
+    pending_events: &mut Vec<HalEvent>,
 ) -> Result<AckStatus, String> {
     let id = *next_id;
     *next_id = next_id.wrapping_add(1).max(1);
@@ -529,10 +557,10 @@ fn send_cmd_checked(
             .try_recv()
             .map_err(|e| format!("hal recv failed: {e}"))?
         {
-            if let HalFrame::Ack { id: ack_id, ack } = frame {
-                if ack_id == id {
-                    return Ok(ack.status);
-                }
+            match frame {
+                HalFrame::Ack { id: ack_id, ack } if ack_id == id => return Ok(ack.status),
+                HalFrame::Event(ev) => pending_events.push(ev),
+                _ => {}
             }
         }
         let now = Instant::now();
@@ -552,7 +580,66 @@ fn send_cmd_checked(
     }
 }
 
-fn run_guest_with_display(run_dir: &Path, mut display: GlDisplay) -> Result<(), String> {
+/// Holds an active `GlRenderer` + `GlDisplay` with enforced teardown order:
+/// `GlRenderer` (DMABUF `EGLImageKHR`s + GL textures/programs/VBO) ALWAYS drops before `GlDisplay`.
+struct ActiveGl {
+    renderer: Option<GlRenderer>,
+    display: Option<GlDisplay>,
+}
+
+impl ActiveGl {
+    fn new(display: GlDisplay) -> Result<Self, String> {
+        let renderer = match GlRenderer::new(&display) {
+            Ok(r) => r,
+            Err(e) => {
+                drop(display);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            renderer: Some(renderer),
+            display: Some(display),
+        })
+    }
+
+    fn display(&self) -> &GlDisplay {
+        self.display.as_ref().expect("ActiveGl display alive")
+    }
+
+    fn display_mut(&mut self) -> &mut GlDisplay {
+        self.display.as_mut().expect("ActiveGl display alive")
+    }
+
+    fn draw_frame(&mut self, snap: &MzdStateShm, elapsed_s: f32) {
+        if let (Some(renderer), Some(display)) = (self.renderer.as_mut(), self.display.as_mut()) {
+            renderer.draw_frame(display, snap, elapsed_s);
+        }
+    }
+}
+
+impl Drop for ActiveGl {
+    fn drop(&mut self) {
+        // Strict drop order: destroy DMABUF EGLImages + GL programs/VBO BEFORE tearing down GlDisplay.
+        drop(self.renderer.take());
+        drop(self.display.take());
+    }
+}
+
+impl DrmMasterControl for ActiveGl {
+    fn is_master(&self) -> bool {
+        self.display().is_master()
+    }
+
+    fn drop_master(&mut self) -> Result<(), DisplayError> {
+        self.display_mut().drop_master()
+    }
+
+    fn reclaim_master(&mut self) -> Result<(), DisplayError> {
+        self.display_mut().reclaim_master()
+    }
+}
+
+fn run_guest_with_display(run_dir: &Path, display: GlDisplay) -> Result<(), String> {
     let shm = StateShmReader::open(&endpoint_path(run_dir, STATE_SHM_FILE))
         .map_err(|e| format!("open state.shm failed: {e}"))?;
     let snap = shm
@@ -565,13 +652,15 @@ fn run_guest_with_display(run_dir: &Path, mut display: GlDisplay) -> Result<(), 
     hal.set_nonblocking(true)
         .map_err(|e| format!("hal nonblocking failed: {e}"))?;
 
-    let mut renderer = GlRenderer::new(&display)?;
-    let mut drm_yield = if snap.is_drm_failover() && snap.is_reverse() {
-        CooperativeDrmYield::new_yielded()
-    } else {
-        CooperativeDrmYield::new()
-    };
+    // `GlDisplay::open()` truthfully probes kernel DRM master (`is_master() == false` if `mzdd`
+    // currently holds `DRM_FAILOVER`). `CooperativeDrmYield::for_startup()` automatically handles
+    // normal boot, cold-boot Reverse, and startup `BootPrompt`/`CrashLoopBanner` takeover!
+    let mut gl = ActiveGl::new(display)?;
+    let mut drm_yield = CooperativeDrmYield::for_startup(&snap, &gl);
     let mut next_id = 1u32;
+    let ack_timeout = Duration::from_secs(2);
+    let mut pending_events: Vec<HalEvent> = Vec::new();
+
     let started = Instant::now();
     let mut brightness = if snap.backlight_pct > 0 {
         snap.backlight_pct
@@ -579,29 +668,45 @@ fn run_guest_with_display(run_dir: &Path, mut display: GlDisplay) -> Result<(), 
         70
     };
 
-    // Render Frame 0 before announcing CmdGuestReady { caps: 0 }.
+    // Render Frame 0 (when DRM master is held) before announcing CmdGuestReady { caps: 0 }.
     if !drm_yield.is_yielded() {
-        renderer.draw_frame(&mut display, &snap, 0.0);
+        let cur = shm.try_read().unwrap_or(snap);
+        gl.draw_frame(&cur, 0.0);
     }
     let ready = send_cmd_checked(
         &mut hal,
         &mut next_id,
         HalCommand::GuestReady { caps: 0 },
-        Duration::from_secs(2),
+        ack_timeout,
+        &mut pending_events,
     )?;
     if ready != AckStatus::Ok {
-        drop(renderer);
-        drop(display);
         return Err(format!("CmdGuestReady rejected: {ready:?}"));
     }
 
     let mut last_snap = snap;
     let mut result = Ok(());
     'main: while !STOP.load(Ordering::SeqCst) {
+        // Process any events buffered during startup ACK waits (never drop YieldDrmMaster / Shutdown).
+        for ev in pending_events.drain(..) {
+            match ev {
+                HalEvent::YieldDrmMaster { .. } => {
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1).max(1);
+                    let _ = drm_yield.on_yield_requested(&mut gl, &hal, id);
+                }
+                HalEvent::ShutdownRequested { .. } => {
+                    let _ = hal.send_cmd(next_id, true, HalCommand::PowerdownReady);
+                    break 'main;
+                }
+                _ => {}
+            }
+        }
+
         if let Some(live) = shm.try_read() {
             last_snap = live;
         }
-        match drm_yield.poll_reclaim(&last_snap, &mut display, &hal, next_id) {
+        match drm_yield.poll_reclaim(&last_snap, &mut gl, &hal, next_id) {
             Ok(true) => next_id = next_id.wrapping_add(1).max(1),
             Ok(false) => {}
             Err(e) => eprintln!("[hello-gles2] warn: drm reclaim tick failed: {e}"),
@@ -639,12 +744,12 @@ fn run_guest_with_display(run_dir: &Path, mut display: GlDisplay) -> Result<(), 
         loop {
             match hal.try_recv() {
                 Ok(Some(HalFrame::Ack { id, ack })) => {
-                    let _ = drm_yield.on_ack(id, &ack, &mut display);
+                    let _ = drm_yield.on_ack(id, &ack, &mut gl);
                 }
                 Ok(Some(HalFrame::Event(HalEvent::YieldDrmMaster { .. }))) => {
                     let id = next_id;
                     next_id = next_id.wrapping_add(1).max(1);
-                    let _ = drm_yield.on_yield_requested(&mut display, &hal, id);
+                    let _ = drm_yield.on_yield_requested(&mut gl, &hal, id);
                 }
                 Ok(Some(HalFrame::Event(HalEvent::ShutdownRequested { .. }))) => {
                     let _ = hal.send_cmd(next_id, true, HalCommand::PowerdownReady);
@@ -663,7 +768,7 @@ fn run_guest_with_display(run_dir: &Path, mut display: GlDisplay) -> Result<(), 
         }
 
         if !drm_yield.is_yielded() && !last_snap.is_drm_failover() {
-            renderer.draw_frame(&mut display, &last_snap, started.elapsed().as_secs_f32());
+            gl.draw_frame(&last_snap, started.elapsed().as_secs_f32());
         }
 
         let mut pfds = [
@@ -685,9 +790,7 @@ fn run_guest_with_display(run_dir: &Path, mut display: GlDisplay) -> Result<(), 
         }
     }
 
-    // Strict drop order: destroy DMABUF EGLImages + GL programs/VBO BEFORE tearing down GlDisplay.
-    drop(renderer);
-    drop(display);
+    drop(gl);
     result
 }
 
@@ -757,9 +860,80 @@ mod tests {
         dir
     }
 
+    /// Probe offscreen GL availability before spawning mock server threads.
+    /// On headless Linux CI / Docker containers without `libEGL.so.1`, `GlDisplay::open_sim_shm`
+    /// returns `DisplayError::LibraryLoad`; skip cleanly (matching `mzd-display` tests).
+    fn require_sim_gl_or_skip(dir: &Path) -> bool {
+        let probe_path = endpoint_path(dir, "probe-display.shm");
+        let _host = DisplayShmHost::create(&probe_path).unwrap();
+        match GlDisplay::open_sim_shm(&probe_path, GlConfig::default()) {
+            Ok(disp) => {
+                drop(disp);
+                let _ = std::fs::remove_file(&probe_path);
+                true
+            }
+            #[cfg(target_os = "linux")]
+            Err(DisplayError::LibraryLoad(msg)) => {
+                assert!(!msg.is_empty());
+                let _ = std::fs::remove_dir_all(dir);
+                false
+            }
+            Err(e) => panic!("GlDisplay::open_sim_shm failed unexpectedly: {e}"),
+        }
+    }
+
+    #[test]
+    fn send_cmd_checked_buffers_interleaved_yield_and_shutdown_events() {
+        let dir = temp_dir("pending-ev");
+        let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
+        let srv = HalServer::bind(&hal_path).unwrap();
+        let mut cli = HalClient::connect(&hal_path).unwrap();
+        cli.set_nonblocking(true).unwrap();
+        let peer = srv.accept_nonblocking().unwrap().expect("accepted peer");
+
+        peer.send_event(HalEvent::YieldDrmMaster {
+            reason: DrmYieldReason::Reverse,
+            deadline_ms: 150,
+        })
+        .unwrap();
+        peer.send_event(HalEvent::ShutdownRequested {
+            reason: ShutdownReason::AccOff,
+            deadline_ms: 250,
+        })
+        .unwrap();
+        peer.send_ack(
+            1,
+            HalAck {
+                status: AckStatus::Ok,
+                detail: String::new(),
+                persisted: false,
+            },
+        )
+        .unwrap();
+
+        let mut next_id = 1u32;
+        let mut pending = Vec::new();
+        let status = send_cmd_checked(
+            &mut cli,
+            &mut next_id,
+            HalCommand::GuestReady { caps: 0 },
+            Duration::from_secs(1),
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(status, AckStatus::Ok);
+        assert_eq!(pending.len(), 2);
+        assert!(matches!(pending[0], HalEvent::YieldDrmMaster { .. }));
+        assert!(matches!(pending[1], HalEvent::ShutdownRequested { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn gles2_shaders_compile_and_render_day_and_night_frames() {
         let dir = temp_dir("render");
+        if !require_sim_gl_or_skip(&dir) {
+            return;
+        }
         let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
         let disp_host = DisplayShmHost::create(&disp_path).unwrap();
         let mut display = GlDisplay::open_sim_shm(&disp_path, GlConfig::default())
@@ -805,6 +979,9 @@ mod tests {
     #[test]
     fn gles2_starter_e2e_yield_reclaim_and_shutdown() {
         let dir = temp_dir("e2e");
+        if !require_sim_gl_or_skip(&dir) {
+            return;
+        }
         let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
         let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
         let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
@@ -910,6 +1087,244 @@ mod tests {
         });
 
         run_guest_with_display(&dir, display).expect("hello-gles2 must exit cleanly");
+        srv_handle.join().unwrap();
+
+        let mut frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+        assert!(disp_host.read_latest_xrgb(&mut frame).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gles2_cold_boot_reverse_waits_and_reclaims_master_via_for_startup() {
+        let dir = temp_dir("cold-boot-rev");
+        if !require_sim_gl_or_skip(&dir) {
+            return;
+        }
+        let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
+        let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
+        let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
+        let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
+
+        let rev_boot = StateSnapshot {
+            flags: MzdFlags::ACC_ON
+                | MzdFlags::HAL_READY
+                | MzdFlags::REVERSE_ACTIVE
+                | MzdFlags::DRM_FAILOVER,
+            backlight_pct: 70,
+            volume: 20,
+            max_volume: 63,
+            ..StateSnapshot::default()
+        };
+        let cleared = StateSnapshot {
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY,
+            backlight_pct: 70,
+            volume: 20,
+            max_volume: 63,
+            ..StateSnapshot::default()
+        };
+        let mut shm_writer = StateShmWriter::create(&shm_path, &rev_boot).unwrap();
+        let disp_host = DisplayShmHost::create(&disp_path).unwrap();
+        let mut inp_srv = InputServer::bind(&inp_path).unwrap();
+        let hal_srv = HalServer::bind(&hal_path).unwrap();
+
+        // Simulate opening DRM while `mzdd` holds DRM master (`master_held == false`).
+        let mut display = GlDisplay::open_sim_shm(&disp_path, GlConfig::default()).unwrap();
+        display.drop_master().unwrap();
+        assert!(!display.is_master());
+
+        let disp_path_srv = disp_path.clone();
+        let srv_handle = thread::spawn(move || {
+            let ro_disp = DisplayShmHost::open_readonly(&disp_path_srv).unwrap();
+            while inp_srv.accept_ready() == 0 {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let mut hal_conn = loop {
+                if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
+                    break c;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            let ok = HalAck {
+                status: AckStatus::Ok,
+                detail: String::new(),
+                persisted: false,
+            };
+
+            // 1. Guest sends CmdGuestReady without presenting frames while Reverse failover holds.
+            let ready = loop {
+                if let Some(HalFrame::Command { id, want_ack, cmd }) = hal_conn.try_recv().unwrap()
+                {
+                    if want_ack {
+                        hal_conn.send_ack(id, ok.clone()).unwrap();
+                    }
+                    break cmd;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(ready, HalCommand::GuestReady { caps: 0 });
+            thread::sleep(Duration::from_millis(40));
+            assert_eq!(
+                ro_disp.current_seq(),
+                0,
+                "hello-gles2 must not present frames while cold-boot Reverse failover holds"
+            );
+
+            // 2. Exit Reverse & clear DRM_FAILOVER -> Guest sends CmdClaimDrmMaster & reclaims master!
+            shm_writer.publish(&cleared);
+            let claimed = loop {
+                if let Some(HalFrame::Command { id, want_ack, cmd }) = hal_conn.try_recv().unwrap()
+                {
+                    if want_ack {
+                        hal_conn.send_ack(id, ok.clone()).unwrap();
+                    }
+                    break cmd;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(claimed, HalCommand::ClaimDrmMaster);
+
+            // 3. After ACK Ok -> reclaim_master() restores master and presents live GL frames!
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ro_disp.current_seq() < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                ro_disp.current_seq() >= 2,
+                "hello-gles2 must render after reclaiming DRM master"
+            );
+
+            // 4. Clean ACC-OFF shutdown.
+            hal_conn
+                .send_event(HalEvent::ShutdownRequested {
+                    reason: ShutdownReason::AccOff,
+                    deadline_ms: 250,
+                })
+                .unwrap();
+            let powerdown = loop {
+                if let Some(HalFrame::Command { cmd, .. }) = hal_conn.try_recv().unwrap() {
+                    break cmd;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(powerdown, HalCommand::PowerdownReady);
+        });
+
+        run_guest_with_display(&dir, display)
+            .expect("hello-gles2 cold-boot reverse lifecycle must succeed");
+        srv_handle.join().unwrap();
+
+        let mut frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+        assert!(disp_host.read_latest_xrgb(&mut frame).is_some());
+        assert!(frame.iter().any(|&p| p != 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gles2_startup_non_reverse_failover_claims_and_reclaims_master() {
+        let dir = temp_dir("startup-failover");
+        if !require_sim_gl_or_skip(&dir) {
+            return;
+        }
+        let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
+        let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
+        let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
+        let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
+
+        let failover_boot = StateSnapshot {
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::DRM_FAILOVER,
+            backlight_pct: 70,
+            volume: 20,
+            max_volume: 63,
+            ..StateSnapshot::default()
+        };
+        let cleared = StateSnapshot {
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY,
+            backlight_pct: 70,
+            volume: 20,
+            max_volume: 63,
+            ..StateSnapshot::default()
+        };
+        let mut shm_writer = StateShmWriter::create(&shm_path, &failover_boot).unwrap();
+        let disp_host = DisplayShmHost::create(&disp_path).unwrap();
+        let mut inp_srv = InputServer::bind(&inp_path).unwrap();
+        let hal_srv = HalServer::bind(&hal_path).unwrap();
+
+        let mut display = GlDisplay::open_sim_shm(&disp_path, GlConfig::default()).unwrap();
+        display.drop_master().unwrap();
+        assert!(!display.is_master());
+
+        let disp_path_srv = disp_path.clone();
+        let srv_handle = thread::spawn(move || {
+            let ro_disp = DisplayShmHost::open_readonly(&disp_path_srv).unwrap();
+            while inp_srv.accept_ready() == 0 {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let mut hal_conn = loop {
+                if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
+                    break c;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            let ok = HalAck {
+                status: AckStatus::Ok,
+                detail: String::new(),
+                persisted: false,
+            };
+
+            // 1. Guest sends CmdGuestReady (yielding while BootPrompt/CrashLoop failover holds).
+            let ready = loop {
+                if let Some(HalFrame::Command { id, want_ack, cmd }) = hal_conn.try_recv().unwrap()
+                {
+                    if want_ack {
+                        hal_conn.send_ack(id, ok.clone()).unwrap();
+                    }
+                    break cmd;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(ready, HalCommand::GuestReady { caps: 0 });
+
+            // 2. First poll_reclaim tick immediately sends CmdClaimDrmMaster for non-Reverse failover!
+            let claim = loop {
+                if let Some(HalFrame::Command { id, want_ack, cmd }) = hal_conn.try_recv().unwrap()
+                {
+                    shm_writer.publish(&cleared);
+                    if want_ack {
+                        hal_conn.send_ack(id, ok.clone()).unwrap();
+                    }
+                    break cmd;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(claim, HalCommand::ClaimDrmMaster);
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ro_disp.current_seq() < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                ro_disp.current_seq() >= 2,
+                "hello-gles2 must render after reclaiming from non-Reverse failover"
+            );
+
+            // 3. Shutdown cleanly.
+            hal_conn
+                .send_event(HalEvent::ShutdownRequested {
+                    reason: ShutdownReason::AccOff,
+                    deadline_ms: 250,
+                })
+                .unwrap();
+            let third = loop {
+                if let Some(HalFrame::Command { cmd, .. }) = hal_conn.try_recv().unwrap() {
+                    break cmd;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(third, HalCommand::PowerdownReady);
+        });
+
+        run_guest_with_display(&dir, display)
+            .expect("hello-gles2 non-reverse startup failover claim must succeed");
         srv_handle.join().unwrap();
 
         let mut frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
