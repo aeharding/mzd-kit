@@ -18,10 +18,11 @@ use mzd_boot_menu::state::{CompleteKind, ProgressKind};
 pub const FB_W: usize = SCREEN_W;
 pub const FB_H: usize = SCREEN_H;
 
-/// Progress action kind for Install, A/B Swap, or Restore Factory screens.
+/// Progress action kind for Install, Same-OS Upgrade, OS Swap, or Restore Factory screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FbProgressKind {
     Installing,
+    Upgrading,
     Uninstalling,
 }
 
@@ -29,6 +30,7 @@ impl FbProgressKind {
     const fn to_progress_kind(self) -> ProgressKind {
         match self {
             Self::Installing => ProgressKind::Installing,
+            Self::Upgrading => ProgressKind::Upgrading,
             Self::Uninstalling => ProgressKind::Uninstalling,
         }
     }
@@ -36,6 +38,7 @@ impl FbProgressKind {
     const fn to_complete_kind(self) -> CompleteKind {
         match self {
             Self::Installing => CompleteKind::Install,
+            Self::Upgrading => CompleteKind::Update,
             Self::Uninstalling => CompleteKind::Restore,
         }
     }
@@ -47,6 +50,7 @@ impl FbProgressKind {
 pub struct FbProgressSpec<'a> {
     pub kind: FbProgressKind,
     pub os_name: &'a str,
+    pub transition: Option<(&'a str, &'a str)>,
     pub pct: u8,
     pub step_label: &'a str,
     pub eta_label: Option<&'a str>,
@@ -61,6 +65,7 @@ pub fn render_progress_frame_detailed(spec: &FbProgressSpec<'_>) -> Vec<u32> {
     render_standalone_progress(&StandaloneProgressFrame {
         kind: spec.kind.to_progress_kind(),
         os_name: spec.os_name,
+        transition: spec.transition,
         pct: spec.pct,
         step_label: spec.step_label,
         eta_label: spec.eta_label,
@@ -78,6 +83,9 @@ pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usiz
         (FbProgressKind::Installing, 0) => (0u8, "Preparing", false),
         (FbProgressKind::Installing, 1) => (64u8, "Installing", false),
         (FbProgressKind::Installing, _) => (100u8, "Complete", true),
+        (FbProgressKind::Upgrading, 0) => (0u8, "Preparing", false),
+        (FbProgressKind::Upgrading, 1) => (64u8, "Upgrading", false),
+        (FbProgressKind::Upgrading, _) => (100u8, "Complete", true),
         (FbProgressKind::Uninstalling, 0) => (0u8, "Preparing", false),
         (FbProgressKind::Uninstalling, 1) => (64u8, "Restoring", false),
         (FbProgressKind::Uninstalling, _) => (100u8, "Complete", true),
@@ -85,6 +93,7 @@ pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usiz
     render_progress_frame_detailed(&FbProgressSpec {
         kind,
         os_name,
+        transition: None,
         pct,
         step_label,
         eta_label: None,
@@ -129,6 +138,12 @@ pub fn classify_pid1_error(
                 detail: "Leave the USB drive plugged in and restart to resume automatically.",
                 button_label: "Restart",
             },
+            FbProgressKind::Upgrading => FbErrorCopy {
+                title: "Update Interrupted",
+                reassurance: "Your backup is safe on the USB drive.",
+                detail: "Leave the USB drive plugged in and restart to resume automatically.",
+                button_label: "Restart",
+            },
             FbProgressKind::Uninstalling => FbErrorCopy {
                 title: "Restore Interrupted",
                 reassurance: "Your backup is safe on the USB/SD drive.",
@@ -161,6 +176,12 @@ pub fn classify_pid1_error(
     match kind {
         FbProgressKind::Installing => FbErrorCopy {
             title: "Install Canceled",
+            reassurance: "Your car was not modified.",
+            detail,
+            button_label: "Restart",
+        },
+        FbProgressKind::Upgrading => FbErrorCopy {
+            title: "Update Failed",
             reassurance: "Your car was not modified.",
             detail,
             button_label: "Restart",
@@ -270,6 +291,7 @@ mod tests {
     fn progress_frames_render_non_blank_and_convert_rgb565() {
         for (kind, name) in [
             (FbProgressKind::Installing, "MyOS"),
+            (FbProgressKind::Upgrading, "Greenlight"),
             (FbProgressKind::Uninstalling, "Greenlight"),
         ] {
             for step in 0..=2 {
@@ -288,6 +310,7 @@ mod tests {
         let f0 = render_progress_frame_detailed(&FbProgressSpec {
             kind: FbProgressKind::Installing,
             os_name: "Greenlight 2.0.0",
+            transition: None,
             pct: 0,
             step_label: "Preparing",
             eta_label: None,
@@ -298,6 +321,7 @@ mod tests {
         let f50 = render_progress_frame_detailed(&FbProgressSpec {
             kind: FbProgressKind::Installing,
             os_name: "Greenlight 2.0.0",
+            transition: None,
             pct: 50,
             step_label: "Backing up Mazda resources",
             eta_label: Some("About 3 min remaining"),
@@ -349,5 +373,56 @@ mod tests {
         let f_mid = render_error_frame(&mid);
         assert!(f_pre.contains(&COL_AMBER));
         assert_ne!(f_pre, f_mid);
+
+        // Upgrading kind maps to ProgressKind::Upgrading, CompleteKind::Update, and Update error copy
+        assert_eq!(
+            FbProgressKind::Upgrading.to_progress_kind(),
+            ProgressKind::Upgrading
+        );
+        assert_eq!(
+            FbProgressKind::Upgrading.to_complete_kind(),
+            CompleteKind::Update
+        );
+        let u_ver = render_progress_frame_detailed(&FbProgressSpec {
+            kind: FbProgressKind::Upgrading,
+            os_name: "Greenlight 2.1.0",
+            transition: None,
+            pct: 40,
+            step_label: "Upgrading",
+            eta_label: Some("Less than 1 min remaining"),
+            multi_minute_p1_copy: false,
+            done: false,
+            tip: None,
+        });
+        let u_sha = render_progress_frame_detailed(&FbProgressSpec {
+            kind: FbProgressKind::Upgrading,
+            os_name: "Greenlight 2.0.0",
+            transition: Some(("fe329cde", "aab38211")),
+            pct: 40,
+            step_label: "Upgrading",
+            eta_label: Some("Less than 1 min remaining"),
+            multi_minute_p1_copy: false,
+            done: false,
+            tip: None,
+        });
+        let i_same = render_progress_frame_detailed(&FbProgressSpec {
+            kind: FbProgressKind::Installing,
+            os_name: "Greenlight 2.0.0",
+            transition: None,
+            pct: 40,
+            step_label: "Installing",
+            eta_label: Some("Less than 1 min remaining"),
+            multi_minute_p1_copy: false,
+            done: false,
+            tip: None,
+        });
+        assert_ne!(u_ver, u_sha);
+        assert_ne!(u_sha, i_same);
+        let upg_err = classify_pid1_error(FbProgressKind::Upgrading, "sha-256 mismatch", false);
+        assert_eq!(upg_err.title, "Update Failed");
+        assert!(upg_err.reassurance.contains("not modified"));
+        let upg_int = classify_pid1_error(FbProgressKind::Upgrading, "usb disconnect", true);
+        assert_eq!(upg_int.title, "Update Interrupted");
+        assert!(upg_int.reassurance.contains("backup is safe"));
     }
 }

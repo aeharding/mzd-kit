@@ -63,7 +63,7 @@ fn print_usage() {
                          [--first-install] [--installed-boot-sha256 <HEX>] [--usb-boot-sha256 <HEX>] [--usb-boot-version <VER>]\n\
                          [--default-os <custom|stock>] [--scratch-ready <none|usb|sd>] [--no-scratch-gate]\n\
                          [--stock-toob <PATH>] [--carrier-bin <PATH>] [--option-a2-bin <PATH>] [--drm-device <PATH>]\n\
-                         [--dump-png <PATH> --screen <main|recovery|usb|confirm-uninstall|confirm-install|popup|first-install|installing|uninstalling> [--focus <N>] [--step <N>] [--pct <N>] [--eta-secs <N>] [--paused]]\n\
+                         [--dump-png <PATH> --screen <main|recovery|usb|confirm-uninstall|confirm-install|popup|first-install|installing|upgrading|uninstalling> [--focus <N>] [--step <N>] [--pct <N>] [--eta-secs <N>] [--paused]]\n\
            mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle-dir <DIR> [--os-name <NAME>] [--os-version <VER>]\n\
                                [--installed-name <NAME>] [--installed-version <VER>] [--stock-toob <PATH>] [--drm-device <PATH>]\n\
                                [--allow-install | --no-install] [--headless] [--dump-png <PATH>]\n\
@@ -1005,10 +1005,14 @@ struct MenuCliArgs {
     recovery: bool,
     countdown_s: u8,
     paused: bool,
+    installed_id_arg: Option<String>,
     installed_name_arg: Option<String>,
     installed_ver_arg: Option<String>,
+    installed_rootfs_sha_arg: Option<String>,
+    usb_id_arg: Option<String>,
     usb_name_arg: Option<String>,
     usb_ver_arg: Option<String>,
+    usb_rootfs_sha_arg: Option<String>,
     first_install_override: bool,
     installed_boot_sha_override: Option<String>,
     usb_boot_sha_override: Option<String>,
@@ -1047,10 +1051,14 @@ fn parse_menu_args(args: &[String]) -> Result<MenuCliArgs, String> {
         recovery: false,
         countdown_s: DEFAULT_RECOVERY_COUNTDOWN_S,
         paused: false,
+        installed_id_arg: None,
         installed_name_arg: None,
         installed_ver_arg: None,
+        installed_rootfs_sha_arg: None,
+        usb_id_arg: None,
         usb_name_arg: None,
         usb_ver_arg: None,
+        usb_rootfs_sha_arg: None,
         first_install_override: false,
         installed_boot_sha_override: None,
         usb_boot_sha_override: None,
@@ -1124,6 +1132,11 @@ fn parse_menu_args(args: &[String]) -> Result<MenuCliArgs, String> {
                 parsed.paused = true;
                 i += 1;
             }
+            "--installed-id" => {
+                parsed.installed_id_arg =
+                    Some(require_str("--installed-id", args.get(i + 1))?.to_string());
+                i += 2;
+            }
             "--installed-name" => {
                 parsed.installed_name_arg =
                     Some(require_str("--installed-name", args.get(i + 1))?.to_string());
@@ -1134,6 +1147,15 @@ fn parse_menu_args(args: &[String]) -> Result<MenuCliArgs, String> {
                     Some(require_str("--installed-version", args.get(i + 1))?.to_string());
                 i += 2;
             }
+            "--installed-rootfs-sha256" => {
+                parsed.installed_rootfs_sha_arg =
+                    Some(require_str("--installed-rootfs-sha256", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--usb-id" => {
+                parsed.usb_id_arg = Some(require_str("--usb-id", args.get(i + 1))?.to_string());
+                i += 2;
+            }
             "--usb-name" => {
                 parsed.usb_name_arg = Some(require_str("--usb-name", args.get(i + 1))?.to_string());
                 i += 2;
@@ -1141,6 +1163,11 @@ fn parse_menu_args(args: &[String]) -> Result<MenuCliArgs, String> {
             "--usb-version" => {
                 parsed.usb_ver_arg =
                     Some(require_str("--usb-version", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--usb-rootfs-sha256" => {
+                parsed.usb_rootfs_sha_arg =
+                    Some(require_str("--usb-rootfs-sha256", args.get(i + 1))?.to_string());
                 i += 2;
             }
             "--first-install" => {
@@ -1310,10 +1337,14 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         recovery,
         countdown_s,
         paused,
+        installed_id_arg,
         installed_name_arg,
         installed_ver_arg,
+        installed_rootfs_sha_arg,
+        usb_id_arg,
         usb_name_arg,
         usb_ver_arg,
+        usb_rootfs_sha_arg,
         first_install_override,
         installed_boot_sha_override,
         usb_boot_sha_override,
@@ -1367,6 +1398,13 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     }
 
     let loaded_os_meta = os_meta_path.as_deref().and_then(|p| load_os_meta(p).ok());
+    let installed_id =
+        installed_id_arg.or_else(|| loaded_os_meta.as_ref().and_then(|m| m.id.clone()));
+    let installed_rootfs_sha256 = installed_rootfs_sha_arg.or_else(|| {
+        loaded_os_meta
+            .as_ref()
+            .and_then(|m| m.rootfs_tar_sha256.clone())
+    });
     let (installed_name, installed_version) = if installed_name_arg.is_some() {
         read_installed_os_name_and_version(
             installed_name_arg.as_deref(),
@@ -1407,7 +1445,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         let usb_ver = sanitize_os_version(usb_ver_arg.as_deref());
         let dummy_usb = UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
-            id: None,
+            id: usb_id_arg,
             name: usb_name,
             version: usb_ver,
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
@@ -1417,7 +1455,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             initramfs_path: None,
             initramfs_sha256: None,
             two_stage: None,
-            rootfs_tar_sha256: None,
+            rootfs_tar_sha256: usb_rootfs_sha_arg,
             cmdline: None,
             bundled_mzd_boot_sha256: usb_boot_sha_override,
             bundled_mzd_boot_version: sanitize_os_version(usb_boot_ver_override.as_deref()),
@@ -1461,6 +1499,15 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             "installing" => (
                 Screen::Progress {
                     kind: ProgressKind::Installing,
+                    step_idx: dump_step,
+                    pct_override: dump_pct,
+                    eta_secs_override: dump_eta_secs,
+                },
+                Some(dummy_usb),
+            ),
+            "upgrading" => (
+                Screen::Progress {
+                    kind: ProgressKind::Upgrading,
                     step_idx: dump_step,
                     pct_override: dump_pct,
                     eta_secs_override: dump_eta_secs,
@@ -1530,14 +1577,16 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             ),
             other => {
                 return Err(format!(
-                    "unknown --screen '{other}' (expected main, recovery, usb, confirm-uninstall, confirm-install, popup, first-install, installing, uninstalling, complete-install, complete-restore, error-install, error-update, error-restore, or error-recovery)"
+                    "unknown --screen '{other}' (expected main, recovery, usb, confirm-uninstall, confirm-install, popup, first-install, installing, upgrading, uninstalling, complete-install, complete-update, complete-restore, error-install, error-update, error-restore, or error-recovery)"
                 ));
             }
         };
         let state = MenuState {
             version: version_badge(),
+            installed_id,
             installed_name,
             installed_version,
+            installed_rootfs_sha256,
             installed_mzd_boot_sha256,
             is_first_time_install: first_install_override,
             cancel_exits_to_stock: false,
@@ -1600,7 +1649,9 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             effective_allow_uninstall,
         )
     };
+    state.installed_id = installed_id;
     state.installed_version = installed_version;
+    state.installed_rootfs_sha256 = installed_rootfs_sha256;
     state.installed_mzd_boot_sha256 = installed_mzd_boot_sha256;
     state.is_first_time_install = is_first_time_install;
     state.cancel_exits_to_stock =
@@ -1657,7 +1708,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                 drop(outcome);
                 let err_kind = match action {
                     MenuAction::UninstallStock => ErrorScreenKind::RestoreFailedPreWrite,
-                    MenuAction::InstallUsb(_) if !state.is_first_time_install => {
+                    MenuAction::InstallUsb(_) if state.is_same_os_upgrade() => {
                         ErrorScreenKind::UpdateFailedPreWrite
                     }
                     _ => ErrorScreenKind::InstallFailedPreWrite,
@@ -3289,6 +3340,79 @@ mod tests {
 
         // 5. Hardware mode rejects non-/dev/mmcblk0boot1 path fail-closed!
         assert!(run(&s(&["mzd-boot", "mzb1", "read", "--boot1", &b1_s])).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_menu_dump_png_supports_upgrading_and_sha_transition_flags() {
+        let dir = mktemp("dump-upgrade-sha");
+        let sha_old = format!("fe329cde{}", "0".repeat(56));
+        let sha_new = format!("aab38211{}", "1".repeat(56));
+        let p_confirm = dir.join("confirm-upgrade-sha.png");
+        let p_progress = dir.join("upgrading-sha.png");
+        let p_confirm_s = p_confirm.to_string_lossy().to_string();
+        let p_progress_s = p_progress.to_string_lossy().to_string();
+
+        let r1 = run(&s(&[
+            "mzd-boot",
+            "menu",
+            "--dump-png",
+            &p_confirm_s,
+            "--screen",
+            "confirm-install",
+            "--focus",
+            "1",
+            "--installed-id",
+            "greenlight",
+            "--installed-name",
+            "Greenlight",
+            "--installed-version",
+            "2.0.0",
+            "--installed-rootfs-sha256",
+            &sha_old,
+            "--usb-id",
+            "greenlight",
+            "--usb-name",
+            "Greenlight",
+            "--usb-version",
+            "2.0.0",
+            "--usb-rootfs-sha256",
+            &sha_new,
+        ]))
+        .expect("dump confirm-install SHA PNG");
+        assert!(r1.output.contains("DUMP_PNG_OK"));
+        assert!(p_confirm.is_file());
+
+        let r2 = run(&s(&[
+            "mzd-boot",
+            "menu",
+            "--dump-png",
+            &p_progress_s,
+            "--screen",
+            "upgrading",
+            "--pct",
+            "42",
+            "--installed-id",
+            "greenlight",
+            "--installed-name",
+            "Greenlight",
+            "--installed-version",
+            "2.0.0",
+            "--installed-rootfs-sha256",
+            &sha_old,
+            "--usb-id",
+            "greenlight",
+            "--usb-name",
+            "Greenlight",
+            "--usb-version",
+            "2.0.0",
+            "--usb-rootfs-sha256",
+            &sha_new,
+        ]))
+        .expect("dump upgrading SHA PNG");
+        assert!(r2.output.contains("DUMP_PNG_OK"));
+        assert!(p_progress.is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

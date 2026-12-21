@@ -15,7 +15,7 @@ use crate::font_inter::{
 use crate::state::{
     format_eta_secs, split_os_name_version, CompleteKind, DefaultOsChoice, ErrorScreenKind,
     MenuState, ProgressKind, ReturnScreen, Screen, DEFAULT_UNNAMED_OS, FIRST_INSTALL_STEPS,
-    INSTALL_STEPS, UNINSTALL_STEPS,
+    INSTALL_STEPS, UNINSTALL_STEPS, UPGRADE_STEPS,
 };
 
 pub const SCREEN_W: usize = 800;
@@ -928,6 +928,11 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             y += h;
             if state.allow_install {
                 y += 3;
+                let action_verb = if state.is_same_os_upgrade() {
+                    "Upgrade"
+                } else {
+                    "Install"
+                };
                 draw_row_os_inline(
                     c,
                     PAD_X,
@@ -937,7 +942,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowKind::Normal,
                     focus == 1,
                     false,
-                    &format!("Install {usb_base}"),
+                    &format!("{action_verb} {usb_base}"),
                     usb_ver,
                 );
                 y += h;
@@ -1088,6 +1093,11 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             );
             if state.allow_install {
                 ry += h + 4;
+                let action_label = if state.is_same_os_upgrade() {
+                    "Upgrade"
+                } else {
+                    "Install"
+                };
                 draw_row(
                     c,
                     inner_x,
@@ -1097,7 +1107,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowKind::Normal,
                     focus == 2,
                     false,
-                    "Install",
+                    action_label,
                 );
             }
 
@@ -1111,24 +1121,43 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             eta_secs_override,
         } => {
             draw_header(c, &state.version);
+            let sha_transition = if matches!(kind, ProgressKind::Upgrading) {
+                state.upgrade_sha_transition()
+            } else {
+                None
+            };
             let (title_head, title_ver, steps, multi_minute) = match kind {
                 ProgressKind::FirstTimeInstall => {
                     let (usb_base, usb_ver) = state.usb_name_and_version();
-                    (
-                        format!("Installing {usb_base}"),
-                        usb_ver,
-                        &FIRST_INSTALL_STEPS,
-                        true,
-                    )
+                    let head = if usb_base.is_empty() {
+                        "Installing".to_string()
+                    } else {
+                        format!("Installing {usb_base}")
+                    };
+                    (head, usb_ver, &FIRST_INSTALL_STEPS, true)
                 }
                 ProgressKind::Installing => {
                     let (usb_base, usb_ver) = state.usb_name_and_version();
-                    (
-                        format!("Installing {usb_base}"),
-                        usb_ver,
-                        &INSTALL_STEPS,
-                        false,
-                    )
+                    let head = if usb_base.is_empty() {
+                        "Installing".to_string()
+                    } else {
+                        format!("Installing {usb_base}")
+                    };
+                    (head, usb_ver, &INSTALL_STEPS, false)
+                }
+                ProgressKind::Upgrading => {
+                    let (usb_base, usb_ver) = state.usb_name_and_version();
+                    let head = if usb_base.is_empty() {
+                        "Upgrading".to_string()
+                    } else {
+                        format!("Upgrading {usb_base}")
+                    };
+                    let ver = if sha_transition.is_some() {
+                        None
+                    } else {
+                        usb_ver
+                    };
+                    (head, ver, &UPGRADE_STEPS, false)
                 }
                 ProgressKind::Uninstalling => (
                     "Restoring Factory".to_string(),
@@ -1158,6 +1187,9 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 c,
                 &title_head,
                 title_ver,
+                sha_transition
+                    .as_ref()
+                    .map(|(a, b)| (a.as_str(), b.as_str())),
                 pct,
                 st.label,
                 eta.as_deref(),
@@ -1408,8 +1440,9 @@ fn render_confirm_install(
     }
 
     // Upgrade / OS swap: OS Title (`Greenlight  2.0.0`) + single quiet muted transition line
-    // (`Greenlight 0.4.0 -> 2.0.0`, appending `  ·  mzd-boot X.Y.Z` inline if bundled differs)
-    // + `Exit`/`Cancel` / `Install`.
+    // (`fe329cde → aab38211` for same-version dev upgrades, or `Greenlight 0.4.0 → 2.0.0` /
+    // `Greenlight 2.0.0 → OtherOS 1.0.0`, appending `  ·  mzd-boot X.Y.Z` inline if bundled
+    // differs) + `Exit`/`Cancel` / `Upgrade` (same OS) or `Install` (OS swap).
     let sub_h = 28;
     let title_gap = 8;
     let sub_bottom_gap = 24;
@@ -1419,19 +1452,24 @@ fn render_confirm_install(
     draw_title(c, y);
     y += title_h + title_gap;
 
-    let (inst_base, inst_ver) = state.installed_name_and_version();
-    let left_txt = match inst_ver {
-        Some(v) => format!("{inst_base} {v}"),
-        None => inst_base.to_string(),
-    };
-    let right_core = if !inst_base.is_empty() && inst_base.eq_ignore_ascii_case(usb_base) {
-        usb_ver
-            .map(str::to_string)
-            .unwrap_or_else(|| usb_base.to_string())
-    } else if let Some(v) = usb_ver {
-        format!("{usb_base} {v}")
+    let (left_txt, right_core) = if let Some((old8, new8)) = state.upgrade_sha_transition() {
+        (old8, new8)
     } else {
-        usb_base.to_string()
+        let (inst_base, inst_ver) = state.installed_name_and_version();
+        let left = match inst_ver {
+            Some(v) => format!("{inst_base} {v}"),
+            None => inst_base.to_string(),
+        };
+        let right = if !inst_base.is_empty() && inst_base.eq_ignore_ascii_case(usb_base) {
+            usb_ver
+                .map(str::to_string)
+                .unwrap_or_else(|| usb_base.to_string())
+        } else if let Some(v) = usb_ver {
+            format!("{usb_base} {v}")
+        } else {
+            usb_base.to_string()
+        };
+        (left, right)
     };
     let right_txt = match state.mzd_boot_transition_labels() {
         Some((_, new_mb)) => format!("{right_core}  \u{00b7}  mzd-boot {new_mb}"),
@@ -1450,6 +1488,11 @@ fn render_confirm_install(
     c.draw_text_baseline(&INTER_REG_22, pen_x, baseline, COL_MUTED, &right_fit);
     y += sub_h + sub_bottom_gap;
 
+    let action_label = if state.is_same_os_upgrade() {
+        "Upgrade"
+    } else {
+        "Install"
+    };
     draw_row(
         c,
         PAD_X,
@@ -1471,8 +1514,45 @@ fn render_confirm_install(
         RowKind::Normal,
         safe_focus == 1,
         false,
-        "Install",
+        action_label,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_os_transition_center(
+    c: &mut Canvas,
+    primary_font: &FontStrike,
+    x0: i32,
+    w: i32,
+    y0: i32,
+    h: i32,
+    primary_col: u32,
+    ver_col: u32,
+    head: &str,
+    left: &str,
+    right: &str,
+) {
+    let max_w = (w - 2 * PAD_X).max(160);
+    let left_fit = Canvas::fit_text(&INTER_REG_22, left, 160);
+    let right_fit = Canvas::fit_text(&INTER_REG_22, right, 160);
+    let arrow_gap = 8;
+    let arrow_w = 16;
+    let left_w = Canvas::measure_text(&INTER_REG_22, &left_fit);
+    let right_w = Canvas::measure_text(&INTER_REG_22, &right_fit);
+    let trans_w = left_w + arrow_gap + arrow_w + arrow_gap + right_w;
+    let head_budget = (max_w - INLINE_VER_GAP - trans_w).max(80);
+    let head_fit = Canvas::fit_text(primary_font, head, head_budget);
+    let head_w = Canvas::measure_text(primary_font, &head_fit);
+    let total_w = head_w + INLINE_VER_GAP + trans_w;
+    let cap_h = ((i32::from(primary_font.px) * 73) + 50) / 100;
+    let baseline = y0 + (h + cap_h) / 2;
+    let mut pen_x = x0 + (w - total_w) / 2;
+    c.draw_text_baseline(primary_font, pen_x, baseline, primary_col, &head_fit);
+    pen_x += head_w + INLINE_VER_GAP;
+    c.draw_text_baseline(&INTER_REG_22, pen_x, baseline, ver_col, &left_fit);
+    pen_x += left_w + arrow_gap;
+    pen_x += c.draw_right_arrow(pen_x, baseline, ver_col) + arrow_gap;
+    c.draw_text_baseline(&INTER_REG_22, pen_x, baseline, ver_col, &right_fit);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1480,6 +1560,7 @@ fn render_progress_body(
     c: &mut Canvas,
     title_head: &str,
     title_ver: Option<&str>,
+    title_transition: Option<(&str, &str)>,
     pct: u8,
     step_label: &str,
     eta_label: Option<&str>,
@@ -1503,19 +1584,35 @@ fn render_progress_body(
         + step_h;
     let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
-    draw_os_inline_center(
-        c,
-        &INTER_BOLD_28,
-        0,
-        SCREEN_W as i32,
-        y,
-        title_h,
-        COL_FG,
-        COL_MUTED,
-        title_head,
-        title_ver,
-        None,
-    );
+    if let Some((left, right)) = title_transition {
+        draw_os_transition_center(
+            c,
+            &INTER_BOLD_28,
+            0,
+            SCREEN_W as i32,
+            y,
+            title_h,
+            COL_FG,
+            COL_MUTED,
+            title_head,
+            left,
+            right,
+        );
+    } else {
+        draw_os_inline_center(
+            c,
+            &INTER_BOLD_28,
+            0,
+            SCREEN_W as i32,
+            y,
+            title_h,
+            COL_FG,
+            COL_MUTED,
+            title_head,
+            title_ver,
+            None,
+        );
+    }
     y += title_h + gap;
 
     let (caution, c_col) = if done {
@@ -1708,6 +1805,9 @@ fn render_error_screen(c: &mut Canvas, kind: ErrorScreenKind, can_return_to_menu
 pub struct StandaloneProgressFrame<'a> {
     pub kind: ProgressKind,
     pub os_name: &'a str,
+    /// Optional `(from, to)` transition shown inline with a vector right arrow (`draw_right_arrow`)
+    /// beside the progress heading (e.g. `("fe329cde", "aab38211")` on non-release upgrades).
+    pub transition: Option<(&'a str, &'a str)>,
     pub pct: u8,
     pub step_label: &'a str,
     pub eta_label: Option<&'a str>,
@@ -1732,7 +1832,7 @@ pub fn render_standalone_progress(spec: &StandaloneProgressFrame<'_>) -> Canvas 
             draw_footer_custom(&mut c, tip);
         }
     }
-    let (title_head, title_ver) = match spec.kind {
+    let (title_head, title_ver, title_transition) = match spec.kind {
         ProgressKind::FirstTimeInstall | ProgressKind::Installing => {
             let (base, ver) = split_os_name_version(spec.os_name);
             let head = if base.is_empty() {
@@ -1740,14 +1840,25 @@ pub fn render_standalone_progress(spec: &StandaloneProgressFrame<'_>) -> Canvas 
             } else {
                 format!("Installing {base}")
             };
-            (head, ver)
+            (head, ver, None)
         }
-        ProgressKind::Uninstalling => ("Restoring Factory".to_string(), None),
+        ProgressKind::Upgrading => {
+            let (base, ver) = split_os_name_version(spec.os_name);
+            let head = if base.is_empty() {
+                "Upgrading".to_string()
+            } else {
+                format!("Upgrading {base}")
+            };
+            let eff_ver = if spec.transition.is_some() { None } else { ver };
+            (head, eff_ver, spec.transition)
+        }
+        ProgressKind::Uninstalling => ("Restoring Factory".to_string(), None, None),
     };
     render_progress_body(
         &mut c,
         &title_head,
         title_ver,
+        title_transition,
         spec.pct,
         spec.step_label,
         spec.eta_label,
@@ -2008,8 +2119,10 @@ mod tests {
         for (scr, u, def_os, scratch) in screens {
             let st = MenuState {
                 version: "v0.4.0".to_string(),
+                installed_id: Some("greenlight".to_string()),
                 installed_name: "Greenlight".to_string(),
                 installed_version: Some("0.4.0".to_string()),
+                installed_rootfs_sha256: None,
                 installed_mzd_boot_sha256: None,
                 is_first_time_install: false,
                 cancel_exits_to_stock: false,
@@ -2037,8 +2150,10 @@ mod tests {
         let mut c = Canvas::new();
         let st_locked = MenuState {
             version: "v0.4.0".to_string(),
+            installed_id: Some("greenlight".to_string()),
             installed_name: "Greenlight".to_string(),
             installed_version: Some("0.4.0".to_string()),
+            installed_rootfs_sha256: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
@@ -2113,8 +2228,10 @@ mod tests {
 
         let st_same = MenuState {
             version: "v0.4.0".to_string(),
+            installed_id: Some("greenlight".to_string()),
             installed_name: "Greenlight".to_string(),
             installed_version: Some("0.4.0".to_string()),
+            installed_rootfs_sha256: None,
             installed_mzd_boot_sha256: Some(sha_a.clone()),
             is_first_time_install: false,
             cancel_exits_to_stock: false,
@@ -2132,6 +2249,7 @@ mod tests {
             },
         };
 
+        usb_same.id = Some("myos".to_string());
         usb_same.name = "MyOS".to_string();
         usb_same.version = Some("1.0".to_string());
         usb_same.bundled_mzd_boot_sha256 = Some(sha_b);
@@ -2471,6 +2589,7 @@ mod tests {
         let p0 = render_standalone_progress(&StandaloneProgressFrame {
             kind: ProgressKind::Installing,
             os_name: "Greenlight 2.0.0",
+            transition: None,
             pct: 0,
             step_label: "Preparing",
             eta_label: None,
@@ -2482,6 +2601,7 @@ mod tests {
         let p50 = render_standalone_progress(&StandaloneProgressFrame {
             kind: ProgressKind::Installing,
             os_name: "Greenlight 2.0.0",
+            transition: None,
             pct: 50,
             step_label: "Backing up Mazda resources",
             eta_label: Some("About 3 min remaining"),
@@ -2493,6 +2613,7 @@ mod tests {
         let p_fast = render_standalone_progress(&StandaloneProgressFrame {
             kind: ProgressKind::Uninstalling,
             os_name: "Greenlight",
+            transition: None,
             pct: 64,
             step_label: "Restoring",
             eta_label: None,
@@ -2548,6 +2669,7 @@ mod tests {
         let p_inst_notip = render_standalone_progress(&StandaloneProgressFrame {
             kind: ProgressKind::Installing,
             os_name: "Greenlight 2.0.0",
+            transition: None,
             pct: 25,
             step_label: "Backing up Mazda resources",
             eta_label: None,
@@ -2559,6 +2681,7 @@ mod tests {
         let p_inst_tip = render_standalone_progress(&StandaloneProgressFrame {
             kind: ProgressKind::Installing,
             os_name: "Greenlight 2.0.0",
+            transition: None,
             pct: 25,
             step_label: "Backing up Mazda resources",
             eta_label: None,
@@ -2572,6 +2695,7 @@ mod tests {
         let p_uninst_notip = render_standalone_progress(&StandaloneProgressFrame {
             kind: ProgressKind::Uninstalling,
             os_name: "Greenlight",
+            transition: None,
             pct: 25,
             step_label: "Restoring Mazda resources",
             eta_label: None,
@@ -2583,6 +2707,7 @@ mod tests {
         let p_uninst_suppressed = render_standalone_progress(&StandaloneProgressFrame {
             kind: ProgressKind::Uninstalling,
             os_name: "Greenlight",
+            transition: None,
             pct: 25,
             step_label: "Restoring Mazda resources",
             eta_label: None,
@@ -2622,5 +2747,272 @@ mod tests {
         assert_eq!(err.pixels.len(), SCREEN_PIXELS);
         assert!(err.pixels.contains(&COL_AMBER));
         assert!(err.pixels.contains(&COL_FG));
+    }
+
+    #[test]
+    fn upgrade_vs_install_wording_and_non_release_sha_transition_render_cleanly() {
+        let sha_old = format!("fe329cde{}", "0".repeat(56));
+        let sha_new = format!("aab38211{}", "1".repeat(56));
+        let mb_a = "a".repeat(64);
+        let mb_b = "b".repeat(64);
+
+        let make_usb = |id: &str, name: &str, ver: &str, rf_sha: Option<&str>| UsbBundleInfo {
+            bundle_dir: PathBuf::from("/mnt/usb"),
+            id: Some(id.to_string()),
+            name: name.to_string(),
+            version: Some(ver.to_string()),
+            kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
+            kernel_sha256: "00".repeat(32),
+            dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
+            dtb_sha256: "22".repeat(32),
+            initramfs_path: None,
+            initramfs_sha256: None,
+            two_stage: None,
+            rootfs_tar_sha256: rf_sha.map(ToString::to_string),
+            cmdline: None,
+            bundled_mzd_boot_sha256: Some(mb_a.clone()),
+            bundled_mzd_boot_version: Some("2.0.0".to_string()),
+            install_tips: Vec::new(),
+        };
+
+        // Verify all new UI strings strictly use supported Inter atlas glyphs (zero '?' fallback!)
+        for txt in [
+            "Upgrade",
+            "Upgrading",
+            "Upgrade Greenlight",
+            "Upgrading Greenlight",
+            "Install",
+            "Installing",
+            "Installing OtherOS",
+            "fe329cde",
+            "aab38211",
+            "aab38211  \u{00b7}  mzd-boot 2.1.0",
+        ] {
+            for ch in txt.chars() {
+                let cp = ch as u32;
+                assert!(
+                    (0x20..=0x7e).contains(&cp) || cp == 0x00b7,
+                    "unsupported Inter atlas glyph U+{cp:04X} ({ch:?}) in {txt:?}"
+                );
+            }
+        }
+
+        // Scenario 1: First-time install (Greenlight 2.0.0)
+        let mut st_first = MenuState::new_main(
+            "v2.0.0",
+            None,
+            Some(make_usb(
+                "greenlight",
+                "Greenlight",
+                "2.0.0",
+                Some(&sha_new),
+            )),
+            true,
+            false,
+        );
+        st_first.is_first_time_install = true;
+        st_first.screen = Screen::ConfirmInstall {
+            focus: 1,
+            return_to: ReturnScreen::ExitToCaller,
+        };
+
+        // Scenario 2: OS swap (Greenlight 2.0.0 -> OtherOS 1.0.0)
+        let mut st_swap = MenuState::new_main(
+            "v2.0.0",
+            Some("Greenlight"),
+            Some(make_usb("otheros", "OtherOS", "1.0.0", Some(&sha_new))),
+            true,
+            true,
+        );
+        st_swap.installed_id = Some("greenlight".to_string());
+        st_swap.installed_version = Some("2.0.0".to_string());
+        st_swap.installed_rootfs_sha256 = Some(sha_old.clone());
+        st_swap.installed_mzd_boot_sha256 = Some(mb_a.clone());
+        st_swap.screen = Screen::ConfirmInstall {
+            focus: 1,
+            return_to: ReturnScreen::MainWithUsb,
+        };
+
+        // Scenario 3: Release upgrade (Greenlight 2.0.0 -> Greenlight 2.1.0)
+        let mut st_rel = MenuState::new_main(
+            "v2.0.0",
+            Some("Greenlight"),
+            Some(make_usb(
+                "greenlight",
+                "Greenlight",
+                "2.1.0",
+                Some(&sha_new),
+            )),
+            true,
+            true,
+        );
+        st_rel.installed_id = Some("greenlight".to_string());
+        st_rel.installed_version = Some("2.0.0".to_string());
+        st_rel.installed_rootfs_sha256 = Some(sha_old.clone());
+        st_rel.installed_mzd_boot_sha256 = Some(mb_a.clone());
+        st_rel.screen = Screen::ConfirmInstall {
+            focus: 1,
+            return_to: ReturnScreen::MainWithUsb,
+        };
+
+        // Scenario 4: Non-release dev upgrade (Greenlight 2.0.0 -> 2.0.0, fe329cde -> aab38211)
+        let mut st_dev = MenuState::new_main(
+            "v2.0.0",
+            Some("Greenlight"),
+            Some(make_usb(
+                "greenlight",
+                "Greenlight",
+                "2.0.0",
+                Some(&sha_new),
+            )),
+            true,
+            true,
+        );
+        st_dev.installed_id = Some("greenlight".to_string());
+        st_dev.installed_version = Some("2.0.0".to_string());
+        st_dev.installed_rootfs_sha256 = Some(sha_old.clone());
+        st_dev.installed_mzd_boot_sha256 = Some(mb_a);
+        st_dev.screen = Screen::ConfirmInstall {
+            focus: 1,
+            return_to: ReturnScreen::MainWithUsb,
+        };
+
+        // Scenario 4b: Dev upgrade with same-SHA fallback (renders 2.0.0 -> 2.0.0, NOT SHA)
+        let mut st_dev_nosha = st_dev.clone();
+        st_dev_nosha.installed_rootfs_sha256 = None;
+
+        // Scenario 4c: Dev upgrade with different bundled mzd-boot appends `· mzd-boot 2.1.0`
+        let mut st_dev_mb = st_dev.clone();
+        st_dev_mb.usb.as_mut().unwrap().bundled_mzd_boot_sha256 = Some(mb_b);
+        st_dev_mb.usb.as_mut().unwrap().bundled_mzd_boot_version = Some("2.1.0".to_string());
+
+        let mut c_first = Canvas::new();
+        let mut c_swap = Canvas::new();
+        let mut c_rel = Canvas::new();
+        let mut c_dev = Canvas::new();
+        let mut c_dev_nosha = Canvas::new();
+        let mut c_dev_mb = Canvas::new();
+        render_menu(&st_first, &mut c_first);
+        render_menu(&st_swap, &mut c_swap);
+        render_menu(&st_rel, &mut c_rel);
+        render_menu(&st_dev, &mut c_dev);
+        render_menu(&st_dev_nosha, &mut c_dev_nosha);
+        render_menu(&st_dev_mb, &mut c_dev_mb);
+
+        assert_ne!(c_first.pixels, c_swap.pixels);
+        assert_ne!(c_swap.pixels, c_rel.pixels);
+        assert_ne!(c_rel.pixels, c_dev.pixels);
+        assert_ne!(c_dev.pixels, c_dev_nosha.pixels);
+        assert_ne!(c_dev.pixels, c_dev_mb.pixels);
+
+        // MainWithUsb & ParkedPopup show distinct "Upgrade" vs "Install" rows
+        let mut st_usb_upg = st_rel.clone();
+        st_usb_upg.screen = Screen::MainWithUsb { focus: 1 };
+        let mut st_usb_inst = st_rel.clone();
+        st_usb_inst.usb.as_mut().unwrap().id = Some("otheros".to_string());
+        st_usb_inst.screen = Screen::MainWithUsb { focus: 1 };
+        let mut c_u1 = Canvas::new();
+        let mut c_u2 = Canvas::new();
+        render_menu(&st_usb_upg, &mut c_u1);
+        render_menu(&st_usb_inst, &mut c_u2);
+        assert_ne!(c_u1.pixels, c_u2.pixels);
+
+        let mut st_pop_upg = st_rel.clone();
+        st_pop_upg.screen = Screen::ParkedPopup { focus: 2 };
+        let mut st_pop_inst = st_usb_inst.clone();
+        st_pop_inst.screen = Screen::ParkedPopup { focus: 2 };
+        let mut c_p1 = Canvas::new();
+        let mut c_p2 = Canvas::new();
+        render_menu(&st_pop_upg, &mut c_p1);
+        render_menu(&st_pop_inst, &mut c_p2);
+        assert_ne!(c_p1.pixels, c_p2.pixels);
+
+        // Progress screen (Screen::Progress) renders distinct Installing vs Upgrading release vs Upgrading SHA
+        let mut st_prog_rel = st_rel.clone();
+        st_prog_rel.screen = Screen::Progress {
+            kind: ProgressKind::Upgrading,
+            step_idx: 1,
+            pct_override: Some(42),
+            eta_secs_override: None,
+        };
+        let mut st_prog_dev = st_dev.clone();
+        st_prog_dev.screen = Screen::Progress {
+            kind: ProgressKind::Upgrading,
+            step_idx: 1,
+            pct_override: Some(42),
+            eta_secs_override: None,
+        };
+        let mut st_prog_inst = st_dev.clone();
+        st_prog_inst.screen = Screen::Progress {
+            kind: ProgressKind::Installing,
+            step_idx: 1,
+            pct_override: Some(42),
+            eta_secs_override: None,
+        };
+        let mut c_pr = Canvas::new();
+        let mut c_pd = Canvas::new();
+        let mut c_pi = Canvas::new();
+        render_menu(&st_prog_rel, &mut c_pr);
+        render_menu(&st_prog_dev, &mut c_pd);
+        render_menu(&st_prog_inst, &mut c_pi);
+        assert_ne!(c_pr.pixels, c_pd.pixels);
+        assert_ne!(c_pd.pixels, c_pi.pixels);
+        assert_ne!(c_pr.pixels, c_pi.pixels);
+
+        // Standalone progress (Stage 2 /dev/fb0 path) renders vector arrow transition cleanly
+        let s_inst = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Installing,
+            os_name: "Greenlight 2.0.0",
+            transition: None,
+            pct: 50,
+            step_label: "Installing",
+            eta_label: Some("Less than 1 min remaining"),
+            multi_minute_p1_copy: false,
+            done: false,
+            tip: None,
+            version: "v2.0.0",
+        });
+        let s_upg_ver = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Upgrading,
+            os_name: "Greenlight 2.1.0",
+            transition: None,
+            pct: 50,
+            step_label: "Upgrading",
+            eta_label: Some("Less than 1 min remaining"),
+            multi_minute_p1_copy: false,
+            done: false,
+            tip: None,
+            version: "v2.0.0",
+        });
+        let s_upg_sha = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Upgrading,
+            os_name: "Greenlight 2.0.0",
+            transition: Some(("fe329cde", "aab38211")),
+            pct: 50,
+            step_label: "Upgrading",
+            eta_label: Some("Less than 1 min remaining"),
+            multi_minute_p1_copy: false,
+            done: false,
+            tip: None,
+            version: "v2.0.0",
+        });
+        let s_upg_long = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Upgrading,
+            os_name: "VeryLongCustomAutomotiveOsName32 2.0.0",
+            transition: Some(("fe329cde", "aab38211")),
+            pct: 50,
+            step_label: "Upgrading",
+            eta_label: None,
+            multi_minute_p1_copy: false,
+            done: false,
+            tip: None,
+            version: "v2.0.0",
+        });
+        assert_ne!(s_inst.pixels, s_upg_ver.pixels);
+        assert_ne!(s_upg_ver.pixels, s_upg_sha.pixels);
+        assert_ne!(s_inst.pixels, s_upg_sha.pixels);
+        assert!(s_upg_sha.pixels.contains(&COL_FG));
+        assert!(s_upg_sha.pixels.contains(&COL_AMBER));
+        assert!(s_upg_long.pixels.contains(&COL_FG));
     }
 }

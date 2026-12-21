@@ -15,6 +15,8 @@
 //! immutable `p4:/mzd-boot/os/meta.toml` metadata for both live Stock `3.0.35` execution and
 //! deterministic offline tests.
 
+use crate::fb_progress::FbProgressKind;
+use crate::path_a::PathAProgressPhase;
 use mzd_boot_layout::classifier::{
     Boot1ProbeState, CmuStorageSnapshot, CmuStorageState, classify_cmu_storage,
 };
@@ -787,7 +789,11 @@ pub fn build_initial_menu_state(
         };
 
     let installed_name_opt = installed_meta.as_ref().map(|m| m.name.as_str());
+    let installed_id = installed_meta.as_ref().and_then(|m| m.id.clone());
     let installed_version = installed_meta.as_ref().and_then(|m| m.version.clone());
+    let installed_rootfs_sha256 = installed_meta
+        .as_ref()
+        .and_then(|m| m.rootfs_tar_sha256.clone());
     let is_first_time = !is_installed_two_stage;
     let effective_version = store
         .installed_mzd_boot_version()
@@ -812,7 +818,9 @@ pub fn build_initial_menu_state(
         )
     };
 
+    state.installed_id = installed_id;
     state.installed_version = installed_version;
+    state.installed_rootfs_sha256 = installed_rootfs_sha256;
     state.installed_mzd_boot_sha256 = mzd_boot_sha;
     state.is_first_time_install = is_first_time;
     state.default_os = default_os;
@@ -821,15 +829,47 @@ pub fn build_initial_menu_state(
     state
 }
 
+/// Resolve the Stage-2 OS update progress presentation (`FbProgressKind::Upgrading` + optional
+/// `(old8, new8)` short-SHA transition for same-OS upgrades vs `FbProgressKind::Installing` for
+/// different-OS swaps or unknown legacy metadata).
+pub fn resolve_os_update_progress(
+    installed: Option<&OsMeta>,
+    bundle: &UsbBundleInfo,
+) -> (FbProgressKind, Option<(String, String)>) {
+    let Some(meta) = installed else {
+        return (FbProgressKind::Installing, None);
+    };
+    let mut probe = MenuState::new_main("", Some(&meta.name), Some(bundle.clone()), true, true);
+    probe.installed_id = meta.id.clone();
+    probe.installed_version = meta.version.clone();
+    probe.installed_rootfs_sha256 = meta.rootfs_tar_sha256.clone();
+    if probe.is_same_os_upgrade() {
+        (FbProgressKind::Upgrading, probe.upgrade_sha_transition())
+    } else {
+        (FbProgressKind::Installing, None)
+    }
+}
+
+/// Map a [`PathAProgressPhase`] to the driver-facing step label for an OS update/install progress
+/// screen (`"Upgrading"` on same-OS upgrades, `"Installing"` on fresh installs / OS swaps).
+pub const fn update_phase_label(kind: FbProgressKind, phase: PathAProgressPhase) -> &'static str {
+    match (kind, phase) {
+        (FbProgressKind::Upgrading, PathAProgressPhase::InstallingOs) => "Upgrading",
+        (_, p) => p.label(),
+    }
+}
+
 fn refresh_menu_state_from_store(state: &mut MenuState, store: &dyn BootControlStore) {
     if let Ok(Some(snap)) = store.load()
         && let Some(meta) = snap.os_meta
     {
+        state.installed_id = meta.id;
         state.installed_name = mzd_boot_menu::state::sanitize_os_label(
             Some(&meta.name),
             mzd_boot_menu::state::DEFAULT_INSTALLED_NAME,
         );
         state.installed_version = meta.version;
+        state.installed_rootfs_sha256 = meta.rootfs_tar_sha256;
         state.installed_mzd_boot_sha256 = snap.mzd_boot_sha256;
         state.default_os = default_os_to_choice(snap.default_os);
         state.is_first_time_install = false;
@@ -1038,6 +1078,7 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                     bundle.name,
                     bundle.version.as_deref().unwrap_or("")
                 ));
+                let is_same_os_upgrade = !is_first_time && state.is_same_os_upgrade();
                 let outcome = if is_first_time {
                     hw.execute_first_time_install(
                         &bundle,
@@ -1065,10 +1106,10 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                         // 3 s (with immediate OK override) without forcing USB unplug!
                         watch_removed_dev = None;
                         state.screen = Screen::ActionComplete {
-                            kind: if is_first_time {
-                                CompleteKind::Install
-                            } else {
+                            kind: if is_same_os_upgrade {
                                 CompleteKind::Update
+                            } else {
+                                CompleteKind::Install
                             },
                             media_removed: true,
                             auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
@@ -1085,10 +1126,10 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                         state.screen = Screen::Error {
                             kind: if recovery_in_progress {
                                 ErrorScreenKind::RecoverySafeToResume
-                            } else if is_first_time {
-                                ErrorScreenKind::InstallFailedPreWrite
-                            } else {
+                            } else if is_same_os_upgrade {
                                 ErrorScreenKind::UpdateFailedPreWrite
+                            } else {
+                                ErrorScreenKind::InstallFailedPreWrite
                             },
                             can_return_to_menu: !recovery_in_progress,
                         };
@@ -1115,7 +1156,9 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                         mzd_boot_menu::diag_log::log_stdout("STAGE2_RESTORE_OK");
                         state.is_first_time_install = true;
                         state.allow_uninstall = false;
+                        state.installed_id = None;
                         state.installed_version = None;
+                        state.installed_rootfs_sha256 = None;
                         state.installed_mzd_boot_sha256 = None;
                         // No-deadlock fallback: if no removable device handle is available to watch,
                         // initialize media_removed = true so Restart is immediately active.
@@ -2182,6 +2225,9 @@ pub mod linux_stage2 {
                 }
             };
 
+            let installed_meta = store.load().ok().flatten().and_then(|snap| snap.os_meta);
+            let (fb_kind, progress_transition) =
+                resolve_os_update_progress(installed_meta.as_ref(), bundle);
             let os_label = mzd_boot_menu::state::format_os_label(
                 Some(&bundle.name),
                 bundle.version.as_deref(),
@@ -2198,26 +2244,28 @@ pub mod linux_stage2 {
                 } else {
                     Some("Less than 1 min remaining")
                 };
+                let step_label = update_phase_label(fb_kind, phase);
                 let (kind, mono_pct) =
                     throttle.classify_monotonic(phase, pct, eta_label, false, Instant::now());
                 match kind {
                     ProgressEmitKind::Skip => {}
                     ProgressEmitKind::SerialHeartbeatOnly => {
                         mzd_boot_menu::diag_log::log_stdout(&format!(
-                            "GL_FLASH_HELPER_PROGRESS: phase=\"{}\" pct={mono_pct}% (heartbeat)",
-                            phase.label()
+                            "GL_FLASH_HELPER_PROGRESS: phase=\"{step_label}\" pct={mono_pct}% (heartbeat)",
                         ));
                     }
                     ProgressEmitKind::FullUiAndSerial => {
                         mzd_boot_menu::diag_log::log_stdout(&format!(
-                            "GL_FLASH_HELPER_PROGRESS: phase=\"{}\" pct={mono_pct}%",
-                            phase.label()
+                            "GL_FLASH_HELPER_PROGRESS: phase=\"{step_label}\" pct={mono_pct}%",
                         ));
                         fb_prog.present_detailed(&FbProgressSpec {
-                            kind: FbProgressKind::Installing,
+                            kind: fb_kind,
                             os_name: &os_label,
+                            transition: progress_transition
+                                .as_ref()
+                                .map(|(a, b)| (a.as_str(), b.as_str())),
                             pct: mono_pct,
-                            step_label: phase.label(),
+                            step_label,
                             eta_label,
                             multi_minute_p1_copy: false,
                             done: matches!(phase, PathAProgressPhase::Done),
@@ -3808,5 +3856,128 @@ mod tests {
             ),
             CmuStorageState::TwoStageInstalled
         );
+    }
+
+    #[test]
+    fn stage2_menu_populates_installed_id_sha_and_resolves_upgrade_progress() {
+        let sha_old = format!("fe329cde{}", "0".repeat(56));
+        let sha_new = format!("aab38211{}", "1".repeat(56));
+
+        let installed = OsMeta {
+            id: Some("greenlight".to_string()),
+            name: "Greenlight".to_string(),
+            version: Some("2.0.0".to_string()),
+            rootfs_tar_sha256: Some(sha_old.clone()),
+            mzd_boot_version: Some("2.0.0".to_string()),
+        };
+
+        // 1. build_initial_menu_state & refresh_menu_state_from_store carry installed_id + rootfs_tar_sha256
+        let mut snap = sample_installed_snapshot("Greenlight", "2.0.0", 0);
+        snap.os_meta = Some(installed.clone());
+        let mut store = InMemoryBootControlStore::with_state(snap);
+        let cfg = Stage2SessionConfig::default();
+        let mut state = build_initial_menu_state(&store, &cfg);
+        assert_eq!(state.installed_id.as_deref(), Some("greenlight"));
+        assert_eq!(
+            state.installed_rootfs_sha256.as_deref(),
+            Some(sha_old.as_str())
+        );
+
+        let upgraded = OsMeta {
+            rootfs_tar_sha256: Some(sha_new.clone()),
+            ..installed.clone()
+        };
+        store.state.as_mut().unwrap().os_meta = Some(upgraded);
+        refresh_menu_state_from_store(&mut state, &store);
+        assert_eq!(state.installed_id.as_deref(), Some("greenlight"));
+        assert_eq!(
+            state.installed_rootfs_sha256.as_deref(),
+            Some(sha_new.as_str())
+        );
+
+        // 2. resolve_os_update_progress covers all 4 cases
+        let mut usb_dev = sample_usb_bundle("Greenlight", "2.0.0");
+        usb_dev.id = Some("greenlight".to_string());
+        usb_dev.rootfs_tar_sha256 = Some(sha_new.clone());
+
+        // No installed meta (legacy v1) -> Installing, no transition
+        assert_eq!(
+            resolve_os_update_progress(None, &usb_dev),
+            (FbProgressKind::Installing, None)
+        );
+        // Same-OS non-release dev upgrade -> Upgrading + (fe329cde, aab38211)
+        assert_eq!(
+            resolve_os_update_progress(Some(&installed), &usb_dev),
+            (
+                FbProgressKind::Upgrading,
+                Some(("fe329cde".to_string(), "aab38211".to_string()))
+            )
+        );
+        // Same-OS release upgrade (2.0.0 -> 2.1.0) -> Upgrading, no SHA transition
+        let mut usb_rel = usb_dev.clone();
+        usb_rel.version = Some("2.1.0".to_string());
+        assert_eq!(
+            resolve_os_update_progress(Some(&installed), &usb_rel),
+            (FbProgressKind::Upgrading, None)
+        );
+        // Different OS swap (Greenlight -> OtherOS) -> Installing, no SHA transition
+        let mut usb_other = sample_usb_bundle("OtherOS", "1.0.0");
+        usb_other.id = Some("otheros".to_string());
+        usb_other.rootfs_tar_sha256 = Some(sha_new);
+        assert_eq!(
+            resolve_os_update_progress(Some(&installed), &usb_other),
+            (FbProgressKind::Installing, None)
+        );
+
+        // 3. update_phase_label swaps InstallingOs -> "Upgrading" strictly on FbProgressKind::Upgrading
+        assert_eq!(
+            update_phase_label(FbProgressKind::Upgrading, PathAProgressPhase::InstallingOs),
+            "Upgrading"
+        );
+        assert_eq!(
+            update_phase_label(FbProgressKind::Installing, PathAProgressPhase::InstallingOs),
+            "Installing"
+        );
+        assert_eq!(
+            update_phase_label(FbProgressKind::Upgrading, PathAProgressPhase::Verifying),
+            "Verifying"
+        );
+    }
+
+    #[test]
+    fn stage2_os_swap_uses_install_complete_not_update_complete() {
+        let mut store = InMemoryBootControlStore::with_state(sample_installed_snapshot(
+            "Greenlight",
+            "2.0.0",
+            0,
+        ));
+        let mut hw = ScriptedStage2Hw::new();
+        let mut other_usb = sample_usb_bundle("OtherOS", "1.0.0");
+        other_usb.id = Some("otheros".to_string());
+        hw.push_inputs(
+            vec![
+                MenuInput::UsbInserted(Box::new(other_usb)),
+                MenuInput::RotateCw, // focus=1 (Install OtherOS 1.0.0)
+                MenuInput::OkPress,  // ConfirmInstall (Install button)
+                MenuInput::RotateCw, // focus=1 (Install)
+                MenuInput::OkPress,  // triggers single-slot OS swap
+            ],
+            Some("/dev/sda1"),
+            None,
+        );
+        hw.push_inputs(vec![MenuInput::OkPress], None, None);
+
+        let exit =
+            run_stage2_session(&Stage2SessionConfig::default(), &mut store, &mut hw).unwrap();
+        assert_eq!(exit, Stage2ExitReason::RestartRequested);
+        assert_eq!(hw.actions_log, vec!["os_update:OtherOS", "reboot"]);
+        assert!(matches!(
+            hw.screens_seen.last(),
+            Some(Screen::ActionComplete {
+                kind: CompleteKind::Install,
+                media_removed: true,
+                auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
+            })
+        ));
     }
 }

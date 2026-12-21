@@ -120,6 +120,70 @@ fn strip_trailing_version<'a>(name: &'a str, ver: &str) -> &'a str {
     trimmed
 }
 
+/// Extract the first 8 ASCII hex digits of a SHA-256 string (trimmed), or `None` if absent
+/// or not starting with 8 valid ASCII hexadecimal characters.
+pub fn short_sha8(raw: Option<&str>) -> Option<&str> {
+    let s = raw?.trim();
+    let prefix = s.get(..8)?;
+    if prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+/// Return `true` when an existing installed OS and a target USB bundle represent the same OS
+/// (preferring explicit non-empty `id` equality when both sides provide `id`, otherwise falling
+/// back to non-empty, non-`<unnamed>` base-name ASCII case-insensitive equality).
+pub fn is_same_os_identity(
+    installed_id: Option<&str>,
+    installed_base: &str,
+    usb_id: Option<&str>,
+    usb_base: &str,
+) -> bool {
+    let inst_id = installed_id.map(str::trim).filter(|s| !s.is_empty());
+    let target_id = usb_id.map(str::trim).filter(|s| !s.is_empty());
+    match (inst_id, target_id) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => {
+            let a = installed_base.trim();
+            let b = usb_base.trim();
+            !a.is_empty()
+                && !b.is_empty()
+                && a != DEFAULT_UNNAMED_OS
+                && b != DEFAULT_UNNAMED_OS
+                && a.eq_ignore_ascii_case(b)
+        }
+    }
+}
+
+/// Compute lowercase 8-char SHA-256 transition `(old8, new8)` for a same-OS non-release upgrade
+/// when both builds share the same version string (or both omit version) and carry distinct
+/// valid `rootfs_tar_sha256` prefixes.
+pub fn compute_upgrade_sha_transition(
+    installed_ver: Option<&str>,
+    installed_rootfs_sha256: Option<&str>,
+    usb_ver: Option<&str>,
+    usb_rootfs_sha256: Option<&str>,
+) -> Option<(String, String)> {
+    let inst_v = installed_ver.map(str::trim).filter(|s| !s.is_empty());
+    let usb_v = usb_ver.map(str::trim).filter(|s| !s.is_empty());
+    let same_ver = match (inst_v, usb_v) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_ver {
+        return None;
+    }
+    let old8 = short_sha8(installed_rootfs_sha256)?.to_ascii_lowercase();
+    let new8 = short_sha8(usb_rootfs_sha256)?.to_ascii_lowercase();
+    if old8 == new8 {
+        return None;
+    }
+    Some((old8, new8))
+}
+
 fn normalize_mzd_boot_version(raw: &str) -> &str {
     let t = raw.trim();
     if let Some(rest) = t.strip_prefix('v').or_else(|| t.strip_prefix('V')) {
@@ -401,8 +465,10 @@ pub enum ReturnScreen {
 pub enum ProgressKind {
     /// First-time Path A install (multi-minute `p1` shrink/restore with USB/SD).
     FirstTimeInstall,
-    /// Fast thrash-free Path A A/B OS swap / update (`~5–15 s`, zero `p1` touch).
+    /// Fast thrash-free Path A OS swap to a different OS (`~5–15 s`, zero `p1` touch).
     Installing,
+    /// Fast thrash-free Path A in-place upgrade of the same OS (`~5–15 s`, zero `p1` touch).
+    Upgrading,
     /// Option 2A full Uninstall (multi-minute `p1` restore with USB/SD).
     Uninstalling,
 }
@@ -447,6 +513,27 @@ pub const INSTALL_STEPS: [ProgressStep; 3] = [
     ProgressStep {
         pct: 50,
         label: "Installing",
+        eta_secs: Some(15),
+        done: false,
+    },
+    ProgressStep {
+        pct: 100,
+        label: "Complete",
+        eta_secs: None,
+        done: true,
+    },
+];
+
+pub const UPGRADE_STEPS: [ProgressStep; 3] = [
+    ProgressStep {
+        pct: 0,
+        label: "Preparing",
+        eta_secs: None,
+        done: false,
+    },
+    ProgressStep {
+        pct: 50,
+        label: "Upgrading",
         eta_secs: Some(15),
         done: false,
     },
@@ -789,8 +876,12 @@ impl MenuAction {
 #[derive(Debug, Clone)]
 pub struct MenuState {
     pub version: String,
+    /// Optional stable OS slug identifier (`p4:/mzd-boot/os/meta.toml` `id = "greenlight"`).
+    pub installed_id: Option<String>,
     pub installed_name: String,
     pub installed_version: Option<String>,
+    /// Recorded SHA-256 of the currently installed OS's `rootfs.tar` (`meta.toml`).
+    pub installed_rootfs_sha256: Option<String>,
     /// Recorded SHA-256 (Stage 1 `MZD1`) of currently installed `/dev/ffx00` `mzd-boot`
     /// (`None` on first-time install).
     pub installed_mzd_boot_sha256: Option<String>,
@@ -830,8 +921,10 @@ impl MenuState {
         };
         Self {
             version: version.into(),
+            installed_id: None,
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
             installed_version: None,
+            installed_rootfs_sha256: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
@@ -856,8 +949,10 @@ impl MenuState {
     ) -> Self {
         Self {
             version: version.into(),
+            installed_id: None,
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
             installed_version: None,
+            installed_rootfs_sha256: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
@@ -885,8 +980,10 @@ impl MenuState {
     ) -> Self {
         Self {
             version: version.into(),
+            installed_id: None,
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
             installed_version: None,
+            installed_rootfs_sha256: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
@@ -914,8 +1011,10 @@ impl MenuState {
         };
         Self {
             version: version.into(),
+            installed_id: None,
             installed_name: DEFAULT_INSTALLED_NAME.to_string(),
             installed_version: None,
+            installed_rootfs_sha256: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
@@ -942,8 +1041,10 @@ impl MenuState {
     ) -> Self {
         Self {
             version: version.into(),
+            installed_id: None,
             installed_name: DEFAULT_INSTALLED_NAME.to_string(),
             installed_version: None,
+            installed_rootfs_sha256: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
@@ -998,6 +1099,43 @@ impl MenuState {
             Some(u) => u.name_and_version(),
             None => (DEFAULT_USB_NAME, None),
         }
+    }
+
+    /// True iff this action is an in-place upgrade of the exact same installed OS (not a fresh
+    /// first-time install and not an OS swap to a different OS).
+    pub fn is_same_os_upgrade(&self) -> bool {
+        if self.is_first_time_install {
+            return false;
+        }
+        let Some(usb) = self.usb.as_ref() else {
+            return false;
+        };
+        let (inst_base, _) = self.installed_name_and_version();
+        let (usb_base, _) = usb.name_and_version();
+        is_same_os_identity(
+            self.installed_id.as_deref(),
+            inst_base,
+            usb.id.as_deref(),
+            usb_base,
+        )
+    }
+
+    /// Return `Some((old8, new8))` (lowercase 8-char SHA-256 prefixes) when upgrading the same OS
+    /// between two builds that share the same version string (or both omit version) and carry
+    /// distinct `rootfs_tar_sha256` hashes (e.g. non-release builds `fe329cde -> aab38211`).
+    pub fn upgrade_sha_transition(&self) -> Option<(String, String)> {
+        if !self.is_same_os_upgrade() {
+            return None;
+        }
+        let usb = self.usb.as_ref()?;
+        let (_, inst_ver) = self.installed_name_and_version();
+        let (_, usb_ver) = usb.name_and_version();
+        compute_upgrade_sha_transition(
+            inst_ver,
+            self.installed_rootfs_sha256.as_deref(),
+            usb_ver,
+            usb.rootfs_tar_sha256.as_deref(),
+        )
     }
 
     /// True iff the plugged USB bundle includes a standalone `mzd-boot` payload whose SHA-256
@@ -1539,6 +1677,8 @@ impl MenuState {
                 } else if let Some(usb) = self.usb.clone() {
                     let progress_kind = if self.is_first_time_install {
                         ProgressKind::FirstTimeInstall
+                    } else if self.is_same_os_upgrade() {
+                        ProgressKind::Upgrading
                     } else {
                         ProgressKind::Installing
                     };
@@ -2005,7 +2145,7 @@ mod tests {
         assert!(matches!(
             st.screen,
             Screen::Progress {
-                kind: ProgressKind::Installing,
+                kind: ProgressKind::Upgrading,
                 ..
             }
         ));
@@ -2718,5 +2858,176 @@ mod tests {
             st_try_only.handle_input(MenuInput::OkPress),
             MenuAction::BootStock
         );
+    }
+
+    #[test]
+    fn same_os_upgrade_and_short_sha_transition_cover_all_four_scenarios() {
+        // short_sha8 edge cases
+        assert_eq!(short_sha8(None), None);
+        assert_eq!(short_sha8(Some("")), None);
+        assert_eq!(short_sha8(Some("fe329cd")), None);
+        assert_eq!(short_sha8(Some("zzzzzzzz1234")), None);
+        assert_eq!(short_sha8(Some("  FE329CDE00112233  ")), Some("FE329CDE"));
+        assert_eq!(short_sha8(Some("→→→→→→→→")), None);
+
+        // UPGRADE_STEPS contract
+        assert_eq!(UPGRADE_STEPS[0].pct, 0);
+        assert_eq!(UPGRADE_STEPS[0].label, "Preparing");
+        assert_eq!(UPGRADE_STEPS[1].label, "Upgrading");
+        assert_eq!(UPGRADE_STEPS[2].pct, 100);
+        assert_eq!(UPGRADE_STEPS[2].label, "Complete");
+        assert!(UPGRADE_STEPS[2].done);
+
+        let sha_old = "FE329CDE".to_string() + &"0".repeat(56);
+        let sha_new = "aab38211".to_string() + &"1".repeat(56);
+
+        // 1. First-time install -> never an upgrade, enters FirstTimeInstall
+        let mut usb_gl_dev = sample_usb("Greenlight");
+        usb_gl_dev.id = Some("greenlight".to_string());
+        usb_gl_dev.version = Some("2.0.0".to_string());
+        usb_gl_dev.rootfs_tar_sha256 = Some(sha_new.clone());
+
+        let mut st_first =
+            MenuState::new_main("v2.0.0", None, Some(usb_gl_dev.clone()), true, false);
+        st_first.is_first_time_install = true;
+        assert!(!st_first.is_same_os_upgrade());
+        assert_eq!(st_first.upgrade_sha_transition(), None);
+        st_first.apply_initial_screen(InitialScreen::ConfirmInstall);
+        st_first.handle_input(MenuInput::RotateCw);
+        assert!(matches!(
+            st_first.handle_input(MenuInput::OkPress),
+            MenuAction::InstallUsb(_)
+        ));
+        assert!(matches!(
+            st_first.screen,
+            Screen::Progress {
+                kind: ProgressKind::FirstTimeInstall,
+                ..
+            }
+        ));
+
+        // 2. OS swap (Greenlight -> OtherOS, distinct ids even if names match) -> Installing
+        let mut usb_other = sample_usb("OtherOS");
+        usb_other.id = Some("otheros".to_string());
+        usb_other.version = Some("1.0.0".to_string());
+        usb_other.rootfs_tar_sha256 = Some(sha_new.clone());
+        let mut st_swap = MenuState::new_main(
+            "v2.0.0",
+            Some("Greenlight"),
+            Some(usb_other.clone()),
+            true,
+            true,
+        );
+        st_swap.installed_id = Some("greenlight".to_string());
+        st_swap.installed_version = Some("2.0.0".to_string());
+        st_swap.installed_rootfs_sha256 = Some(sha_old.clone());
+        assert!(!st_swap.is_same_os_upgrade());
+        assert_eq!(st_swap.upgrade_sha_transition(), None);
+        st_swap.apply_initial_screen(InitialScreen::ConfirmInstall);
+        st_swap.handle_input(MenuInput::RotateCw);
+        assert!(matches!(
+            st_swap.handle_input(MenuInput::OkPress),
+            MenuAction::InstallUsb(_)
+        ));
+        assert!(matches!(
+            st_swap.screen,
+            Screen::Progress {
+                kind: ProgressKind::Installing,
+                ..
+            }
+        ));
+
+        // Distinct non-empty ids MUST override matching display names
+        let mut usb_same_name_diff_id = usb_other;
+        usb_same_name_diff_id.name = "Greenlight".to_string();
+        let mut st_diff_id = MenuState::new_main(
+            "v2.0.0",
+            Some("Greenlight"),
+            Some(usb_same_name_diff_id),
+            true,
+            true,
+        );
+        st_diff_id.installed_id = Some("greenlight".to_string());
+        assert!(!st_diff_id.is_same_os_upgrade());
+
+        // Fallback when either id is omitted: matches on non-<unnamed> name case-insensitively,
+        // and rejects `<unnamed>` vs `<unnamed>`.
+        let mut usb_unnamed = sample_usb(DEFAULT_UNNAMED_OS);
+        usb_unnamed.id = None;
+        let st_unnamed = MenuState::new_main("v2.0.0", None, Some(usb_unnamed), true, true);
+        assert!(!st_unnamed.is_same_os_upgrade());
+
+        // 3. Release upgrade (Greenlight 2.0.0 -> 2.1.0) -> Upgrading, no SHA transition
+        let mut usb_gl_rel = usb_gl_dev.clone();
+        usb_gl_rel.version = Some("2.1.0".to_string());
+        let mut st_rel =
+            MenuState::new_main("v2.0.0", Some("Greenlight"), Some(usb_gl_rel), true, true);
+        st_rel.installed_id = Some("GREENLIGHT".to_string());
+        st_rel.installed_version = Some("2.0.0".to_string());
+        st_rel.installed_rootfs_sha256 = Some(sha_old.clone());
+        assert!(st_rel.is_same_os_upgrade());
+        assert_eq!(st_rel.upgrade_sha_transition(), None);
+        st_rel.apply_initial_screen(InitialScreen::ConfirmInstall);
+        st_rel.handle_input(MenuInput::RotateCw);
+        assert!(matches!(
+            st_rel.handle_input(MenuInput::OkPress),
+            MenuAction::InstallUsb(_)
+        ));
+        assert!(matches!(
+            st_rel.screen,
+            Screen::Progress {
+                kind: ProgressKind::Upgrading,
+                ..
+            }
+        ));
+
+        // 4. Non-release dev upgrade (Greenlight 2.0.0 -> 2.0.0, distinct rootfs SHAs)
+        let mut st_dev = MenuState::new_main(
+            "v2.0.0",
+            Some("Greenlight"),
+            Some(usb_gl_dev.clone()),
+            true,
+            true,
+        );
+        st_dev.installed_id = Some("greenlight".to_string());
+        st_dev.installed_version = Some("2.0.0".to_string());
+        st_dev.installed_rootfs_sha256 = Some(sha_old.clone());
+        assert!(st_dev.is_same_os_upgrade());
+        assert_eq!(
+            st_dev.upgrade_sha_transition(),
+            Some(("fe329cde".to_string(), "aab38211".to_string()))
+        );
+
+        // Identical rootfs SHA -> None
+        let mut st_same_sha = st_dev.clone();
+        st_same_sha.installed_rootfs_sha256 = Some(sha_new.to_ascii_uppercase());
+        assert_eq!(st_same_sha.upgrade_sha_transition(), None);
+
+        // Versionless (None -> None) with distinct SHAs -> Some((old8, new8))
+        let mut usb_verless = usb_gl_dev;
+        usb_verless.version = None;
+        let mut st_verless =
+            MenuState::new_main("v2.0.0", Some("Greenlight"), Some(usb_verless), true, true);
+        st_verless.installed_id = Some("greenlight".to_string());
+        st_verless.installed_version = None;
+        st_verless.installed_rootfs_sha256 = Some(sha_old);
+        assert_eq!(
+            st_verless.upgrade_sha_transition(),
+            Some(("fe329cde".to_string(), "aab38211".to_string()))
+        );
+
+        st_dev.apply_initial_screen(InitialScreen::ConfirmInstall);
+        st_dev.handle_input(MenuInput::RotateCw);
+        assert!(matches!(
+            st_dev.handle_input(MenuInput::OkPress),
+            MenuAction::InstallUsb(_)
+        ));
+        assert!(matches!(
+            st_dev.screen,
+            Screen::Progress {
+                kind: ProgressKind::Upgrading,
+                ..
+            }
+        ));
     }
 }

@@ -1843,6 +1843,7 @@ pub fn run_as_pid1() -> ! {
         fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
             kind: fb_kind,
             os_name: fb_os_name,
+            transition: None,
             pct: 0,
             step_label: "Preparing",
             eta_label: None,
@@ -1978,9 +1979,11 @@ pub fn run_as_pid1() -> ! {
         fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
             kind: fb_kind,
             os_name: fb_os_name,
+            transition: None,
             pct: 48,
             step_label: match fb_kind {
                 FbProgressKind::Installing => "Installing",
+                FbProgressKind::Upgrading => "Upgrading",
                 FbProgressKind::Uninstalling => "Restoring",
             },
             eta_label: None,
@@ -3553,6 +3556,7 @@ pub(crate) mod linux_sys {
                     .present_detailed(&crate::fb_progress::FbProgressSpec {
                         kind: self.fb_kind,
                         os_name: &self.os_name,
+                        transition: None,
                         pct: mono_pct,
                         step_label: phase.label(),
                         eta_label: eta,
