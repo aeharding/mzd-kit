@@ -667,4 +667,53 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(feature = "gl")]
+    #[test]
+    fn gl_display_concurrent_open_render_drop_across_threads_is_safe() {
+        let dir = temp_dir("gl-mt-stress");
+        let probe_path = dir.join("probe.shm");
+        let _probe_host = DisplayShmHost::create(&probe_path).unwrap();
+        match GlDisplay::open_sim_shm(&probe_path, GlConfig::default()) {
+            Ok(d) => drop(d),
+            #[cfg(target_os = "linux")]
+            Err(DisplayError::LibraryLoad(msg)) => {
+                assert!(!msg.is_empty());
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("GlDisplay::open_sim_shm probe failed unexpectedly: {e}"),
+        }
+
+        // Exercise overlapping `open_sim_shm -> swap_buffers -> drop` across 4 concurrent threads
+        // (regression test for process-global `EGL_PLATFORM_SURFACELESS_MESA` refcounting).
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let thread_dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let shm_path = thread_dir.join(format!("display-{tid}.shm"));
+                let host = DisplayShmHost::create(&shm_path).unwrap();
+                let mut frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+                for iter in 0..8usize {
+                    let mut disp = GlDisplay::open_sim_shm(&shm_path, GlConfig::default())
+                        .unwrap_or_else(|e| {
+                            panic!("thread {tid} iter {iter} open_sim_shm failed: {e}")
+                        });
+                    assert_eq!(disp.backend(), DisplayBackendKind::SimShm);
+                    disp.swap_buffers().unwrap_or_else(|e| {
+                        panic!("thread {tid} iter {iter} swap_buffers failed: {e}")
+                    });
+                    let seq = host.read_latest_xrgb(&mut frame).unwrap_or_else(|| {
+                        panic!("thread {tid} iter {iter} missing presented frame")
+                    });
+                    assert!(seq >= 2);
+                    drop(disp);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

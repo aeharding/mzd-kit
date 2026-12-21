@@ -14,10 +14,11 @@ use crate::drm_common::{
 use crate::error::DisplayError;
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use mzd_protocol::DisplayShmGuest;
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 const EGL_FALSE: u32 = 0;
@@ -152,6 +153,109 @@ unsafe impl Sync for SimEglLibs {}
 
 static SIM_EGL_LIBS: OnceLock<Result<SimEglLibs, String>> = OnceLock::new();
 
+struct EglDisplayRef {
+    count: usize,
+    major: i32,
+    minor: i32,
+}
+
+/// Process-wide reference counts for shared `EGLDisplay` handles.
+///
+/// Per EGL 1.5 §3.2, `eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL)` returns
+/// the same process-global `EGLDisplay` across all threads, and `eglTerminate()` immediately
+/// invalidates it (`EGL_NOT_INITIALIZED = 0x3001`) for every thread in the process — even if
+/// other `SimLinuxGl` instances still hold active contexts on that display. Reference-counting
+/// under this mutex guarantees `eglInitialize()` / `eglTerminate()` are balanced and serialized.
+static EGL_DISPLAY_REFS: OnceLock<Mutex<BTreeMap<usize, EglDisplayRef>>> = OnceLock::new();
+
+fn egl_display_refs() -> &'static Mutex<BTreeMap<usize, EglDisplayRef>> {
+    EGL_DISPLAY_REFS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+unsafe fn acquire_egl_display(
+    libs: &'static SimEglLibs,
+    egl_display: EglDisplay,
+) -> Result<(i32, i32), DisplayError> {
+    let mut guard = egl_display_refs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = egl_display as usize;
+    if let Some(entry) = guard.get_mut(&key) {
+        entry.count += 1;
+        return Ok((entry.major, entry.minor));
+    }
+    let mut major: i32 = 0;
+    let mut minor: i32 = 0;
+    if (libs.egl_initialize)(egl_display, &mut major, &mut minor) == EGL_FALSE {
+        return Err(DisplayError::Gl(format!(
+            "eglInitialize(surfaceless) failed (eglError=0x{:x})",
+            (libs.egl_get_error)()
+        )));
+    }
+    guard.insert(
+        key,
+        EglDisplayRef {
+            count: 1,
+            major,
+            minor,
+        },
+    );
+    Ok((major, minor))
+}
+
+unsafe fn release_egl_display(libs: &'static SimEglLibs, egl_display: EglDisplay) {
+    let mut guard = egl_display_refs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = egl_display as usize;
+    let should_terminate = match guard.get_mut(&key) {
+        Some(entry) if entry.count > 1 => {
+            entry.count -= 1;
+            false
+        }
+        Some(_) => {
+            guard.remove(&key);
+            true
+        }
+        None => false,
+    };
+    if should_terminate {
+        // Hold the mutex across `eglTerminate` so a concurrent `acquire_egl_display` on another
+        // thread cannot interleave `eglInitialize` while teardown is in flight.
+        let _ = (libs.egl_terminate)(egl_display);
+    }
+}
+
+/// RAII rollback guard for `SimLinuxGl::open()` error paths so failed initialization releases
+/// only this instance's refcount instead of terminating a display shared by sibling threads.
+struct EglDisplayGuard {
+    libs: &'static SimEglLibs,
+    egl_display: EglDisplay,
+    armed: bool,
+}
+
+impl EglDisplayGuard {
+    fn new(libs: &'static SimEglLibs, egl_display: EglDisplay) -> Self {
+        Self {
+            libs,
+            egl_display,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for EglDisplayGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            unsafe { release_egl_display(self.libs, self.egl_display) };
+        }
+    }
+}
+
 fn last_dlerror() -> String {
     unsafe {
         let err = libc::dlerror();
@@ -273,18 +377,10 @@ impl SimLinuxGl {
 
         unsafe {
             let egl_display = Self::open_surfaceless_display(libs)?;
-
-            let mut major: i32 = 0;
-            let mut minor: i32 = 0;
-            if (libs.egl_initialize)(egl_display, &mut major, &mut minor) == EGL_FALSE {
-                return Err(DisplayError::Gl(format!(
-                    "eglInitialize(surfaceless) failed (eglError=0x{:x})",
-                    (libs.egl_get_error)()
-                )));
-            }
+            let (major, minor) = acquire_egl_display(libs, egl_display)?;
+            let mut display_guard = EglDisplayGuard::new(libs, egl_display);
 
             if (libs.egl_bind_api)(EGL_OPENGL_ES_API) == EGL_FALSE {
-                let _ = (libs.egl_terminate)(egl_display);
                 return Err(DisplayError::Gl(format!(
                     "eglBindAPI(EGL_OPENGL_ES_API) failed (eglError=0x{:x})",
                     (libs.egl_get_error)()
@@ -298,7 +394,6 @@ impl SimLinuxGl {
                     Ok((ctx, surf)) => (ctx, surf, 0, 0, 0, 0),
                     Err(pbuf_err) => Self::try_surfaceless_fbo_context(libs, egl_display, config)
                         .map_err(|fbo_err| {
-                        let _ = (libs.egl_terminate)(egl_display);
                         DisplayError::Gl(format!(
                             "surfaceless EGL init failed (pbuffer: {pbuf_err}; fbo: {fbo_err})"
                         ))
@@ -313,6 +408,8 @@ impl SimLinuxGl {
                 cstr_to_string((libs.gl_get_string)(GL_RENDERER)),
                 cstr_to_string((libs.gl_get_string)(GL_VERSION)),
             );
+
+            display_guard.disarm();
 
             Ok(Self {
                 libs,
@@ -799,7 +896,7 @@ impl Drop for SimLinuxGl {
                 self.egl_surface = EGL_NO_SURFACE;
             }
             let _ = (self.libs.egl_destroy_context)(self.egl_display, self.egl_context);
-            let _ = (self.libs.egl_terminate)(self.egl_display);
+            release_egl_display(self.libs, self.egl_display);
         }
     }
 }
