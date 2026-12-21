@@ -606,21 +606,26 @@ wlcore_post90_ready() {
     [ "$UPTIME_INT_OUT" -ge "$WLCORE_POST_UPTIME_S" ]
 }
 
-# Pure-shell check: returns 0 iff `${LOG_SRC_DIR}/cprxd.log` (checked after optional rotated
-# `.prev`) shows a live CarPlay session (`SESSION_CONNECTED` after the last `SESSION_ENDED` /
-# `SESSION_STOP` / `DAEMON_START`).
+# Returns 0 iff `${LOG_SRC_DIR}/cprxd.log` (checked after optional rotated `.prev`) shows a
+# live CarPlay session (`SESSION_CONNECTED` after the last `SESSION_DISCONNECTED` /
+# `SESSION_ENDED` / `SESSION_STOP` / `DAEMON_START` / `DAEMON_SHUTDOWN`). Uses one `awk`
+# pass over validated non-symlink files (~10 ms even on 4 MiB road-trip logs).
 is_carplay_session_live() {
-    _cp_live=0
-    for _cp_log in "${LOG_SRC_DIR}/cprxd.log.prev" "${LOG_SRC_DIR}/cprxd.log"; do
-        [ -f "$_cp_log" ] && [ ! -L "$_cp_log" ] && [ -r "$_cp_log" ] || continue
-        while IFS= read -r _cp_ln || [ -n "$_cp_ln" ]; do
-            case "$_cp_ln" in
-                *SESSION_ENDED*|*SESSION_STOP*|*DAEMON_START*) _cp_live=0 ;;
-                *SESSION_CONNECTED*) _cp_live=1 ;;
-            esac
-        done < "$_cp_log" 2>/dev/null || true
-    done
-    [ "$_cp_live" -eq 1 ]
+    _cp_prev="${LOG_SRC_DIR}/cprxd.log.prev"
+    _cp_cur="${LOG_SRC_DIR}/cprxd.log"
+    set --
+    if [ -f "$_cp_prev" ] && [ ! -L "$_cp_prev" ] && [ -r "$_cp_prev" ]; then
+        set -- "$@" "$_cp_prev"
+    fi
+    if [ -f "$_cp_cur" ] && [ ! -L "$_cp_cur" ] && [ -r "$_cp_cur" ]; then
+        set -- "$@" "$_cp_cur"
+    fi
+    [ "$#" -gt 0 ] || return 1
+    awk '
+        /SESSION_DISCONNECTED|SESSION_ENDED|SESSION_STOP|DAEMON_START|DAEMON_SHUTDOWN/ { live = 0; next }
+        /SESSION_CONNECTED/ { live = 1 }
+        END { exit(live == 1 ? 0 : 1) }
+    ' "$@" 2>/dev/null
 }
 
 # Pure-shell zero-fork Reverse check (flag file + GPIO43 only; NEVER runs `dd|od|awk`)
@@ -1252,8 +1257,7 @@ append_wifi_1hz_sample() {
         _w1_spike=1
     fi
     case "$W_AP_PS_RAW" in
-        ''|0|0x0|0X0|0x00|0X00) ;;
-        *) _w1_spike=1 ;;
+        *[123456789ABCDEFabcdef]*) _w1_spike=1 ;;
     esac
     case "$W_INACT" in
         ''|*[!0-9]*) ;;

@@ -7138,16 +7138,22 @@ W26_LIVE_BT_CALLS=0
 [ -f "$W26_BTCTL_CNT" ] && W26_LIVE_BT_CALLS=$(wc -l < "$W26_BTCTL_CNT" | tr -d ' \t\r\n')
 W26_LIVE_HW=$(cat "${W26_BT}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null || true)
 
-# (b) Session ended -> bluetoothctl runs cleanly again!
-printf '[ 90.0s LIFE cprxd] SESSION_ENDED: reason=bye\n' >> "${W26_BT}/logs/cprxd.log"
+# (b) Real cprxd `SESSION_DISCONNECTED` -> bluetoothctl runs cleanly again!
+printf '[ 90.0s LIFE cprxd] SESSION_DISCONNECTED: reason=bye\n' >> "${W26_BT}/logs/cprxd.log"
 rm -f "$W26_BTCTL_CNT"
 _w26_run_once
 W26_ENDED_BT_CALLS=0
 [ -f "$W26_BTCTL_CNT" ] && W26_ENDED_BT_CALLS=$(wc -l < "$W26_BTCTL_CNT" | tr -d ' \t\r\n')
 W26_ENDED_HW=$(cat "${W26_BT}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null || true)
 
-# (c) Crash restart (`SESSION_CONNECTED` then `DAEMON_START`) -> NOT live -> bluetoothctl runs!
-printf '[ 95.0s LIFE cprxd] SESSION_CONNECTED\n[ 96.0s LIFE cprxd] DAEMON_START\n' >> "${W26_BT}/logs/cprxd.log"
+# (c) `DAEMON_SHUTDOWN` AND crash restart (`DAEMON_START`) -> NOT live -> bluetoothctl runs!
+printf '[ 95.0s LIFE cprxd] SESSION_CONNECTED\n[ 96.0s LIFE cprxd] DAEMON_SHUTDOWN: reason=signal\n' >> "${W26_BT}/logs/cprxd.log"
+rm -f "$W26_BTCTL_CNT"
+_w26_run_once
+W26_SHUT_BT_CALLS=0
+[ -f "$W26_BTCTL_CNT" ] && W26_SHUT_BT_CALLS=$(wc -l < "$W26_BTCTL_CNT" | tr -d ' \t\r\n')
+
+printf '[ 97.0s LIFE cprxd] SESSION_CONNECTED\n[ 98.0s LIFE cprxd] DAEMON_START\n' >> "${W26_BT}/logs/cprxd.log"
 rm -f "$W26_BTCTL_CNT"
 _w26_run_once
 W26_RESTART_BT_CALLS=0
@@ -7238,13 +7244,14 @@ if [ "$W26_LIVE_BT_CALLS" -eq 0 ] \
     && printf '%s\n' "$W26_LIVE_HW" | grep -Fq 'pwr_ps_enter = 7' \
     && [ "$W26_ENDED_BT_CALLS" -ge 1 ] \
     && printf '%s\n' "$W26_ENDED_HW" | grep -Fq '=== bluetoothctl devices Paired ===' \
+    && [ "$W26_SHUT_BT_CALLS" -ge 1 ] \
     && [ "$W26_RESTART_BT_CALLS" -ge 1 ] \
     && [ "$W26_DD_CODEC_BEFORE_P90" -eq 1 ] \
     && [ "$W26_DD_BT_BEFORE_P90" -eq 0 ] \
     && ! grep -Fq 'heavy_probe reason=startup' "${W26_DEDUP}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null; then
-    pass "Wave 26 quiet heavy_probe & dedup (21v-2): skips bluetoothctl during live CarPlay (0 calls), re-enables after SESSION_ENDED/DAEMON_START, captures iw survey + wl12xx/fw_stats, and deduplicates startup vs audio heavy probes"
+    pass "Wave 26 quiet heavy_probe & dedup (21v-2): skips bluetoothctl during live CarPlay (0 calls), re-enables after SESSION_DISCONNECTED/DAEMON_SHUTDOWN/DAEMON_START, captures iw survey + wl12xx/fw_stats, and deduplicates startup vs audio heavy probes"
 else
-    fail "Wave 26 quiet heavy_probe & dedup (21v-2): failed (live_bt=${W26_LIVE_BT_CALLS} end_bt=${W26_ENDED_BT_CALLS} rst_bt=${W26_RESTART_BT_CALLS} dd_codec=${W26_DD_CODEC_BEFORE_P90} dd_bt=${W26_DD_BT_BEFORE_P90})"
+    fail "Wave 26 quiet heavy_probe & dedup (21v-2): failed (live_bt=${W26_LIVE_BT_CALLS} end_bt=${W26_ENDED_BT_CALLS} shut_bt=${W26_SHUT_BT_CALLS} rst_bt=${W26_RESTART_BT_CALLS} dd_codec=${W26_DD_CODEC_BEFORE_P90} dd_bt=${W26_DD_BT_BEFORE_P90})"
 fi
 
 if [ "$W26_P90_EARLY_EXISTS" -eq 0 ] \
@@ -7317,8 +7324,8 @@ sh -c '
     # u=125 (>120s, quiet, 125-11>=30): quiet heartbeat -> emit
     set_sample 125.00 1200 16 0 600 10 26 0 0x0 0 0 0
     append_wifi_1hz_sample
-    # u=126 (>120s, quiet, 126-125<30): MUST BE SUPPRESSED (but updates prev counters!)
-    set_sample 126.00 1300 17 0 650 10 27 0 0x0 0 0 0
+    # u=126 (>120s, quiet with wide zero hex `0x0000`, 126-125<30): MUST BE SUPPRESSED (but updates prev counters!)
+    set_sample 126.00 1300 17 0 650 10 27 0 0x0000 0 0 0
     append_wifi_1hz_sample
     # u=127 (>120s, SPIKE: dret=20 >= 15, ps=0xc, txq[2]=5): MUST EMIT with exact 1s dret=20!
     set_sample 127.00 1400 37 0 700 40 47 1 0xc 0 0 5
