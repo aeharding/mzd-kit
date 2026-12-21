@@ -849,7 +849,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "CitySafetyStatus",
-        summary: "11 B (mask=0x01, CAN 0x21D) SCBS NIR laser: L/C/R range (p[1..3], 0.25 m/LSB, 63=none), amplitude (p[4..6]), closing rate (p[7..9], 20=0 m/s, 31=SNA), EBA req (p[10])",
+        summary: "11 B (mask=0x01, CAN 0x21D) SCBS NIR laser: L/C/R range (p[1..=3], 0.25 m/LSB, 63=none), amplitude (p[4..=6]), closing rate (p[7..=9], 20=0 m/s, 31=SNA), EBA req (p[10])",
     },
     VipMsgEntry {
         msg_id: 0x010c,
@@ -869,7 +869,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "RcmAirbagSeatbeltStatus",
-        summary: "11 B (mask=0x01, PID 0xDA15) RCM: crash fuel-cutoff (p[1]==0x0A), airbag deploy/warn, PAD (p[7]), OCS (p[8]), driver/psngr seatbelts (p[9..10])",
+        summary: "11 B (mask=0x01, PID 0xDA15) RCM: crash fuel-cutoff (p[1]==0x0A), airbag deploy/warn, PAD (p[7]), OCS (p[8]), driver/psngr seatbelts (p[9..=10])",
     },
     VipMsgEntry {
         msg_id: 0x010e,
@@ -919,7 +919,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "IeloopRegenControl",
-        summary: "mask=0x01 (2 B) regen state warn; mask=0x02 (6 B, CAN 0x20A) b1:0xDC11 RegenCtlStat, CapaSOC (1%/LSB), RegenPw bar (0..=10), DcdcWarningDisp (p[4])",
+        summary: "mask=0x01 (2 B) regen state warn; mask=0x02 (6 B, CAN 0x20A) b1:0xDC11 RegenCtlStat (0=off,1=standby,2=regen), CapaSOC (1%/LSB), RegenPw bar (0..=10), DcdcWarningDisp (p[4])",
     },
     VipMsgEntry {
         msg_id: 0x0113,
@@ -979,7 +979,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecIlluminationStatus",
-        summary: "11 B HEC cluster: b1=raw CAN rev_lamp (un-debounced), b2=parking_brake, b4=dimmer_pct (28..100), b5=dimmer_cancel, b9=ign_ctrl (0=Off,2=Acc,4/5=Run,6=Start)",
+        summary: "11 B HEC cluster: b1=raw CAN rev_lamp (un-debounced), b2=parking_brake, b4=dimmer_pct (28..=100), b5=dimmer_cancel, b9=ign_ctrl (0=Off,2=Acc,4/5=Run,6=Start)",
     },
     VipMsgEntry {
         msg_id: 0x0119,
@@ -989,7 +989,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "EpasSteeringControl",
-        summary: "10 B EPAS: bit0=0xD904 steer angle ((raw-16000)*0.1 deg, fault>=0x7FFE), bit1=assist power, bit2=torque (b-128), bit4=3B status; mask=0x7E b7..9 is stale 0x0116 bleed",
+        summary: "10 B EPAS: bit0=0xD904 steer angle ((raw-16000)*0.1 deg, fault>=0x7FFE), bit1=assist power, bit2=torque (b-128), bit4=3B status; mask=0x7E b7..=9 is stale 0x0116 bleed",
     },
     VipMsgEntry {
         msg_id: 0x011a,
@@ -1029,7 +1029,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "EatcAndOilDeterioration",
-        summary: "mask=0x01 (3 B) road slope (p[1]-32); mask=0x02 (11 B, 0xD920) i-DM score (p[5]*0.1) & advice (p[4] 1..=7), oil life (p[6]: 10*(raw-1)%), oil level (p[9..10]); mask=0x08 host-dropped",
+        summary: "mask=0x01 (3 B) road slope (p[1]-32); mask=0x02 (11 B, 0xD920) i-DM score (p[5]*0.1) & advice (p[4] 1..=7), oil life (p[6]: 10*(raw-1)%), oil level (p[9..=10]); mask=0x08 host-dropped",
     },
     VipMsgEntry {
         msg_id: 0x011f,
@@ -1079,7 +1079,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "GccConfigAndTelemetry",
-        summary: "4-16 B LE u16 mode-data (19 sub-ops): 0xC000 globalRealTime (0.1 s/LSB deciseconds, 0xFFFFFFFF SNA) & voltage (b7*250 mV), 0xC001 odo/ambient, 0xBF00..11 as-built (BF10 regen/amp/BISG), 0xC100..04 VIN/spec/tire",
+        summary: "4-16 B LE u16 mode-data (19 sub-ops): 0xC000 globalRealTime (0.1 s/LSB deciseconds, 0xFFFFFFFF SNA) & voltage (b7*250 mV), 0xC001 odo/ambient, 0xBF00..=11 as-built (BF10 regen/amp/BISG), 0xC100..=04 VIN/spec/tire",
     },
     VipMsgEntry {
         msg_id: 0x0124,
@@ -1089,7 +1089,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecDispControlGroup1",
-        summary: "16 B (2B cont mask ff 3f) HEC display config: p[3..6]=dist/temp units+actl, p[7]=avg_fuel_rst, p[8]=HUD_Height, p[9]=HUD_Equip, p[11..=12]=CmltAvlFuelE (0.01 L/100km), p[14]=HUD_VERSION, p[15]=HUD_Rotation",
+        summary: "16 B (2B cont mask ff 3f) HEC display config: p[3..=6]=dist/temp units+actl, p[7]=avg_fuel_rst, p[8]=HUD_Height, p[9]=HUD_Equip, p[11..=12]=CmltAvlFuelE (0.01 L/100km), p[14]=HUD_VERSION, p[15]=HUD_Rotation",
     },
     VipMsgEntry {
         msg_id: 0x0125,
@@ -1249,7 +1249,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecDispControlGroup2",
-        summary: "14 B (2B cont mask ff 1f, 12 slots) HEC display status: p[2..9]=LDW/MRCC/FOW/DRS flags, p[10]=HUD_ACTIVE_B, p[11]=HUD_TYPE (0=mono,1=color,2=WHUD), p[12]=IELOOPCHARGEWG, p[13]=AVGFUELUNITCNFG",
+        summary: "14 B (2B cont mask ff 1f, 12 slots) HEC display status: p[2..=9]=LDW/MRCC/FOW/DRS flags, p[10]=HUD_ACTIVE_B, p[11]=HUD_TYPE (0=mono,1=color,2=WHUD), p[12]=IELOOPCHARGEWG, p[13]=AVGFUELUNITCNFG",
     },
     VipMsgEntry {
         msg_id: 0x0135,
@@ -1349,7 +1349,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "FscCustomizeSnapshot1",
-        summary: "9 B (mask=0x01, PID 0xFE75) FSC1 snapshot (reordered p[4..6]: p[4]=LKA buzzer/timing DA1C, p[5]=LKA mode DA1D, p[6]=LKA alert DA21; p[7..8]=AEB)",
+        summary: "9 B (mask=0x01, PID 0xFE75) FSC1 snapshot (reordered p[4..=6]: p[4]=LKA buzzer/timing DA1C, p[5]=LKA mode DA1D, p[6]=LKA alert DA21; p[7..=8]=AEB)",
     },
     VipMsgEntry {
         msg_id: 0x013f,
@@ -1399,7 +1399,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "ParkingAssistAndMaintGroup2",
-        summary: "13 B (2B cont mask ff 0f, PID 0xFE57) p[3]=MntSwtch_B_Actl wrench, p[4..10]=coolant/ice/fuel/TPMS/AWD warns, p[11]=i-DM avg score (0.1/LSB)",
+        summary: "13 B (2B cont mask ff 0f, PID 0xFE57) p[3]=MntSwtch_B_Actl wrench, p[4..=10]=coolant/ice/fuel/TPMS/AWD warns, p[11]=i-DM avg score (0.1/LSB)",
     },
     VipMsgEntry {
         msg_id: 0x0144,
@@ -1579,7 +1579,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "PowerTrainGroup2",
-        summary: "8 B (CAN 0x420[6..7], mask=0x1F) powertrain warnings + hidden unmasked u16 LE p[6..=7]=10-bit AIR_AMB_ACTL (raw uncalibrated; VIP mask omits bit 5)",
+        summary: "8 B (CAN 0x420[6..=7], mask=0x1F) powertrain warnings + hidden unmasked u16 LE p[6..=7]=10-bit AIR_AMB_ACTL (raw uncalibrated; VIP mask omits bit 5)",
     },
     VipMsgEntry {
         msg_id: 0x0159,
@@ -1609,7 +1609,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "EngineVehicleThrottle",
-        summary: "12 B [mask, spd_u16*0.01 km/h, rpm_u16*2, pedal_u16, pedal_qf, ..., spd_qf]",
+        summary: "12 B (mask=0x2F) [mask, spd_u16*0.01 km/h, rpm_u16*2, pedal_u16, pedal_qf, ..., spd_qf]",
     },
     VipMsgEntry {
         msg_id: 0x015c,
@@ -1639,7 +1639,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "BatteryMonitor1",
-        summary: "8-9 B (mask 0x01/0x02, CAN 0x4D5/0x4D7) Battery/VDT monitor 1: b0=4x u16 LE IDMMntr_A..D, b1=7 B DR_StaticMon",
+        summary: "8-9 B (mask 0x01/0x02, CAN 0x4D5/0x4D7) Battery/VDT monitor 1: b0=4x u16 LE IDMMntr_A..=D, b1=7 B DR_StaticMon",
     },
     VipMsgEntry {
         msg_id: 0x015f,
@@ -1649,7 +1649,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "BatteryMonitor2",
-        summary: "8-9 B (mask 0x01/0x02, CAN 0x4D6/0x4D7) Battery/VDT monitor 2: b0=4x u16 LE IDMMntr_E..H, b1=7 B DR_StaticMon",
+        summary: "8-9 B (mask 0x01/0x02, CAN 0x4D6/0x4D7) Battery/VDT monitor 2: b0=4x u16 LE IDMMntr_E..=H, b1=7 B DR_StaticMon",
     },
     VipMsgEntry {
         msg_id: 0x0160,
@@ -1789,7 +1789,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecCustomizeGroup3",
-        summary: "7/11 B (mask 0x01/0x02) HEC customize group 3: mask=0x02 (7 B) p[1..3]=TSR speed limit, p[4]=Nav_GPD_Timg, p[5]=HUD_GSI, p[6]=BSM On/Off (0xD936)",
+        summary: "7/11 B (mask 0x01/0x02) HEC customize group 3: mask=0x02 (7 B) p[1]=TSR On/Off (0xD906 INVERTED 1=On/2=Off), p[2..=3]=TSR caution/thresh, p[4]=Nav_GPD_Timg, p[5]=HUD_GSI, p[6]=BSM On/Off (0xD936)",
     },
     VipMsgEntry {
         msg_id: 0x016f,
@@ -1849,7 +1849,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "IdmDispData2",
-        summary: "13 B (mask=0x01, PID 0xFE8B) i-DM drive breakdown: accel/brake/steer evals, biased points (clutch=(b5-60)*2, brisk=(u16[7..9]-850)*2, smooth=(u16[9..11]-510)*2)",
+        summary: "13 B (mask=0x01, PID 0xFE8B) i-DM drive breakdown: accel/brake/steer evals, biased points (clutch=(p[5]-60)*2, brisk=(u16 p[7..=8]-850)*2, smooth=(u16 p[9..=10]-510)*2)",
     },
     VipMsgEntry {
         msg_id: 0x0175,
@@ -1869,7 +1869,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "SmartKeylessKeyId",
-        summary: "2 B [0x01, (CAN 0x274[4]>>1)&7] Eng_StartKey (0=Unknown, 1..=5=Driver 1..5, >5->0); one-shot per IGN_ON/CRANK after 0x0144 (no VIP BF11 gate; 0 corpus hits)",
+        summary: "2 B [0x01, (CAN 0x274[4]>>1)&7] Eng_StartKey (0=Unknown, 1..=5=Driver 1..=5, >5->0); one-shot per IGN_ON/CRANK after 0x0144 (no VIP BF11 gate; 0 corpus hits)",
     },
     VipMsgEntry {
         msg_id: 0x0177,
@@ -2060,7 +2060,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: false,
         name: "AmAudioSettingsTx",
-        summary: "3 B [0xA0, pid, val] EQ/DSP TX: Bass/Treb (-6..+6), Fade/Bal (-8..+8), ALC (0..7), ACU Reset (0x36 0x00), Centerpoint (0x83)/AudioPilot (0x84) (TX 1=OFF/2=ON vs RX 0/1)",
+        summary: "3 B [0xA0, pid, val] EQ/DSP TX: Bass/Treb (-6..=+6), Fade/Bal (-8..=+8), ALC (0..=7), ACU Reset (0x36 0x00), Centerpoint (0x83)/AudioPilot (0x84) (TX 1=OFF/2=ON vs RX 0/1)",
     },
     VipMsgEntry {
         msg_id: 0x018a,
@@ -2150,7 +2150,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "TauStatus",
-        summary: "8 B (7 PIDs, mask 0x7F, MS-CAN 0x411[4..5]) TAU type, region, XM/RSES/AUX/DAB config, & CONNECT_STANDBY (0=Standby, 1=Connected, 2=Disconnected; NOT tuner freq/stereo)",
+        summary: "8 B (7 PIDs, mask 0x7F, MS-CAN 0x411[4..=5]) TAU type, region, XM/RSES/AUX/DAB config, & CONNECT_STANDBY (0/1 live MS-CAN 0x411[5] bit 3; 2 on query; NOT tuner freq/stereo)",
     },
     VipMsgEntry {
         msg_id: 0x0196,
@@ -2160,7 +2160,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "RadioStatus",
-        summary: "3 B (mask=0x03, MS-CAN 0x414[4]) p[1]=RDIO_ANB_STATUS (0..3), p[2]=RDIO_STEREO (0=Mono, 1=Stereo)",
+        summary: "3 B (mask=0x03, MS-CAN 0x414[4]) p[1]=RDIO_ANB_STATUS (0..=3), p[2]=RDIO_STEREO (0=Mono, 1=Stereo)",
     },
     VipMsgEntry {
         msg_id: 0x0197,
@@ -2170,7 +2170,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "RdsStatus",
-        summary: "16 B (2B cont mask ff 1f, 12 PIDs, MS-CAN 0x415[0..5]) PTY, AF/TP/REG/TA flags, PSN/NewData/RDS_Message (p[10] triggers 0x01BB), Alarm/TA int, lock, & u16 LE PI (p[14..=15])",
+        summary: "16 B (2B cont mask ff 1f, 12 PIDs, MS-CAN 0x415[0..=5]) PTY, AF/TP/REG/TA flags, PSN/NewData/RDS_Message (p[10] triggers 0x01BB), Alarm/TA int, lock, & u16 LE PI (p[14..=15])",
     },
     VipMsgEntry {
         msg_id: 0x0198,
@@ -2180,7 +2180,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "RdsPsnStatus",
-        summary: "13 B (mask=0x07, MS-CAN 0x414[0..3]+0x416[0..7]) active radio Band (p[1]), Mode (p[2]), u16 LE 1-based channel step (p[3..=4]), & 8-char RDS PSN (p[5..=12])",
+        summary: "13 B (mask=0x07, MS-CAN 0x414[0..=3]+0x416[0..=7]) active radio Band (p[1]), Mode (p[2]), u16 LE 1-based channel step (p[3..=4]), & 8-char RDS PSN (p[5..=12])",
     },
     VipMsgEntry {
         msg_id: 0x0199,
@@ -2190,7 +2190,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "HdRadioStatus1",
-        summary: "15 B (MS-CAN 0x417[0..2]) HD Radio on/off, digital lock, 8 B SPS subchannel bitmap, & active program number",
+        summary: "15 B (MS-CAN 0x417[0..=2]) HD Radio on/off, digital lock, 8 B SPS subchannel bitmap, & active program number",
     },
     VipMsgEntry {
         msg_id: 0x019a,
@@ -2200,7 +2200,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "HdRadioStatus2",
-        summary: "13 B (MS-CAN 0x417[2..3]) HD Radio blend/BER/metadata status & u16 LE HD_RADIO_NUM_BLEND",
+        summary: "13 B (MS-CAN 0x417[2..=3]) HD Radio blend/BER/metadata status & u16 LE HD_RADIO_NUM_BLEND",
     },
     VipMsgEntry {
         msg_id: 0x019b,
@@ -2210,7 +2210,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "AmpStatus2",
-        summary: "4-14 B (2B cont mask ff 1f, 12 PIDs) b0..2=Event/Soft/SysMute, b3..9=active-group booleans (TA/AUX/BTHF/Ring/Nav/TV/DVD), b10=DABTA_VOL, b11=shared active volume (0..=63)",
+        summary: "4-14 B (2B cont mask ff 1f, 12 PIDs) b0..=2=Event/Soft/SysMute, b3..=9=active-group booleans (TA/AUX/BTHF/Ring/Nav/TV/DVD), b10=DABTA_VOL, b11=shared active volume (0..=63)",
     },
     VipMsgEntry {
         msg_id: 0x019c,
@@ -2220,7 +2220,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "AmpStatus1",
-        summary: "2-10 B (2B cont mask ff 01, 8 PIDs) b0=AudioPilot (0/1), b1=Centerpoint (0/1), b2=Bose amp (0/1), b3..6=Bass/Treble/Bal/Fade (i8), b7=Non-Bose ALC (0..7)",
+        summary: "2-10 B (2B cont mask ff 01, 8 PIDs) b0=AudioPilot (0/1), b1=Centerpoint (0/1), b2=Bose amp (0/1), b3..=6=Bass/Treble/Bal/Fade (i8), b7=Non-Bose ALC (0..=7)",
     },
     VipMsgEntry {
         msg_id: 0x019d,
@@ -3051,7 +3051,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DiagSendSxmEsnTx",
-        summary: "TX 9 B [0x00, esn[0..7]] SXM ESN report; RX 13 B TAU Vehicle Info response to 0x01AD",
+        summary: "TX 9 B [0x00, esn[0..=7]] SXM ESN report; RX 13 B TAU Vehicle Info response to 0x01AD",
     },
     VipMsgEntry {
         msg_id: 0x0235,
