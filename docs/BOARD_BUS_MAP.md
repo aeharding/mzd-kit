@@ -142,7 +142,7 @@ Full binary framing and payload layouts live in [`docs/UART5_SDLP_RDS.md`](UART5
 
 ### Critical Audio & Clock Rules
 1. **NEVER reparent `CKO` to `CKO2`:** `CCM_CLKO1` (`CKO -> CKO1 -> CKIL = 32.768 kHz`) drives the TI `WL1285Q` Wi-Fi/BT `SLOW_CLK` input, while `CCM_CLKO2` (`GPIO_3`) independently drives the `12.000 MHz` codec MCLK. Reparenting `CKO` away from `CKO1` hangs the `WL1285Q` BT ROM on cold reset.
-2. **Split-channel prompts & RHD L↔R crossover:** Because hardware I2S is 2-channel stereo, driver-side prompts (Nav, VR, Alerts, CarPlay Tel/Siri) route onto Logical Channel 0 while entertainment routes onto Logical Channel 1. On RHD regions (JP/ADR, `0x0123 0xC103 p[8]`), main/telephony/Siri outputs physically swap Left ↔ Right before `hw:0,0` so driver-side prompts play from the right-hand driver speaker (while 16 kHz CarPlay Alt / Alt-tel crossover stays straight-through).
+2. **Split-channel prompts & RHD L↔R crossover:** Because hardware I2S is 2-channel stereo, driver-side prompts (Nav, VR, Alerts, CarPlay Tel/Siri) route onto Logical Channel 0 while entertainment routes onto Logical Channel 1. On RHD regions (JP/ADR, `0x0123 0xC103 p[8]`), main/telephony/Siri outputs physically swap Left ↔ Right before `hw:0,0` so driver-side prompts play from the right-hand driver speaker (while `16 kHz` CarPlay Alt and `48 kHz` Alt-tel crossovers stay straight-through).
 3. **Pop-free source switches:** Non-Navi TAU source transitions (`0x01B4`) should be bracketed with `50 ms` `EventMute` (`0x0187 [0xA0, 0x24, 0x02, 0x02]`) settle delays before and after switching; Navi interrupts (`0x0187 [0xA0, 0x4D, mode, 0x01]`) bypass mute/delay for seamless ducking.
 
 ---

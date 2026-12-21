@@ -197,7 +197,7 @@ A short index of sharp edges handled by `mzdd` (or owned by your Guest OS) — s
 
 - [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) — Single entry point for building, simulating (`mzd-vm`), checking (`mzd-check`), and packing (`mzd-pack`) a custom Mazda OS
 - [`docs/PROTOCOL_V1.md`](PROTOCOL_V1.md) & [`sdk/include/mzd.h`](../sdk/include/mzd.h) — Exact zero-JSON binary C-ABI + TLV wire specification
-- [`docs/VIP_SPI_MAP.md`](VIP_SPI_MAP.md) — Complete Renesas VIP SPI wire reference (`0x0002..=0x0245`, `308` cataloged MsgIDs)
+- [`docs/VIP_SPI_MAP.md`](VIP_SPI_MAP.md) — Complete Renesas VIP SPI wire reference (`0x0002..=0x0245`, `310` cataloged MsgIDs)
 - [`docs/BOARD_BUS_MAP.md`](BOARD_BUS_MAP.md) — Physical UART1 (Display MCU), UART3 (GNSS Teseo II vs WCP u-blox), UART5, Audio SSI/I2C, USB FlexConnect & GPIO map
 - [`docs/UART5_SDLP_RDS.md`](UART5_SDLP_RDS.md) — TAU RS-485 (`SDLP`) & IEC 62106 FM RDS/RBDS architecture
 - [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) — Soldered eMMC stewardship, `1970-01-01` TLS trap, thermal/RAM discipline, and safety opt-outs

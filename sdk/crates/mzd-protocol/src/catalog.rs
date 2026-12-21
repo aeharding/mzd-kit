@@ -873,7 +873,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::KnownInStockNotDecoded,
             notes: "Doors ajar, exterior lights, wipers, seatbelts, blind-spot alerts, parking sonar, tire pressure, and factory-calibrated yaw/acceleration/brake dynamics are now wire-documented and queued for IPC promotion.",
-            tech_note: "All `116` live-vehicle RX MsgIDs in the 31-drive corpus are now mapped in `vip_catalog.rs` (`308` entries, `0` unknown IDs) and `docs/VIP_SPI_MAP.md` — including 4 cabin doors (`0x0122`), lights/wipers (`0x0101`), seatbelts/airbags (`0x010D`), BSM/RCTA (`0x0110`), TPMS/hazard (`0x0120`), 6-zone PSM (`0x0114`), calibrated IMU yaw/accel/brake (`0x0116`/`0x0169`), SCBS NIR laser (`0x010B`), i-DM (`0x011E`/`0x0174`), `0x0123` 19-block GCC, `0x0039`, & `0x01AF` — ready for additive `PROTOCOL_V1` promotion (`#8`).",
+            tech_note: "All `116` live-vehicle RX MsgIDs in the 31-drive corpus are now mapped in `vip_catalog.rs` (`310` entries, `0` unknown IDs) and `docs/VIP_SPI_MAP.md` — including 4 cabin doors (`0x0122`), lights/wipers (`0x0101`), seatbelts/airbags (`0x010D`), BSM/RCTA (`0x0110`), TPMS/hazard (`0x0120`), 6-zone PSM (`0x0114`), calibrated IMU yaw/accel/brake (`0x0116`/`0x0169`), SCBS NIR laser (`0x010B`), i-DM (`0x011E`/`0x0174`), `0x0123` 19-block GCC, `0x0039`, & `0x01AF` — ready for additive `PROTOCOL_V1` promotion (`#8`).",
             wire_ref: WireRef::Issue {
                 label: "Issue #8",
                 number: 8,

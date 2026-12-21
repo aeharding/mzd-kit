@@ -44,7 +44,7 @@ pub enum VipFraming {
     PidMask1B,
     /// Continuation PID bitmask (bit 7 extends into `payload[1]`) used on multi-PID frames.
     PidMaskCont,
-    /// 2-byte big-endian sub-command / mode selector at `payload[0..2]` followed by arguments.
+    /// 2-byte sub-command / mode selector at `payload[0..2]` (`u16 LE` on `0x0123` RX; 2-byte BE `[pid_hi, pid_lo]` on CAN TX).
     ModeData,
     /// Extended multi-byte customization mask framing (`HEC` customization frames).
     SpecialMask,
@@ -299,6 +299,16 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         car_observed: true,
         name: "CameraPowerEnable",
         summary: "ASCII '1'/'0' power enable for rear backup camera supply rail",
+    },
+    VipMsgEntry {
+        msg_id: 0x004c,
+        dir: VipDirection::Tx,
+        domain: VipDomain::System,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "AuxPeripheralEnableTx",
+        summary: "VIP power-manager peripheral output control (bit 7 alongside 0x004A/0x004B)",
     },
     VipMsgEntry {
         msg_id: 0x0050,
@@ -1289,7 +1299,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecCustomizeGroup2",
-        summary: "16 B (2B cont mask ff 7f) HEC customization snapshot (p[11]=Trip_Rst_Mde, chimes, AFS, SpeedAlarm)",
+        summary: "4/16 B (2B cont mask ff 7f) HEC customization snapshot (p[11]=Trip_Rst_Mde, chimes, AFS, SpeedAlarm)",
     },
     VipMsgEntry {
         msg_id: 0x013a,
@@ -1419,7 +1429,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "HvCountRecord1",
-        summary: "9 B hybrid counter record (hybrid trims only)",
+        summary: "10 B (1 B mask 0x01 + 9 B data) hybrid counter record (hybrid trims only)",
     },
     VipMsgEntry {
         msg_id: 0x0147,
@@ -1459,17 +1469,17 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "BatteryManagementGroup",
-        summary: "2 B 12 V battery management / charging-system status",
+        summary: "2/8 B 12 V battery management / i-DM monitoring status",
     },
     VipMsgEntry {
         msg_id: 0x014b,
         dir: VipDirection::Rx,
         domain: VipDomain::PublicCan,
-        framing: VipFraming::PidMask1B,
+        framing: VipFraming::PidMaskCont,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PowerTrainAux1",
-        summary: "Auxiliary powertrain telemetry group 1",
+        summary: "14 B (2B cont mask 0x1FFF) auxiliary powertrain group 1 (OdoCount_2, FuelPulse_2, oil warnings)",
     },
     VipMsgEntry {
         msg_id: 0x014c,
@@ -1709,7 +1719,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "HvCountRecord2",
-        summary: "10 B hybrid counter record 2 (hybrid trims only)",
+        summary: "11 B (1 B mask 0x01 + 10 B data) hybrid counter record 2 (hybrid trims only)",
     },
     VipMsgEntry {
         msg_id: 0x0167,
@@ -1783,13 +1793,13 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
     },
     VipMsgEntry {
         msg_id: 0x016f,
-        dir: VipDirection::Rx,
+        dir: VipDirection::BiDi,
         domain: VipDomain::PublicCan,
         framing: VipFraming::PidMask1B,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "EcusPresentResp",
-        summary: "Installed-ECU presence bitmap response",
+        summary: "Installed-ECU presence bitmap query (TX) and response (RX)",
     },
     VipMsgEntry {
         msg_id: 0x0170,
@@ -1893,13 +1903,13 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
     },
     VipMsgEntry {
         msg_id: 0x017a,
-        dir: VipDirection::Rx,
+        dir: VipDirection::BiDi,
         domain: VipDomain::PublicCan,
         framing: VipFraming::ModeData,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "PublicModeData017a",
-        summary: "Public CAN mode-data status frame",
+        summary: "Public CAN mode-data request (TX) and status frame (RX)",
     },
     VipMsgEntry {
         msg_id: 0x017b,
@@ -2076,11 +2086,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x018c,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::Raw,
+        framing: VipFraming::PidMask1B,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "RadioStationListResp",
-        summary: "TAU station-list scan response",
+        summary: "6 B (1 B mask 0x01) TAU station-list scan response",
     },
     VipMsgEntry {
         msg_id: 0x018d,
@@ -2230,7 +2240,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "TauDiagStatus019e",
-        summary: "16 B SiriusXM signal-strength info response (0xA07F, polled via 0x01A6)",
+        summary: "9/13/16 B multi-chunk SiriusXM signal-strength info response (0xA07F, polled via 0x01A6)",
     },
     VipMsgEntry {
         msg_id: 0x019f,
@@ -2286,11 +2296,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x01a4,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::PidMask1B,
+        framing: VipFraming::PidMaskCont,
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "CdDvdTvStatus",
-        summary: "16 B CD/DVD/DTV transport and disc-loaded status",
+        summary: "16 B (2B cont mask 0x03FF) CD/DVD/DTV transport and disc-loaded status",
     },
     VipMsgEntry {
         msg_id: 0x01a5,
@@ -2776,11 +2786,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x01da,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::Raw,
+        framing: VipFraming::PidMask1B,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DabAux01da",
-        summary: "DAB auxiliary status frame (EU trims)",
+        summary: "11 B (1 B mask 0x01) DAB auxiliary status frame (EU trims)",
     },
     VipMsgEntry {
         msg_id: 0x01dd,
@@ -2796,11 +2806,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x01de,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
-        framing: VipFraming::Raw,
+        framing: VipFraming::PidMask1B,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "DabAux01de",
-        summary: "DAB auxiliary status frame (EU trims)",
+        summary: "10 B (1 B mask 0x01) DAB auxiliary status frame (EU trims)",
     },
     VipMsgEntry {
         msg_id: 0x01df,
@@ -2972,6 +2982,16 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         car_observed: true,
         name: "DiagSystemFailureResp",
         summary: "3 B [0x00, error_code, error_substatus] VIP diagnostic system-failure notification",
+    },
+    VipMsgEntry {
+        msg_id: 0x0211,
+        dir: VipDirection::Tx,
+        domain: VipDomain::Diagnostics,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "DiagAuxCmdTx",
+        summary: "VIP internal diagnostic auxiliary request handler",
     },
     VipMsgEntry {
         msg_id: 0x0220,
@@ -3351,8 +3371,35 @@ mod tests {
         assert_eq!(lookup_vip_msg(0x0131).unwrap().dir, VipDirection::BiDi);
         assert_eq!(lookup_vip_msg(0x0145).unwrap().dir, VipDirection::Tx);
 
-        // Complete sorted catalog covering all 220 VIP->host emitters + host->VIP system/diag TX:
-        assert_eq!(VIP_MSG_CATALOG.len(), 308);
+        // Complete sorted catalog covering all 220 VIP->host emitters + all 47 host->VIP dispatchers:
+        assert_eq!(VIP_MSG_CATALOG.len(), 310);
+        assert_eq!(
+            lookup_vip_msg(0x004c).unwrap().name,
+            "AuxPeripheralEnableTx"
+        );
+        assert_eq!(
+            lookup_vip_msg(0x014b).unwrap().framing,
+            VipFraming::PidMaskCont
+        );
+        assert_eq!(lookup_vip_msg(0x016f).unwrap().dir, VipDirection::BiDi);
+        assert_eq!(lookup_vip_msg(0x017a).unwrap().dir, VipDirection::BiDi);
+        assert_eq!(
+            lookup_vip_msg(0x018c).unwrap().framing,
+            VipFraming::PidMask1B
+        );
+        assert_eq!(
+            lookup_vip_msg(0x01a4).unwrap().framing,
+            VipFraming::PidMaskCont
+        );
+        assert_eq!(
+            lookup_vip_msg(0x01da).unwrap().framing,
+            VipFraming::PidMask1B
+        );
+        assert_eq!(
+            lookup_vip_msg(0x01de).unwrap().framing,
+            VipFraming::PidMask1B
+        );
+        assert_eq!(lookup_vip_msg(0x0211).unwrap().name, "DiagAuxCmdTx");
         assert_eq!(lookup_vip_msg(0x008b).unwrap().name, "SwcVolDown");
         assert_eq!(lookup_vip_msg(0x008c).unwrap().name, "SwcVolUp");
         assert_eq!(lookup_vip_msg(0x0091).unwrap().name, "SwcVolDownAlt");
