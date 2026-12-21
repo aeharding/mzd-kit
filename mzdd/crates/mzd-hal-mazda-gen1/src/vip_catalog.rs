@@ -3462,7 +3462,6 @@ mod tests {
         );
 
         let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-        let bytes = prod_vip.as_bytes();
 
         for (name, id) in consts {
             let entry = lookup_vip_msg(id).unwrap_or_else(|| {
@@ -3510,7 +3509,6 @@ mod tests {
                     break;
                 }
             }
-            let _ = bytes;
 
             if used_rx {
                 assert!(

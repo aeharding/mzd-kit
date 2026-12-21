@@ -2124,18 +2124,19 @@ impl EnergyEconomyEvent {
     ///
     /// Live `0x0149` Watts (`EEM_VALID_IELOOP_TOTALS`, `!= 0xFFFF`) takes strict precedence over
     /// `0x0147` regen bars (preventing stale latched bar levels from faking active regen after
-    /// generation drops to `0 W`), falling back to `0x0147` (`regen_bar_lvl in 1..=10`) and then
-    /// `0x0112` (`regen_ctl_stat == 2`).
+    /// generation drops to `0 W`). When `0x0149` is absent or `0xFFFF` SNA, falls back to
+    /// `0x0147` (`regen_bar_lvl in 1..=10`) or `0x0112` (`regen_ctl_stat == 2`).
     #[inline]
     pub const fn is_regen_active(&self) -> bool {
         if (self.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0 && self.regen_power_iel_raw != 0xFFFF {
             self.regen_power_iel_raw > 0
-        } else if (self.valid_mask & EEM_VALID_IELOOP_BARS) != 0 && self.regen_bar_lvl <= 10 {
-            self.regen_bar_lvl > 0
-        } else if (self.valid_mask & EEM_VALID_IELOOP_WARN) != 0 {
-            self.regen_ctl_stat == 2
         } else {
-            false
+            let has_bars = (self.valid_mask & EEM_VALID_IELOOP_BARS) != 0
+                && self.regen_bar_lvl >= 1
+                && self.regen_bar_lvl <= 10;
+            let has_ctl =
+                (self.valid_mask & EEM_VALID_IELOOP_WARN) != 0 && self.regen_ctl_stat == 2;
+            has_bars || has_ctl
         }
     }
 }
@@ -7363,7 +7364,8 @@ mod tests {
         };
         assert!(!stale_bar.is_regen_active());
 
-        // Fallback to 0x0147 when 0x0149 is absent or SNA, and 0x0112 when both absent/SNA.
+        // Fallback to 0x0147 or 0x0112 when 0x0149 is absent or SNA (`regen_bar_lvl == 0` must NOT
+        // shadow `0x0112` `regen_ctl_stat == 2`, and out-of-range SNA `regen_bar_lvl` must be false).
         assert!(EnergyEconomyEvent {
             valid_mask: EEM_VALID_IELOOP_TOTALS | EEM_VALID_IELOOP_BARS,
             regen_power_iel_raw: 0xFFFF,
@@ -7371,6 +7373,29 @@ mod tests {
             ..EnergyEconomyEvent::default()
         }
         .is_regen_active());
+        assert!(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_WARN,
+            regen_bar_lvl: 0,
+            regen_ctl_stat: 2,
+            ..EnergyEconomyEvent::default()
+        }
+        .is_regen_active());
+        assert!(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_TOTALS | EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_WARN,
+            regen_power_iel_raw: 0xFFFF,
+            regen_bar_lvl: 0,
+            regen_ctl_stat: 2,
+            ..EnergyEconomyEvent::default()
+        }
+        .is_regen_active());
+        for bad_bar in [11u8, 0x0F, 0xFF] {
+            assert!(!EnergyEconomyEvent {
+                valid_mask: EEM_VALID_IELOOP_BARS,
+                regen_bar_lvl: bad_bar,
+                ..EnergyEconomyEvent::default()
+            }
+            .is_regen_active());
+        }
         assert!(EnergyEconomyEvent {
             valid_mask: EEM_VALID_IELOOP_WARN,
             regen_ctl_stat: 2,

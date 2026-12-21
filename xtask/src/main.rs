@@ -294,11 +294,16 @@ fn parse_fence_marker(trimmed: &str) -> Option<(u8, usize)> {
         return None;
     }
     let count = trimmed.bytes().take_while(|&b| b == first).count();
-    if count >= 3 {
-        Some((first, count))
-    } else {
-        None
+    if count < 3 {
+        return None;
     }
+    // CommonMark §4.5: backtick code fence info strings cannot contain backticks
+    // (otherwise a line starting with an inline triple-backtick code span like
+    // ```` ```code``` see [link](...) ```` would be misparsed as an unclosed fence).
+    if first == b'`' && trimmed.as_bytes()[count..].contains(&b'`') {
+        return None;
+    }
+    Some((first, count))
 }
 
 fn collect_markdown_anchors(md: &str) -> HashSet<String> {
@@ -2023,7 +2028,10 @@ mod tests {
 
         fs::write(
             tmp.0.join("docs/bad.md"),
-            "[missing](nope.md)\n[escape](../../etc/passwd)\n[bad-anchor](target.md#alpha-2)\n",
+            "```inline``` see [after-inline](still-missing.md)\n\
+             [missing](nope.md)\n\
+             [escape](../../etc/passwd)\n\
+             [bad-anchor](target.md#alpha-2)\n",
         )
         .unwrap();
         let errs = verify_markdown_links_and_anchors(
@@ -2034,10 +2042,11 @@ mod tests {
             ],
         )
         .unwrap_err();
-        assert_eq!(errs.len(), 3, "expected 3 link errors, got: {errs:?}");
-        assert!(errs[0].contains("broken relative link"));
-        assert!(errs[1].contains("escapes repository root"));
-        assert!(errs[2].contains("broken heading anchor"));
+        assert_eq!(errs.len(), 4, "expected 4 link errors, got: {errs:?}");
+        assert!(errs[0].contains("still-missing.md"));
+        assert!(errs[1].contains("broken relative link"));
+        assert!(errs[2].contains("escapes repository root"));
+        assert!(errs[3].contains("broken heading anchor"));
     }
 
     #[test]
