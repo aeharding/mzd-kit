@@ -230,7 +230,22 @@ pub struct EcoBusDelta {
     pub fuel_type_fallback: Option<u8>,
     pub oil_deteriorate_lvl: Option<u8>,
     pub trip_reset_sync_mode: Option<u8>,
-    /// `true` for high-rate continuous frames (`0x0149`) that should be rate-limited (`<= 5 Hz`).
+    /// `0x0153` (`CAN 0x20A`) bit 0 `p[2]` `DcdcForcedTermination_B_Rq`.
+    pub dcdc_forced_term: Option<bool>,
+    /// `0x0153` (`CAN 0x20A`) bit 1 `p[3]` `DcdcCtlStrt_B_Rq`.
+    pub dcdc_ctl_start: Option<bool>,
+    /// `0x0153` (`CAN 0x20A`) bit 2 `p[4]` `DirCnnctRlyCtl_B_Rq`.
+    pub dcdc_dir_cnnct_rly: Option<bool>,
+    /// `0x0153` (`CAN 0x20A`) bit 3 `p[5]` `RstrtSwtchCtl_B_Rq`.
+    pub dcdc_rstrt_swtch: Option<bool>,
+    /// `0x0153` (`CAN 0x20A`) bit 4 `p[6]` `DcdcOut_U_Rq` (`100..=180` observed on live car).
+    pub dcdc_out_u_rq: Option<u8>,
+    /// `0x0153` (`CAN 0x20A`) bit 5 `p[7]` `CapaDchrg_B_RqSoc`.
+    pub dcdc_capa_dchrg: Option<bool>,
+    /// `0x0153` (`CAN 0x20A`) bit 10 `p[12]` `DcdcSocChrgOver_U_Rq` (`17` = 12 V cap, `31` = 25 V).
+    pub dcdc_soc_chrg_over_u_rq: Option<u8>,
+    /// `true` for high-rate continuous frames (`0x0149`, `0x0153`) that should be rate-limited (`<= 5 Hz`)
+    /// unless a discrete state transition or new `valid_mask` bit occurs.
     pub is_continuous_tick: bool,
 }
 
@@ -271,6 +286,13 @@ impl EcoBusDelta {
             && self.fuel_type_fallback.is_none()
             && self.oil_deteriorate_lvl.is_none()
             && self.trip_reset_sync_mode.is_none()
+            && self.dcdc_forced_term.is_none()
+            && self.dcdc_ctl_start.is_none()
+            && self.dcdc_dir_cnnct_rly.is_none()
+            && self.dcdc_rstrt_swtch.is_none()
+            && self.dcdc_out_u_rq.is_none()
+            && self.dcdc_capa_dchrg.is_none()
+            && self.dcdc_soc_chrg_over_u_rq.is_none()
     }
 }
 

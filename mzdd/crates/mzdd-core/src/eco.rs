@@ -5,21 +5,23 @@
 
 use crate::bus::{EcoBusDelta, MaintBusDelta};
 use mzd_protocol::{
-    EnergyEconomyEvent, MaintenanceEvent, EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT,
-    EEM_VALID_EQUIP_FLAGS, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
-    EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE,
-    EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES, EEM_VALID_UNITS, ISTOP_FLAG_DENY_AC,
-    ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_BRAKE, ISTOP_FLAG_DENY_DPF, ISTOP_FLAG_DENY_KEY_CABIN,
-    ISTOP_FLAG_DENY_NRANGE, ISTOP_FLAG_DENY_STEER, ISTOP_FLAG_HEC_AVG_RESET, ISTOP_FLAG_LAMP_AMBER,
-    ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY, MAINT_VALID_FUEL_TYPE,
-    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
-    MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
-    MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT,
+    EnergyEconomyEvent, MaintenanceEvent, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START,
+    DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, EEM_VALID_CLUSTER_AVG,
+    EEM_VALID_CYL_DEACT, EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP,
+    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
+    EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES,
+    EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT,
+    ISTOP_FLAG_DENY_BRAKE, ISTOP_FLAG_DENY_DPF, ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE,
+    ISTOP_FLAG_DENY_STEER, ISTOP_FLAG_HEC_AVG_RESET, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN,
+    ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY, MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH,
+    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO,
+    MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN,
+    MAINT_VALID_OLS_VARIANT,
 };
 
-/// Minimum interval between continuous `0x0107`/`0x0149`-driven `EvtEnergyEconomy` emissions
-/// (`200 ms` = `<= 5 Hz`). Discrete state changes (flow, bars, i-stop, units, equipment) emit
-/// immediately without waiting for this throttle.
+/// Minimum interval between continuous `0x0107`/`0x0149`/`0x0153`-driven `EvtEnergyEconomy`
+/// emissions (`200 ms` = `<= 5 Hz`). Discrete state changes (flow, bars, DC-DC flags / 12 V cap,
+/// i-stop, units, equipment) emit immediately without waiting for this throttle.
 pub const ECO_CONTINUOUS_MIN_INTERVAL_MS: u64 = 200;
 
 /// Minimum interval between periodic `[eco]` flight-recorder summaries (`15 s`) when no discrete
@@ -68,6 +70,9 @@ pub struct EcoStepOutput {
     pub emit_maint: Option<MaintenanceEvent>,
     pub eco_flight_log: Option<String>,
     pub maint_flight_log: Option<String>,
+    /// Emitted once per change when passive live i-ELOOP hardware proof or an explicit
+    /// `0x0123 BF10` `regen_type == 0` proof updates the persisted `ieloop_equipped` state.
+    pub persist_ieloop_equipped: Option<bool>,
 }
 
 /// Pure, board-agnostic state machine aggregating `EvtEnergyEconomy` (`0x001E`) and
@@ -79,7 +84,8 @@ pub struct EcoMaintenanceState {
     last_odo_roll: Option<u8>,
     last_fuel_pulse: Option<u8>,
     has_primary_fuel_type: bool,
-    regen_ctl_stat: Option<u8>,
+    live_ieloop_proven: bool,
+    persisted_ieloop_equipped: Option<bool>,
     last_eco_emit_ms: Option<u64>,
     eco_dirty: bool,
     last_eco_flight_ms: Option<u64>,
@@ -105,13 +111,29 @@ impl EcoMaintenanceState {
             last_odo_roll: None,
             last_fuel_pulse: None,
             has_primary_fuel_type: false,
-            regen_ctl_stat: None,
+            live_ieloop_proven: false,
+            persisted_ieloop_equipped: None,
             last_eco_emit_ms: None,
             eco_dirty: false,
             last_eco_flight_ms: None,
             eco_flight_dirty: false,
             maint_flight_logged: false,
         }
+    }
+
+    /// Hydrate persisted `ieloop_equipped` from `hw-prefs.cfg` on cold boot so Frame-1
+    /// `EvtEnergyEconomy` immediately reports `EEM_VALID_REGEN_EQUIP` without waiting for the
+    /// rare `0x0123 BF10` broadcast.
+    pub fn seed_ieloop_equipped(&mut self, equipped: bool) {
+        self.persisted_ieloop_equipped = Some(equipped);
+        self.eco.regen_type = if equipped { 2 } else { 0 };
+        self.eco.valid_mask |= EEM_VALID_REGEN_EQUIP | EEM_VALID_EQUIP_FLAGS;
+    }
+
+    /// Replace the cached `EvtEnergyEconomy` snapshot in simulator mode (`CmdSimInject`).
+    pub fn set_sim_eco(&mut self, ev: EnergyEconomyEvent) {
+        self.eco = ev;
+        self.eco_dirty = false;
     }
 
     /// Latest non-empty `EvtEnergyEconomy` snapshot (for unicast replay on opt-in `CmdGuestReady`).
@@ -152,14 +174,27 @@ impl EcoMaintenanceState {
     pub fn on_eco_delta(&mut self, delta: &EcoBusDelta, now_ms: u64) -> EcoStepOutput {
         let mut out = EcoStepOutput::default();
         let prev = self.eco;
+        let prev_dcdc_discrete = (
+            self.eco.dcdc_flags,
+            self.eco.dcdc_soc_chrg_over_u_rq,
+            self.eco.valid_mask & EEM_VALID_DCDC,
+        );
         let prev_flow = (
             self.eco.energy_flow_state,
             self.eco.regen_type,
             self.eco.bisg_type,
             self.eco.fuel_type,
             self.eco.istop_flags & ISTOP_FLAG_READY,
+            self.eco.dcdc_flags,
+            self.eco.dcdc_soc_chrg_over_u_rq,
+            self.eco.regen_ctl_stat,
             self.eco.valid_mask
-                & (EEM_VALID_IELOOP_FLOW | EEM_VALID_EQUIP_FLAGS | EEM_VALID_ISTOP_READINESS),
+                & (EEM_VALID_IELOOP_FLOW
+                    | EEM_VALID_EQUIP_FLAGS
+                    | EEM_VALID_REGEN_EQUIP
+                    | EEM_VALID_FUEL_EQUIP
+                    | EEM_VALID_DCDC
+                    | EEM_VALID_ISTOP_READINESS),
         );
 
         if let Some(avg) = delta.cluster_avg_fuel_raw {
@@ -230,11 +265,45 @@ impl EcoMaintenanceState {
         }
 
         if let Some(ctl) = delta.regen_ctl_stat {
-            self.regen_ctl_stat = Some(ctl);
+            self.eco.regen_ctl_stat = ctl;
+            self.eco.valid_mask |= EEM_VALID_IELOOP_WARN;
         }
         if let Some(soc_pct) = delta.cap_soc_pct_warn {
             self.eco.cap_soc_pct_warn = soc_pct;
             self.eco.valid_mask |= EEM_VALID_IELOOP_WARN;
+        }
+
+        let mut saw_dcdc = false;
+        if let Some(v) = delta.dcdc_forced_term {
+            set_flag_u8(&mut self.eco.dcdc_flags, DCDC_FLAG_FORCED_TERM, v);
+            saw_dcdc = true;
+        }
+        if let Some(v) = delta.dcdc_ctl_start {
+            set_flag_u8(&mut self.eco.dcdc_flags, DCDC_FLAG_CTL_START, v);
+            saw_dcdc = true;
+        }
+        if let Some(v) = delta.dcdc_dir_cnnct_rly {
+            set_flag_u8(&mut self.eco.dcdc_flags, DCDC_FLAG_DIR_CNNCT_RLY, v);
+            saw_dcdc = true;
+        }
+        if let Some(v) = delta.dcdc_rstrt_swtch {
+            set_flag_u8(&mut self.eco.dcdc_flags, DCDC_FLAG_RSTRT_SWTCH, v);
+            saw_dcdc = true;
+        }
+        if let Some(v) = delta.dcdc_out_u_rq {
+            self.eco.dcdc_out_u_rq = v;
+            saw_dcdc = true;
+        }
+        if let Some(v) = delta.dcdc_capa_dchrg {
+            set_flag_u8(&mut self.eco.dcdc_flags, DCDC_FLAG_CAPA_DCHRG, v);
+            saw_dcdc = true;
+        }
+        if let Some(v) = delta.dcdc_soc_chrg_over_u_rq {
+            self.eco.dcdc_soc_chrg_over_u_rq = v;
+            saw_dcdc = true;
+        }
+        if saw_dcdc {
+            self.eco.valid_mask |= EEM_VALID_DCDC;
         }
 
         let mut saw_istop_state = false;
@@ -306,26 +375,52 @@ impl EcoMaintenanceState {
             self.eco.valid_mask |= EEM_VALID_CYL_DEACT;
         }
 
-        if delta.regen_type.is_some()
-            || delta.bisg_type.is_some()
-            || delta.fuel_type_primary.is_some()
-            || delta.fuel_type_fallback.is_some()
-        {
-            if let Some(v) = delta.regen_type {
+        if let Some(v) = delta.regen_type {
+            if !self.live_ieloop_proven || v == 2 {
                 self.eco.regen_type = v;
             }
-            if let Some(v) = delta.bisg_type {
-                self.eco.bisg_type = v;
-            }
-            if let Some(v) = delta.fuel_type_primary {
+            self.eco.valid_mask |= EEM_VALID_REGEN_EQUIP | EEM_VALID_EQUIP_FLAGS;
+        }
+        if let Some(v) = delta.bisg_type {
+            self.eco.bisg_type = v;
+            self.eco.valid_mask |= EEM_VALID_REGEN_EQUIP | EEM_VALID_EQUIP_FLAGS;
+        }
+        if let Some(v) = delta.fuel_type_primary {
+            self.eco.fuel_type = v;
+            self.has_primary_fuel_type = true;
+            self.eco.valid_mask |= EEM_VALID_FUEL_EQUIP | EEM_VALID_EQUIP_FLAGS;
+        } else if let Some(v) = delta.fuel_type_fallback {
+            if !self.has_primary_fuel_type {
                 self.eco.fuel_type = v;
-                self.has_primary_fuel_type = true;
-            } else if let Some(v) = delta.fuel_type_fallback {
-                if !self.has_primary_fuel_type {
-                    self.eco.fuel_type = v;
-                }
             }
-            self.eco.valid_mask |= EEM_VALID_EQUIP_FLAGS;
+            self.eco.valid_mask |= EEM_VALID_FUEL_EQUIP | EEM_VALID_EQUIP_FLAGS;
+        }
+
+        // Multi-evidence passive i-ELOOP auto-detect: `0x0123 BF10` only broadcast on 1/31 real-car
+        // drives, whereas `0x0153`, `0x0112`, `0x0147`, and `0x0149` arrive on every drive.
+        let live_ieloop_hit = matches!(delta.regen_type, Some(2))
+            || matches!(delta.dcdc_out_u_rq, Some(1..=254))
+            || matches!(delta.cap_soc_pct_warn, Some(1..=100))
+            || matches!(delta.cap_charge_bar_lvl, Some(1..=6))
+            || matches!(delta.elec_load_iel_raw, Some(1..=0xfffe))
+            || matches!(delta.regen_power_iel_raw, Some(1..=0xfffe));
+        if live_ieloop_hit {
+            self.live_ieloop_proven = true;
+            self.eco.regen_type = 2;
+            self.eco.valid_mask |= EEM_VALID_REGEN_EQUIP | EEM_VALID_EQUIP_FLAGS;
+            if self.persisted_ieloop_equipped != Some(true) {
+                self.persisted_ieloop_equipped = Some(true);
+                out.persist_ieloop_equipped = Some(true);
+            }
+        } else if delta.regen_type == Some(0) && !self.live_ieloop_proven {
+            // Explicit negative proof from `0x0123 BF10` (`regen_type == 0`) with no live i-ELOOP
+            // telemetry observed this boot (if live i-ELOOP arrives later, live hardware wins).
+            self.eco.regen_type = 0;
+            self.eco.valid_mask |= EEM_VALID_REGEN_EQUIP | EEM_VALID_EQUIP_FLAGS;
+            if self.persisted_ieloop_equipped != Some(false) {
+                self.persisted_ieloop_equipped = Some(false);
+                out.persist_ieloop_equipped = Some(false);
+            }
         }
 
         if let Some(raw_oil) = delta.oil_deteriorate_lvl {
@@ -338,16 +433,33 @@ impl EcoMaintenanceState {
         }
 
         if self.eco != prev && !self.eco.is_empty() {
+            let new_dcdc_discrete = (
+                self.eco.dcdc_flags,
+                self.eco.dcdc_soc_chrg_over_u_rq,
+                self.eco.valid_mask & EEM_VALID_DCDC,
+            );
             let new_flow = (
                 self.eco.energy_flow_state,
                 self.eco.regen_type,
                 self.eco.bisg_type,
                 self.eco.fuel_type,
                 self.eco.istop_flags & ISTOP_FLAG_READY,
+                self.eco.dcdc_flags,
+                self.eco.dcdc_soc_chrg_over_u_rq,
+                self.eco.regen_ctl_stat,
                 self.eco.valid_mask
-                    & (EEM_VALID_IELOOP_FLOW | EEM_VALID_EQUIP_FLAGS | EEM_VALID_ISTOP_READINESS),
+                    & (EEM_VALID_IELOOP_FLOW
+                        | EEM_VALID_EQUIP_FLAGS
+                        | EEM_VALID_REGEN_EQUIP
+                        | EEM_VALID_FUEL_EQUIP
+                        | EEM_VALID_DCDC
+                        | EEM_VALID_ISTOP_READINESS),
             );
-            let immediate_ipc = !delta.is_continuous_tick || prev.valid_mask != self.eco.valid_mask;
+            let immediate_ipc = !delta.is_continuous_tick
+                || prev.valid_mask != self.eco.valid_mask
+                || new_dcdc_discrete != prev_dcdc_discrete
+                || prev.regen_type != self.eco.regen_type
+                || out.persist_ieloop_equipped.is_some();
             let force_flight = new_flow != prev_flow;
             self.schedule_eco_emit(now_ms, immediate_ipc, force_flight, &mut out);
         }
@@ -476,17 +588,21 @@ impl EcoMaintenanceState {
 
     fn format_eco_flight_summary(&self) -> String {
         let e = &self.eco;
-        let ctl = self
-            .regen_ctl_stat
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "-".to_string());
+        let ctl = if (e.valid_mask & EEM_VALID_IELOOP_WARN) != 0 {
+            e.regen_ctl_stat.to_string()
+        } else {
+            "-".to_string()
+        };
         format!(
-            "mask=0x{:03x} regen={}W load={}W soc={}% ctl={} bars={}/{}/{} flow={} avg={} odo_p={} fuel_p={} istop=0x{:03x} cyl={} equip=r{}/b{}/f{}",
+            "mask=0x{:04x} regen={}W load={}W soc={}% ctl={} dcdc=0x{:02x}/u{}/o{} bars={}/{}/{} flow={} avg={} odo_p={} fuel_p={} istop=0x{:03x} cyl={} equip=r{}/b{}/f{}",
             e.valid_mask,
             e.regen_power_iel_raw,
             e.elec_load_iel_raw,
             e.cap_soc_pct_warn,
             ctl,
+            e.dcdc_flags,
+            e.dcdc_out_u_rq,
+            e.dcdc_soc_chrg_over_u_rq,
             e.regen_bar_lvl,
             e.cap_charge_bar_lvl,
             e.cap_to_elec_active,
@@ -522,6 +638,15 @@ impl EcoMaintenanceState {
             m.fuel_type,
             m.ols_variant,
         )
+    }
+}
+
+#[inline]
+fn set_flag_u8(byte: &mut u8, bit: u8, set: bool) {
+    if set {
+        *byte |= bit;
+    } else {
+        *byte &= !bit;
     }
 }
 
@@ -623,5 +748,254 @@ mod tests {
         let e4 = s4.emit_eco.expect("flow change emits");
         assert_eq!(e4.energy_flow_state, 3);
         assert_eq!(e4.cap_soc_level, 4, "sentinel 8 must preserve prior level");
+    }
+
+    #[test]
+    fn wave30_dcdc_smart_throttle_and_discrete_edge_emit() {
+        let mut st = EcoMaintenanceState::new();
+
+        // 1. First 0x0153 sets EEM_VALID_DCDC -> emits immediately + logs + promotes i-ELOOP.
+        let s0 = st.on_eco_delta(
+            &EcoBusDelta {
+                dcdc_forced_term: Some(false),
+                dcdc_ctl_start: Some(false),
+                dcdc_dir_cnnct_rly: Some(false),
+                dcdc_rstrt_swtch: Some(false),
+                dcdc_out_u_rq: Some(107),
+                dcdc_capa_dchrg: Some(false),
+                dcdc_soc_chrg_over_u_rq: Some(31),
+                is_continuous_tick: true,
+                ..EcoBusDelta::default()
+            },
+            1_000,
+        );
+        let e0 = s0.emit_eco.expect("first 0x0153 must emit immediately");
+        assert!(e0.dcdc_valid());
+        assert_eq!(e0.dcdc_ctl_start(), Some(false));
+        assert_eq!(e0.dcdc_direct_connect_relay(), Some(false));
+        assert_eq!(e0.dcdc_out_u_rq, 107);
+        assert_eq!(e0.dcdc_soc_chrg_over_u_rq, 31);
+        assert!(!e0.dcdc_charging_12v_recovery());
+        assert_eq!(e0.ieloop_equipped(), Some(true));
+        assert_eq!(s0.persist_ieloop_equipped, Some(true));
+        assert!(s0.eco_flight_log.is_some());
+
+        // 2. dcdc_out_u_rq-only toggle 50 ms later MUST throttle (< 200 ms) with zero repeat persist.
+        let s1 = st.on_eco_delta(
+            &EcoBusDelta {
+                dcdc_forced_term: Some(false),
+                dcdc_ctl_start: Some(false),
+                dcdc_dir_cnnct_rly: Some(false),
+                dcdc_rstrt_swtch: Some(false),
+                dcdc_out_u_rq: Some(108),
+                dcdc_capa_dchrg: Some(false),
+                dcdc_soc_chrg_over_u_rq: Some(31),
+                is_continuous_tick: true,
+                ..EcoBusDelta::default()
+            },
+            1_050,
+        );
+        assert!(s1.emit_eco.is_none(), "dcdc_out_u_rq-only must throttle");
+        assert!(s1.eco_flight_log.is_none());
+        assert_eq!(s1.persist_ieloop_equipped, None);
+
+        // Flushes at +200 ms.
+        let s2 = st.tick(1_200);
+        assert_eq!(s2.emit_eco.expect("flush at +200 ms").dcdc_out_u_rq, 108);
+
+        // 3. Discrete dcdc_flags transition (CTL_START + DIR_CNNCT_RLY) 30 ms later emits & logs immediately!
+        let s3 = st.on_eco_delta(
+            &EcoBusDelta {
+                dcdc_forced_term: Some(false),
+                dcdc_ctl_start: Some(true),
+                dcdc_dir_cnnct_rly: Some(true),
+                dcdc_rstrt_swtch: Some(false),
+                dcdc_out_u_rq: Some(170),
+                dcdc_capa_dchrg: Some(false),
+                dcdc_soc_chrg_over_u_rq: Some(31),
+                is_continuous_tick: true,
+                ..EcoBusDelta::default()
+            },
+            1_230,
+        );
+        let e3 = s3.emit_eco.expect("dcdc_flags edge must emit immediately");
+        assert_eq!(e3.dcdc_ctl_start(), Some(true));
+        assert_eq!(e3.dcdc_direct_connect_relay(), Some(true));
+        assert_eq!(e3.dcdc_out_u_rq, 170);
+        assert!(
+            s3.eco_flight_log
+                .as_deref()
+                .unwrap_or("")
+                .contains("dcdc=0x06/u170/o31"),
+            "flight log must summarize discrete DC-DC edge: {:?}",
+            s3.eco_flight_log
+        );
+
+        // 4. Discrete dcdc_soc_chrg_over_u_rq transition (31 -> 17 12V recovery) 20 ms later emits immediately!
+        let s4 = st.on_eco_delta(
+            &EcoBusDelta {
+                dcdc_soc_chrg_over_u_rq: Some(17),
+                is_continuous_tick: true,
+                ..EcoBusDelta::default()
+            },
+            1_250,
+        );
+        let e4 = s4.emit_eco.expect("over_u edge must emit immediately");
+        assert!(e4.dcdc_charging_12v_recovery());
+        assert!(s4.eco_flight_log.is_some());
+
+        // 5. 0x0112 regen_ctl_stat promoted onto wire under EEM_VALID_IELOOP_WARN.
+        let s5 = st.on_eco_delta(
+            &EcoBusDelta {
+                regen_ctl_stat: Some(2),
+                cap_soc_pct_warn: Some(74),
+                ..EcoBusDelta::default()
+            },
+            1_260,
+        );
+        let e5 = s5.emit_eco.expect("0x0112 must emit immediately");
+        assert_ne!(e5.valid_mask & EEM_VALID_IELOOP_WARN, 0);
+        assert_eq!(e5.regen_ctl_stat, 2);
+        assert_eq!(e5.cap_soc_pct_warn, 74);
+    }
+
+    #[test]
+    fn wave30_passive_ieloop_multi_evidence_promotion_negative_proof_and_istop_gating() {
+        // Each of the 5 live i-ELOOP proofs independently promotes regen_type=2 + persist Some(true) once.
+        let proof_deltas = [
+            EcoBusDelta {
+                regen_type: Some(2),
+                ..EcoBusDelta::default()
+            },
+            EcoBusDelta {
+                dcdc_out_u_rq: Some(107),
+                is_continuous_tick: true,
+                ..EcoBusDelta::default()
+            },
+            EcoBusDelta {
+                cap_soc_pct_warn: Some(64),
+                ..EcoBusDelta::default()
+            },
+            EcoBusDelta {
+                cap_charge_bar_lvl: Some(3),
+                ..EcoBusDelta::default()
+            },
+            EcoBusDelta {
+                elec_load_iel_raw: Some(412),
+                is_continuous_tick: true,
+                ..EcoBusDelta::default()
+            },
+            EcoBusDelta {
+                regen_power_iel_raw: Some(850),
+                is_continuous_tick: true,
+                ..EcoBusDelta::default()
+            },
+        ];
+        for (i, d) in proof_deltas.iter().enumerate() {
+            let mut st = EcoMaintenanceState::new();
+            let s = st.on_eco_delta(d, 1_000);
+            let e = s.emit_eco.expect("proof delta must emit immediately");
+            assert_eq!(
+                e.ieloop_equipped(),
+                Some(true),
+                "proof #{i} must promote i-ELOOP"
+            );
+            assert_ne!(e.valid_mask & EEM_VALID_REGEN_EQUIP, 0);
+            assert_ne!(e.valid_mask & EEM_VALID_EQUIP_FLAGS, 0);
+            assert_eq!(s.persist_ieloop_equipped, Some(true));
+            // Second proof does NOT trigger a redundant persist.
+            let s2 = st.on_eco_delta(d, 1_500);
+            assert_eq!(s2.persist_ieloop_equipped, None);
+        }
+
+        // All-zero / SNA frames MUST NOT falsely trigger i-ELOOP or i-stop!
+        let mut st = EcoMaintenanceState::new();
+        let s_zero = st.on_eco_delta(
+            &EcoBusDelta {
+                dcdc_out_u_rq: Some(0),
+                cap_soc_pct_warn: Some(0),
+                cap_charge_bar_lvl: Some(0),
+                elec_load_iel_raw: Some(0),
+                regen_power_iel_raw: Some(0),
+                siss_status: Some(0),
+                siss_engine_state: Some(0),
+                istop_ready: Some(false),
+                istop_pt_ready: Some(false),
+                istop_deny_batt: Some(false),
+                istop_deny_ac: Some(false),
+                ..EcoBusDelta::default()
+            },
+            1_000,
+        );
+        let ez = s_zero.emit_eco.expect("zero state emits");
+        assert_eq!(ez.ieloop_equipped(), None);
+        assert_eq!(ez.istop_equipped(), None);
+        assert_eq!(ez.valid_mask & EEM_VALID_REGEN_EQUIP, 0);
+        assert_eq!(ez.valid_mask & EEM_VALID_FUEL_EQUIP, 0);
+        assert_eq!(s_zero.persist_ieloop_equipped, None);
+
+        // 0x0121 (fuel_type=1, US gasoline) sets FUEL_EQUIP without setting REGEN_EQUIP (no race!).
+        let s_fuel = st.on_eco_delta(
+            &EcoBusDelta {
+                fuel_type_primary: Some(1),
+                ..EcoBusDelta::default()
+            },
+            1_100,
+        );
+        let ef = s_fuel.emit_eco.expect("fuel_type emits");
+        assert_eq!(ef.istop_equipped(), Some(false));
+        assert_eq!(ef.ieloop_equipped(), None);
+        assert_ne!(ef.valid_mask & EEM_VALID_FUEL_EQUIP, 0);
+        assert_ne!(ef.valid_mask & EEM_VALID_EQUIP_FLAGS, 0);
+        assert_eq!(ef.valid_mask & EEM_VALID_REGEN_EQUIP, 0);
+
+        // Negative 0x0123 BF10 (regen_type=0) persists Some(false), but later live hardware proof wins!
+        let s_neg = st.on_eco_delta(
+            &EcoBusDelta {
+                regen_type: Some(0),
+                ..EcoBusDelta::default()
+            },
+            1_200,
+        );
+        let en = s_neg.emit_eco.expect("regen_type=0 emits");
+        assert_eq!(en.ieloop_equipped(), Some(false));
+        assert_eq!(s_neg.persist_ieloop_equipped, Some(false));
+
+        // Live 0x0149 i-ELOOP telemetry overrides negative proof and promotes to true immediately!
+        let s_win = st.on_eco_delta(
+            &EcoBusDelta {
+                elec_load_iel_raw: Some(500),
+                is_continuous_tick: true,
+                ..EcoBusDelta::default()
+            },
+            1_220,
+        );
+        let ew = s_win
+            .emit_eco
+            .expect("live i-ELOOP override must emit immediately");
+        assert_eq!(ew.ieloop_equipped(), Some(true));
+        assert_eq!(s_win.persist_ieloop_equipped, Some(true));
+
+        // Once live hardware proof occurred this boot, a later regen_type=0 cannot demote it!
+        let s_late0 = st.on_eco_delta(
+            &EcoBusDelta {
+                regen_type: Some(0),
+                ..EcoBusDelta::default()
+            },
+            1_300,
+        );
+        assert_eq!(s_late0.persist_ieloop_equipped, None);
+        assert_eq!(st.eco_snapshot().unwrap().ieloop_equipped(), Some(true));
+
+        // Stock svcjcieem.so EU/JP i-stop fuel_type in {10, 11} -> istop_equipped() == Some(true).
+        let mut st_eu = EcoMaintenanceState::new();
+        let s_eu = st_eu.on_eco_delta(
+            &EcoBusDelta {
+                fuel_type_primary: Some(10),
+                ..EcoBusDelta::default()
+            },
+            1_000,
+        );
+        assert_eq!(s_eu.emit_eco.unwrap().istop_equipped(), Some(true));
     }
 }

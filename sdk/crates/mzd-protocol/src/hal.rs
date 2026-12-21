@@ -1819,6 +1819,17 @@ pub const EEM_VALID_ISTOP_READINESS: u32 = 1 << 8;
 pub const EEM_VALID_CYL_DEACT: u32 = 1 << 9;
 pub const EEM_VALID_EQUIP_FLAGS: u32 = 1 << 10;
 pub const EEM_VALID_OIL_DETERIOR: u32 = 1 << 11;
+pub const EEM_VALID_DCDC: u32 = 1 << 12;
+pub const EEM_VALID_REGEN_EQUIP: u32 = 1 << 13;
+pub const EEM_VALID_FUEL_EQUIP: u32 = 1 << 14;
+
+/// Bitmask flags for [`EnergyEconomyEvent::dcdc_flags`] (`MZD_DCDC_FLAG_*` in `sdk/include/mzd.h`,
+/// decoded from Public CAN `0x0153` / `CAN 0x20A`).
+pub const DCDC_FLAG_FORCED_TERM: u8 = 1 << 0;
+pub const DCDC_FLAG_CTL_START: u8 = 1 << 1;
+pub const DCDC_FLAG_DIR_CNNCT_RLY: u8 = 1 << 2;
+pub const DCDC_FLAG_RSTRT_SWTCH: u8 = 1 << 3;
+pub const DCDC_FLAG_CAPA_DCHRG: u8 = 1 << 4;
 
 /// Bitmask flags for [`EnergyEconomyEvent::istop_flags`] (`MZD_ISTOP_FLAG_*` in `sdk/include/mzd.h`).
 pub const ISTOP_FLAG_READY: u16 = 1 << 0;
@@ -1866,12 +1877,93 @@ pub struct EnergyEconomyEvent {
     pub fuel_type: u8,
     pub oil_deteriorate_lvl: u8,
     pub trip_reset_sync_mode: u8,
+    /// `0x0153` (`CAN 0x20A`) DC-DC converter & bypass relay flags (`DCDC_FLAG_*`, valid when
+    /// [`EEM_VALID_DCDC`] is set).
+    pub dcdc_flags: u8,
+    /// `0x0153` bit 4 `p[6]` `DcdcOut_U_Rq` (`100..=180` observed on live car; `0xFF` = SNA;
+    /// `0` when [`EEM_VALID_DCDC`] is clear).
+    pub dcdc_out_u_rq: u8,
+    /// `0x0153` bit 10 `p[12]` `DcdcSocChrgOver_U_Rq` (`17` = 12 V battery recovery cap,
+    /// `31` = full 25 V EDLC regen unlocked).
+    pub dcdc_soc_chrg_over_u_rq: u8,
+    /// `0x0112 (mask=0x02)` `p[1]` `RegenCtlStat_D_Actl` (`0` = off/unknown, `1` = standby,
+    /// `2` = active deceleration regen; valid under [`EEM_VALID_IELOOP_WARN`]).
+    pub regen_ctl_stat: u8,
 }
 
 impl EnergyEconomyEvent {
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.valid_mask == 0
+    }
+
+    /// `true` once a real `0x0153` (`CAN 0x20A`) DC-DC converter status frame has been decoded.
+    #[inline]
+    pub const fn dcdc_valid(&self) -> bool {
+        (self.valid_mask & EEM_VALID_DCDC) != 0
+    }
+
+    /// `0x0153` `DcdcCtlStrt_B_Rq`: `Some(false)` = DC-DC standby/off, `Some(true)` = active,
+    /// `None` if `0x0153` has not been received.
+    #[inline]
+    pub const fn dcdc_ctl_start(&self) -> Option<bool> {
+        if self.dcdc_valid() {
+            Some((self.dcdc_flags & DCDC_FLAG_CTL_START) != 0)
+        } else {
+            None
+        }
+    }
+
+    /// `0x0153` `DirCnnctRlyCtl_B_Rq`: `Some(true)` = Direct-Connect Bypass Relay closed
+    /// (alternator direct to 12 V bus), `Some(false)` = open (EDLC/DC-DC active).
+    #[inline]
+    pub const fn dcdc_direct_connect_relay(&self) -> Option<bool> {
+        if self.dcdc_valid() {
+            Some((self.dcdc_flags & DCDC_FLAG_DIR_CNNCT_RLY) != 0)
+        } else {
+            None
+        }
+    }
+
+    /// `0x0153` `DcdcForcedTermination_B_Rq`: `Some(true)` if forced termination is requested.
+    #[inline]
+    pub const fn dcdc_forced_termination(&self) -> Option<bool> {
+        if self.dcdc_valid() {
+            Some((self.dcdc_flags & DCDC_FLAG_FORCED_TERM) != 0)
+        } else {
+            None
+        }
+    }
+
+    /// `true` when `0x0153` reports `DcdcSocChrgOver_U_Rq == 17` (12 V battery recovery cap mode,
+    /// as opposed to `31` = full 25 V EDLC regen unlocked).
+    #[inline]
+    pub const fn dcdc_charging_12v_recovery(&self) -> bool {
+        self.dcdc_valid() && self.dcdc_soc_chrg_over_u_rq == 17
+    }
+
+    /// Whether the vehicle is equipped with Mazda i-ELOOP (`REGEN_Types == 2`, matching Stock
+    /// `svcjcieem.so :: EEM_sendEquippedData @ 0x3d78`), strictly gated on [`EEM_VALID_REGEN_EQUIP`].
+    #[inline]
+    pub const fn ieloop_equipped(&self) -> Option<bool> {
+        if (self.valid_mask & EEM_VALID_REGEN_EQUIP) != 0 {
+            Some(self.regen_type == 2)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the vehicle is equipped with Mazda i-stop (`FuelType ∈ {10, 11}`, matching Stock
+    /// `svcjcieem.so :: EEM_sendEquippedData @ 0x3d88..0x3df8`), strictly gated on
+    /// [`EEM_VALID_FUEL_EQUIP`] so all-zero `0x0108`/`0x0159` frames on non-i-stop trims never
+    /// produce false positives.
+    #[inline]
+    pub const fn istop_equipped(&self) -> Option<bool> {
+        if (self.valid_mask & EEM_VALID_FUEL_EQUIP) != 0 {
+            Some(self.fuel_type == 10 || self.fuel_type == 11)
+        } else {
+            None
+        }
     }
 }
 
@@ -2246,6 +2338,7 @@ pub enum SimInject {
     UsbBundle(UsbBundleInfo),
     Powertrain(PowertrainTelemetry),
     GnssFix(GnssFixObservation),
+    EnergyEconomy(EnergyEconomyEvent),
 }
 
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
@@ -2672,6 +2765,10 @@ fn encode_energy_economy(eem: &EnergyEconomyEvent) -> [u8; 48] {
     p[37] = eem.fuel_type;
     p[38] = eem.oil_deteriorate_lvl;
     p[39] = eem.trip_reset_sync_mode;
+    p[40] = eem.dcdc_flags;
+    p[41] = eem.dcdc_out_u_rq;
+    p[42] = eem.dcdc_soc_chrg_over_u_rq;
+    p[43] = eem.regen_ctl_stat;
     p
 }
 
@@ -2705,6 +2802,10 @@ fn decode_energy_economy(payload: &[u8]) -> Result<EnergyEconomyEvent, ProtocolE
         fuel_type: payload[37],
         oil_deteriorate_lvl: payload[38],
         trip_reset_sync_mode: payload[39],
+        dcdc_flags: payload[40],
+        dcdc_out_u_rq: payload[41],
+        dcdc_soc_chrg_over_u_rq: payload[42],
+        regen_ctl_stat: payload[43],
     })
 }
 
@@ -4289,6 +4390,10 @@ fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
             p.extend_from_slice(&[14, 0, 0, 0]);
             p.extend_from_slice(&encode_gnss_fix(fix)?);
         }
+        SimInject::EnergyEconomy(eem) => {
+            p.extend_from_slice(&[15, 0, 0, 0]);
+            p.extend_from_slice(&encode_energy_economy(eem));
+        }
     }
     Ok(p)
 }
@@ -4414,6 +4519,7 @@ fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolError> {
         12 => Ok(SimInject::UsbBundle(decode_usb_bundle_info(body)?)),
         13 => Ok(SimInject::Powertrain(decode_powertrain_telemetry(body)?)),
         14 => Ok(SimInject::GnssFix(decode_gnss_fix(body)?)),
+        15 => Ok(SimInject::EnergyEconomy(decode_energy_economy(body)?)),
         _ => Err(ProtocolError::InvalidField("sim.kind")),
     }
 }
@@ -6498,11 +6604,17 @@ mod tests {
             fuel_type: 1,
             oil_deteriorate_lvl: 9,
             trip_reset_sync_mode: 1,
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+            dcdc_out_u_rq: 170,
+            dcdc_soc_chrg_over_u_rq: 31,
+            regen_ctl_stat: 2,
         };
         let eem_ev = HalEvent::EnergyEconomy(eem);
         assert!(eem_ev.requires_extended_telemetry());
         let eem_wire = HalFrame::Event(eem_ev.clone()).encode().unwrap();
         assert_eq!(eem_wire.len(), MZD_HAL_HDR_SIZE + 48);
+        // Verify trailing _reserved[4] (bytes 44..48 of payload) remain zero-filled.
+        assert_eq!(&eem_wire[MZD_HAL_HDR_SIZE + 44..], &[0, 0, 0, 0]);
         assert_eq!(
             HalFrame::decode(&eem_wire).unwrap(),
             HalFrame::Event(eem_ev)
@@ -6647,5 +6759,101 @@ mod tests {
                 Err(ProtocolError::Truncated)
             ));
         }
+    }
+
+    #[test]
+    fn wave30_energy_economy_dcdc_wire_helpers_and_sim_inject() {
+        let empty = EnergyEconomyEvent::default();
+        assert!(empty.is_empty());
+        assert!(!empty.dcdc_valid());
+        assert_eq!(empty.dcdc_ctl_start(), None);
+        assert_eq!(empty.dcdc_direct_connect_relay(), None);
+        assert_eq!(empty.dcdc_forced_termination(), None);
+        assert!(!empty.dcdc_charging_12v_recovery());
+        assert_eq!(empty.ieloop_equipped(), None);
+        assert_eq!(empty.istop_equipped(), None);
+
+        // Even with non-zero raw fields, helpers remain gated on their respective valid_mask bits.
+        let unvalidated = EnergyEconomyEvent {
+            regen_type: 2,
+            fuel_type: 10,
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY | DCDC_FLAG_FORCED_TERM,
+            dcdc_out_u_rq: 170,
+            dcdc_soc_chrg_over_u_rq: 17,
+            ..EnergyEconomyEvent::default()
+        };
+        assert!(!unvalidated.dcdc_valid());
+        assert_eq!(unvalidated.dcdc_ctl_start(), None);
+        assert_eq!(unvalidated.dcdc_direct_connect_relay(), None);
+        assert_eq!(unvalidated.dcdc_forced_termination(), None);
+        assert!(!unvalidated.dcdc_charging_12v_recovery());
+        assert_eq!(unvalidated.ieloop_equipped(), None);
+        assert_eq!(unvalidated.istop_equipped(), None);
+
+        // US i-ELOOP (regen_type=2), non-i-stop (fuel_type=1), 12V recovery cap (over_u=17).
+        let us_ieloop = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC
+                | EEM_VALID_REGEN_EQUIP
+                | EEM_VALID_FUEL_EQUIP
+                | EEM_VALID_EQUIP_FLAGS
+                | EEM_VALID_IELOOP_WARN,
+            regen_type: 2,
+            fuel_type: 1,
+            dcdc_flags: DCDC_FLAG_CTL_START,
+            dcdc_out_u_rq: 162,
+            dcdc_soc_chrg_over_u_rq: 17,
+            regen_ctl_stat: 2,
+            ..EnergyEconomyEvent::default()
+        };
+        assert!(us_ieloop.dcdc_valid());
+        assert_eq!(us_ieloop.dcdc_ctl_start(), Some(true));
+        assert_eq!(us_ieloop.dcdc_direct_connect_relay(), Some(false));
+        assert_eq!(us_ieloop.dcdc_forced_termination(), Some(false));
+        assert!(us_ieloop.dcdc_charging_12v_recovery());
+        assert_eq!(us_ieloop.ieloop_equipped(), Some(true));
+        assert_eq!(us_ieloop.istop_equipped(), Some(false));
+
+        // Stock svcjcieem.so EEM_sendEquippedData @ 0x3d78: i-ELOOP iff regen_type == 2;
+        // i-stop iff fuel_type in {10, 11}.
+        let eu_istop_only = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_REGEN_EQUIP | EEM_VALID_FUEL_EQUIP | EEM_VALID_EQUIP_FLAGS,
+            regen_type: 0,
+            fuel_type: 10,
+            ..EnergyEconomyEvent::default()
+        };
+        assert_eq!(eu_istop_only.ieloop_equipped(), Some(false));
+        assert_eq!(eu_istop_only.istop_equipped(), Some(true));
+
+        let eu_diesel_istop = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_REGEN_EQUIP | EEM_VALID_FUEL_EQUIP | EEM_VALID_EQUIP_FLAGS,
+            regen_type: 1,
+            fuel_type: 11,
+            ..EnergyEconomyEvent::default()
+        };
+        assert_eq!(eu_diesel_istop.ieloop_equipped(), Some(false));
+        assert_eq!(eu_diesel_istop.istop_equipped(), Some(true));
+
+        // Direct-connect bypass relay closed + full 25V regen unlocked (over_u=31).
+        let bypass = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC,
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY | DCDC_FLAG_FORCED_TERM,
+            dcdc_out_u_rq: 171,
+            dcdc_soc_chrg_over_u_rq: 31,
+            ..EnergyEconomyEvent::default()
+        };
+        assert_eq!(bypass.dcdc_direct_connect_relay(), Some(true));
+        assert_eq!(bypass.dcdc_forced_termination(), Some(true));
+        assert!(!bypass.dcdc_charging_12v_recovery());
+
+        // SimInject::EnergyEconomy (kind 15) wire round-trip (4 B header + 48 B payload).
+        let sim_frame = HalFrame::Command {
+            id: 77,
+            want_ack: true,
+            cmd: HalCommand::SimInject(SimInject::EnergyEconomy(us_ieloop)),
+        };
+        let wire = sim_frame.encode().unwrap();
+        assert_eq!(wire.len(), MZD_HAL_HDR_SIZE + 4 + 48);
+        assert_eq!(wire[MZD_HAL_HDR_SIZE], 15);
+        assert_eq!(HalFrame::decode(&wire).unwrap(), sim_frame);
     }
 }

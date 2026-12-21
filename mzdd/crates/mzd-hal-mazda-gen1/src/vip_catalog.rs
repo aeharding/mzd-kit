@@ -4,7 +4,7 @@
 //! Documents known 20-byte full-duplex `/dev/spidev1.0` MsgIDs (`0x0000..=0x03FF`), their
 //! direction, bus domain, payload framing, verification provenance, and concise original
 //! functional summaries. MsgIDs observed on live vehicles whose payload semantics remain
-//! unknown (`0x0039`, `0x0153`, `0x01AF`) are explicitly marked [`VipProvenance::ObservedUnknown`].
+//! unknown (`0x0039`, `0x01AF`) are explicitly marked [`VipProvenance::ObservedUnknown`].
 
 /// Message transfer direction on the VIP SPI bus (from the i.MX6Q host perspective).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1304,11 +1304,11 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         msg_id: 0x0153,
         dir: VipDirection::Rx,
         domain: VipDomain::PublicCan,
-        framing: VipFraming::Raw,
-        provenance: VipProvenance::ObservedUnknown,
+        framing: VipFraming::PidMaskCont,
+        provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
-        name: "ObservedUnknown0153",
-        summary: "Observed on car (13 B high-rate frame); not present in stock public CAN dispatch table",
+        name: "DcdcControl",
+        summary: "13 B (2B cont mask [ff 0f], CAN 0x20A) i-ELOOP DC-DC / Direct-Connect Bypass Relay / DcdcOut_U_Rq / DcdcSocChrgOver_U_Rq",
     },
     VipMsgEntry {
         msg_id: 0x0156,
@@ -2855,6 +2855,7 @@ mod tests {
             vip::MSG_HUD_NAV_DISPLAY,
             vip::MSG_IELOOP_BARS,
             vip::MSG_IELOOP_TOTALS,
+            vip::MSG_DCDC_CONTROL,
             vip::MSG_HUD_LANE_TSR,
             vip::MSG_PCM_WARNING_STATUS_2,
             vip::MSG_SISS_GROUP,
@@ -2892,11 +2893,15 @@ mod tests {
         }
 
         // Principle #6: observed-on-car frames with unknown semantics MUST stay explicitly flagged.
-        for unknown_id in [0x0039u16, 0x0153, 0x01af] {
+        for unknown_id in [0x0039u16, 0x01af] {
             let e = lookup_vip_msg(unknown_id).expect("unknown car MsgID must be cataloged");
             assert!(e.car_observed);
             assert_eq!(e.provenance, VipProvenance::ObservedUnknown);
         }
+        let dcdc = lookup_vip_msg(vip::MSG_DCDC_CONTROL).expect("0x0153 must be cataloged");
+        assert!(dcdc.car_observed);
+        assert_eq!(dcdc.provenance, VipProvenance::VerifiedOnCar);
+        assert_eq!(dcdc.name, "DcdcControl");
 
         // Key #7 / #25 / #8 reference lookups:
         assert_eq!(

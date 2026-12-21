@@ -906,7 +906,7 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             format!("[hal]   gnss_fix {}", parts.join(" "))
         }
         HalEvent::EnergyEconomy(eem) => format!(
-            "[hal]   energy_economy mask=0x{:04x} odo_p={} fuel_p={} avg={} regen={}W load={}W soc={}% bars={}/{} flow={} istop=0x{:04x} cyl={}",
+            "[hal]   energy_economy mask=0x{:04x} odo_p={} fuel_p={} avg={} regen={}W load={}W soc={}% ctl={} dcdc=0x{:02x}/u{}/o{} bars={}/{} flow={} istop=0x{:04x} cyl={} ieloop={:?} istop_eq={:?}",
             eem.valid_mask,
             eem.odo_pulse_total,
             eem.fuel_pulse_total,
@@ -914,11 +914,17 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             eem.regen_power_iel_raw,
             eem.elec_load_iel_raw,
             eem.cap_soc_pct_warn,
+            eem.regen_ctl_stat,
+            eem.dcdc_flags,
+            eem.dcdc_out_u_rq,
+            eem.dcdc_soc_chrg_over_u_rq,
             eem.regen_bar_lvl,
             eem.cap_charge_bar_lvl,
             eem.energy_flow_state,
             eem.istop_flags,
             eem.cyl_state,
+            eem.ieloop_equipped(),
+            eem.istop_equipped(),
         ),
         HalEvent::Maintenance(m) => format!(
             "[hal]   maintenance mask=0x{:04x} oil_pct={} warn={} active={} reset_echo={} oil_lvl={} sens_warn={} wrench={} fuel_type={} ols={}",
@@ -1275,7 +1281,7 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             )
         }
         HalEvent::EnergyEconomy(eem) => format!(
-            "{{\"source\":\"hal\",\"type\":\"energy_economy\",\"valid_mask\":{},\"odo_pulse_total\":{},\"fuel_pulse_total\":{},\"cluster_avg_fuel_raw\":{},\"svd_fuel_rate_raw\":{},\"svd_fuel_ieloop_raw\":{},\"regen_power_iel_raw\":{},\"elec_load_iel_raw\":{},\"istop_flags\":{},\"regen_bar_lvl\":{},\"cap_charge_bar_lvl\":{},\"cap_to_elec_active\":{},\"energy_flow_state\":{},\"cap_soc_level\":{},\"cap_soc_pct_warn\":{},\"siss_status\":{},\"siss_engine_state\":{},\"cyl_state\":{},\"dist_unit_cfg\":{},\"fuel_unit_cfg\":{},\"regen_type\":{},\"bisg_type\":{},\"fuel_type\":{},\"oil_deteriorate_lvl\":{},\"trip_reset_sync_mode\":{}}}",
+            "{{\"source\":\"hal\",\"type\":\"energy_economy\",\"valid_mask\":{},\"odo_pulse_total\":{},\"fuel_pulse_total\":{},\"cluster_avg_fuel_raw\":{},\"svd_fuel_rate_raw\":{},\"svd_fuel_ieloop_raw\":{},\"regen_power_iel_raw\":{},\"elec_load_iel_raw\":{},\"istop_flags\":{},\"regen_bar_lvl\":{},\"cap_charge_bar_lvl\":{},\"cap_to_elec_active\":{},\"energy_flow_state\":{},\"cap_soc_level\":{},\"cap_soc_pct_warn\":{},\"siss_status\":{},\"siss_engine_state\":{},\"cyl_state\":{},\"dist_unit_cfg\":{},\"fuel_unit_cfg\":{},\"regen_type\":{},\"bisg_type\":{},\"fuel_type\":{},\"oil_deteriorate_lvl\":{},\"trip_reset_sync_mode\":{},\"dcdc_flags\":{},\"dcdc_out_u_rq\":{},\"dcdc_soc_chrg_over_u_rq\":{},\"regen_ctl_stat\":{}}}",
             eem.valid_mask,
             eem.odo_pulse_total,
             eem.fuel_pulse_total,
@@ -1301,6 +1307,10 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             eem.fuel_type,
             eem.oil_deteriorate_lvl,
             eem.trip_reset_sync_mode,
+            eem.dcdc_flags,
+            eem.dcdc_out_u_rq,
+            eem.dcdc_soc_chrg_over_u_rq,
+            eem.regen_ctl_stat,
         ),
         HalEvent::Maintenance(m) => format!(
             "{{\"source\":\"hal\",\"type\":\"maintenance\",\"valid_mask\":{},\"oil_deterioration_pct\":{},\"oil_deterioration_warn\":{},\"oil_deterioration_active\":{},\"oil_deterioration_reset_echo\":{},\"oil_level_monitor\":{},\"oil_level_sens_warn\":{},\"maint_wrench_active\":{},\"fuel_type\":{},\"ols_variant\":{}}}",

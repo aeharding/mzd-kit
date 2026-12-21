@@ -31,7 +31,7 @@ Every entry in this document and in [`vip_catalog.rs`](../mzdd/crates/mzd-hal-ma
 - **Verified on car** — Wire layout, scaling, and edge behavior empirically validated against live vehicle captures and golden wire tests.
 - **Observed on car (unverified range)** — MsgID and framing observed on live vehicles; full dynamic range or rarely triggered fault bits not yet exercised in-car.
 - **Static analysis (unverified on car)** — Framing and purpose identified from protocol analysis; zero frames observed on the baseline test vehicle (trim-dependent or write-only commands). **Never enable automatic TX for unverified write commands without explicit in-car validation.**
-- **Observed on car — unknown** — Observed in live vehicle captures, but payload semantics remain unknown (`0x0039`, `0x0153`, `0x01AF`).
+- **Observed on car — unknown** — Observed in live vehicle captures, but payload semantics remain unknown (`0x0039`, `0x01AF`).
 
 ### Payload Framing Conventions
 
@@ -116,6 +116,7 @@ Every entry in this document and in [`vip_catalog.rs`](../mzdd/crates/mzd-hal-ma
 | `0x0119` | `PidMask1B` | Verified on car (`mask=0x7E`) / static (`bit 0`) | `EpasControlFrame`: `bit 0` (`0xD904` 16-bit `SteWhlComp_An_Est`, `(raw - 16000) * 0.1°`, fault `>= 0x7FFE`, wired to `state.shm.steering_deg_x10` when present), `bit 1` (`0xD90C`, EPAS assist power `0..=36`), `bit 2` (`0xD90D`, signed torque `b2 - 128`, verified polarity vs `0x0100` turns), `bit 3` (`0xD90F`), `bit 4` (`0xDA13` 3 B status). **Silicon catch:** across `1,714 / 1,715` live car frames (`mask=0x7E`, `bit 0=0`, `len=10`), `payload[7..10]` retains stale `0x0116[7..10]` brake-pressure buffer bleed and is intentionally ignored! |
 | `0x011B` | `PidMask1B` | Verified on car | 2 B strictly when `mask == 0x04` (`FuelLevelFrame`, PID `0xD912`): `b1` = indicated fuel gauge level (`mask == 0x01` 4 B frames rejected). Wired to `EvtPowertrain`. |
 | `0x0123` | `ModeData` (`u16 LE`) | Verified on car | Multiplexed GCC telemetry (`GccTelemetryFrame`, `payload[0..2]` is **little-endian `u16`**, 19 sub-opcodes): `0xC000` (`[0x00, 0xC0]`, `len=8`: `u32@2` `globalRealTime` in **deciseconds `0.1 s/LSB`**, `0xFFFFFFFF` SNA, `b6` power mode, `b7 * 250 mV` CAN supply rail), `0xC001` (`[0x01, 0xC0]`, `len=7`: `u32@2` odometer km, `b6 - 40 °C` ambient temp), `0xC100..0xC102` (ASCII VIN chunks, e.g. synthetic `JM1XX000000000000`), `0xC103` (trim & `EngineFuelCap` at `p[5]`), `0xBF00..0xBF11` (as-built flags, incl. `0xBF10` `REGEN_Types`/`AMP_Types`/`BISG_Types`). Wired to `EvtPowertrain` & `EvtEnergyEconomy`. |
+| `0x0153` | `PidMaskCont` | Verified on car | 13 B (`2 B` cont mask `[0xFF, 0x0F]`, `DcdcControlFrame`, CAN `0x20A`): `b0` `DcdcForcedTermination_B_Rq`, `b1` `DcdcCtlStrt_B_Rq`, `b2` `DirCnnctRlyCtl_B_Rq` (direct-connect bypass relay), `b3` `RstrtSwtchCtl_B_Rq`, `b4` `DcdcOut_U_Rq` (`100..=180` observed), `b5` `CapaDchrg_B_RqSoc`, `b10` `DcdcSocChrgOver_U_Rq` (`17`=12 V recovery cap / `31`=full 25 V regen). Wired to `EvtEnergyEconomy` & passive i-ELOOP auto-detect. |
 | `0x015B` | `PidMask1B` | Verified on car | 12 B (`mask=0x2F`, `EngineVehicleThrottleFrame`): `u16@1 * 0.01 km/h` PCM speed, `u16@3 * 2` RPM, `u16@5` accel pedal, `b7` pedal QF, `b11` speed QF. Wired to `EvtPowertrain`. |
 | `0x019B` / `0x019C` | `PidMaskCont` | Verified on car | Bose/TAU amplifier volume (`0..=63`), active stream latch, SW mute, trim bit (`0x019C` bit 2 = Bose), and EQ echoes. |
 | `0x01AA` / `0x0242` | `Raw` | Verified on car | Entertainment mute (`0x01=unmuted, 0x02=muted`) and VIP audio last-mode source snapshot. |
@@ -124,14 +125,13 @@ Every entry in this document and in [`vip_catalog.rs`](../mzdd/crates/mzd-hal-ma
 
 ## 3. Observed on Car — Unknown MsgIDs
 
-Three MsgIDs were empirically observed across live vehicle captures but do not map to any entry in
+Two MsgIDs were empirically observed across live vehicle captures but do not map to any entry in
 the known Public/Private CAN dispatch tables. Per Principle #6, they are tracked explicitly as
 **Observed on car — unknown** until captured unthrottled and isolated against vehicle events:
 
 | MsgID | Domain | Observed Len | Car Samples | Current Status |
 |---|---|---:|---:|---|
 | `0x0039` | VIP System | `4 B` | 701 | **Observed on car — unknown.** Periodic 4-byte system/diagnostic tick from VIP MCU. |
-| `0x0153` | Public CAN | `13 B` | 1,436 | **Observed on car — unknown.** High-rate 13-byte Public CAN payload; candidate for unthrottled correlation against driving events. |
 | `0x01AF` | Private CAN | `6 B` | 27 | **Observed on car — unknown.** Boot-time 6-byte Private CAN frame (likely TAU/CD/XM sub-module status). |
 
 ---
@@ -205,7 +205,7 @@ the known Public/Private CAN dispatch tables. Per Principle #6, they are tracked
 ## 7. Bounded Unthrottled & Targeted VIP Capture (`mzdd`)
 
 To capture single-shot ignition-start events (`0x0176`), maintenance wrench ACKs (`0x0131`), or
-unknown high-rate frames (`0x0039`, `0x0153`, `0x01AF`) without risking `tmpfs`/USB exhaustion,
+unknown high-rate frames (`0x0039`, `0x01AF`) without risking `tmpfs`/USB exhaustion,
 `mzdd` provides an opt-in, zero-`serde`, bounded JSONL VIP capture mode (completely disabled by
 default with zero file I/O and zero overhead):
 
@@ -235,9 +235,9 @@ mzdd --vip-capture /tmp/vip-keyid.jsonl \
      --vip-capture-unthrottled 0x0176,0x0131,0x0123,0x0105 \
      --vip-capture-max-bytes 4194304
 
-# 2. Targeted unknown-ID profiling (0x0039, 0x0153, 0x01AF) alongside speed/gear context
+# 2. Targeted unknown-ID profiling (0x0039, 0x01AF) alongside speed/gear context
 mzdd --vip-capture /tmp/vip-unknowns.jsonl \
-     --vip-capture-unthrottled 0x0039,0x0153,0x01af,0x0100,0x011a \
+     --vip-capture-unthrottled 0x0039,0x01af,0x0100,0x011a \
      --vip-capture-max-bytes 4194304
 
 # 3. Short full-rate unthrottled burst (all RX + TX frames, hard-capped at 8 MiB)
@@ -248,18 +248,18 @@ mzdd --vip-capture /tmp/vip-full-burst.jsonl \
 
 ---
 
-## 8. Bus Domain Summary (Full 267-Entry Catalog)
+## 8. Bus Domain Summary (Full 268-Entry Catalog)
 
-The complete sorted 267-entry RX/TX/BiDi catalog (`0x0002..=0x0245`) is maintained as a single
+The complete sorted 268-entry RX/TX/BiDi catalog (`0x0002..=0x0245`) is maintained as a single
 source of truth in [`mzdd/crates/mzd-hal-mazda-gen1/src/vip_catalog.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip_catalog.rs)
 and enforced by unit tests (strict ascending order, 10-bit bounds, coverage of all core `vip.rs`
-constants, and explicit `ObservedUnknown` marking for `0x0039`, `0x0153`, `0x01AF`):
+constants, and explicit `ObservedUnknown` marking for `0x0039`, `0x01AF`):
 
 | MsgID Range | Domain | Summary |
 |---|---|---|
 | `0x0002..=0x005A` | VIP System & Power | Handshake (`0x0002`), watchdog (`0x0030`/`0x0031`), ACC/power-hold (`0x0041`/`0x0043`/`0x0044`), mic/camera rails (`0x004A`/`0x004B`), GNSS power (`0x005A`), unknown `0x0039` |
 | `0x0080..=0x00E2` | ADC, HMI Input & Discrete GPIO | 12 V battery ADC (`0x0080`/`0x0081`), volume/Commander rotaries & hardkeys (`0x0084..=0x00B6`), debounced GPIO/reverse (`0x00C0`), illumination (`0x00E0`), safe shutdown (`0x00E1`), ignition (`0x00E2`) |
-| `0x0100..=0x017F` | Public CAN (Vehicle) | Wheel speed (`0x0100`), powertrain/RPM/fuel (`0x0107`/`0x011B`/`0x015B`), HEC cluster/parking brake (`0x0118`), AT gear (`0x011A`), EPAS steering (`0x0119`), GCC odometer/temp/config (`0x0123`), i-ELOOP (`0x0112`/`0x0147`/`0x0149`/`0x0179`/`0x0134`), customization (`0x0125..=0x0142`, `0x0170..=0x0171`), maintenance & driver ID (`0x0131`, `0x0145`, `0x0176`), HUD (`0x0132`/`0x0145`/`0x0156`), VBS/SPI ready (`0x0144`/`0x0160`), unknown `0x0153` |
+| `0x0100..=0x017F` | Public CAN (Vehicle) | Wheel speed (`0x0100`), powertrain/RPM/fuel (`0x0107`/`0x011B`/`0x015B`), HEC cluster/parking brake (`0x0118`), AT gear (`0x011A`), EPAS steering (`0x0119`), GCC odometer/temp/config (`0x0123`), i-ELOOP & DC-DC (`0x0112`/`0x0147`/`0x0149`/`0x0153`/`0x0179`/`0x0134`), customization (`0x0125..=0x0142`, `0x0170..=0x0171`), maintenance & driver ID (`0x0131`, `0x0145`, `0x0176`), HUD (`0x0132`/`0x0145`/`0x0156`), VBS/SPI ready (`0x0144`/`0x0160`) |
 | `0x0180..=0x01E5` | Private CAN (Infotainment & Audio) | TAU/Radio tune & seek (`0x0182..=0x0185`, `0x0192`, `0x0195..=0x0198`, `0x01A1`, `0x01B5`, `0x01BB`/`0x01BC`), Bose AMP volume/mute/EQ/source (`0x0187`, `0x0189`, `0x019B..=0x019D`, `0x01AA`, `0x01B3`/`0x01B4`), HD/XM/DAB/CD/DVD/DTV/TMC (`0x0180..=0x01E5`), generic snapshot poll (`0x01D5`), unknown `0x01AF` |
 | `0x0201..=0x0234` | Diagnostics | DTC read/clear, routine control, test-screen & system-failure notifications (`0x0210`) |
 | `0x0240..=0x0245` | VIP Audio State | Last-mode audio source persistence (`0x0240`/`0x0241`/`0x0242`) and prompt volumes (`0x0243`/`0x0244`/`0x0245`) |

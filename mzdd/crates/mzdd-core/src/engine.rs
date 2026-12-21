@@ -358,6 +358,7 @@ pub struct MzdCoreEngine {
     hud_version_status: Option<u8>,
     hud_dist_unit_cfg: Option<u8>,
     hud_hw_logged: bool,
+    ieloop_equipped: Option<bool>,
     guest_ready: bool,
     /// Persistent `CAP_REVERSE_RENDER = 1` opt-out: once set by `CmdGuestReady`, survives Guest
     /// crash/disconnect for true zero DRM interference until an explicit `CmdGuestReady` clears it.
@@ -391,12 +392,14 @@ impl MzdCoreEngine {
 
         let mut camera_ever_detected = false;
         let mut hud_equipped = None;
+        let mut ieloop_equipped = None;
         if let Some(ref prefs_path) = cfg.hw_prefs_path {
             if let Ok(prefs) = HwPrefs::load_file(prefs_path, audio.max_volume()) {
                 backlight.apply_prefs(&prefs);
                 audio.apply_prefs(&prefs);
                 camera_ever_detected = prefs.camera_ever_detected;
                 hud_equipped = prefs.hud_equipped;
+                ieloop_equipped = prefs.ieloop_equipped;
                 flight.record(0, "prefs", "hydrated persisted hw-prefs");
             }
         }
@@ -429,6 +432,15 @@ impl MzdCoreEngine {
         if hud_equipped == Some(true) || oem.policy.hud_support == CapabilitySupport::Verified {
             let _ = oem.sync_hud_settings(true, None, 0);
         }
+        let mut eco = EcoMaintenanceState::new();
+        if let Some(eq) = ieloop_equipped {
+            eco.seed_ieloop_equipped(eq);
+            flight.record(
+                0,
+                "eco",
+                &format!("eco_hw hydrated persisted ieloop_equipped={eq}"),
+            );
+        }
         let power = PowerSupervisor::new(cfg.power);
         let tuner = TunerController::with_region(cfg.region);
         let early_boot_back = EarlyBootBackTrigger::new(cfg.boot_menu_already_ran);
@@ -455,7 +467,7 @@ impl MzdCoreEngine {
             early_boot_back,
             flight,
             time_sources: TimeSourceRegistry::default(),
-            eco: EcoMaintenanceState::new(),
+            eco,
             bus_last_rx_ms: None,
             speed_kph_x10: 0,
             steering_deg_x10: 0,
@@ -496,6 +508,7 @@ impl MzdCoreEngine {
             hud_version_status: None,
             hud_dist_unit_cfg: None,
             hud_hw_logged: false,
+            ieloop_equipped,
             guest_ready: false,
             reverse_render_opt_out: false,
             boot_ui_opt_out: false,
@@ -652,6 +665,7 @@ impl MzdCoreEngine {
             music_muted: self.audio.is_music_muted(),
             camera_ever_detected: self.camera_ever_detected,
             hud_equipped: self.hud_equipped,
+            ieloop_equipped: self.ieloop_equipped,
             eq: self.audio.eq_values().clone(),
         };
         prefs.sanitize(self.audio.max_volume());
@@ -2499,6 +2513,17 @@ impl MzdCoreEngine {
     }
 
     fn apply_eco_step(&mut self, eco_step: EcoStepOutput, now_ms: u64, out: &mut EngineStepOutput) {
+        if let Some(eq) = eco_step.persist_ieloop_equipped {
+            if self.ieloop_equipped != Some(eq) {
+                self.ieloop_equipped = Some(eq);
+                out.persist_hw_prefs = true;
+                self.flight.record(
+                    now_ms,
+                    "eco",
+                    &format!("eco_hw persisted ieloop_equipped={eq}"),
+                );
+            }
+        }
         if let Some(ev) = eco_step.emit_eco {
             out.hal_events.push(HalEvent::EnergyEconomy(ev));
         }
@@ -3602,13 +3627,14 @@ impl MzdCoreEngine {
                         )
                     } else if is_write
                         && (self.speed_kph_x10 > 0
+                            || self.power.ignition != IgnitionState::Run
                             || !self.power.acc_on
                             || self.power.stealth_dark
                             || self.power.quiescing)
                     {
                         err_ack(
                             AckStatus::BlockedByInterlock,
-                            "maintenance write requires parked ACC-ON active state",
+                            "maintenance write requires parked IG-ON active state",
                         )
                     } else if let Err(reason) = act.validate() {
                         err_ack(AckStatus::InvalidValue, reason)
@@ -4134,6 +4160,12 @@ impl MzdCoreEngine {
                 }
                 self.last_gnss_fix = Some(fix.clone());
                 out.hal_events.push(HalEvent::GnssFix(fix));
+            }
+            SimInject::EnergyEconomy(ev) => {
+                self.eco.set_sim_eco(ev);
+                if !ev.is_empty() {
+                    out.hal_events.push(HalEvent::EnergyEconomy(ev));
+                }
             }
         }
     }
@@ -8059,6 +8091,49 @@ mod tests {
         assert!(out_acc.bus_tx.is_empty());
         let _ = eng.on_gpio106_acc(true, 450);
 
+        // 4b. Wave 30: IG1 OFF (`Off`, `Acc`) and cranking (`Start`) MUST fail closed on writes
+        //     (`BlockedByInterlock`, 0 bus TX) while read-only `PollEngineConf` stays allowed!
+        for (idx, blocked_ign) in [IgnitionState::Off, IgnitionState::Acc, IgnitionState::Start]
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            let ts = 460 + (idx as u64) * 10;
+            let _ = eng.on_bus_events(&[HwBusEvent::IgnitionChanged(blocked_ign)], ts);
+            let (ack_ign, out_ign) = eng.handle_command(
+                HalCommand::MaintenanceAction(MaintenanceAction {
+                    action: MAINT_ACTION_RESET_OIL_DETERIORATION,
+                    value_u8: 0,
+                    distance_u32: 0,
+                }),
+                ts + 2,
+            );
+            assert_eq!(
+                ack_ign.status,
+                AckStatus::BlockedByInterlock,
+                "maintenance write must fail closed in {blocked_ign:?}"
+            );
+            assert!(out_ign.bus_tx.is_empty());
+
+            let (ack_poll_ign, out_poll_ign) = eng.handle_command(
+                HalCommand::MaintenanceAction(MaintenanceAction {
+                    action: MAINT_ACTION_POLL_ENGINE_CONF,
+                    value_u8: 0,
+                    distance_u32: 0,
+                }),
+                ts + 4,
+            );
+            assert_eq!(
+                ack_poll_ign.status,
+                AckStatus::Ok,
+                "PollEngineConf must stay allowed in {blocked_ign:?}"
+            );
+            assert_eq!(out_poll_ign.bus_tx.len(), 1);
+        }
+
+        // Transition to IgnitionState::Run (IG1 ON) so write validation & valid writes execute.
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionChanged(IgnitionState::Run)], 495);
+
         // 5. Invalid parameter values rejected fail-closed (`distance > 0x0001_FFFF`,
         //    `period == 31 || > 67`, `oil_mode != 1|2`, reset actions `4..=7` `> 1`).
         for bad in [
@@ -8142,5 +8217,113 @@ mod tests {
             log.contains("maint_tx action=ResetOilDeterioration"),
             "flight log must record executed maintenance TX:\n{log}"
         );
+    }
+
+    #[test]
+    fn wave30_ieloop_passive_promotion_persists_and_hydrates_frame1_across_cold_boot() {
+        use crate::bus::EcoBusDelta;
+        use mzd_protocol::{EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS, EEM_VALID_REGEN_EQUIP};
+
+        let dir = std::env::temp_dir().join(format!("mzd-w30-ieloop-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefs_path = dir.join("hw-prefs.cfg");
+
+        // Boot 1 (no persisted hw-prefs.cfg yet): eco_snapshot starts empty.
+        let cfg1 = EngineConfig {
+            hw_prefs_path: Some(prefs_path.clone()),
+            ..EngineConfig::default()
+        };
+        let mut eng1 = MzdCoreEngine::new(cfg1, Arc::new(DualSourceReverse::new()));
+        assert!(eng1.eco.eco_snapshot().is_none());
+        assert_eq!(eng1.export_hw_prefs().ieloop_equipped, None);
+
+        // Passive 0x0153 DC-DC proof promotes i-ELOOP and requests hw-prefs persistence once.
+        let out1 = eng1.on_bus_events(
+            &[HwBusEvent::EcoUpdate(EcoBusDelta {
+                dcdc_ctl_start: Some(false),
+                dcdc_dir_cnnct_rly: Some(false),
+                dcdc_out_u_rq: Some(107),
+                dcdc_soc_chrg_over_u_rq: Some(31),
+                is_continuous_tick: true,
+                ..EcoBusDelta::default()
+            })],
+            1_000,
+        );
+        assert!(out1.persist_hw_prefs);
+        assert_eq!(eng1.export_hw_prefs().ieloop_equipped, Some(true));
+        let snap1 = eng1.eco.eco_snapshot().expect("eco snapshot armed");
+        assert_eq!(snap1.ieloop_equipped(), Some(true));
+        assert_ne!(snap1.valid_mask & EEM_VALID_DCDC, 0);
+        assert_ne!(snap1.valid_mask & EEM_VALID_REGEN_EQUIP, 0);
+        assert_ne!(snap1.valid_mask & EEM_VALID_EQUIP_FLAGS, 0);
+        eng1.export_hw_prefs()
+            .save_file_atomic(&prefs_path)
+            .expect("atomic save hw-prefs.cfg");
+
+        // Boot 2 (cold boot with persisted hw-prefs.cfg): Frame-1 eco_snapshot IMMEDIATELY knows
+        // ieloop_equipped=true before ANY 0x0123 BF10 or 0x0153 frame arrives!
+        let cfg2 = EngineConfig {
+            hw_prefs_path: Some(prefs_path.clone()),
+            ..EngineConfig::default()
+        };
+        let mut eng2 = MzdCoreEngine::new(cfg2, Arc::new(DualSourceReverse::new()));
+        let snap2 = eng2
+            .eco
+            .eco_snapshot()
+            .expect("cold boot must pre-hydrate Frame-1 eco_snapshot from hw-prefs.cfg");
+        assert_eq!(snap2.ieloop_equipped(), Some(true));
+        assert_eq!(snap2.regen_type, 2);
+        assert_ne!(snap2.valid_mask & EEM_VALID_REGEN_EQUIP, 0);
+        assert_ne!(snap2.valid_mask & EEM_VALID_EQUIP_FLAGS, 0);
+        assert_eq!(snap2.istop_equipped(), None);
+        let (ack_ready, out_ready) = eng2.handle_command(
+            HalCommand::GuestReady {
+                caps: mzd_protocol::GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            100,
+        );
+        assert_eq!(ack_ready.status, AckStatus::Ok);
+        assert!(out_ready
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::EnergyEconomy(v) if v.ieloop_equipped() == Some(true))));
+
+        // Subsequent live 0x0153 MUST NOT trigger redundant eMMC hw-prefs writes!
+        let out2 = eng2.on_bus_events(
+            &[HwBusEvent::EcoUpdate(EcoBusDelta {
+                dcdc_ctl_start: Some(true),
+                dcdc_dir_cnnct_rly: Some(true),
+                dcdc_out_u_rq: Some(170),
+                dcdc_soc_chrg_over_u_rq: Some(31),
+                is_continuous_tick: true,
+                ..EcoBusDelta::default()
+            })],
+            2_000,
+        );
+        assert!(!out2.persist_hw_prefs);
+
+        // SimInject::EnergyEconomy fails closed on real hardware engine, succeeds on sim engine.
+        let (ack_hw, _) = eng2.handle_command(
+            HalCommand::SimInject(SimInject::EnergyEconomy(snap2)),
+            2_100,
+        );
+        assert_eq!(ack_hw.status, AckStatus::Unsupported);
+
+        let sim_cfg = EngineConfig {
+            allow_sim_inject: true,
+            ..EngineConfig::default()
+        };
+        let mut sim_eng = MzdCoreEngine::new(sim_cfg, Arc::new(DualSourceReverse::new()));
+        let (ack_sim, out_sim) = sim_eng.handle_command(
+            HalCommand::SimInject(SimInject::EnergyEconomy(snap2)),
+            2_100,
+        );
+        assert_eq!(ack_sim.status, AckStatus::Ok);
+        assert!(out_sim
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::EnergyEconomy(v) if *v == snap2)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

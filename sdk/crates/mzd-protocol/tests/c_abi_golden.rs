@@ -30,13 +30,15 @@ use mzd_protocol::{
     BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC,
     CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
     CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES,
-    CRASH_LOOP_BANNER_THRESHOLD, CRITICAL_BATTERY_MV, DISPLAY_PIXFMT_RGBA8888,
+    CRASH_LOOP_BANNER_THRESHOLD, CRITICAL_BATTERY_MV, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START,
+    DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DISPLAY_PIXFMT_RGBA8888,
     DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
     DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
     DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
-    DRM_YIELD_TIMEOUT_MS, EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT, EEM_VALID_EQUIP_FLAGS,
-    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
-    EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES,
+    DRM_YIELD_TIMEOUT_MS, EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT, EEM_VALID_DCDC,
+    EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
+    EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS,
+    EEM_VALID_ISTOP_STATE, EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES, EEM_VALID_REGEN_EQUIP,
     EEM_VALID_UNITS, ESCAPE_HATCH_HOLD_MS, FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ,
     FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ, FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
     FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP,
@@ -608,6 +610,14 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_EEM_VALID_UNITS", MZD_EEM_VALID_UNITS);
     ADD_U64("MZD_EEM_VALID_EQUIP_FLAGS", MZD_EEM_VALID_EQUIP_FLAGS);
     ADD_U64("MZD_EEM_VALID_OIL_DETERIOR", MZD_EEM_VALID_OIL_DETERIOR);
+    ADD_U64("MZD_EEM_VALID_DCDC", MZD_EEM_VALID_DCDC);
+    ADD_U64("MZD_EEM_VALID_REGEN_EQUIP", MZD_EEM_VALID_REGEN_EQUIP);
+    ADD_U64("MZD_EEM_VALID_FUEL_EQUIP", MZD_EEM_VALID_FUEL_EQUIP);
+    ADD_U64("MZD_DCDC_FLAG_FORCED_TERM", MZD_DCDC_FLAG_FORCED_TERM);
+    ADD_U64("MZD_DCDC_FLAG_CTL_START", MZD_DCDC_FLAG_CTL_START);
+    ADD_U64("MZD_DCDC_FLAG_DIR_CNNCT_RLY", MZD_DCDC_FLAG_DIR_CNNCT_RLY);
+    ADD_U64("MZD_DCDC_FLAG_RSTRT_SWTCH", MZD_DCDC_FLAG_RSTRT_SWTCH);
+    ADD_U64("MZD_DCDC_FLAG_CAPA_DCHRG", MZD_DCDC_FLAG_CAPA_DCHRG);
     ADD_U64("MZD_ISTOP_FLAG_READY", MZD_ISTOP_FLAG_READY);
     ADD_U64("MZD_ISTOP_FLAG_PT_READY", MZD_ISTOP_FLAG_PT_READY);
     ADD_U64("MZD_ISTOP_FLAG_DENY_BATT", MZD_ISTOP_FLAG_DENY_BATT);
@@ -677,6 +687,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_PT_VALID_STEERING_TORQUE", MZD_PT_VALID_STEERING_TORQUE);
     ADD_U64("MZD_PT_VALID_EPAS_POWER", MZD_PT_VALID_EPAS_POWER);
     ADD_U64("MZD_SIM_INJECT_GNSS_FIX", MZD_SIM_INJECT_GNSS_FIX);
+    ADD_U64("MZD_SIM_INJECT_ENERGY_ECONOMY", MZD_SIM_INJECT_ENERGY_ECONOMY);
     ADD_U64("MZD_GNSS_FIX_INVALID", MZD_GNSS_FIX_INVALID);
     ADD_U64("MZD_GNSS_FIX_GPS", MZD_GNSS_FIX_GPS);
     ADD_U64("MZD_GNSS_FIX_DGPS", MZD_GNSS_FIX_DGPS);
@@ -773,6 +784,11 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_evt_energy_economy", sizeof(struct mzd_evt_energy_economy));
     ADD_U64("off_eem_istop_flags", offsetof(struct mzd_evt_energy_economy, istop_flags));
     ADD_U64("off_eem_trip_reset_sync_mode", offsetof(struct mzd_evt_energy_economy, trip_reset_sync_mode));
+    ADD_U64("off_eem_dcdc_flags", offsetof(struct mzd_evt_energy_economy, dcdc_flags));
+    ADD_U64("off_eem_dcdc_out_u_rq", offsetof(struct mzd_evt_energy_economy, dcdc_out_u_rq));
+    ADD_U64("off_eem_dcdc_soc_chrg_over_u_rq", offsetof(struct mzd_evt_energy_economy, dcdc_soc_chrg_over_u_rq));
+    ADD_U64("off_eem_regen_ctl_stat", offsetof(struct mzd_evt_energy_economy, regen_ctl_stat));
+    ADD_U64("off_eem_reserved", offsetof(struct mzd_evt_energy_economy, _reserved));
     ADD_U64("sizeof_evt_maintenance", sizeof(struct mzd_evt_maintenance));
     ADD_U64("off_maint_ols_variant", offsetof(struct mzd_evt_maintenance, ols_variant));
     ADD_U64("sizeof_cmd_maintenance_action", sizeof(struct mzd_cmd_maintenance_action));
@@ -1303,7 +1319,9 @@ static void emit_hal_events(void) {
                    | MZD_EEM_VALID_IELOOP_FLOW | MZD_EEM_VALID_IELOOP_WARN
                    | MZD_EEM_VALID_ISTOP_STATE | MZD_EEM_VALID_ISTOP_READINESS
                    | MZD_EEM_VALID_CYL_DEACT | MZD_EEM_VALID_UNITS
-                   | MZD_EEM_VALID_EQUIP_FLAGS | MZD_EEM_VALID_OIL_DETERIOR;
+                   | MZD_EEM_VALID_EQUIP_FLAGS | MZD_EEM_VALID_OIL_DETERIOR
+                   | MZD_EEM_VALID_DCDC | MZD_EEM_VALID_REGEN_EQUIP
+                   | MZD_EEM_VALID_FUEL_EQUIP;
     eem.odo_pulse_total = 25000u;
     eem.fuel_pulse_total = 1750u;
     eem.cluster_avg_fuel_raw = 793u;
@@ -1324,11 +1342,15 @@ static void emit_hal_events(void) {
     eem.cyl_state = 2u;
     eem.dist_unit_cfg = 2u;
     eem.fuel_unit_cfg = 1u;
-    eem.regen_type = 1u;
+    eem.regen_type = 2u;
     eem.bisg_type = 0u;
     eem.fuel_type = 1u;
     eem.oil_deteriorate_lvl = 8u;
     eem.trip_reset_sync_mode = 1u;
+    eem.dcdc_flags = (uint8_t)(MZD_DCDC_FLAG_CTL_START | MZD_DCDC_FLAG_DIR_CNNCT_RLY);
+    eem.dcdc_out_u_rq = 170u;
+    eem.dcdc_soc_chrg_over_u_rq = 31u;
+    eem.regen_ctl_stat = 2u;
     emit_hal_frame("evt_energy_economy", MZD_OP_EVT_ENERGY_ECONOMY, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&eem, sizeof(eem));
 
@@ -1597,6 +1619,25 @@ static void emit_hal_commands(void) {
     buf_append(p, sizeof(p), &pos, &sgf, sizeof(sgf));
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_NMEA_SENTENCE, "$GPHDT,180.2,T*3E");
     emit_hal_frame("cmd_sim_inject_gnss_fix", MZD_OP_CMD_SIM_INJECT, cack, 0u, 48u, p, pos);
+
+    /* 0x0F00 CmdSimInject (EnergyEconomy variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr she = { MZD_SIM_INJECT_ENERGY_ECONOMY, { 0u, 0u, 0u } };
+    struct mzd_evt_energy_economy seem;
+    memset(&seem, 0, sizeof(seem));
+    seem.valid_mask = MZD_EEM_VALID_DCDC | MZD_EEM_VALID_REGEN_EQUIP
+                    | MZD_EEM_VALID_FUEL_EQUIP | MZD_EEM_VALID_EQUIP_FLAGS
+                    | MZD_EEM_VALID_IELOOP_WARN;
+    seem.cap_soc_pct_warn = 68u;
+    seem.regen_type = 2u;
+    seem.fuel_type = 1u;
+    seem.dcdc_flags = (uint8_t)MZD_DCDC_FLAG_CTL_START;
+    seem.dcdc_out_u_rq = 160u;
+    seem.dcdc_soc_chrg_over_u_rq = 17u;
+    seem.regen_ctl_stat = 1u;
+    buf_append(p, sizeof(p), &pos, &she, sizeof(she));
+    buf_append(p, sizeof(p), &pos, &seem, sizeof(seem));
+    emit_hal_frame("cmd_sim_inject_energy_economy", MZD_OP_CMD_SIM_INJECT, cack, 0u, 49u, p, pos);
 }
 
 int main(int argc, char **argv) {
@@ -2457,6 +2498,26 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_EEM_VALID_OIL_DETERIOR",
             u64::from(EEM_VALID_OIL_DETERIOR),
         ),
+        ("MZD_EEM_VALID_DCDC", u64::from(EEM_VALID_DCDC)),
+        (
+            "MZD_EEM_VALID_REGEN_EQUIP",
+            u64::from(EEM_VALID_REGEN_EQUIP),
+        ),
+        ("MZD_EEM_VALID_FUEL_EQUIP", u64::from(EEM_VALID_FUEL_EQUIP)),
+        (
+            "MZD_DCDC_FLAG_FORCED_TERM",
+            u64::from(DCDC_FLAG_FORCED_TERM),
+        ),
+        ("MZD_DCDC_FLAG_CTL_START", u64::from(DCDC_FLAG_CTL_START)),
+        (
+            "MZD_DCDC_FLAG_DIR_CNNCT_RLY",
+            u64::from(DCDC_FLAG_DIR_CNNCT_RLY),
+        ),
+        (
+            "MZD_DCDC_FLAG_RSTRT_SWTCH",
+            u64::from(DCDC_FLAG_RSTRT_SWTCH),
+        ),
+        ("MZD_DCDC_FLAG_CAPA_DCHRG", u64::from(DCDC_FLAG_CAPA_DCHRG)),
         ("MZD_ISTOP_FLAG_READY", u64::from(ISTOP_FLAG_READY)),
         ("MZD_ISTOP_FLAG_PT_READY", u64::from(ISTOP_FLAG_PT_READY)),
         ("MZD_ISTOP_FLAG_DENY_BATT", u64::from(ISTOP_FLAG_DENY_BATT)),
@@ -2643,6 +2704,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ),
         ("MZD_PT_VALID_EPAS_POWER", u64::from(PT_VALID_EPAS_POWER)),
         ("MZD_SIM_INJECT_GNSS_FIX", 14),
+        ("MZD_SIM_INJECT_ENERGY_ECONOMY", 15),
         ("MZD_GNSS_FIX_INVALID", GnssFixQuality::Invalid as u64),
         ("MZD_GNSS_FIX_GPS", GnssFixQuality::Gps as u64),
         ("MZD_GNSS_FIX_DGPS", GnssFixQuality::Dgps as u64),
@@ -2806,6 +2868,11 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_evt_energy_economy", 48),
         ("off_eem_istop_flags", 22),
         ("off_eem_trip_reset_sync_mode", 39),
+        ("off_eem_dcdc_flags", 40),
+        ("off_eem_dcdc_out_u_rq", 41),
+        ("off_eem_dcdc_soc_chrg_over_u_rq", 42),
+        ("off_eem_regen_ctl_stat", 43),
+        ("off_eem_reserved", 44),
         ("sizeof_evt_maintenance", 24),
         ("off_maint_ols_variant", 12),
         ("sizeof_cmd_maintenance_action", 8),
@@ -3403,7 +3470,10 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 | EEM_VALID_CYL_DEACT
                 | EEM_VALID_UNITS
                 | EEM_VALID_EQUIP_FLAGS
-                | EEM_VALID_OIL_DETERIOR,
+                | EEM_VALID_OIL_DETERIOR
+                | EEM_VALID_DCDC
+                | EEM_VALID_REGEN_EQUIP
+                | EEM_VALID_FUEL_EQUIP,
             odo_pulse_total: 25_000,
             fuel_pulse_total: 1_750,
             cluster_avg_fuel_raw: 793,
@@ -3426,11 +3496,15 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             cyl_state: 2,
             dist_unit_cfg: 2,
             fuel_unit_cfg: 1,
-            regen_type: 1,
+            regen_type: 2,
             bisg_type: 0,
             fuel_type: 1,
             oil_deteriorate_lvl: 8,
             trip_reset_sync_mode: 1,
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+            dcdc_out_u_rq: 170,
+            dcdc_soc_chrg_over_u_rq: 31,
+            regen_ctl_stat: 2,
         })),
     );
     assert_frame_parity(
@@ -3844,6 +3918,26 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 heading_mdeg: None,
                 hdop_e2: Some(95),
                 nmea_sentences: vec!["$GPHDT,180.2,T*3E".to_owned()],
+            })),
+        ),
+        (
+            "cmd_sim_inject_energy_economy",
+            49,
+            true,
+            HalCommand::SimInject(SimInject::EnergyEconomy(EnergyEconomyEvent {
+                valid_mask: EEM_VALID_DCDC
+                    | EEM_VALID_REGEN_EQUIP
+                    | EEM_VALID_FUEL_EQUIP
+                    | EEM_VALID_EQUIP_FLAGS
+                    | EEM_VALID_IELOOP_WARN,
+                cap_soc_pct_warn: 68,
+                regen_type: 2,
+                fuel_type: 1,
+                dcdc_flags: DCDC_FLAG_CTL_START,
+                dcdc_out_u_rq: 160,
+                dcdc_soc_chrg_over_u_rq: 17,
+                regen_ctl_stat: 1,
+                ..EnergyEconomyEvent::default()
             })),
         ),
     ];

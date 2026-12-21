@@ -362,6 +362,7 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_USB_BUNDLE     12u
 #define MZD_SIM_INJECT_POWERTRAIN     13u
 #define MZD_SIM_INJECT_GNSS_FIX       14u
+#define MZD_SIM_INJECT_ENERGY_ECONOMY 15u
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -575,8 +576,18 @@ struct mzd_input_event {
 #define MZD_EEM_VALID_ISTOP_STATE     (1u << 7)  /* 0x0108 (mask=0x01) payload[1..6] siss_status, engine_state, lamps */
 #define MZD_EEM_VALID_ISTOP_READINESS (1u << 8)  /* 0x0159 + 0x0108 (mask=0x01) readiness/inhibit bitmask */
 #define MZD_EEM_VALID_CYL_DEACT       (1u << 9)  /* 0x0175 b1:0xD802 cyl_state */
-#define MZD_EEM_VALID_EQUIP_FLAGS     (1u << 10) /* 0x0123 BF10 + 0x0121 regen_type, bisg_type, fuel_type */
+#define MZD_EEM_VALID_EQUIP_FLAGS     (1u << 10) /* Legacy union: set whenever REGEN_EQUIP or FUEL_EQUIP is set */
 #define MZD_EEM_VALID_OIL_DETERIOR    (1u << 11) /* 0x011E (mask=0x02) payload[6] oil_deteriorate_lvl */
+#define MZD_EEM_VALID_DCDC            (1u << 12) /* 0x0153 (CAN 0x20A) DC-DC converter / bypass relay / 12V cap */
+#define MZD_EEM_VALID_REGEN_EQUIP     (1u << 13) /* regen_type/bisg_type known (0x0123 BF10, hw-prefs, or passive i-ELOOP proof) */
+#define MZD_EEM_VALID_FUEL_EQUIP      (1u << 14) /* fuel_type known (0x0121 or 0x0123 C103; Stock svcjcieem i-stop gating) */
+
+/* EvtEnergyEconomy::dcdc_flags bitmask (uint8_t, 0x0153 CAN 0x20A) */
+#define MZD_DCDC_FLAG_FORCED_TERM     (1u << 0)  /* 0x0153 b0 p[2] DcdcForcedTermination_B_Rq */
+#define MZD_DCDC_FLAG_CTL_START       (1u << 1)  /* 0x0153 b1 p[3] DcdcCtlStrt_B_Rq (0=standby/off, 1=active) */
+#define MZD_DCDC_FLAG_DIR_CNNCT_RLY   (1u << 2)  /* 0x0153 b2 p[4] DirCnnctRlyCtl_B_Rq (1=bypass closed, 0=EDLC/DC-DC) */
+#define MZD_DCDC_FLAG_RSTRT_SWTCH     (1u << 3)  /* 0x0153 b3 p[5] RstrtSwtchCtl_B_Rq */
+#define MZD_DCDC_FLAG_CAPA_DCHRG      (1u << 4)  /* 0x0153 b5 p[7] CapaDchrg_B_RqSoc */
 
 /* EvtEnergyEconomy::istop_flags bitmask (uint16_t) */
 #define MZD_ISTOP_FLAG_READY          (1u << 0)  /* 0x0159 b11 iStpReady_Rq */
@@ -871,12 +882,16 @@ struct mzd_evt_energy_economy {
     uint8_t  cyl_state;             /* 32     0x0175 b1+2 CylState (0=NONE,1=0_4,2=2_4,3=4_4) */
     uint8_t  dist_unit_cfg;         /* 33     0x0124 payload[3] DistncUnitCnfg_D_Init (0..=2) */
     uint8_t  fuel_unit_cfg;         /* 34     0x0134 payload[13] (b11) AVGFUELUNITCNFG_D_INIT */
-    uint8_t  regen_type;            /* 35     0x0123 BF10 payload[2] REGEN_Types (0=none, >0=i-ELOOP) */
+    uint8_t  regen_type;            /* 35     0x0123 BF10 payload[2] REGEN_Types (0=none, 2=i-ELOOP per Stock svcjcieem) */
     uint8_t  bisg_type;             /* 36     0x0123 BF10 payload[13] BISG_Types */
-    uint8_t  fuel_type;             /* 37     0x0121 payload[1] / 0x0123 C103 payload[5] FuelType_Delivery */
+    uint8_t  fuel_type;             /* 37     0x0121 payload[1] / 0x0123 C103 payload[5] FuelType_Delivery (10|11=i-stop) */
     uint8_t  oil_deteriorate_lvl;   /* 38     0x011E (mask=0x02) payload[6] EEM_OIL_DETERIORATE_LEVEL */
     uint8_t  trip_reset_sync_mode;  /* 39     0x0139 payload[11] CstmzStat_Trip_Rst_Mde (0..=2) */
-    uint8_t  _reserved[8];          /* 40..48 zero-filled */
+    uint8_t  dcdc_flags;            /* 40     MZD_DCDC_FLAG_* (0x0153 bits 0..3, 5) */
+    uint8_t  dcdc_out_u_rq;         /* 41     0x0153 b4 p[6] DcdcOut_U_Rq (100..=180 live; 0xFF SNA; 0 unset) */
+    uint8_t  dcdc_soc_chrg_over_u_rq;/* 42    0x0153 b10 p[12] DcdcSocChrgOver_U_Rq (17=12V recovery cap, 31=25V regen) */
+    uint8_t  regen_ctl_stat;        /* 43     0x0112 (mask=0x02) p[1] RegenCtlStat_D_Actl (0=off, 1=standby, 2=active regen) */
+    uint8_t  _reserved[4];          /* 44..48 zero-filled */
 };
 
 struct mzd_evt_maintenance {
@@ -1171,7 +1186,11 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, cluster_avg_fuel_raw) 
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, istop_flags) == 22, "eem istop_flags offset must be 22");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, regen_bar_lvl) == 24, "eem regen_bar_lvl offset must be 24");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, trip_reset_sync_mode) == 39, "eem trip_reset_sync_mode offset must be 39");
-MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, _reserved) == 40, "eem _reserved offset must be 40");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, dcdc_flags) == 40, "eem dcdc_flags offset must be 40");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, dcdc_out_u_rq) == 41, "eem dcdc_out_u_rq offset must be 41");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, dcdc_soc_chrg_over_u_rq) == 42, "eem dcdc_soc_chrg_over_u_rq offset must be 42");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, regen_ctl_stat) == 43, "eem regen_ctl_stat offset must be 43");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, _reserved) == 44, "eem _reserved offset must be 44");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_maintenance) == 24, "mzd_evt_maintenance must be 24 bytes");
 MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_maintenance) == 4, "mzd_evt_maintenance align must be 4");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_maintenance, oil_deterioration_pct) == 4, "maint oil_deterioration_pct offset must be 4");

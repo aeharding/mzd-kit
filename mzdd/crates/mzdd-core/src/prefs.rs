@@ -43,6 +43,11 @@ pub struct HwPrefs {
     /// `None` (unknown/legacy), `Some(true)` (HUD-equipped car -> pre-enable on cold boot),
     /// `Some(false)` (non-HUD car -> stay fail-closed with zero `0x0145` TX).
     pub hud_equipped: Option<bool>,
+    /// Persisted Mazda i-ELOOP equipment state observed passively from `0x0123 BF10`, `0x0153`,
+    /// `0x0112`, `0x0147`, or `0x0149`: `None` (unknown/legacy), `Some(true)` (i-ELOOP equipped
+    /// -> pre-seed `regen_type = 2` + `EEM_VALID_REGEN_EQUIP` on cold boot), `Some(false)`
+    /// (explicit `0x0123 BF10 regen_type == 0` non-i-ELOOP car).
+    pub ieloop_equipped: Option<bool>,
     pub eq: BTreeMap<AudioEqParam, i8>,
 }
 
@@ -73,6 +78,7 @@ impl Default for HwPrefs {
             music_muted: false,
             camera_ever_detected: false,
             hud_equipped: None,
+            ieloop_equipped: None,
             eq,
         }
     }
@@ -131,6 +137,17 @@ impl HwPrefs {
             }
             None => {
                 let _ = writeln!(out, "hud_equipped=none");
+            }
+        }
+        match self.ieloop_equipped {
+            Some(true) => {
+                let _ = writeln!(out, "ieloop_equipped=1");
+            }
+            Some(false) => {
+                let _ = writeln!(out, "ieloop_equipped=0");
+            }
+            None => {
+                let _ = writeln!(out, "ieloop_equipped=none");
             }
         }
         for (&param, &val) in &self.eq {
@@ -217,6 +234,12 @@ impl HwPrefs {
                     "1" | "true" => prefs.hud_equipped = Some(true),
                     "0" | "false" => prefs.hud_equipped = Some(false),
                     "none" => prefs.hud_equipped = None,
+                    _ => {}
+                },
+                "ieloop_equipped" => match val {
+                    "1" | "true" => prefs.ieloop_equipped = Some(true),
+                    "0" | "false" => prefs.ieloop_equipped = Some(false),
+                    "none" => prefs.ieloop_equipped = None,
                     _ => {}
                 },
                 "eq_bass" => parse_eq(&mut prefs.eq, AudioEqParam::Bass, val),
@@ -470,6 +493,7 @@ mod tests {
             music_muted: true,
             camera_ever_detected: true,
             hud_equipped: Some(true),
+            ieloop_equipped: Some(true),
             ..HwPrefs::default()
         };
         prefs.eq.insert(AudioEqParam::Bass, -3);
@@ -483,17 +507,23 @@ mod tests {
         assert_eq!(loaded, prefs);
         assert!(loaded.camera_ever_detected);
         assert_eq!(loaded.hud_equipped, Some(true));
+        assert_eq!(loaded.ieloop_equipped, Some(true));
 
-        // Explicit hud_equipped=0 and legacy hw-prefs.cfg without `camera_ever_detected` or
-        // `hud_equipped` decode cleanly (false / None).
+        // Explicit hud_equipped/ieloop_equipped values and legacy hw-prefs.cfg without them
+        // decode cleanly (false / None).
         let legacy = HwPrefs::decode("version=1\nday_pct=70\n", 63);
         assert!(!legacy.camera_ever_detected);
         assert_eq!(legacy.hud_equipped, None);
+        assert_eq!(legacy.ieloop_equipped, None);
         assert_eq!(legacy.day_pct, 70);
-        let no_hud = HwPrefs::decode("version=1\nhud_equipped=0\n", 63);
+        let no_hud = HwPrefs::decode("version=1\nhud_equipped=0\nieloop_equipped=false\n", 63);
         assert_eq!(no_hud.hud_equipped, Some(false));
-        let unk_hud = HwPrefs::decode("version=1\nhud_equipped=none\n", 63);
+        assert_eq!(no_hud.ieloop_equipped, Some(false));
+        let yes_ieloop = HwPrefs::decode("version=1\nieloop_equipped=true\n", 63);
+        assert_eq!(yes_ieloop.ieloop_equipped, Some(true));
+        let unk_hud = HwPrefs::decode("version=1\nhud_equipped=none\nieloop_equipped=none\n", 63);
         assert_eq!(unk_hud.hud_equipped, None);
+        assert_eq!(unk_hud.ieloop_equipped, None);
 
         // Corrupt out-of-range values clamp safely, while any representable u16 screen-off timeout is preserved!
         let corrupt = HwPrefs::decode(

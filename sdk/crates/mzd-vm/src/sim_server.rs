@@ -14,18 +14,23 @@ use mzd_protocol::{
     AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AckStatus, AudioEqParam, AudioStream,
     BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
     BluetoothDevice, CAM_SHM_FILE, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
-    CameraSignalState, CapabilitySupport, DRM_YIELD_TIMEOUT_MS, DrmYieldReason, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS,
-    GnssFixObservation, GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck,
-    HalCommand, HalConn, HalEvent, HalFrame, HalHello, HalServer, HudGuidanceSource,
-    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
-    INPUT_SOCK_FILE, IgnitionState, InputKind, InputPhase, InputServer, InterlockBlock,
-    MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MaintenanceActionKind, MzdFlags, MzdInputEvent,
-    NightModePolicy, PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand,
-    ReverseSource, STATE_SHM_FILE, STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter,
-    StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear,
-    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
-    VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent, endpoint_path,
+    CameraSignalState, CapabilitySupport, DCDC_FLAG_CTL_START, DRM_YIELD_TIMEOUT_MS,
+    DrmYieldReason, EEM_VALID_CLUSTER_AVG, EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS,
+    EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
+    EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, EnergyEconomyEvent,
+    GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
+    GUEST_QUIESCE_BUDGET_MS, GnssFixObservation, GuestStorageBacking, GuestStorageInfo,
+    HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalHello,
+    HalServer, HudGuidanceSource, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, IgnitionState, InputKind,
+    InputPhase, InputServer, InterlockBlock, MAINT_VALID_FUEL_TYPE, MAINT_VALID_OIL_DTR_PCT,
+    MAINT_VALID_OLS_VARIANT, MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MaintenanceActionKind,
+    MaintenanceEvent, MzdFlags, MzdInputEvent, NightModePolicy, PROMPT_MIN_VOLUME, PowerPhase,
+    PowertrainTelemetry, ProtocolError, RadioBand, ReverseSource, STATE_SHM_FILE, STICKY_LATCH_MS,
+    ShutdownReason, SimInject, StateShmWriter, StateSnapshot, TimeObservation, TimeSource,
+    UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    brightness_step_to_percent, endpoint_path,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -247,9 +252,55 @@ struct ApiMockState {
     time_observations: BTreeMap<TimeSource, TimeObservation>,
     powertrain: PowertrainTelemetry,
     gnss_fix: Option<GnssFixObservation>,
+    energy_economy: EnergyEconomyEvent,
+    maintenance: MaintenanceEvent,
     hud_owner: Option<HudGuidanceSource>,
     vehicle_settings: BTreeMap<VehicleSettingKey, VehicleSettingValue>,
     input_seq: u32,
+}
+
+fn default_sim_energy_economy() -> EnergyEconomyEvent {
+    // Realistic US 2016 Mazda3 Grand Touring: i-ELOOP equipped (`regen_type = 2`), no i-stop
+    // (`fuel_type = 1`), `0x0153` DC-DC active (`ctl_start = true`, `dir_rly = false` EDLC active,
+    // `dcdc_out_u_rq = 160`, `dcdc_soc_chrg_over_u_rq = 31` full 25 V regen unlocked).
+    EnergyEconomyEvent {
+        valid_mask: EEM_VALID_CLUSTER_AVG
+            | EEM_VALID_UNITS
+            | EEM_VALID_IELOOP_BARS
+            | EEM_VALID_IELOOP_TOTALS
+            | EEM_VALID_IELOOP_FLOW
+            | EEM_VALID_IELOOP_WARN
+            | EEM_VALID_EQUIP_FLAGS
+            | EEM_VALID_DCDC
+            | EEM_VALID_REGEN_EQUIP
+            | EEM_VALID_FUEL_EQUIP,
+        cluster_avg_fuel_raw: 793,
+        elec_load_iel_raw: 420,
+        cap_charge_bar_lvl: 4,
+        cap_to_elec_active: 1,
+        energy_flow_state: 1,
+        cap_soc_level: 5,
+        cap_soc_pct_warn: 72,
+        dist_unit_cfg: 2,
+        fuel_unit_cfg: 1,
+        regen_type: 2,
+        fuel_type: 1,
+        dcdc_flags: DCDC_FLAG_CTL_START,
+        dcdc_out_u_rq: 160,
+        dcdc_soc_chrg_over_u_rq: 31,
+        regen_ctl_stat: 1,
+        ..EnergyEconomyEvent::default()
+    }
+}
+
+fn default_sim_maintenance() -> MaintenanceEvent {
+    MaintenanceEvent {
+        valid_mask: MAINT_VALID_OIL_DTR_PCT | MAINT_VALID_FUEL_TYPE | MAINT_VALID_OLS_VARIANT,
+        oil_deterioration_pct: 80,
+        fuel_type: 1,
+        ols_variant: 1,
+        ..MaintenanceEvent::default()
+    }
 }
 
 fn default_sim_vehicle_settings() -> BTreeMap<VehicleSettingKey, VehicleSettingValue> {
@@ -433,6 +484,8 @@ impl ApiMockState {
             time_observations: BTreeMap::new(),
             powertrain: PowertrainTelemetry::default(),
             gnss_fix: None,
+            energy_economy: default_sim_energy_economy(),
+            maintenance: default_sim_maintenance(),
             hud_owner: None,
             vehicle_settings: default_sim_vehicle_settings(),
             input_seq: 0,
@@ -1600,13 +1653,14 @@ impl ApiMockState {
                         )
                     } else if is_write
                         && (self.speed_kph_x10 > 0
+                            || self.ignition != IgnitionState::Run
                             || !self.acc_on
                             || self.stealth_dark
                             || self.quiescing)
                     {
                         err_ack(
                             AckStatus::BlockedByInterlock,
-                            "maintenance write requires parked ACC-ON active state",
+                            "maintenance write requires parked IG-ON active state",
                         )
                     } else if let Err(reason) = act.validate() {
                         err_ack(AckStatus::InvalidValue, reason)
@@ -1723,6 +1777,15 @@ impl ApiMockState {
                 }
                 out.healthy_state = Some(true);
                 self.log(now_ms, "guest", &format!("CmdGuestReady caps=0x{caps:08X}"));
+                if (caps & GUEST_CAP_EXTENDED_TELEMETRY) != 0 {
+                    if !self.energy_economy.is_empty() {
+                        out.unicast
+                            .push(HalEvent::EnergyEconomy(self.energy_economy));
+                    }
+                    if !self.maintenance.is_empty() {
+                        out.unicast.push(HalEvent::Maintenance(self.maintenance));
+                    }
+                }
                 self.evaluate_drm_failover(now_ms, &mut out);
                 ok_ack("normal mode signaled", false)
             }
@@ -2077,6 +2140,13 @@ impl ApiMockState {
                 }
                 self.gnss_fix = Some(fix.clone());
                 out.broadcast.push(HalEvent::GnssFix(fix));
+                ok_ack("sim injected", false)
+            }
+            SimInject::EnergyEconomy(ev) => {
+                self.energy_economy = ev;
+                if !ev.is_empty() {
+                    out.broadcast.push(HalEvent::EnergyEconomy(ev));
+                }
                 ok_ack("sim injected", false)
             }
         }
@@ -2896,5 +2966,139 @@ mod tests {
             190,
         );
         assert_eq!(ack_rev.status, AckStatus::InhibitedByReverse);
+    }
+
+    #[test]
+    fn wave30_sim_server_energy_economy_defaults_inject_and_maint_ig_on_interlock() {
+        use mzd_protocol::{
+            DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS,
+            EEM_VALID_FUEL_EQUIP, EEM_VALID_REGEN_EQUIP, GUEST_CAP_EXTENDED_TELEMETRY,
+            MAINT_ACTION_POLL_ENGINE_CONF, MAINT_ACTION_RESET_OIL_DETERIORATION, MaintenanceAction,
+        };
+
+        let dir = std::env::temp_dir().join(format!("mzd-vm-w30-sim-test-{}", std::process::id()));
+        let mut st = ApiMockState::new(dir);
+
+        // 1. CmdGuestReady WITHOUT GUEST_CAP_EXTENDED_TELEMETRY emits zero Eco/Maintenance events.
+        let (ack_legacy, step_legacy) =
+            st.handle_command(HalCommand::GuestReady { caps: 0x0003 }, 1, None, 100);
+        assert_eq!(ack_legacy.status, AckStatus::Ok);
+        assert!(
+            !step_legacy
+                .unicast
+                .iter()
+                .any(|e| matches!(e, HalEvent::EnergyEconomy(_) | HalEvent::Maintenance(_))),
+            "legacy guest must not receive extended telemetry"
+        );
+
+        // 2. CmdGuestReady WITH GUEST_CAP_EXTENDED_TELEMETRY unicasts realistic US Mazda3 default!
+        let (ack_ext, step_ext) = st.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            2,
+            None,
+            110,
+        );
+        assert_eq!(ack_ext.status, AckStatus::Ok);
+        let eem = step_ext
+            .unicast
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::EnergyEconomy(v) => Some(*v),
+                _ => None,
+            })
+            .expect("opt-in guest must receive default US Mazda3 EvtEnergyEconomy");
+        assert_eq!(eem.ieloop_equipped(), Some(true));
+        assert_eq!(eem.istop_equipped(), Some(false));
+        assert!(eem.dcdc_valid());
+        assert_eq!(eem.dcdc_ctl_start(), Some(true));
+        assert_eq!(eem.dcdc_direct_connect_relay(), Some(false));
+        assert!(!eem.dcdc_charging_12v_recovery());
+        assert!(
+            step_ext
+                .unicast
+                .iter()
+                .any(|e| matches!(e, HalEvent::Maintenance(_))),
+            "opt-in guest must receive default EvtMaintenance"
+        );
+
+        // 3. SimInject::EnergyEconomy updates cached snapshot and broadcasts 0x0153 changes.
+        let injected = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC
+                | EEM_VALID_REGEN_EQUIP
+                | EEM_VALID_FUEL_EQUIP
+                | EEM_VALID_EQUIP_FLAGS,
+            regen_type: 2,
+            fuel_type: 1,
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+            dcdc_out_u_rq: 171,
+            dcdc_soc_chrg_over_u_rq: 17,
+            ..EnergyEconomyEvent::default()
+        };
+        let (ack_inj, step_inj) = st.handle_command(
+            HalCommand::SimInject(SimInject::EnergyEconomy(injected)),
+            2,
+            None,
+            120,
+        );
+        assert_eq!(ack_inj.status, AckStatus::Ok);
+        assert!(
+            step_inj
+                .broadcast
+                .iter()
+                .any(|e| matches!(e, HalEvent::EnergyEconomy(v) if *v == injected))
+        );
+        assert!(st.energy_economy.dcdc_charging_12v_recovery());
+        assert_eq!(st.energy_economy.dcdc_direct_connect_relay(), Some(true));
+
+        // 4. CmdMaintenanceAction writes require IgnitionState::Run; PollEngineConf stays allowed!
+        for blocked_ign in [IgnitionState::Off, IgnitionState::Acc, IgnitionState::Start] {
+            st.ignition = blocked_ign;
+            let (ack_w, _) = st.handle_command(
+                HalCommand::MaintenanceAction(MaintenanceAction {
+                    action: MAINT_ACTION_RESET_OIL_DETERIORATION,
+                    value_u8: 0,
+                    distance_u32: 0,
+                }),
+                2,
+                None,
+                130,
+            );
+            assert_eq!(
+                ack_w.status,
+                AckStatus::BlockedByInterlock,
+                "SimServer maintenance write must fail closed in {blocked_ign:?}"
+            );
+            let (ack_p, _) = st.handle_command(
+                HalCommand::MaintenanceAction(MaintenanceAction {
+                    action: MAINT_ACTION_POLL_ENGINE_CONF,
+                    value_u8: 0,
+                    distance_u32: 0,
+                }),
+                2,
+                None,
+                135,
+            );
+            assert_eq!(
+                ack_p.status,
+                AckStatus::Ok,
+                "SimServer PollEngineConf must stay allowed in {blocked_ign:?}"
+            );
+        }
+
+        // Parked IG-ON succeeds!
+        st.ignition = IgnitionState::Run;
+        let (ack_ok, _) = st.handle_command(
+            HalCommand::MaintenanceAction(MaintenanceAction {
+                action: MAINT_ACTION_RESET_OIL_DETERIORATION,
+                value_u8: 0,
+                distance_u32: 0,
+            }),
+            2,
+            None,
+            140,
+        );
+        assert_eq!(ack_ok.status, AckStatus::Ok);
     }
 }

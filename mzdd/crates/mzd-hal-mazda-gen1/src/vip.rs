@@ -91,6 +91,7 @@ pub const MSG_VBS_READY: u16 = 0x0144;
 pub const MSG_HUD_NAV_DISPLAY: u16 = 0x0145;
 pub const MSG_IELOOP_BARS: u16 = 0x0147;
 pub const MSG_IELOOP_TOTALS: u16 = 0x0149;
+pub const MSG_DCDC_CONTROL: u16 = 0x0153;
 pub const MSG_HUD_LANE_TSR: u16 = 0x0156;
 pub const MSG_PCM_WARNING_STATUS_2: u16 = 0x0157;
 pub const MSG_SISS_GROUP: u16 = 0x0159;
@@ -1478,6 +1479,59 @@ impl RegenControlFrame {
     }
 }
 
+/// Decoded Mazda Gen-1 Public CAN `0x0153` (`MSG_DCDC_CONTROL`, CAN `0x20A`, 13 B with
+/// 2-byte continuation mask `[0xFF, 0x0F]` -> 11 × 1-byte fields `bit 0..=10`).
+///
+/// Verified against `vip.bin @ 0x0ea5a0..0x0ea61d`, `libjcimod_vwm.so .rodata 0x218eb..0x21eb6`,
+/// and `1,947` live real-car frames (`car_vip_corpus.txt`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DcdcControlFrame {
+    pub forced_termination: Option<bool>,
+    pub dcdc_ctl_start: Option<bool>,
+    pub dir_cnnct_rly: Option<bool>,
+    pub rstrt_swtch_ctl: Option<bool>,
+    pub dcdc_out_u_rq: Option<u8>,
+    pub capa_dchrg_rq: Option<bool>,
+    pub dcdc_soc_chrg_over_u_rq: Option<u8>,
+}
+
+impl DcdcControlFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+        if mask == 0 {
+            return None;
+        }
+        let mut out = Self::default();
+        for bit in 0u16..11 {
+            if (mask & (1u16 << bit)) != 0 {
+                let val = *payload.get(idx)?;
+                idx += 1;
+                match bit {
+                    0 => out.forced_termination = decode_amp_bool_flag(val),
+                    1 => out.dcdc_ctl_start = decode_amp_bool_flag(val),
+                    2 => out.dir_cnnct_rly = decode_amp_bool_flag(val),
+                    3 => out.rstrt_swtch_ctl = decode_amp_bool_flag(val),
+                    4 => out.dcdc_out_u_rq = (val != 0xff).then_some(val),
+                    5 => out.capa_dchrg_rq = decode_amp_bool_flag(val),
+                    10 => out.dcdc_soc_chrg_over_u_rq = (val != 0xff).then_some(val),
+                    _ => {}
+                }
+            }
+        }
+        if out.forced_termination.is_none()
+            && out.dcdc_ctl_start.is_none()
+            && out.dir_cnnct_rly.is_none()
+            && out.rstrt_swtch_ctl.is_none()
+            && out.dcdc_out_u_rq.is_none()
+            && out.capa_dchrg_rq.is_none()
+            && out.dcdc_soc_chrg_over_u_rq.is_none()
+        {
+            return None;
+        }
+        Some(out)
+    }
+}
+
 /// Decoded Mazda Gen-1 Public CAN `0x0108` (`MSG_EATC_SIS_GROUP`, strictly `mask=0x01` 8 B SISS).
 ///
 /// Explicitly ignores `mask == 0x02` (`len = 9`) EATC HVAC frames.
@@ -2668,6 +2722,21 @@ impl VipLinkState {
                         svd_fuel_ieloop_raw: tot.svd_fuel_ieloop_raw,
                         regen_power_iel_raw: tot.regen_power_iel_raw,
                         elec_load_iel_raw: tot.elec_load_iel_raw,
+                        is_continuous_tick: true,
+                        ..EcoBusDelta::default()
+                    }));
+                }
+            }
+            MSG_DCDC_CONTROL => {
+                if let Some(dcdc) = DcdcControlFrame::decode(p) {
+                    out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
+                        dcdc_forced_term: dcdc.forced_termination,
+                        dcdc_ctl_start: dcdc.dcdc_ctl_start,
+                        dcdc_dir_cnnct_rly: dcdc.dir_cnnct_rly,
+                        dcdc_rstrt_swtch: dcdc.rstrt_swtch_ctl,
+                        dcdc_out_u_rq: dcdc.dcdc_out_u_rq,
+                        dcdc_capa_dchrg: dcdc.capa_dchrg_rq,
+                        dcdc_soc_chrg_over_u_rq: dcdc.dcdc_soc_chrg_over_u_rq,
                         is_continuous_tick: true,
                         ..EcoBusDelta::default()
                     }));
@@ -6672,11 +6741,11 @@ mod tests {
                 &[0x03, 0xc1, 0x01, 0x02, 0x03, 0x02, 0x00, 0x01, 0x01],
                 1_620,
             ),
-            // 0x0123 0xBF10: regen_type=1, amp_type=1, bisg_type=0
+            // 0x0123 0xBF10: verbatim real-car corpus payload (regen_type=2 i-ELOOP, amp_type=2 Bose, bisg_type=0)
             (
                 MSG_GCC_TELEMETRY,
                 &[
-                    0x10, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x10, 0xbf, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
                     0x00,
                 ],
                 1_630,
@@ -6737,7 +6806,9 @@ mod tests {
             | EEM_VALID_CYL_DEACT
             | EEM_VALID_UNITS
             | EEM_VALID_EQUIP_FLAGS
-            | EEM_VALID_OIL_DETERIOR;
+            | EEM_VALID_OIL_DETERIOR
+            | mzd_protocol::EEM_VALID_REGEN_EQUIP
+            | mzd_protocol::EEM_VALID_FUEL_EQUIP;
         assert_eq!(eco.valid_mask, all_eem_bits);
         assert_eq!(eco.cluster_avg_fuel_raw, 793);
         assert_eq!(eco.svd_fuel_rate_raw, 32_500);
@@ -6759,7 +6830,9 @@ mod tests {
         );
         assert_eq!(eco.dist_unit_cfg, 2);
         assert_eq!(eco.fuel_unit_cfg, 0);
-        assert_eq!(eco.regen_type, 1);
+        assert_eq!(eco.regen_type, 2);
+        assert_eq!(eco.ieloop_equipped(), Some(true));
+        assert_eq!(eco.istop_equipped(), Some(false));
         assert_eq!(eco.bisg_type, 0);
         assert_eq!(
             eco.fuel_type, 1,
@@ -7452,5 +7525,161 @@ mod tests {
         );
         assert_eq!(ack_pol.status, AckStatus::DisabledByPolicy);
         assert!(out_pol.bus_tx.is_empty());
+    }
+
+    #[test]
+    fn wave30_dcdc_0153_real_car_corpus_replay_and_sparse_truncation() {
+        use mzd_protocol::{
+            HalEvent, DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_DCDC,
+            EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP,
+        };
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        // 1. Verbatim real-car corpus payload #1 (engine off): ff0f000000006b00000800001f
+        let p_off: [u8; 13] = [
+            0xff, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x6b, 0x00, 0x00, 0x08, 0x00, 0x00, 0x1f,
+        ];
+        let f_off = DcdcControlFrame::decode(&p_off).expect("decode real-car 0x0153 #1");
+        assert_eq!(f_off.forced_termination, Some(false));
+        assert_eq!(f_off.dcdc_ctl_start, Some(false));
+        assert_eq!(f_off.dir_cnnct_rly, Some(false));
+        assert_eq!(f_off.rstrt_swtch_ctl, Some(false));
+        assert_eq!(f_off.dcdc_out_u_rq, Some(107));
+        assert_eq!(f_off.capa_dchrg_rq, Some(false));
+        assert_eq!(f_off.dcdc_soc_chrg_over_u_rq, Some(31));
+
+        // 2. Verbatim real-car corpus payload #2 (cold idle, relay closed): ff0f00010100aa00000800001f
+        let p_run1: [u8; 13] = [
+            0xff, 0x0f, 0x00, 0x01, 0x01, 0x00, 0xaa, 0x00, 0x00, 0x08, 0x00, 0x00, 0x1f,
+        ];
+        let f_run1 = DcdcControlFrame::decode(&p_run1).expect("decode real-car 0x0153 #2");
+        assert_eq!(f_run1.forced_termination, Some(false));
+        assert_eq!(f_run1.dcdc_ctl_start, Some(true));
+        assert_eq!(f_run1.dir_cnnct_rly, Some(true));
+        assert_eq!(f_run1.rstrt_swtch_ctl, Some(false));
+        assert_eq!(f_run1.dcdc_out_u_rq, Some(170));
+        assert_eq!(f_run1.capa_dchrg_rq, Some(false));
+        assert_eq!(f_run1.dcdc_soc_chrg_over_u_rq, Some(31));
+
+        // 3. Verbatim real-car corpus payload #3 (dcdc_out_u_rq +1): ff0f00010100ab00000800001f
+        let p_run2: [u8; 13] = [
+            0xff, 0x0f, 0x00, 0x01, 0x01, 0x00, 0xab, 0x00, 0x00, 0x08, 0x00, 0x00, 0x1f,
+        ];
+        let f_run2 = DcdcControlFrame::decode(&p_run2).expect("decode real-car 0x0153 #3");
+        assert_eq!(f_run2.dcdc_ctl_start, Some(true));
+        assert_eq!(f_run2.dir_cnnct_rly, Some(true));
+        assert_eq!(f_run2.dcdc_out_u_rq, Some(171));
+        assert_eq!(f_run2.dcdc_soc_chrg_over_u_rq, Some(31));
+
+        // 4. 12 V battery recovery cap (`DcdcSocChrgOver_U_Rq == 17` = 0x11)
+        let p_recov: [u8; 13] = [
+            0xff, 0x0f, 0x00, 0x01, 0x00, 0x00, 0xa2, 0x00, 0x00, 0x08, 0x00, 0x00, 0x11,
+        ];
+        let f_recov = DcdcControlFrame::decode(&p_recov).expect("decode 12V recovery 0x0153");
+        assert_eq!(f_recov.dcdc_ctl_start, Some(true));
+        assert_eq!(f_recov.dir_cnnct_rly, Some(false));
+        assert_eq!(f_recov.dcdc_out_u_rq, Some(162));
+        assert_eq!(f_recov.dcdc_soc_chrg_over_u_rq, Some(17));
+
+        // 5. Sparse single-byte & 2-byte continuation sub-masks work accurately!
+        // Single-byte mask 0x16 = bits 1, 2, 4 (`ctl_start=1, dir_rly=0, out_u=164`).
+        let f_sparse1 =
+            DcdcControlFrame::decode(&[0x16, 0x01, 0x00, 0xa4]).expect("sparse 1B mask");
+        assert_eq!(f_sparse1.dcdc_ctl_start, Some(true));
+        assert_eq!(f_sparse1.dir_cnnct_rly, Some(false));
+        assert_eq!(f_sparse1.dcdc_out_u_rq, Some(164));
+        assert_eq!(f_sparse1.dcdc_soc_chrg_over_u_rq, None);
+
+        // 2-byte cont mask `[0x80, 0x08]` -> bit 10 (`DcdcSocChrgOver_U_Rq = 17`) only.
+        let f_sparse2 = DcdcControlFrame::decode(&[0x80, 0x08, 0x11]).expect("sparse 2B mask");
+        assert_eq!(f_sparse2.dcdc_soc_chrg_over_u_rq, Some(17));
+        assert_eq!(f_sparse2.dcdc_out_u_rq, None);
+
+        // SNA 0xFF values & out-of-range bools fail closed cleanly.
+        assert_eq!(DcdcControlFrame::decode(&[0x10, 0xff]), None);
+        assert_eq!(DcdcControlFrame::decode(&[0x02, 0x02]), None);
+        // Empty, zero mask, and truncated payloads fail closed.
+        assert_eq!(DcdcControlFrame::decode(&[]), None);
+        assert_eq!(DcdcControlFrame::decode(&[0x00]), None);
+        assert_eq!(DcdcControlFrame::decode(&[0xff]), None);
+        assert_eq!(
+            DcdcControlFrame::decode(&[0xff, 0x0f, 0x00, 0x01, 0x01, 0x00, 0xaa]),
+            None
+        );
+
+        // 6. Full VipLinkState -> MzdCoreEngine end-to-end replay:
+        let mut link = VipLinkState::new();
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+
+        let evs1 = link.handle_rx(VipMessage::new(MSG_DCDC_CONTROL, &p_off), 1_000);
+        let out1 = eng.on_bus_events(&evs1, 1_000);
+        let e1 = out1
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::EnergyEconomy(v) => Some(*v),
+                _ => None,
+            })
+            .expect("first 0x0153 emits immediately");
+        assert_ne!(e1.valid_mask & (EEM_VALID_DCDC | EEM_VALID_REGEN_EQUIP), 0);
+        assert_eq!(e1.dcdc_out_u_rq, 107);
+        assert_eq!(e1.ieloop_equipped(), Some(true));
+        assert!(out1.persist_hw_prefs);
+
+        // Discrete flags edge (p_off -> p_run1) 40 ms later emits immediately!
+        let evs2 = link.handle_rx(VipMessage::new(MSG_DCDC_CONTROL, &p_run1), 1_040);
+        let out2 = eng.on_bus_events(&evs2, 1_040);
+        let e2 = out2
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::EnergyEconomy(v) => Some(*v),
+                _ => None,
+            })
+            .expect("dcdc_flags edge emits immediately");
+        assert_eq!(e2.dcdc_flags, DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY);
+        assert_eq!(e2.dcdc_out_u_rq, 170);
+
+        // Voltage-only tick (p_run1 -> p_run2, 170 -> 171) 40 ms later MUST throttle (< 200 ms)!
+        let evs3 = link.handle_rx(VipMessage::new(MSG_DCDC_CONTROL, &p_run2), 1_080);
+        let out3 = eng.on_bus_events(&evs3, 1_080);
+        assert!(
+            !out3
+                .hal_events
+                .iter()
+                .any(|e| matches!(e, HalEvent::EnergyEconomy(_))),
+            "dcdc_out_u_rq-only tick within 200 ms must throttle"
+        );
+        let flush3 = eng.tick(1_240);
+        let e3 = flush3
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::EnergyEconomy(v) => Some(*v),
+                _ => None,
+            })
+            .expect("throttled dcdc_out_u_rq flushes at +200 ms");
+        assert_eq!(e3.dcdc_out_u_rq, 171);
+
+        // 0x0112 (mask=0x02) promotes regen_ctl_stat onto wire byte 43!
+        let evs4 = link.handle_rx(
+            VipMessage::new(MSG_REGEN_CONTROL, &[0x02, 0x02, 0x4a, 0x06, 0x00, 0x00]),
+            1_300,
+        );
+        let out4 = eng.on_bus_events(&evs4, 1_300);
+        let e4 = out4
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::EnergyEconomy(v) => Some(*v),
+                _ => None,
+            })
+            .expect("0x0112 emits immediately");
+        assert_ne!(e4.valid_mask & EEM_VALID_IELOOP_WARN, 0);
+        assert_eq!(e4.regen_ctl_stat, 2);
+        assert_eq!(e4.cap_soc_pct_warn, 0x4a);
     }
 }

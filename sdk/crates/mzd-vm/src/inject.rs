@@ -7,7 +7,10 @@
 
 use crate::render::capture_screenshot;
 use mzd_protocol::{
-    AckStatus, CameraSignalState, CarKey, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient,
+    AckStatus, CameraSignalState, CarKey, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START,
+    DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, EEM_VALID_DCDC,
+    EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
+    EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient,
     HalCommand, HalFrame, IgnitionState, InputPhase, MzdInputEvent, RadioBand, ReverseSource,
     RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, TimeObservation, TimeSource,
     UsbBundleInfo, VehicleGear, VideoStandard, endpoint_path,
@@ -407,6 +410,144 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                 )),
             }
         }
+        "energy-economy" | "energy_economy" | "eco" => {
+            let mut eem = EnergyEconomyEvent {
+                valid_mask: EEM_VALID_DCDC
+                    | EEM_VALID_REGEN_EQUIP
+                    | EEM_VALID_FUEL_EQUIP
+                    | EEM_VALID_EQUIP_FLAGS
+                    | EEM_VALID_IELOOP_WARN,
+                regen_type: 2,
+                fuel_type: 1,
+                dcdc_flags: DCDC_FLAG_CTL_START,
+                dcdc_out_u_rq: 160,
+                dcdc_soc_chrg_over_u_rq: 31,
+                regen_ctl_stat: 1,
+                cap_soc_pct_warn: 72,
+                ..EnergyEconomyEvent::default()
+            };
+            let mut i = 1;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--ctl-start" => {
+                        i += 1;
+                        let on = parse_on_off(tokens.get(i).copied(), "--ctl-start")?;
+                        if on {
+                            eem.dcdc_flags |= DCDC_FLAG_CTL_START;
+                        } else {
+                            eem.dcdc_flags &= !DCDC_FLAG_CTL_START;
+                        }
+                    }
+                    "--dir-rly" => {
+                        i += 1;
+                        let on = parse_on_off(tokens.get(i).copied(), "--dir-rly")?;
+                        if on {
+                            eem.dcdc_flags |= DCDC_FLAG_DIR_CNNCT_RLY;
+                        } else {
+                            eem.dcdc_flags &= !DCDC_FLAG_DIR_CNNCT_RLY;
+                        }
+                    }
+                    "--forced-term" => {
+                        i += 1;
+                        let on = parse_on_off(tokens.get(i).copied(), "--forced-term")?;
+                        if on {
+                            eem.dcdc_flags |= DCDC_FLAG_FORCED_TERM;
+                        } else {
+                            eem.dcdc_flags &= !DCDC_FLAG_FORCED_TERM;
+                        }
+                    }
+                    "--rstrt-swtch" => {
+                        i += 1;
+                        let on = parse_on_off(tokens.get(i).copied(), "--rstrt-swtch")?;
+                        if on {
+                            eem.dcdc_flags |= DCDC_FLAG_RSTRT_SWTCH;
+                        } else {
+                            eem.dcdc_flags &= !DCDC_FLAG_RSTRT_SWTCH;
+                        }
+                    }
+                    "--capa-dchrg" => {
+                        i += 1;
+                        let on = parse_on_off(tokens.get(i).copied(), "--capa-dchrg")?;
+                        if on {
+                            eem.dcdc_flags |= DCDC_FLAG_CAPA_DCHRG;
+                        } else {
+                            eem.dcdc_flags &= !DCDC_FLAG_CAPA_DCHRG;
+                        }
+                    }
+                    "--out-u" => {
+                        i += 1;
+                        eem.dcdc_out_u_rq = tokens
+                            .get(i)
+                            .ok_or_else(|| "--out-u requires 0..=255".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --out-u".to_string())?;
+                    }
+                    "--over-u" => {
+                        i += 1;
+                        eem.dcdc_soc_chrg_over_u_rq = tokens
+                            .get(i)
+                            .ok_or_else(|| "--over-u requires 0..=255".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --over-u".to_string())?;
+                    }
+                    "--regen-ctl" => {
+                        i += 1;
+                        eem.regen_ctl_stat = tokens
+                            .get(i)
+                            .ok_or_else(|| "--regen-ctl requires 0..=2".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --regen-ctl".to_string())?;
+                    }
+                    "--soc" => {
+                        i += 1;
+                        eem.cap_soc_pct_warn = tokens
+                            .get(i)
+                            .ok_or_else(|| "--soc requires 0..=100".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --soc".to_string())?;
+                    }
+                    "--regen-type" => {
+                        i += 1;
+                        eem.regen_type = tokens
+                            .get(i)
+                            .ok_or_else(|| "--regen-type requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --regen-type".to_string())?;
+                    }
+                    "--fuel-type" => {
+                        i += 1;
+                        eem.fuel_type = tokens
+                            .get(i)
+                            .ok_or_else(|| "--fuel-type requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --fuel-type".to_string())?;
+                    }
+                    "--regen-w" => {
+                        i += 1;
+                        eem.regen_power_iel_raw = tokens
+                            .get(i)
+                            .ok_or_else(|| "--regen-w requires u16".to_string())?
+                            .parse::<u16>()
+                            .map_err(|_| "invalid --regen-w".to_string())?;
+                        eem.valid_mask |= EEM_VALID_IELOOP_TOTALS;
+                    }
+                    "--load-w" => {
+                        i += 1;
+                        eem.elec_load_iel_raw = tokens
+                            .get(i)
+                            .ok_or_else(|| "--load-w requires u16".to_string())?
+                            .parse::<u16>()
+                            .map_err(|_| "invalid --load-w".to_string())?;
+                        eem.valid_mask |= EEM_VALID_IELOOP_TOTALS;
+                    }
+                    other => {
+                        return Err(format!("unknown energy-economy option '{other}'"));
+                    }
+                }
+                i += 1;
+            }
+            Ok(SimAction::Inject(SimInject::EnergyEconomy(eem)))
+        }
         "screenshot" => {
             let raw = tokens
                 .get(1)
@@ -696,5 +837,45 @@ mod tests {
             rem,
             SimAction::Inject(SimInject::UsbBundle(UsbBundleInfo::absent()))
         );
+    }
+
+    #[test]
+    fn parse_energy_economy_inject_command() {
+        let act = parse_command(&[
+            "energy-economy",
+            "--ctl-start",
+            "1",
+            "--dir-rly",
+            "1",
+            "--out-u",
+            "170",
+            "--over-u",
+            "17",
+            "--regen-ctl",
+            "2",
+            "--soc",
+            "84",
+            "--regen-type",
+            "2",
+            "--fuel-type",
+            "1",
+            "--regen-w",
+            "950",
+        ])
+        .expect("parse energy-economy");
+        match act {
+            SimAction::Inject(SimInject::EnergyEconomy(eem)) => {
+                assert_eq!(eem.dcdc_ctl_start(), Some(true));
+                assert_eq!(eem.dcdc_direct_connect_relay(), Some(true));
+                assert_eq!(eem.dcdc_out_u_rq, 170);
+                assert!(eem.dcdc_charging_12v_recovery());
+                assert_eq!(eem.regen_ctl_stat, 2);
+                assert_eq!(eem.cap_soc_pct_warn, 84);
+                assert_eq!(eem.ieloop_equipped(), Some(true));
+                assert_eq!(eem.istop_equipped(), Some(false));
+                assert_eq!(eem.regen_power_iel_raw, 950);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }
