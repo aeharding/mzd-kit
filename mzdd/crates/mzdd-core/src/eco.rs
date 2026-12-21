@@ -265,6 +265,13 @@ impl EcoMaintenanceState {
         }
 
         if let Some(ctl) = delta.regen_ctl_stat {
+            if (self.eco.valid_mask & EEM_VALID_IELOOP_WARN) == 0
+                && delta.cap_soc_pct_warn.is_none()
+            {
+                // Avoid fabricating `0%` capacitor SOC when `0x0112` carries `regen_ctl_stat`
+                // while `CapaSOC_Pc_Actl` is still SNA (`0xFF`).
+                self.eco.cap_soc_pct_warn = 0xFF;
+            }
             self.eco.regen_ctl_stat = ctl;
             self.eco.valid_mask |= EEM_VALID_IELOOP_WARN;
         }
@@ -383,7 +390,7 @@ impl EcoMaintenanceState {
         }
         if let Some(v) = delta.bisg_type {
             self.eco.bisg_type = v;
-            self.eco.valid_mask |= EEM_VALID_REGEN_EQUIP | EEM_VALID_EQUIP_FLAGS;
+            self.eco.valid_mask |= EEM_VALID_EQUIP_FLAGS;
         }
         if let Some(v) = delta.fuel_type_primary {
             self.eco.fuel_type = v;
@@ -588,17 +595,22 @@ impl EcoMaintenanceState {
 
     fn format_eco_flight_summary(&self) -> String {
         let e = &self.eco;
+        let soc = if (e.valid_mask & EEM_VALID_IELOOP_WARN) != 0 && e.cap_soc_pct_warn > 100 {
+            "SNA".to_string()
+        } else {
+            format!("{}%", e.cap_soc_pct_warn)
+        };
         let ctl = if (e.valid_mask & EEM_VALID_IELOOP_WARN) != 0 {
             e.regen_ctl_stat.to_string()
         } else {
             "-".to_string()
         };
         format!(
-            "mask=0x{:04x} regen={}W load={}W soc={}% ctl={} dcdc=0x{:02x}/u{}/o{} bars={}/{}/{} flow={} avg={} odo_p={} fuel_p={} istop=0x{:03x} cyl={} equip=r{}/b{}/f{}",
+            "mask=0x{:04x} regen={}W load={}W soc={} ctl={} dcdc=0x{:02x}/u{}/o{} bars={}/{}/{} flow={} avg={} odo_p={} fuel_p={} istop=0x{:03x} cyl={} equip=r{}/b{}/f{}",
             e.valid_mask,
             e.regen_power_iel_raw,
             e.elec_load_iel_raw,
-            e.cap_soc_pct_warn,
+            soc,
             ctl,
             e.dcdc_flags,
             e.dcdc_out_u_rq,
@@ -997,5 +1009,90 @@ mod tests {
             1_000,
         );
         assert_eq!(s_eu.emit_eco.unwrap().istop_equipped(), Some(true));
+    }
+
+    #[test]
+    fn wave30_regen_ctl_only_uses_sna_soc_and_bisg_only_does_not_assert_regen_equip() {
+        // P2-1: `0x0112` with `regen_ctl_stat=Some(1)` and `cap_soc_pct_warn=None` (SNA 0xFF)
+        // before any valid SOC MUST emit `cap_soc_pct_warn == 0xFF` (never fabricate `0%`),
+        // then accept valid `Some(68)` and preserve `68` across a later `cap_soc_pct_warn=None`.
+        let mut st = EcoMaintenanceState::new();
+        let s1 = st.on_eco_delta(
+            &EcoBusDelta {
+                regen_ctl_stat: Some(1),
+                cap_soc_pct_warn: None,
+                ..EcoBusDelta::default()
+            },
+            1_000,
+        );
+        let e1 = s1.emit_eco.expect("regen_ctl_stat-only frame emits");
+        assert_ne!(e1.valid_mask & EEM_VALID_IELOOP_WARN, 0);
+        assert_eq!(e1.regen_ctl_stat, 1);
+        assert_eq!(e1.cap_soc_pct_warn, 0xFF);
+        assert!(
+            s1.eco_flight_log
+                .as_deref()
+                .unwrap_or("")
+                .contains("soc=SNA ctl=1"),
+            "flight log should show soc=SNA when cap_soc_pct_warn is 0xFF: {:?}",
+            s1.eco_flight_log
+        );
+
+        // Second ctl-only update before SOC arrives keeps 0xFF SNA.
+        let s2 = st.on_eco_delta(
+            &EcoBusDelta {
+                regen_ctl_stat: Some(2),
+                cap_soc_pct_warn: None,
+                ..EcoBusDelta::default()
+            },
+            1_100,
+        );
+        let e2 = s2.emit_eco.expect("second ctl-only update emits");
+        assert_eq!(e2.regen_ctl_stat, 2);
+        assert_eq!(e2.cap_soc_pct_warn, 0xFF);
+
+        // Valid SOC arrives -> updates to 68%.
+        let s3 = st.on_eco_delta(
+            &EcoBusDelta {
+                regen_ctl_stat: Some(1),
+                cap_soc_pct_warn: Some(68),
+                ..EcoBusDelta::default()
+            },
+            1_200,
+        );
+        let e3 = s3.emit_eco.expect("valid SOC emits");
+        assert_eq!(e3.regen_ctl_stat, 1);
+        assert_eq!(e3.cap_soc_pct_warn, 68);
+
+        // Subsequent ctl-only update with SOC SNA preserves previously valid 68%!
+        let s4 = st.on_eco_delta(
+            &EcoBusDelta {
+                regen_ctl_stat: Some(2),
+                cap_soc_pct_warn: None,
+                ..EcoBusDelta::default()
+            },
+            1_300,
+        );
+        let e4 = s4.emit_eco.expect("later ctl-only update emits");
+        assert_eq!(e4.regen_ctl_stat, 2);
+        assert_eq!(e4.cap_soc_pct_warn, 68);
+
+        // P2-2: `0x0123 BF10` with `bisg_type=Some(0)` and `regen_type=None` (0xFF SNA) sets
+        // legacy `EEM_VALID_EQUIP_FLAGS` without setting `EEM_VALID_REGEN_EQUIP`, keeping
+        // `ieloop_equipped() == None` (never falsely reporting `Some(false)`).
+        let mut st_bisg = EcoMaintenanceState::new();
+        let sb = st_bisg.on_eco_delta(
+            &EcoBusDelta {
+                regen_type: None,
+                bisg_type: Some(0),
+                ..EcoBusDelta::default()
+            },
+            2_000,
+        );
+        let eb = sb.emit_eco.expect("bisg_type-only delta emits");
+        assert_ne!(eb.valid_mask & EEM_VALID_EQUIP_FLAGS, 0);
+        assert_eq!(eb.valid_mask & EEM_VALID_REGEN_EQUIP, 0);
+        assert_eq!(eb.ieloop_equipped(), None);
+        assert_eq!(sb.persist_ieloop_equipped, None);
     }
 }

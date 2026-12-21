@@ -579,7 +579,7 @@ struct mzd_input_event {
 #define MZD_EEM_VALID_EQUIP_FLAGS     (1u << 10) /* Legacy union: set whenever REGEN_EQUIP or FUEL_EQUIP is set */
 #define MZD_EEM_VALID_OIL_DETERIOR    (1u << 11) /* 0x011E (mask=0x02) payload[6] oil_deteriorate_lvl */
 #define MZD_EEM_VALID_DCDC            (1u << 12) /* 0x0153 (CAN 0x20A) DC-DC converter / bypass relay / 12V cap */
-#define MZD_EEM_VALID_REGEN_EQUIP     (1u << 13) /* regen_type/bisg_type known (0x0123 BF10, hw-prefs, or passive i-ELOOP proof) */
+#define MZD_EEM_VALID_REGEN_EQUIP     (1u << 13) /* regen_type known (0x0123 BF10, hw-prefs, or passive i-ELOOP proof) */
 #define MZD_EEM_VALID_FUEL_EQUIP      (1u << 14) /* fuel_type known (0x0121 or 0x0123 C103; Stock svcjcieem i-stop gating) */
 
 /* EvtEnergyEconomy::dcdc_flags bitmask (uint8_t, 0x0153 CAN 0x20A) */
