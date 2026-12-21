@@ -716,4 +716,178 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(feature = "gl")]
+    #[test]
+    fn gl_display_renders_glsl_transcendental_sin_shader_on_sim_shm() {
+        use core::ffi::{c_char, c_float, c_int, c_uint, c_void};
+
+        let dir = temp_dir("gl-sin-shader");
+        let shm_path = dir.join("display.shm");
+        let host = DisplayShmHost::create(&shm_path).unwrap();
+        let mut disp = match GlDisplay::open_sim_shm(&shm_path, GlConfig::default()) {
+            Ok(d) => d,
+            #[cfg(target_os = "linux")]
+            Err(DisplayError::LibraryLoad(msg)) => {
+                assert!(!msg.is_empty());
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("GlDisplay::open_sim_shm failed unexpectedly: {e}"),
+        };
+
+        let load_fn = |name: &str| {
+            let p = disp.get_proc_address(name);
+            assert!(!p.is_null(), "missing GL proc: {name}");
+            p
+        };
+        let gl_create_shader: unsafe extern "C" fn(c_uint) -> c_uint =
+            unsafe { core::mem::transmute(load_fn("glCreateShader")) };
+        let gl_shader_source: unsafe extern "C" fn(
+            c_uint,
+            c_int,
+            *const *const c_char,
+            *const c_int,
+        ) = unsafe { core::mem::transmute(load_fn("glShaderSource")) };
+        let gl_compile_shader: unsafe extern "C" fn(c_uint) =
+            unsafe { core::mem::transmute(load_fn("glCompileShader")) };
+        let gl_get_shaderiv: unsafe extern "C" fn(c_uint, c_uint, *mut c_int) =
+            unsafe { core::mem::transmute(load_fn("glGetShaderiv")) };
+        let gl_delete_shader: unsafe extern "C" fn(c_uint) =
+            unsafe { core::mem::transmute(load_fn("glDeleteShader")) };
+        let gl_create_program: unsafe extern "C" fn() -> c_uint =
+            unsafe { core::mem::transmute(load_fn("glCreateProgram")) };
+        let gl_attach_shader: unsafe extern "C" fn(c_uint, c_uint) =
+            unsafe { core::mem::transmute(load_fn("glAttachShader")) };
+        let gl_bind_attrib_location: unsafe extern "C" fn(c_uint, c_uint, *const c_char) =
+            unsafe { core::mem::transmute(load_fn("glBindAttribLocation")) };
+        let gl_link_program: unsafe extern "C" fn(c_uint) =
+            unsafe { core::mem::transmute(load_fn("glLinkProgram")) };
+        let gl_get_programiv: unsafe extern "C" fn(c_uint, c_uint, *mut c_int) =
+            unsafe { core::mem::transmute(load_fn("glGetProgramiv")) };
+        let gl_delete_program: unsafe extern "C" fn(c_uint) =
+            unsafe { core::mem::transmute(load_fn("glDeleteProgram")) };
+        let gl_use_program: unsafe extern "C" fn(c_uint) =
+            unsafe { core::mem::transmute(load_fn("glUseProgram")) };
+        let gl_get_uniform_location: unsafe extern "C" fn(c_uint, *const c_char) -> c_int =
+            unsafe { core::mem::transmute(load_fn("glGetUniformLocation")) };
+        let gl_uniform1f: unsafe extern "C" fn(c_int, c_float) =
+            unsafe { core::mem::transmute(load_fn("glUniform1f")) };
+        let gl_gen_buffers: unsafe extern "C" fn(c_int, *mut c_uint) =
+            unsafe { core::mem::transmute(load_fn("glGenBuffers")) };
+        let gl_bind_buffer: unsafe extern "C" fn(c_uint, c_uint) =
+            unsafe { core::mem::transmute(load_fn("glBindBuffer")) };
+        let gl_buffer_data: unsafe extern "C" fn(c_uint, isize, *const c_void, c_uint) =
+            unsafe { core::mem::transmute(load_fn("glBufferData")) };
+        let gl_delete_buffers: unsafe extern "C" fn(c_int, *const c_uint) =
+            unsafe { core::mem::transmute(load_fn("glDeleteBuffers")) };
+        let gl_enable_vertex_attrib_array: unsafe extern "C" fn(c_uint) =
+            unsafe { core::mem::transmute(load_fn("glEnableVertexAttribArray")) };
+        let gl_vertex_attrib_pointer: unsafe extern "C" fn(
+            c_uint,
+            c_int,
+            c_uint,
+            u8,
+            c_int,
+            *const c_void,
+        ) = unsafe { core::mem::transmute(load_fn("glVertexAttribPointer")) };
+        let gl_draw_arrays: unsafe extern "C" fn(c_uint, c_int, c_int) =
+            unsafe { core::mem::transmute(load_fn("glDrawArrays")) };
+        let gl_get_error: unsafe extern "C" fn() -> c_uint =
+            unsafe { core::mem::transmute(load_fn("glGetError")) };
+
+        const GL_VERTEX_SHADER: c_uint = 0x8B31;
+        const GL_FRAGMENT_SHADER: c_uint = 0x8B30;
+        const GL_COMPILE_STATUS: c_uint = 0x8B81;
+        const GL_LINK_STATUS: c_uint = 0x8B82;
+        const GL_ARRAY_BUFFER: c_uint = 0x8892;
+        const GL_STATIC_DRAW: c_uint = 0x88E4;
+        const GL_FLOAT: c_uint = 0x1406;
+        const GL_TRIANGLE_STRIP: c_uint = 0x0005;
+
+        const VERT: &str = "attribute vec2 aPos;\nattribute vec2 aUv;\nvarying vec2 vUv;\nvoid main() {\n  vUv = aUv;\n  gl_Position = vec4(aPos, 0.0, 1.0);\n}\n";
+        // Exercises GLSL `sin()` transcendental lowering (regression test for Linux Mesa llvmpipe
+        // ORCJIT resolving `sinf` from `RTLD_DEFAULT` when `libm.so.6` is promoted `RTLD_GLOBAL`).
+        const FRAG: &str = "#ifdef GL_ES\nprecision mediump float;\n#endif\nvarying vec2 vUv;\nuniform float uPhase;\nvoid main() {\n  float s = 0.5 + 0.5 * sin(vUv.x * 6.28318 + uPhase);\n  gl_FragColor = vec4(s, 0.25, 1.0 - s, 1.0);\n}\n";
+
+        let compile = |stage: c_uint, src: &str| -> c_uint {
+            unsafe {
+                let s = gl_create_shader(stage);
+                let ptr = src.as_ptr() as *const c_char;
+                let len = src.len() as c_int;
+                gl_shader_source(s, 1, &ptr, &len);
+                gl_compile_shader(s);
+                let mut ok: c_int = 0;
+                gl_get_shaderiv(s, GL_COMPILE_STATUS, &mut ok);
+                assert_ne!(ok, 0, "shader stage 0x{stage:x} failed to compile");
+                s
+            }
+        };
+
+        let vs = compile(GL_VERTEX_SHADER, VERT);
+        let fs = compile(GL_FRAGMENT_SHADER, FRAG);
+        let quad: [c_float; 16] = [
+            -1.0, -1.0, 0.0, 0.0, //
+            1.0, -1.0, 1.0, 0.0, //
+            -1.0, 1.0, 0.0, 1.0, //
+            1.0, 1.0, 1.0, 1.0,
+        ];
+        let mut vbo: c_uint = 0;
+        let prog = unsafe {
+            let p = gl_create_program();
+            gl_attach_shader(p, vs);
+            gl_attach_shader(p, fs);
+            gl_bind_attrib_location(p, 0, b"aPos\0".as_ptr() as *const c_char);
+            gl_bind_attrib_location(p, 1, b"aUv\0".as_ptr() as *const c_char);
+            gl_link_program(p);
+            gl_delete_shader(vs);
+            gl_delete_shader(fs);
+            let mut ok: c_int = 0;
+            gl_get_programiv(p, GL_LINK_STATUS, &mut ok);
+            assert_ne!(ok, 0, "sin() GLSL program failed to link");
+
+            gl_gen_buffers(1, &mut vbo);
+            gl_bind_buffer(GL_ARRAY_BUFFER, vbo);
+            gl_buffer_data(
+                GL_ARRAY_BUFFER,
+                core::mem::size_of_val(&quad) as isize,
+                quad.as_ptr() as *const c_void,
+                GL_STATIC_DRAW,
+            );
+            let stride = (4 * core::mem::size_of::<c_float>()) as c_int;
+            let uv_off = (2 * core::mem::size_of::<c_float>()) as *const c_void;
+            gl_enable_vertex_attrib_array(0);
+            gl_vertex_attrib_pointer(0, 2, GL_FLOAT, 0, stride, core::ptr::null());
+            gl_enable_vertex_attrib_array(1);
+            gl_vertex_attrib_pointer(1, 2, GL_FLOAT, 0, stride, uv_off);
+            gl_use_program(p);
+            let u_phase = gl_get_uniform_location(p, b"uPhase\0".as_ptr() as *const c_char);
+            gl_uniform1f(u_phase, 0.25);
+            gl_draw_arrays(GL_TRIANGLE_STRIP, 0, 4);
+            assert_eq!(gl_get_error(), 0, "GL error drawing sin() shader");
+            p
+        };
+
+        disp.swap_buffers()
+            .expect("swap_buffers() after sin() shader draw");
+        let mut frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+        assert_eq!(host.read_latest_xrgb(&mut frame), Some(2));
+        // Quarter-wave (~x=200 -> sin(pi/2 + 0.25) > 0.9) and three-quarter-wave (~x=600 -> sin < -0.9)
+        // must produce distinct non-black red/blue channels!
+        let left_quarter = frame[240 * 800 + 200];
+        let right_quarter = frame[240 * 800 + 600];
+        assert_ne!(left_quarter, 0);
+        assert_ne!(right_quarter, 0);
+        assert_ne!(
+            left_quarter, right_quarter,
+            "sin() gradient across x must render distinct values"
+        );
+
+        unsafe {
+            gl_delete_program(prog);
+            gl_delete_buffers(1, &vbo);
+        }
+        drop(disp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

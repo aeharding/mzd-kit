@@ -280,6 +280,27 @@ fn dlopen_any(candidates: &[&str]) -> Result<*mut c_void, String> {
     Err(format!("dlopen failed ({})", errors.join("; ")))
 }
 
+/// Promote a shared library into the process global symbol table (`RTLD_GLOBAL`) on a best-effort
+/// basis. Used for `libm.so.6` so Mesa `llvmpipe` LLVM ORCJIT shaders invoking GLSL
+/// transcendentals (`sin`/`cos`/`pow`/...) can resolve `sinf` etc. via `dlsym(RTLD_DEFAULT, ...)`
+/// even in Rust binaries whose linker dropped `DT_NEEDED: libm.so.6` via `--as-needed` while
+/// GLVND loads `libEGL_mesa.so.0` with `RTLD_LOCAL`.
+fn dlopen_global_best_effort(candidates: &[&str]) {
+    for &name in candidates {
+        if let Ok(cname) = CString::new(name) {
+            let handle =
+                unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+            if !handle.is_null() {
+                return;
+            }
+        }
+    }
+    // Clear any leftover dlerror from best-effort probe.
+    unsafe {
+        let _ = libc::dlerror();
+    }
+}
+
 unsafe fn dlsym_req<T: Copy>(handle: *mut c_void, symbol: &str) -> Result<T, String> {
     let csym = CString::new(symbol).map_err(|_| format!("invalid symbol: {symbol}"))?;
     let p = libc::dlsym(handle, csym.as_ptr());
@@ -303,6 +324,7 @@ fn load_sim_egl_libs() -> Result<&'static SimEglLibs, DisplayError> {
     let res = SIM_EGL_LIBS.get_or_init(|| unsafe {
         let egl_h = dlopen_any(&["libEGL.so.1", "libEGL.so"])?;
         let gles2_h = dlopen_any(&["libGLESv2.so.2", "libGLESv2.so"])?;
+        dlopen_global_best_effort(&["libm.so.6", "libm.so"]);
 
         Ok(SimEglLibs {
             egl_get_platform_display: dlsym_opt(egl_h, "eglGetPlatformDisplay"),

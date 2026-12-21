@@ -369,11 +369,14 @@ else
     else
       fail "cargo clippy failed"
     fi
-    if (cd "${ROOT_DIR}" && cargo test --workspace >/dev/null 2>&1); then
+    CARGO_TEST_LOG="$(mktemp "${TMPDIR:-/tmp}/mzd-safety-cargo-test.XXXXXX")"
+    if (cd "${ROOT_DIR}" && cargo test --workspace >"${CARGO_TEST_LOG}" 2>&1); then
       pass "cargo test --workspace"
     else
-      fail "cargo test --workspace failed"
+      fail "cargo test --workspace failed (tail of output below):"
+      tail -n 80 "${CARGO_TEST_LOG}" | sed 's/^/    | /' >&2 || true
     fi
+    rm -f "${CARGO_TEST_LOG}"
     if (cd "${ROOT_DIR}" && cargo xtask docs --check >/dev/null 2>&1); then
       pass "cargo xtask docs --check"
     else
