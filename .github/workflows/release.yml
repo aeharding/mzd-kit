@@ -82,7 +82,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --target armv7-unknown-linux-gnueabihf -- -D warnings
 
       - name: Verify Crates.io Packaging & Topological Dependency Closure (Dry-Run)
-        run: ./scripts/publish-crates.sh --dry-run
+        run: ./scripts/publish-crates.sh --dry-run --include-vm
 
   build-reproducible:
     name: Reproducible mzd-kit-base Build (Fast-Boot + SD-Only), 20/20 Artifact Gate & Double-Build Verify
@@ -139,6 +139,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             busybox-static \
             curl \
+            liblz4-tool \
             python3 \
             xz-utils \
             zstd
@@ -227,6 +228,22 @@ jobs:
           fi
           echo "Verified linux-${LINUX_VERSION}.tar.xz (sha256=${ACTUAL_SHA})"
 
+      - name: Download & Verify Pinned Mainline U-Boot Tarball (Stage 1)
+        run: |
+          set -euo pipefail
+          # shellcheck source=boot/stage1/uboot-version.env
+          source boot/stage1/uboot-version.env
+          WORK_ROOT="${RUNNER_TEMP}/mzd-release-work"
+          mkdir -p "$WORK_ROOT"
+          TARBALL="${WORK_ROOT}/${UBOOT_TARBALL_NAME}"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$TARBALL" "$UBOOT_TARBALL_URL"
+          ACTUAL_SHA="$(sha256sum "$TARBALL" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA" != "$UBOOT_TARBALL_SHA256" ]; then
+            echo "ERROR: U-Boot ${UBOOT_VERSION} tarball SHA-256 mismatch: expected ${UBOOT_TARBALL_SHA256}, got ${ACTUAL_SHA}" >&2
+            exit 1
+          fi
+          echo "Verified ${UBOOT_TARBALL_NAME} (sha256=${ACTUAL_SHA})"
+
       - name: Provision Reproducible Bookworm ARMv7 Sysroot, Lean Etnaviv & Slim Radio Overlays
         env:
           FW_DIR: ${{ steps.fw.outputs.fw_dir }}
@@ -300,7 +317,7 @@ jobs:
             echo "================================================================="
             clean_work_dir "$pass_dir"
             clean_work_dir "$dist_dir"
-            mkdir -p "${pass_dir}/src" "${pass_dir}/cargo-target" \
+            mkdir -p "${pass_dir}/src" "${pass_dir}/cargo-target" "${pass_dir}/stage1" \
               "${pass_dir}/out-fastboot" "${pass_dir}/out-sd-only" "$dist_dir"
 
             tar -C "${GITHUB_WORKSPACE}" \
@@ -327,7 +344,15 @@ jobs:
             local fw_flag=()
             [ "$NO_PROP_FW" = "1" ] && fw_flag=(--allow-no-proprietary-firmware)
 
-            # 1. Canonical Fast-Boot Split-TOOB + Live-USB bundle (mzd-kit-base-<ver>.tar.zst)
+            # 0. Reproducible mzd-boot Stage 1 SPL (MZB1 v2, <= 96 KiB, all 4 Zero-Brick gates)
+            # shellcheck disable=SC1091
+            source "${pass_dir}/src/boot/stage1/uboot-version.env"
+            "${pass_dir}/src/bsp/scripts/build-stage1-uboot.sh" \
+              --docker-image mzd-kernel-builder:release \
+              --tarball "${WORK_ROOT}/${UBOOT_TARBALL_NAME}" \
+              --out "${pass_dir}/stage1"
+
+            # 1. Canonical Fast-Boot Two-Stage + Live-USB bundle (mzd-kit-base-<ver>.tar.zst)
             mkdir -p "${pass_dir}/kernel-fastboot"
             tar -xJf "${WORK_ROOT}/linux-${LINUX_VERSION}.tar.xz" -C "${pass_dir}/kernel-fastboot"
             mv "${pass_dir}/kernel-fastboot/linux-${LINUX_VERSION}" "${pass_dir}/kernel-fastboot/linux"
@@ -336,6 +361,7 @@ jobs:
               "GREENLIGHT_OUT_DIR=${pass_dir}/out-fastboot" \
               "${pass_dir}/src/bsp/scripts/build-base-image.sh" \
               --fastboot-emmc-boot1 \
+              --stage1-bin "${pass_dir}/stage1/mzd-stage1.bin" \
               --kit-version "${RELEASE_VERSION}" \
               --emit-base-tarball "${dist_dir}/mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
               ${fw_flag[@]+"${fw_flag[@]}"}
@@ -368,6 +394,11 @@ jobs:
               "${pass_dir}/src/scripts/check-safety-invariants.sh" \
                 --strict --skip-cargo \
                 --initrd "${pass_dir}/out-sd-only/initramfs-hw11.cpio.gz"
+
+              echo "=== Verifying Two-Stage Stage 1 / Stage 2 Payloads in ${dist_dir}/mzd-kit-base-${RELEASE_VERSION}.tar.zst ==="
+              zstd -dc "${dist_dir}/mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
+                | tar -xOf - "mzd-kit-base-${RELEASE_VERSION}/manifest.json" \
+                | python3 -c 'import json, sys; c = json.load(sys.stdin)["components"]; assert "stage1_bin" in c and "stage2_overlay" in c and c.get("slot_initramfs", {}).get("path", "").endswith(".cpio.lz4"), f"missing Two-Stage components: {sorted(c)}"; print("TWO_STAGE_BASE_MANIFEST_OK:", {k: c[k]["path"] for k in ("stage1_bin", "stage2_overlay", "slot_initramfs")})'
             fi
 
             # Reclaim kernel & cargo build trees immediately to stay well under runner disk cap
@@ -450,12 +481,12 @@ jobs:
           Reproducible, zero-brick, GPL-3.0-or-later **mzd-kit ${RELEASE_TAG}** base release for **Gen-1 Mazda Connect** (i.MX6Q, Vivante GC2000, Linux ${LINUX_VERSION}).
 
           ### Verified Release Assets
-          - \`${FB_NAME}\` (${FB_BYTES} bytes — canonical \`fastboot-emmc-boot1\` + Live-USB bundle: Linux ${LINUX_VERSION} Split-TOOB LZ4 \`zImage\`, hard-RO guarded \`imx6q-mazda-cmu-fastboot.dtb\`, deterministic Zstd-19 CarPlay-free initramfs with \`mzdd\`, \`mzd-cam\`, \`mzd-vpu\`, \`mzd-persist\`, \`mzd-boot\`, \`mzdctl\`, \`mzd-check\`)
+          - \`${FB_NAME}\` (${FB_BYTES} bytes — canonical \`fastboot-emmc-boot1\` Two-Stage + Live-USB bundle: Linux ${LINUX_VERSION} LZ4 \`zImage\`, hard-RO guarded \`imx6q-mazda-cmu-fastboot.dtb\`, deterministic Zstd-19 CarPlay-free initramfs with \`mzdd\`, \`mzd-cam\`, \`mzd-vpu\`, \`mzd-persist\`, \`mzd-boot\`, \`mzdctl\`, \`mzd-check\`, plus Two-Stage \`mzd-stage1.bin\` \`v2.0.0\` \`MZB1 v2\`, \`stage2-overlay\`, and \`slot-initramfs\`)
           - \`${SD_NAME}\` (${SD_BYTES} bytes — strict \`sd-only\` bundle with internal eMMC \`&usdhc3\` permanently disabled)
           - \`mzd-kit-SHA256SUMS.txt\`
 
           ### Reproducibility & Safety Attestation
-          - Built twice from independent clean directory paths inside pinned Debian 12 Bookworm Docker builders (\`bsp/docker/Dockerfile.rust-armhf\` Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`bsp/docker/Dockerfile.kernel-builder\`, Linux \`${LINUX_VERSION}\` SHA-256 \`${LINUX_TARBALL_SHA256}\`, \`--locked --offline\`, \`SOURCE_DATE_EPOCH=0\`, \`cpio --reproducible\`, \`zstd -19 -T1\`) and verified byte-for-byte identical via \`cmp\`.
+          - Built twice from independent clean directory paths inside pinned Debian 12 Bookworm Docker builders (\`bsp/docker/Dockerfile.rust-armhf\` Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`bsp/docker/Dockerfile.kernel-builder\`, Linux \`${LINUX_VERSION}\` SHA-256 \`${LINUX_TARBALL_SHA256}\`, pinned U-Boot Stage 1 via \`boot/stage1/uboot-version.env\`, \`--locked --offline\`, \`SOURCE_DATE_EPOCH=0\`, \`cpio --reproducible\`, \`zstd -19 -T1\`) and verified byte-for-byte identical via \`cmp\`.
           - Passed the full \`20/20\` strict zero-brick & artifact safety gate (\`./scripts/check-safety-invariants.sh --strict --zimage ... --initrd ...\`) on both profiles.
 
           \`\`\`text
@@ -509,7 +540,7 @@ jobs:
         run: |
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
             echo "NOTICE: CARGO_REGISTRY_TOKEN secret is not configured; skipping automated crates.io publish."
-            echo "        Run './scripts/publish-crates.sh --execute' locally or configure CARGO_REGISTRY_TOKEN for future releases."
+            echo "        Run './scripts/publish-crates.sh --execute --include-vm' locally or configure CARGO_REGISTRY_TOKEN for future releases."
             exit 0
           fi
           WS_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
@@ -517,4 +548,4 @@ jobs:
             echo "NOTICE: workspace Cargo.toml version ($WS_VER) differs from release tag ($RELEASE_VERSION); skipping crates.io publish (mzd-kit-base and crates.io versions advance independently per docs/VERSIONING.md)."
             exit 0
           fi
-          ./scripts/publish-crates.sh --execute
+          ./scripts/publish-crates.sh --execute --include-vm

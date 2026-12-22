@@ -16,15 +16,15 @@ cargo install --path sdk/crates/mzd-pack
 
 ```bash
 # 1. Pin mzd-kit-base (and any [[layers]] sidecar tarballs) in mzd-kit.lock
-mzd-pack lock --base mzd-kit-base-0.2.0.tar.zst --kit-version 0.2.0 \
+mzd-pack lock --base mzd-kit-base-0.4.0.tar.zst --kit-version 0.4.0 \
   --profile fastboot-emmc-boot1 --out mzd-kit.lock
 # When using [[layers]] (e.g. cprxd), pass --layer <id>=<PATH> to BOTH `lock` and `pack`:
-# mzd-pack lock --base mzd-kit-base-0.2.0.tar.zst --kit-version 0.2.0 \
-#   --layer cprxd=cprxd-layer-0.2.0.tar.zst --out mzd-kit.lock
+# mzd-pack lock --base mzd-kit-base-0.4.0.tar.zst --kit-version 0.4.0 \
+#   --layer cprxd=cprxd-layer-0.3.0.tar.zst --out mzd-kit.lock
 
 # 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB / Two-Stage Install folder (< 1 s)
 mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock \
-  --base mzd-kit-base-0.2.0.tar.zst \
+  --base mzd-kit-base-0.4.0.tar.zst \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --format live-usb --out dist/live-usb
 

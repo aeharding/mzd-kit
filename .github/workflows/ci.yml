@@ -76,6 +76,9 @@ jobs:
           cargo xtask docs --check
           ./scripts/check-docs-site.sh
 
+      - name: Verify Crates.io Packaging & Topological Dependency Closure (Dry-Run)
+        run: ./scripts/publish-crates.sh --dry-run --include-vm
+
       - name: Run Offline Init, Settle, Supervisor & Base Bundle Harness
         run: ./scripts/test-offline-init.sh
 

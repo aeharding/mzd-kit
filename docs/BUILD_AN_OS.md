@@ -45,19 +45,12 @@ Target hardware is **32-bit ARMv7-A hard-float** (`i.MX6Q` Cortex-A9 / VFPv3-D16
 
 ### 3.1 Install Host Tools & Wire a Standalone Guest `Cargo.toml`
 
-Clone `mzd-kit` beside your Guest repository so both stay in sync with the `0.4.0` SDK APIs (`mzd-protocol`, `mzd-display`, `mzd-dmabuf-egl` `0.4.0` and `mzd-kit-base 0.4.0` are also targeted for crates.io / GitHub Releases):
+Install the three host CLI tools straight from crates.io (zero repo clone required):
 
 ```bash
-# Workspace layout:
-#   parent-dir/
-#     mzd-kit/        <- cloned from https://github.com/aeharding/mzd-kit
-#     my-car-os/      <- your Guest repository
-
-# Install the three host CLI tools once from your local mzd-kit checkout:
+# Install the three host CLI tools from crates.io:
 # (Pass --no-default-features to mzd-vm for fast headless CI/SSH builds with zero GUI deps!)
-cargo install --path mzd-kit/sdk/crates/mzd-vm
-cargo install --path mzd-kit/sdk/crates/mzd-check
-cargo install --path mzd-kit/sdk/crates/mzd-pack
+cargo install mzd-vm mzd-check mzd-pack
 ```
 
 Example standalone `my-car-os/Cargo.toml` (pick `mzd-display` `default-features = false` for pure 2D CPU rendering, or keep default `gl` + Linux-gated `mzd-dmabuf-egl` for 60 fps GLES2):
@@ -70,21 +63,21 @@ edition = "2021"
 
 [dependencies]
 libc = "0.2"
-mzd-protocol = { path = "../mzd-kit/sdk/crates/mzd-protocol" }
-mzd-display = { path = "../mzd-kit/sdk/crates/mzd-display" } # add default-features = false for pure 2D
+mzd-protocol = "0.4"
+mzd-display = "0.4" # add default-features = false for pure 2D
 
 [target.'cfg(target_os = "linux")'.dependencies]
-mzd-dmabuf-egl = { path = "../mzd-kit/sdk/crates/mzd-dmabuf-egl" } # optional: zero-copy video.sock / camera.sock
+mzd-dmabuf-egl = "0.4" # optional: zero-copy video.sock / camera.sock
 ```
 
-> **Tip:** Working directly inside a `mzd-kit` checkout without `cargo install`? Substitute `cargo run --release --bin mzd-vm --` (and `mzd-check` / `mzd-pack`) for the installed tool commands below. For exact Rust API signatures and cookbook patterns (`CooperativeDrmYield`, `TimePolicyTracker`, `#ifdef GL_ES`, `EnergyEconomyEvent` / `MaintenanceEvent` helpers), see [`docs/RUST_SDK.md`](RUST_SDK.md).
+> **Tip (testing unreleased `mzd-kit` changes or working inside a checkout):** Clone `mzd-kit` beside your Guest repo, install via `cargo install --path mzd-kit/sdk/crates/{mzd-vm,mzd-check,mzd-pack}` (or `cargo run --release --bin mzd-vm --`), and swap the crates.io versions above for `path = "../mzd-kit/sdk/crates/..."`. For exact Rust API signatures and cookbook patterns (`CooperativeDrmYield`, `TimePolicyTracker`, `#ifdef GL_ES`, `EnergyEconomyEvent` / `MaintenanceEvent` helpers), see [`docs/RUST_SDK.md`](RUST_SDK.md).
 
 ### 3.2 Cross-Compile, Verify with `mzd-check`, and Simulate in `mzd-vm`
 
 ```bash
 # 1. Cross-compile your Guest for ARMv7 hard-float (glibc 2.31 <= 2.34 — copy-pasteable on macOS & modern Linux)
-#    Mount the PARENT directory (`"$PWD/.."`) so `path = "../mzd-kit/sdk/crates/..."` resolves inside Docker!
-docker run --rm -v "$PWD/..:/work" -w "/work/$(basename "$PWD")" \
+#    (If using local `path = "../mzd-kit/..."` deps, mount `-v "$PWD/..:/work" -w "/work/$(basename "$PWD")"` instead.)
+docker run --rm -v "$PWD:/work" -w /work \
   -e DEBIAN_FRONTEND=noninteractive \
   -e CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
   rust:1-bullseye sh -ec '
@@ -206,7 +199,7 @@ If the binary is missing, both tools fail closed, list every exact path tried, a
 
 Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/aeharding/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`aeharding/cprxd` Releases](https://github.com/aeharding/cprxd/releases/latest)) and pack in under a second.
 
-> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` tracks the **`mzd-kit-base` GitHub Release** (e.g. `0.2.0`), **not** the crates.io `mzd-protocol` crate version (`0.4.x`). Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
+> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` always tracks the **`mzd-kit-base` GitHub Release** (currently `0.4.0`), independently of the crates.io `mzd-protocol` crate version (`0.4.x`). `mzd-kit-base-0.4.0.tar.zst` bundles Two-Stage Stage 1 (`mzd-stage1.bin`), `stage2-overlay`, and `slot-initramfs` so both Live-USB and `--two-stage-install` work directly. Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
 
 ```bash
 # 1. (First time or when updating base/sidecars) Pin mzd-kit-base & optional layers in mzd-kit.lock
@@ -214,17 +207,17 @@ Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-ba
 #    or --profile sd-only (for custom SD-only base builds).
 #    If mzd-guest.toml declares `[[layers]]` (e.g. `cprxd`), pass `--layer <id>=<PATH>` to BOTH `lock` and `pack`!
 mzd-pack lock \
-  --base mzd-kit-base-0.2.0.tar.zst --kit-version 0.2.0 --profile fastboot-emmc-boot1 \
+  --base mzd-kit-base-0.4.0.tar.zst --kit-version 0.4.0 --profile fastboot-emmc-boot1 \
   --out mzd-kit.lock
 # Example with Wireless CarPlay sidecar layer:
-# mzd-pack lock --base mzd-kit-base-0.2.0.tar.zst --kit-version 0.2.0 \
-#   --layer cprxd=cprxd-layer-0.2.0.tar.zst --out mzd-kit.lock
+# mzd-pack lock --base mzd-kit-base-0.4.0.tar.zst --kit-version 0.4.0 \
+#   --layer cprxd=cprxd-layer-0.3.0.tar.zst --out mzd-kit.lock
 
 # 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB / Two-Stage Install folder (< 1 s; requires host `zstd`)
 #    Omit --binary if `[guest] binary = "..."` is already set in mzd-guest.toml.
-#    Add `--layer cprxd=cprxd-layer-0.2.0.tar.zst` when `mzd-guest.toml` declares `[[layers]] id = "cprxd"`.
+#    Add `--layer cprxd=cprxd-layer-0.3.0.tar.zst` when `mzd-guest.toml` declares `[[layers]] id = "cprxd"`.
 mzd-pack pack \
-  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.2.0.tar.zst \
+  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.4.0.tar.zst \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --format live-usb --out dist/live-usb
 

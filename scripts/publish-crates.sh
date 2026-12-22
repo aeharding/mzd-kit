@@ -25,7 +25,7 @@ Options:
   --dry-run       Verify packaging & dependency resolution via \`cargo publish --dry-run\` (default).
   --execute       Publish missing versions to crates.io in topological order (requires CARGO_REGISTRY_TOKEN).
   --allow-dirty   Pass --allow-dirty to \`cargo publish --dry-run\` (forbidden with --execute).
-  --include-vm    Include \`mzd-vm\` once its \`mzd-protocol\` dependency declares a crates.io version.
+  --include-vm    Explicitly include \`mzd-vm\` (also auto-included when \`mzd-vm\` pins a crates.io \`mzd-protocol\` version).
   -h, --help      Show this help message.
 EOF
 }
@@ -52,26 +52,36 @@ if [ "$MODE" = "execute" ] && [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
   exit 2
 fi
 
-# Strict topological publish order:
-#   Tier 0: mzd-boot-layout, mzd-option-a2-ffx00, mzd-protocol
-#   Tier 1: mzd-boot-kexec, mzd-dmabuf-egl, mzd-display [, mzd-vm]
-#   Tier 2: mzd-pack
-#   Tier 3: mzd-check
+# Strict topological publish order (10 crates):
+#   Tier 0: mzd-boot-layout, mzd-protocol
+#   Tier 1: mzd-boot-kexec, mzd-dmabuf-egl, mzd-display
+#   Tier 2: mzd-boot-menu
+#   Tier 3: mzd-option-a2-ffx00
+#   Tier 4: mzd-pack
+#   Tier 5: mzd-check, mzd-vm
 CRATES=(
   mzd-boot-layout
-  mzd-option-a2-ffx00
   mzd-protocol
   mzd-boot-kexec
   mzd-dmabuf-egl
   mzd-display
+  mzd-boot-menu
+  mzd-option-a2-ffx00
   mzd-pack
   mzd-check
 )
 
+ADD_VM=0
 if [ "$INCLUDE_VM" -eq 1 ]; then
-  CRATES+=(mzd-vm)
+  ADD_VM=1
 elif grep -Eq 'mzd-protocol[[:space:]]*=[[:space:]]*\{[^}]*version[[:space:]]*=' "$REPO_DIR/sdk/crates/mzd-vm/Cargo.toml" 2>/dev/null; then
-  CRATES+=(mzd-vm)
+  ADD_VM=1
+fi
+if [ "$ADD_VM" -eq 1 ]; then
+  case " ${CRATES[*]} " in
+    *" mzd-vm "*) ;;
+    *) CRATES+=(mzd-vm) ;;
+  esac
 fi
 
 cd "$REPO_DIR"

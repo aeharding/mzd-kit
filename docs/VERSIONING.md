@@ -1,6 +1,6 @@
 # `mzd-kit` Versioning & Compatibility Policy
 
-`mzd-kit` ships **four distinct versioned layers**. They intentionally advance at different cadences: a host SDK crate bump (for example `mzd-protocol 0.3.0`) does **not** require a new on-car `mzd-kit-base` Linux release (`v0.2.0`) when the binary `/run/mzd/*` wire contract (`PROTOCOL_V1`) is unchanged.
+`mzd-kit` ships **four distinct versioned layers**. They intentionally advance at different cadences: a host SDK crate bump (for example `mzd-protocol 0.4.1`) does **not** require a new on-car `mzd-kit-base` Linux release (`v0.4.0`) when the binary `/run/mzd/*` wire contract (`PROTOCOL_V1`) is unchanged.
 
 ---
 
@@ -20,18 +20,18 @@
 | `mzd-kit-base` (`mzd-kit.lock` `kit_version`) | Wire ABI | Compatible `mzd-protocol` / `mzd-dmabuf-egl` | Compatible `mzd-display` | Status & Notes |
 | --- | --- | --- | --- | --- |
 | **`< 0.2.0`** *(pre-release bootstrap)* | Pre-v1 | *(legacy / incompatible)* | *(unsupported)* | Predates finalized Fork A/B/C pure-binary `PROTOCOL_V1`. `mzd-pack` and `mzd-check` emit `BASE_PRE_PROTOCOL_V1`. Upgrade to `>= 0.2.0`. |
-| **`0.2.0`** *(current GitHub Release)* | **`PROTOCOL_V1`** | **`0.2.x`**, **`0.3.x`** | **`0.3.x`** | **Legacy `v0.2.0` pairing.** `mzd-protocol 0.3.0` added simulator-only `display_shm` and tightened `CmdGuestReady` to strict 4-byte `{ caps: u32 }` (already emitted on wire by `0.2.0`). Zero warnings in `mzd-pack`/`mzd-check`. |
-| **`0.4.0`** *(normalized `PROTOCOL_V1`)* | **`PROTOCOL_V1`** | **`0.4.x`** | **`0.4.x`** | **Normalized contract (`#9`).** Stops emitting L1-consumed volume/mute events on `input.sock` (retires `INPUT_FLAG_L1_CONSUMED`), trusts live `CAP_REVERSE_RENDER=1` Guests (retires `CmdReversePresented`), renames `EvtVolumeUi.show_overlay` → `user_initiated` (same wire byte 5), adds `PowerPhase` + `POWER_HOLD_ACTIVE`/`BATTERY_FRESH` in existing reserved bytes, and pairs with `mzd-conformance`-verified `mzd-vm`. |
+| **`0.2.0`** *(legacy GitHub Release)* | **`PROTOCOL_V1`** | **`0.2.x`**, **`0.3.x`** | **`0.3.x`** | **Legacy `v0.2.0` pairing.** `mzd-protocol 0.3.0` added simulator-only `display_shm` and tightened `CmdGuestReady` to strict 4-byte `{ caps: u32 }` (already emitted on wire by `0.2.0`). Zero warnings in `mzd-pack`/`mzd-check`. |
+| **`0.4.0`** *(current GitHub Release & crates.io)* | **`PROTOCOL_V1`** | **`0.4.x`** | **`0.4.x`** | **Current `v0.4.0` release.** Bundles Two-Stage `mzd-stage1.bin` (`v2.0.0`, `MZB1 v2`) + `stage2-overlay` + `slot-initramfs`, adds additive extended telemetry (`EvtEnergyEconomy`, `EvtMaintenance`, `CmdMaintenanceAction`, `VehicleSettingKey` `0..=31`), normalizes `PROTOCOL_V1` (retiring `INPUT_FLAG_L1_CONSUMED` and `CmdReversePresented`, renaming `EvtVolumeUi.show_overlay` → `user_initiated` at the same wire byte, adding `PowerPhase` + `POWER_HOLD_ACTIVE`/`BATTERY_FRESH`), and pairs with `mzd-conformance`-verified `mzd-vm`. |
 
-### Why `mzd-kit-base v0.2.0` + `mzd-protocol 0.3.0` Is 100% Valid
+### Legacy Pairing: Why `mzd-kit-base v0.2.0` + `mzd-protocol 0.3.0` Is 100% Valid
 
 - `mzd-kit-base-0.2.0.tar.zst` runs finalized `PROTOCOL_V1` (`state.shm` `MZDS v1`, 16-byte `input.sock`, 16-byte + TLV `hal.sock`, `SO_PEERCRED`-verified `CmdGuestReady { caps: u32 }`).
 - `mzd-protocol 0.3.0` added simulator-only `$MZD_SIM_DISPLAY_SHM` support for `mzd-vm` (never used on car hardware) and purged legacy 0-byte `CmdGuestReady` decode shims — its on-car wire encoding is **100% compatible** with `mzd-kit-base v0.2.0`.
-- Therefore, a Guest repo using `mzd-protocol = "0.3"` in `Cargo.toml` SHOULD pin `kit_version = "0.2.0"` in `mzd-kit.lock` when packing onto `mzd-kit-base-0.2.0.tar.zst`.
+- Therefore, a Guest repo staying on `mzd-protocol = "0.3"` in `Cargo.toml` SHOULD pin `kit_version = "0.2.0"` in `mzd-kit.lock` when packing onto `mzd-kit-base-0.2.0.tar.zst` (new Guests should start on `0.4.0` across both `mzd-kit-base` and crates.io).
 
 ### Optional Sidecar Layers (`[[layers]]`, e.g., `cprxd`)
 
-Optional sidecars live strictly outside `/run/mzd/*` (for example `cprxd` under `/run/cprxd/*`) and connect only to documented ingress endpoints (`/run/mzd/vpu-stream.sock`). Sidecars carry their own independent SemVer (e.g., `cprxd v0.2.0`) and are pinned by exact SHA-256 in `mzd-kit.lock` `[[layers]]`.
+Optional sidecars live strictly outside `/run/mzd/*` (for example `cprxd` under `/run/cprxd/*`) and connect only to documented ingress endpoints (`/run/mzd/vpu-stream.sock`). Sidecars carry their own independent SemVer (e.g., `cprxd v0.3.0`) and are pinned by exact SHA-256 in `mzd-kit.lock` `[[layers]]`.
 
 ---
 

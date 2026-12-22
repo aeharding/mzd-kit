@@ -4359,7 +4359,7 @@ mzd-check live --run-dir /tmp/mzd-sim --test-sim-interlocks --require-healthy
 mzd-vm run -- mzd-check live --test-sim-interlocks
 
 <span class="c-com"># Pin mzd-kit-base &amp; pack a ~239 ms FAT32 Live-USB overlay (zero kernel compile)</span>
-mzd-pack lock --base mzd-kit-base.tar.zst --kit-version <span class="c-num">0.2.0</span> --out mzd-kit.lock
+mzd-pack lock --base mzd-kit-base.tar.zst --kit-version <span class="c-num">0.4.0</span> --out mzd-kit.lock
 mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb
 mzd-pack verify --dir dist/live-usb</pre>
           </div>
