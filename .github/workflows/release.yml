@@ -154,6 +154,10 @@ jobs:
         env:
           ALLOW_NO_FW: ${{ steps.meta.outputs.allow_no_fw }}
           FW_B64: ${{ secrets.MZD_FIRMWARE_BUNDLE_B64 }}
+          FW_B64_1: ${{ secrets.MZD_FIRMWARE_BUNDLE_B64_1 }}
+          FW_B64_2: ${{ secrets.MZD_FIRMWARE_BUNDLE_B64_2 }}
+          FW_B64_3: ${{ secrets.MZD_FIRMWARE_BUNDLE_B64_3 }}
+          FW_B64_4: ${{ secrets.MZD_FIRMWARE_BUNDLE_B64_4 }}
           FW_URL: ${{ secrets.MZD_FIRMWARE_BUNDLE_URL }}
           FW_SHA256: ${{ secrets.MZD_FIRMWARE_BUNDLE_SHA256 }}
         run: |
@@ -163,10 +167,33 @@ jobs:
           mkdir -p "$FW_DIR"
           chmod 0700 "$FW_DIR"
 
-          if [ -n "$FW_B64" ]; then
+          FW_B64_PRESENT=0
+          if [ -n "${FW_B64:-}" ]; then
+            FW_B64_PRESENT=1
             ARCHIVE="${WORK_ROOT}/fw-bundle.bin"
-            printf '%s' "$FW_B64" | base64 -d > "$ARCHIVE"
-          elif [ -n "$FW_URL" ]; then
+            printf '%s' "$FW_B64" | tr -d '[:space:]' | base64 -d > "$ARCHIVE"
+          elif [ -n "${FW_B64_1:-}" ] || [ -n "${FW_B64_2:-}" ] || [ -n "${FW_B64_3:-}" ] || [ -n "${FW_B64_4:-}" ]; then
+            FW_B64_PRESENT=1
+            ARCHIVE="${WORK_ROOT}/fw-bundle.bin"
+            {
+              printf '%s' "${FW_B64_1:-}"
+              printf '%s' "${FW_B64_2:-}"
+              printf '%s' "${FW_B64_3:-}"
+              printf '%s' "${FW_B64_4:-}"
+            } | tr -d '[:space:]' | base64 -d > "$ARCHIVE"
+          fi
+          unset FW_B64 FW_B64_1 FW_B64_2 FW_B64_3 FW_B64_4
+
+          if [ "$FW_B64_PRESENT" -eq 1 ]; then
+            if [ -n "${FW_SHA256:-}" ]; then
+              ACTUAL_SHA="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+              if [ "$ACTUAL_SHA" != "$FW_SHA256" ]; then
+                echo "ERROR: firmware bundle SHA-256 mismatch: expected $FW_SHA256, got $ACTUAL_SHA" >&2
+                rm -f "$ARCHIVE"
+                exit 1
+              fi
+            fi
+          elif [ -n "${FW_URL:-}" ]; then
             if [ -z "$FW_SHA256" ]; then
               echo "ERROR: MZD_FIRMWARE_BUNDLE_URL requires MZD_FIRMWARE_BUNDLE_SHA256 (fail-closed)" >&2
               exit 1
@@ -209,7 +236,7 @@ jobs:
             echo "DRY-RUN ONLY: proceeding with MZD_ALLOW_NO_PROPRIETARY_FIRMWARE=1 (never published to GitHub Releases)"
           else
             echo "ERROR: Missing proprietary runtime firmware secrets for silicon release!" >&2
-            echo "       Configure repository secret MZD_FIRMWARE_BUNDLE_B64 (or MZD_FIRMWARE_BUNDLE_URL + MZD_FIRMWARE_BUNDLE_SHA256)" >&2
+            echo "       Configure repository secret MZD_FIRMWARE_BUNDLE_B64 (or chunked MZD_FIRMWARE_BUNDLE_B64_1..4 for archives exceeding GitHub's 48 KiB per-secret cap, optionally with MZD_FIRMWARE_BUNDLE_SHA256) or MZD_FIRMWARE_BUNDLE_URL + MZD_FIRMWARE_BUNDLE_SHA256" >&2
             echo "       containing vpu_fw_imx6q_311.bin and TI128x_INIT.bts." >&2
             echo "       For workflow_dispatch dry-runs without blobs, pass allow_no_proprietary_firmware=true." >&2
             exit 1
