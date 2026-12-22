@@ -65,6 +65,6 @@ Valid `PROTOCOL_V1` pairings produce **zero warnings**. Incompatible or drifted 
 
 ## 4. Release & Deprecation Policy
 
-1. **Before `1.0.0`:** `PROTOCOL_V1` wire stability is preserved across `0.2.x` and `0.3.x` releases; any intentional wire-breaking change requires bumping `PROTOCOL_V1` → `PROTOCOL_V2` (`protocol_version = 2`), updating `mzd-check`/`mzd-pack` compatibility rules in the same PR, and cutting a matching `mzd-kit-base` GitHub Release verified on real Mazda Connect Gen-1 silicon.
+1. **Before `1.0.0`:** `PROTOCOL_V1` wire stability is preserved across `0.2.x`, `0.3.x`, and `0.4.x` releases; any intentional wire-breaking change requires bumping `PROTOCOL_V1` → `PROTOCOL_V2` (`protocol_version = 2`), updating `mzd-check`/`mzd-pack` compatibility rules in the same PR, and cutting a matching `mzd-kit-base` GitHub Release verified on real Mazda Connect Gen-1 silicon.
 2. **Updating this matrix:** Every `mzd-kit-base` release and every crates.io minor bump of `mzd-protocol`, `mzd-dmabuf-egl`, or `mzd-display` must update §2 above and `sdk/crates/mzd-pack/src/compat.rs` in the same PR.
 3. **Standalone Guest repos:** Do not enforce string equality between `mzd-kit.lock` `kit_version` and `Cargo.toml` `mzd-protocol` version — validate compatibility via `mzd-check package mzd-guest.toml --lock mzd-kit.lock` instead.

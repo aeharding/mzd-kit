@@ -372,12 +372,21 @@ jobs:
             [ "$NO_PROP_FW" = "1" ] && fw_flag=(--allow-no-proprietary-firmware)
 
             # 0. Reproducible mzd-boot Stage 1 SPL (MZB1 v2, <= 96 KiB, all 4 Zero-Brick gates)
+            # Always built & cmp-verified across passes even on NO_PROP_FW=1 dry-runs.
             # shellcheck disable=SC1091
             source "${pass_dir}/src/boot/stage1/uboot-version.env"
             "${pass_dir}/src/bsp/scripts/build-stage1-uboot.sh" \
               --docker-image mzd-kernel-builder:release \
               --tarball "${WORK_ROOT}/${UBOOT_TARBALL_NAME}" \
               --out "${pass_dir}/stage1"
+            cp -f "${pass_dir}/stage1/mzd-stage1.bin" "${dist_dir}/mzd-stage1.bin"
+
+            local stage1_flag=()
+            if [ "$NO_PROP_FW" = "0" ]; then
+              stage1_flag=(--stage1-bin "${pass_dir}/stage1/mzd-stage1.bin")
+            else
+              echo "DRY-RUN ONLY (NO_PROP_FW=1): built & verified standalone mzd-stage1.bin; omitting --stage1-bin from build-base-image.sh because Two-Stage slot-initramfs requires proprietary VPU/BT firmware."
+            fi
 
             # 1. Canonical Fast-Boot Two-Stage + Live-USB bundle (mzd-kit-base-<ver>.tar.zst)
             mkdir -p "${pass_dir}/kernel-fastboot"
@@ -388,7 +397,7 @@ jobs:
               "GREENLIGHT_OUT_DIR=${pass_dir}/out-fastboot" \
               "${pass_dir}/src/bsp/scripts/build-base-image.sh" \
               --fastboot-emmc-boot1 \
-              --stage1-bin "${pass_dir}/stage1/mzd-stage1.bin" \
+              ${stage1_flag[@]+"${stage1_flag[@]}"} \
               --kit-version "${RELEASE_VERSION}" \
               --emit-base-tarball "${dist_dir}/mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
               ${fw_flag[@]+"${fw_flag[@]}"}
@@ -422,10 +431,14 @@ jobs:
                 --strict --skip-cargo \
                 --initrd "${pass_dir}/out-sd-only/initramfs-hw11.cpio.gz"
 
-              echo "=== Verifying Two-Stage Stage 1 / Stage 2 Payloads in ${dist_dir}/mzd-kit-base-${RELEASE_VERSION}.tar.zst ==="
-              zstd -dc "${dist_dir}/mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
-                | tar -xOf - "mzd-kit-base-${RELEASE_VERSION}/manifest.json" \
-                | python3 -c 'import json, sys; c = json.load(sys.stdin)["components"]; assert "stage1_bin" in c and "stage2_overlay" in c and c.get("slot_initramfs", {}).get("path", "").endswith(".cpio.lz4"), f"missing Two-Stage components: {sorted(c)}"; print("TWO_STAGE_BASE_MANIFEST_OK:", {k: c[k]["path"] for k in ("stage1_bin", "stage2_overlay", "slot_initramfs")})'
+              if [ "$NO_PROP_FW" = "0" ]; then
+                echo "=== Verifying Two-Stage Stage 1 / Stage 2 Payloads in ${dist_dir}/mzd-kit-base-${RELEASE_VERSION}.tar.zst ==="
+                zstd -dc "${dist_dir}/mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
+                  | tar -xOf - "mzd-kit-base-${RELEASE_VERSION}/manifest.json" \
+                  | python3 -c 'import json, sys; c = json.load(sys.stdin)["components"]; assert "stage1_bin" in c and "stage2_overlay" in c and c.get("slot_initramfs", {}).get("path", "").endswith(".cpio.lz4"), f"missing Two-Stage components: {sorted(c)}"; print("TWO_STAGE_BASE_MANIFEST_OK:", {k: c[k]["path"] for k in ("stage1_bin", "stage2_overlay", "slot_initramfs")})'
+              else
+                echo "DRY-RUN ONLY (NO_PROP_FW=1): skipping base-tarball Two-Stage slot-initramfs manifest gate (standalone mzd-stage1.bin verified)."
+              fi
             fi
 
             # Reclaim kernel & cargo build trees immediately to stay well under runner disk cap
@@ -439,12 +452,13 @@ jobs:
 
             echo "=== Reproducibility Verification (Build 1 vs Build 2) ==="
             for artifact in \
+              "mzd-stage1.bin" \
               "mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
               "mzd-kit-base-${RELEASE_VERSION}-sd-only.tar.zst"; do
               sha256sum "${WORK_ROOT}/dist-1/${artifact}" "${WORK_ROOT}/dist-2/${artifact}"
               cmp "${WORK_ROOT}/dist-1/${artifact}" "${WORK_ROOT}/dist-2/${artifact}"
             done
-            echo "REPRODUCIBILITY GATE: PASS (byte-for-byte identical fastboot and sd-only base bundles)"
+            echo "REPRODUCIBILITY GATE: PASS (byte-for-byte identical Stage 1, fastboot, and sd-only base bundles)"
           fi
 
           cp -f "${WORK_ROOT}/dist-1/mzd-kit-base-${RELEASE_VERSION}.tar.zst" release-assets/

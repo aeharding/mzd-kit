@@ -70,7 +70,7 @@ mzd-display = "0.4" # add default-features = false for pure 2D
 mzd-dmabuf-egl = "0.4" # optional: zero-copy video.sock / camera.sock
 ```
 
-> **Tip (testing unreleased `mzd-kit` changes or working inside a checkout):** Clone `mzd-kit` beside your Guest repo, install via `cargo install --path mzd-kit/sdk/crates/{mzd-vm,mzd-check,mzd-pack}` (or `cargo run --release --bin mzd-vm --`), and swap the crates.io versions above for `path = "../mzd-kit/sdk/crates/..."`. For exact Rust API signatures and cookbook patterns (`CooperativeDrmYield`, `TimePolicyTracker`, `#ifdef GL_ES`, `EnergyEconomyEvent` / `MaintenanceEvent` helpers), see [`docs/RUST_SDK.md`](RUST_SDK.md).
+> **Tip (testing unreleased `mzd-kit` changes or working inside a checkout):** Clone `mzd-kit` beside your Guest repo, install via `for c in mzd-vm mzd-check mzd-pack; do cargo install --path "mzd-kit/sdk/crates/$c"; done` (or `cargo run --release --bin mzd-vm --`), and swap the crates.io versions above for `path = "../mzd-kit/sdk/crates/..."`. For exact Rust API signatures and cookbook patterns (`CooperativeDrmYield`, `TimePolicyTracker`, `#ifdef GL_ES`, `EnergyEconomyEvent` / `MaintenanceEvent` helpers), see [`docs/RUST_SDK.md`](RUST_SDK.md).
 
 ### 3.2 Cross-Compile, Verify with `mzd-check`, and Simulate in `mzd-vm`
 
@@ -199,7 +199,7 @@ If the binary is missing, both tools fail closed, list every exact path tried, a
 
 Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/aeharding/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`aeharding/cprxd` Releases](https://github.com/aeharding/cprxd/releases/latest)) and pack in under a second.
 
-> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` always tracks the **`mzd-kit-base` GitHub Release** (currently `0.4.0`), independently of the crates.io `mzd-protocol` crate version (`0.4.x`). `mzd-kit-base-0.4.0.tar.zst` bundles Two-Stage Stage 1 (`mzd-stage1.bin`), `stage2-overlay`, and `slot-initramfs` so both Live-USB and `--two-stage-install` work directly. Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
+> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` always tracks the **`mzd-kit-base` GitHub Release** (currently `0.4.0`), independently of the crates.io `mzd-protocol` crate version (`0.4.x`). `mzd-kit-base-0.4.0.tar.zst` bundles Two-Stage Stage 1 (`mzd-stage1.bin`), `stage2-overlay`, and `slot-initramfs` so a single `mzd-pack pack --format live-usb` bundle automatically carries both USB **Try** and on-car **Two-Stage Install** without manual `--stage1-bin` / `--stage2-overlay` / `--slot-initramfs` overrides. Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
 
 ```bash
 # 1. (First time or when updating base/sidecars) Pin mzd-kit-base & optional layers in mzd-kit.lock
