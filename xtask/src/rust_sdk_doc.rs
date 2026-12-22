@@ -3,9 +3,10 @@
 //!
 //! Parses `sdk/crates/{mzd-protocol,mzd-display,mzd-dmabuf-egl}/src/*.rs` directly and emits
 //! compiler-synced Markdown API reference blocks covering every public `const`, `type`, `struct`
-//! (with public fields & types), `enum` (with all variants & fields), `trait`, free `pub fn`,
-//! inherent `impl` methods/consts, and key trait impls (`AsRawFd`, `DrmMasterControl`), while
-//! preserving `#[cfg(...)]` attributes and first-line `///` doc comments and skipping `#[cfg(test)]`.
+//! (with `#[derive(...)]` and public fields & types), `enum` (with `#[derive(...)]` and all
+//! variants & fields), `trait`, free `pub fn`, inherent `impl` methods/consts, and key trait impls
+//! (`AsRawFd`, `DrmMasterControl`, `TryFrom<...>`, manual `Default`), while preserving
+//! `#[cfg(...)]` attributes and first-line `///` doc comments and skipping `#[cfg(test)]`.
 
 #![forbid(unsafe_code)]
 
@@ -87,6 +88,7 @@ struct PubItemBlock {
     name: String,
     kind: &'static str,
     cfgs: Vec<String>,
+    derives: Vec<String>,
     doc: Option<String>,
     body: String,
     impl_consts: Vec<PubConst>,
@@ -207,6 +209,9 @@ fn render_module_body(out: &mut String, api: &ModuleApi) {
         let _ = writeln!(out, "#### `{}` ({})\n", item.name, item.kind);
         out.push_str("```rust\n");
         write_doc_and_cfgs(out, "", item.doc.as_deref(), &item.cfgs);
+        for derive_attr in &item.derives {
+            let _ = writeln!(out, "{derive_attr}");
+        }
         out.push_str(&item.body);
         if !item.body.ends_with('\n') {
             out.push('\n');
@@ -264,6 +269,7 @@ fn write_doc_and_cfgs(out: &mut String, indent: &str, doc: Option<&str>, cfgs: &
 struct PendingMeta {
     doc_first_line: Option<String>,
     cfgs: Vec<String>,
+    derives: Vec<String>,
     is_cfg_test: bool,
 }
 
@@ -275,6 +281,7 @@ impl PendingMeta {
     fn clear(&mut self) {
         self.doc_first_line = None;
         self.cfgs.clear();
+        self.derives.clear();
         self.is_cfg_test = false;
     }
 
@@ -296,6 +303,8 @@ impl PendingMeta {
         }
         if compact.starts_with("#[cfg(") {
             self.cfgs.push(compact);
+        } else if compact.starts_with("#[derive(") {
+            self.derives.push(compact);
         }
     }
 }
@@ -762,6 +771,7 @@ fn parse_module_api(src: &str) -> ModuleApi {
                 name: name.clone(),
                 kind: "struct",
                 cfgs: m.cfgs,
+                derives: m.derives,
                 doc: m.doc_first_line,
                 body,
                 impl_consts: Vec::new(),
@@ -791,6 +801,7 @@ fn parse_module_api(src: &str) -> ModuleApi {
                 name: name.clone(),
                 kind: "enum",
                 cfgs: m.cfgs,
+                derives: m.derives,
                 doc: m.doc_first_line,
                 body,
                 impl_consts: Vec::new(),
@@ -820,6 +831,7 @@ fn parse_module_api(src: &str) -> ModuleApi {
                 name: name.clone(),
                 kind: "trait",
                 cfgs: m.cfgs,
+                derives: Vec::new(),
                 doc: m.doc_first_line,
                 body,
                 impl_consts: Vec::new(),
@@ -878,7 +890,8 @@ fn format_pub_const(raw: &str) -> String {
 }
 
 /// Parse an `impl` header into `(TargetTypeName, Option<NotableTraitSummary>)`.
-/// Returns `None` for non-notable trait impls (e.g. `Default`, `Display`, `Drop`, `TryFrom`).
+/// Surfaces high-signal trait impls (`AsRawFd`, `DrmMasterControl`, `TryFrom<...>`, manual `Default`)
+/// while omitting noisy internal trait impls (`Display`, `Drop`, `Error`, etc.).
 fn parse_impl_target(header: &str) -> Option<(String, Option<String>)> {
     let rest = header.strip_prefix("unsafe ").unwrap_or(header);
     let rest = rest.strip_prefix("impl")?.trim_start();
@@ -907,9 +920,22 @@ fn parse_impl_target(header: &str) -> Option<(String, Option<String>)> {
     if let Some((trait_part, for_part)) = after_gen.split_once(" for ") {
         let trait_clean = trait_part.trim();
         let target_base = extract_type_ident(for_part.trim())?;
-        // Surface high-signal capability traits (`AsRawFd`, `DrmMasterControl`).
-        let short_trait = trait_clean.rsplit("::").next().unwrap_or(trait_clean);
-        if matches!(short_trait, "AsRawFd" | "DrmMasterControl") {
+        // Strip module prefix only before any `<...>` generic list (e.g. `core::convert::TryFrom<u8>` -> `TryFrom<u8>`).
+        let (short_base, short_trait) = match trait_clean.find('<') {
+            Some(lt) => {
+                let base = trait_clean[..lt].trim();
+                let sb = base.rsplit("::").next().unwrap_or(base);
+                (sb, format!("{sb}{}", &trait_clean[lt..]))
+            }
+            None => {
+                let sb = trait_clean.rsplit("::").next().unwrap_or(trait_clean);
+                (sb, sb.to_string())
+            }
+        };
+        if matches!(
+            short_base,
+            "AsRawFd" | "DrmMasterControl" | "TryFrom" | "Default"
+        ) {
             return Some((
                 target_base.to_string(),
                 Some(format!("impl {short_trait} for {target_base}")),
@@ -1224,10 +1250,15 @@ void main() {}
 
 /// Sample struct with mixed visibility.
 #[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
 pub struct Demo {
     /// Visible count.
     pub count: u32,
     secret: u8,
+}
+
+impl Default for Demo {
+    fn default() -> Self { Self::new() }
 }
 
 impl Demo {
@@ -1246,6 +1277,7 @@ impl std::os::unix::io::AsRawFd for Demo {
 }
 
 /// Sample enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Off state.
     Off = 0,
@@ -1253,6 +1285,11 @@ pub enum Mode {
         /// Brightness percent.
         pct: u8,
     },
+}
+
+impl core::convert::TryFrom<u8> for Mode {
+    type Error = ();
+    fn try_from(v: u8) -> Result<Self, ()> { if v == 0 { Ok(Self::Off) } else { Err(()) } }
 }
 
 /// Sample trait.
@@ -1294,7 +1331,20 @@ mod tests {
         );
         assert!(!rendered.contains("private_helper"), "{rendered}");
         assert!(
+            rendered.contains("#[derive(Debug, Clone, Copy)]"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("// impl Default for Demo"), "{rendered}");
+        assert!(
             rendered.contains("// #[cfg(unix)] impl AsRawFd for Demo"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("#[derive(Debug, Clone, Copy, PartialEq, Eq)]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("// impl TryFrom<u8> for Mode"),
             "{rendered}"
         );
         assert!(rendered.contains("Off = 0,"), "{rendered}");

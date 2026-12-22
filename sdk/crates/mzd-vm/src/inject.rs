@@ -90,7 +90,7 @@ pub const SCRIPT_COMMANDS: &[ScriptCommandDoc] = &[
     ScriptCommandDoc {
         command: "button",
         syntax: "button <key> [down|up|tap]",
-        summary: "Press/release/tap a CarKey (nav|home|music|back|fav|select|up|down|left|right|swc-*)",
+        summary: "Press/release/tap a CarKey (nav|home|music|back|fav|select|up|down|left|right|swc-vol-up|swc-vol-down|swc-mute|swc-next|swc-prev|swc-voice|swc-answer|swc-hangup)",
     },
     ScriptCommandDoc {
         command: "touch",
@@ -134,8 +134,8 @@ pub const SCRIPT_COMMANDS: &[ScriptCommandDoc] = &[
     },
     ScriptCommandDoc {
         command: "bt-device",
-        syntax: "bt-device <clear | <address> <name> [connected|connecting|paired]>",
-        summary: "Replace simulated Bluetooth paired-device list and emit EvtBluetooth",
+        syntax: "bt-device <clear | <address> <name...> [connected|connecting|paired]>",
+        summary: "Replace simulated Bluetooth paired-device list (supports multi-word/quoted names) and emit EvtBluetooth",
     },
     ScriptCommandDoc {
         command: "usb-bundle",
@@ -1071,31 +1071,69 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
         "bt-device" | "bt_device" => {
             let Some(&first) = tokens.get(1) else {
                 return Err(
-                    "usage: bt-device <clear | <address> <name> [connected|connecting|paired]>"
+                    "usage: bt-device <clear | <address> <name...> [connected|connecting|paired]>"
                         .to_string(),
                 );
             };
             if matches!(first, "clear" | "none") {
                 return Ok(SimAction::Inject(SimInject::BtDevices(Vec::new())));
             }
-            let name = tokens.get(2).ok_or_else(|| {
-                "usage: bt-device <address> <name> [connected|connecting|paired]".to_string()
-            })?;
-            let state = tokens.get(3).copied().unwrap_or("paired");
-            let (connected, connecting) = match state {
-                "connected" | "on" => (true, false),
-                "connecting" => (false, true),
-                "paired" | "disconnected" | "off" => (false, false),
-                other => {
-                    return Err(format!(
-                        "invalid bt-device state '{other}' (expected connected|connecting|paired)"
-                    ));
+            if tokens.len() < 3 {
+                return Err(
+                    "usage: bt-device <address> <name...> [connected|connecting|paired]"
+                        .to_string(),
+                );
+            }
+            let parse_bt_state = |s: &str| -> Option<(bool, bool)> {
+                match s {
+                    "connected" | "on" => Some((true, false)),
+                    "connecting" => Some((false, true)),
+                    "paired" | "disconnected" | "off" => Some((false, false)),
+                    _ => None,
                 }
             };
+            let mut name_parts: Vec<&str> = Vec::new();
+            let mut explicit_state: Option<(bool, bool)> = None;
+            let mut i = 2;
+            while i < tokens.len() {
+                if tokens[i] == "--state" {
+                    i += 1;
+                    let raw = tokens.get(i).copied().ok_or_else(|| {
+                        "--state requires connected|connecting|paired".to_string()
+                    })?;
+                    explicit_state = Some(parse_bt_state(raw).ok_or_else(|| {
+                        format!(
+                            "invalid bt-device state '{raw}' (expected connected|connecting|paired)"
+                        )
+                    })?);
+                } else {
+                    name_parts.push(tokens[i]);
+                }
+                i += 1;
+            }
+            let (connected, connecting) = if let Some(st) = explicit_state {
+                st
+            } else if name_parts.len() >= 2 {
+                if let Some(st) = parse_bt_state(name_parts[name_parts.len() - 1]) {
+                    name_parts.pop();
+                    st
+                } else {
+                    (false, false)
+                }
+            } else {
+                (false, false)
+            };
+            let name = name_parts.join(" ");
+            if name.is_empty() {
+                return Err(
+                    "usage: bt-device <address> <name...> [connected|connecting|paired]"
+                        .to_string(),
+                );
+            }
             Ok(SimAction::Inject(SimInject::BtDevices(vec![
                 BluetoothDevice {
                     address: first.to_string(),
-                    name: (*name).to_string(),
+                    name,
                     connected,
                     connecting,
                 },
@@ -1141,15 +1179,70 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
     }
 }
 
+/// Tokenize one scenario script line with shell-style `"..."` / `'...'` quoting and `#` comments.
+fn tokenize_script_line(raw_line: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw_line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if ch == '\\' && q == '"' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\') {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push(ch);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '#' => break,
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '"' | '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            other => {
+                cur.push(other);
+                in_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quote".to_string());
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
 /// Parse a multi-line scenario script (ignoring blank lines and `#` comments).
 pub fn parse_script(text: &str) -> Result<Vec<SimAction>, String> {
     let mut actions = Vec::new();
     for (idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        let owned_tokens =
+            tokenize_script_line(raw_line).map_err(|e| format!("script line {}: {e}", idx + 1))?;
+        if owned_tokens.is_empty() {
             continue;
         }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let tokens: Vec<&str> = owned_tokens.iter().map(String::as_str).collect();
         let action = parse_command(&tokens).map_err(|e| format!("script line {}: {e}", idx + 1))?;
         actions.push(action);
     }
@@ -1551,6 +1644,103 @@ mod tests {
                 connecting: false,
             }]))
         );
+        // Multi-word unquoted bt-device name + trailing state AND default paired state.
+        let dev_multi = parse_command(&[
+            "bt-device",
+            "AA:BB:CC:DD:EE:FF",
+            "Alex",
+            "iPhone",
+            "17",
+            "connected",
+        ])
+        .expect("parse multi-word bt-device");
+        assert_eq!(
+            dev_multi,
+            SimAction::Inject(SimInject::BtDevices(vec![BluetoothDevice {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+                name: "Alex iPhone 17".to_string(),
+                connected: true,
+                connecting: false,
+            }]))
+        );
+        let dev_multi_default =
+            parse_command(&["bt-device", "AA:BB:CC:DD:EE:FF", "Alex", "iPhone", "17"])
+                .expect("parse multi-word bt-device default paired");
+        assert_eq!(
+            dev_multi_default,
+            SimAction::Inject(SimInject::BtDevices(vec![BluetoothDevice {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+                name: "Alex iPhone 17".to_string(),
+                connected: false,
+                connecting: false,
+            }]))
+        );
+        let dev_flag = parse_command(&[
+            "bt-device",
+            "AA:BB:CC:DD:EE:FF",
+            "Alex",
+            "iPhone",
+            "--state",
+            "connecting",
+        ])
+        .expect("parse bt-device --state");
+        assert_eq!(
+            dev_flag,
+            SimAction::Inject(SimInject::BtDevices(vec![BluetoothDevice {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+                name: "Alex iPhone".to_string(),
+                connected: false,
+                connecting: true,
+            }]))
+        );
+        assert!(
+            parse_command(&[
+                "bt-device",
+                "AA:BB:CC:DD:EE:FF",
+                "Phone",
+                "--state",
+                "bogus"
+            ])
+            .is_err()
+        );
+        // Script quote-aware tokenization handles quoted multi-word names & inline comments cleanly.
+        let scripted = parse_script(
+            "bt-device AA:BB:CC:DD:EE:FF \"Alex iPhone 17\" connecting # trailing comment\n",
+        )
+        .expect("parse quoted bt-device script");
+        assert_eq!(
+            scripted,
+            vec![SimAction::Inject(SimInject::BtDevices(vec![
+                BluetoothDevice {
+                    address: "AA:BB:CC:DD:EE:FF".to_string(),
+                    name: "Alex iPhone 17".to_string(),
+                    connected: false,
+                    connecting: true,
+                }
+            ]))]
+        );
+        assert!(parse_script("bt-device AA:BB:CC:DD:EE:FF \"unclosed\n").is_err());
+
+        // Every CarKey explicitly listed in SCRIPT_COMMANDS's `button` summary must parse cleanly.
+        let btn_doc = SCRIPT_COMMANDS
+            .iter()
+            .find(|d| d.command == "button")
+            .expect("button entry in SCRIPT_COMMANDS");
+        let keys_blob = btn_doc
+            .summary
+            .split('(')
+            .nth(1)
+            .and_then(|s| s.strip_suffix(')'))
+            .expect("parenthesized key list in button summary");
+        assert!(
+            !keys_blob.contains('*'),
+            "button summary must list explicit keys, not wildcards: {keys_blob}"
+        );
+        for key_name in keys_blob.split('|') {
+            parse_car_key(key_name)
+                .unwrap_or_else(|e| panic!("documented button key `{key_name}` failed: {e}"));
+        }
+
         assert_eq!(
             parse_command(&["bt-device", "clear"]).expect("parse bt-device clear"),
             SimAction::Inject(SimInject::BtDevices(Vec::new()))

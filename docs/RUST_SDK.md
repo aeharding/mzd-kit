@@ -244,6 +244,7 @@ impl MzdFlags {
 
 ```rust
 /// Exact 64-byte shared-memory C-ABI layout (`struct mzd_state_shm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MzdStateShm {
     pub magic: [u8; 4],
     pub version: u16,
@@ -266,6 +267,7 @@ pub struct MzdStateShm {
     pub power_phase: u8,
     pub _reserved: [u8; 24],
 }
+// impl Default for MzdStateShm
 
 impl MzdStateShm {
     pub fn is_valid_header(&self) -> bool;
@@ -344,26 +346,31 @@ pub const INPUT_FLAG_STEALTH_DARK: u8 = 1 << 4;
 #### `InputKind` (enum)
 
 ```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputKind {
     Rotary = 1,
     Button = 2,
     Touch = 3,
 }
+// impl TryFrom<u8> for InputKind
 ```
 
 #### `RotaryId` (enum)
 
 ```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RotaryId {
     Commander = 0,
     /// Hardware volume knob (used internally by Layer-1 hardware adapters & `SimInject::Input`;
     Volume = 1,
 }
+// impl TryFrom<u8> for RotaryId
 ```
 
 #### `CarKey` (enum)
 
 ```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CarKey {
     Nav = 0,
     Home = 1,
@@ -387,23 +394,27 @@ pub enum CarKey {
     SwcCallAnswer = 16,
     SwcCallHangup = 17,
 }
+// impl TryFrom<u8> for CarKey
 ```
 
 #### `InputPhase` (enum)
 
 ```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputPhase {
     Up = 0,
     Down = 1,
     Move = 2,
     Cancel = 3,
 }
+// impl TryFrom<u8> for InputPhase
 ```
 
 #### `MzdInputEvent` (struct)
 
 ```rust
 /// Exact 16-byte binary input event (`struct mzd_input_event` in `sdk/include/mzd.h`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MzdInputEvent {
     pub ts_ms: u32,
     pub kind: u8,
@@ -603,6 +614,7 @@ impl HalFlags {
 
 ```rust
 /// Exact 16-byte binary frame header (`struct mzd_hal_hdr` in `sdk/include/mzd.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MzdHalHdr {
     pub magic_ver: u16,
     pub op: u16,
@@ -623,6 +635,7 @@ impl MzdHalHdr {
 
 ```rust
 /// Wire opcodes for `/run/mzd/hal.sock` (`MZD_OP_*` in `sdk/include/mzd.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HalOpcode {
     EvtHello = 0x0001,
     EvtReverse = 0x0002,
@@ -693,12 +706,14 @@ pub enum HalOpcode {
     CmdCameraTestPattern = 0x0170,
     CmdSimInject = 0x0F00,
 }
+// impl TryFrom<u16> for HalOpcode
 ```
 
 #### `ProtocolError` (enum)
 
 ```rust
 /// Fail-closed protocol errors returned by the binary codec and socket transport.
+#[derive(Debug)]
 pub enum ProtocolError {
     Io(io::Error),
     Tlv(TlvError),
@@ -714,16 +729,19 @@ pub enum ProtocolError {
 
 ```rust
 /// Fail-closed capability readiness tier (`0 = Unsupported` by default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum CapabilitySupport {
     Unsupported = 0,
     Verified = 1,
     OptInExperimental = 2,
 }
+// impl TryFrom<u8> for CapabilitySupport
 ```
 
 #### `AudioStream` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AudioStream {
     Media = 0,
     Nav = 1,
@@ -731,11 +749,13 @@ pub enum AudioStream {
     Call = 3,
     Chime = 4,
 }
+// impl TryFrom<u8> for AudioStream
 ```
 
 #### `AudioEqParam` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AudioEqParam {
     Bass = 0,
     Treble = 1,
@@ -745,6 +765,7 @@ pub enum AudioEqParam {
     Centerpoint = 5,
     Audiopilot = 6,
 }
+// impl TryFrom<u8> for AudioEqParam
 
 impl AudioEqParam {
     /// All 7 canonical Mazda Connect Gen-1 EQ parameters in wire-ID order (`0..=6`).
@@ -775,18 +796,21 @@ impl AudioEqParam {
 
 ```rust
 /// Multi-Mazda vehicle market region (`MZD_REGION_*` in `sdk/include/mzd.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum VehicleRegion {
     Unknown = 0,
     NorthAmerica = 1,
     Europe = 2,
     Japan = 3,
 }
+// impl TryFrom<u8> for VehicleRegion
 ```
 
 #### `VehicleSettingKey` (enum)
 
 ```rust
 /// Typed `u16` vehicle/BCM setting key IDs (`MZD_VEH_SETTING_*` in `sdk/include/mzd.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum VehicleSettingKey {
     Custom = 0,
     WalkAwayLock = 1,
@@ -821,6 +845,7 @@ pub enum VehicleSettingKey {
     LeavingHomeLight = 30,
     AfsEnabled = 31,
 }
+// impl TryFrom<u16> for VehicleSettingKey
 
 impl VehicleSettingKey {
     pub const fn as_str(self) -> &'static str;
@@ -851,29 +876,34 @@ impl VehicleSettingKey {
 
 ```rust
 /// Reason `mzdd` requests the active Guest to release DRM Master (`EvtYieldDrmMaster`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DrmYieldReason {
     Reverse = 1,
     Recovery = 2,
     BootPrompt = 3,
 }
+// impl TryFrom<u8> for DrmYieldReason
 ```
 
 #### `VolumeEventOrigin` (enum)
 
 ```rust
 /// Origin of a [`VolumeUiEvent`] (`MZD_VOL_ORIGIN_*` in `sdk/include/mzd.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VolumeEventOrigin {
     UserKnob = 0,
     UserSwc = 1,
     UserMute = 2,
     HardwareSync = 3,
 }
+// impl TryFrom<u8> for VolumeEventOrigin
 ```
 
 #### `VolumeUiEvent` (struct)
 
 ```rust
 /// Normalized volume-change notification emitted by Layer 1 (`EvtVolumeUi`, `0x0011`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VolumeUiEvent {
     pub display_stream: AudioStream,
     pub latched_stream: AudioStream,
@@ -888,6 +918,7 @@ pub struct VolumeUiEvent {
 #### `AudioEqDescriptor` (struct)
 
 ```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioEqDescriptor {
     pub param: AudioEqParam,
     pub support: CapabilitySupport,
@@ -901,6 +932,7 @@ pub struct AudioEqDescriptor {
 #### `VehicleSettingDescriptor` (struct)
 
 ```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VehicleSettingDescriptor {
     pub key_id: VehicleSettingKey,
     pub key: String,
@@ -914,16 +946,19 @@ pub struct VehicleSettingDescriptor {
 #### `GuestStorageBacking` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GuestStorageBacking {
     Memory = 0,
     Boot1 = 1,
     Removable = 2,
 }
+// impl TryFrom<u8> for GuestStorageBacking
 ```
 
 #### `GuestStorageInfo` (struct)
 
 ```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestStorageInfo {
     pub path: String,
     pub backing: GuestStorageBacking,
@@ -934,6 +969,7 @@ pub struct GuestStorageInfo {
 #### `HalHello` (struct)
 
 ```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalHello {
     pub board_id: String,
     pub display: [u16; 2],
@@ -971,6 +1007,7 @@ impl HalHello {
 #### `AckStatus` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AckStatus {
     Ok = 0,
     Unsupported = 1,
@@ -982,11 +1019,13 @@ pub enum AckStatus {
     BadRequest = 7,
     UnknownOpcode = 8,
 }
+// impl TryFrom<u16> for AckStatus
 ```
 
 #### `HalAck` (struct)
 
 ```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalAck {
     pub status: AckStatus,
     pub detail: String,
@@ -997,38 +1036,45 @@ pub struct HalAck {
 #### `ReverseSource` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReverseSource {
     Gpio = 0,
     Vip = 1,
     Sim = 2,
 }
+// impl TryFrom<u8> for ReverseSource
 ```
 
 #### `VideoStandard` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum VideoStandard {
     Unknown = 0,
     Ntsc = 1,
     Pal = 2,
 }
+// impl TryFrom<u8> for VideoStandard
 ```
 
 #### `IgnitionState` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IgnitionState {
     Off = 0,
     Acc = 1,
     Run = 2,
     Start = 3,
 }
+// impl TryFrom<u8> for IgnitionState
 ```
 
 #### `PowerPhase` (enum)
 
 ```rust
 /// Normalized Layer-1 vehicle power-management phase (`MZD_POWER_PHASE_*` in `sdk/include/mzd.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum PowerPhase {
     Running = 0,
     PreWake = 1,
@@ -1037,22 +1083,26 @@ pub enum PowerPhase {
     Quiescing = 4,
     PoweringDown = 5,
 }
+// impl TryFrom<u8> for PowerPhase
 ```
 
 #### `ShutdownReason` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShutdownReason {
     AccOff = 0,
     LowVoltage = 1,
     Thermal = 2,
     User = 3,
 }
+// impl TryFrom<u8> for ShutdownReason
 ```
 
 #### `VehicleGear` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum VehicleGear {
     Unknown = 0,
     Park = 1,
@@ -1061,15 +1111,18 @@ pub enum VehicleGear {
     Drive = 4,
     Low = 5,
 }
+// impl TryFrom<u8> for VehicleGear
 ```
 
 #### `RadioBand` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RadioBand {
     Fm = 0,
     Am = 1,
 }
+// impl TryFrom<u8> for RadioBand
 
 impl RadioBand {
     /// Canonical `(min_khz, max_khz, step_khz)` grid for this band and market region
@@ -1084,26 +1137,31 @@ impl RadioBand {
 #### `NightModePolicy` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NightModePolicy {
     Auto = 0,
     Day = 1,
     Night = 2,
 }
+// impl TryFrom<u8> for NightModePolicy
 ```
 
 #### `HudGuidanceSource` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HudGuidanceSource {
     Carplay = 0,
     NativeMaps = 1,
     Guest = 2,
 }
+// impl TryFrom<u8> for HudGuidanceSource
 ```
 
 #### `InterlockBlock` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum InterlockBlock {
     None = 0,
     Reverse = 1,
@@ -1113,11 +1171,13 @@ pub enum InterlockBlock {
     StaleVip = 5,
     UnverifiedBackup = 6,
 }
+// impl TryFrom<u8> for InterlockBlock
 ```
 
 #### `VehicleSettingValue` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VehicleSettingValue {
     Bool(bool),
     Int(i32),
@@ -1128,6 +1188,7 @@ pub enum VehicleSettingValue {
 
 ```rust
 /// Independent hardware/car time source (`MZD_TIME_SRC_*` in `sdk/include/mzd.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TimeSource {
     Unknown = 0,
     Gnss = 1,
@@ -1135,12 +1196,14 @@ pub enum TimeSource {
     VehicleBus = 3,
     Sim = 4,
 }
+// impl TryFrom<u8> for TimeSource
 ```
 
 #### `TimeObservation` (struct)
 
 ```rust
 /// Normalized time observation (`EvtTimeObservation`, `0x0014`, 32 B C-ABI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeObservation {
     pub source: TimeSource,
     pub valid: bool,
@@ -1165,6 +1228,7 @@ impl TimeObservation {
 
 ```rust
 /// Verified removable USB OS bundle descriptor (`EvtUsbBundleReady`, `0x0015`, 16 B C-ABI + TLVs).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsbBundleInfo {
     pub present: bool,
     pub can_install: bool,
@@ -1192,16 +1256,19 @@ impl UsbBundleInfo {
 
 ```rust
 /// Execution mode for `CmdUsbUpdate` (`0x0167`, `MZD_USB_UPDATE_*` in `sdk/include/mzd.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum UsbUpdateMode {
     Install = 0,
     Try = 1,
 }
+// impl TryFrom<u8> for UsbUpdateMode
 ```
 
 #### `PowertrainTelemetry` (struct)
 
 ```rust
 /// Normalized vehicle powertrain, environmental, fuel, odometer, and EPAS telemetry snapshot
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PowertrainTelemetry {
     /// Engine speed in RPM (`0x015B` `u16@3 * 2`).
     pub engine_rpm: Option<u16>,
@@ -1241,18 +1308,21 @@ impl PowertrainTelemetry {
 
 ```rust
 /// Normalized GNSS fix quality (`MZD_GNSS_FIX_*` in `sdk/include/mzd.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GnssFixQuality {
     Invalid = 0,
     Gps = 1,
     Dgps = 2,
     DeadReckoning = 3,
 }
+// impl TryFrom<u8> for GnssFixQuality
 ```
 
 #### `GnssFixObservation` (struct)
 
 ```rust
 /// Normalized onboard vehicle GNSS fix observation (`EvtGnssFix`, `0x0017`,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GnssFixObservation {
     /// `CLOCK_MONOTONIC` milliseconds when this epoch completed on the host.
     pub observed_mono_ms: u64,
@@ -1292,6 +1362,7 @@ impl GnssFixObservation {
 
 ```rust
 /// Display fuel economy unit derived from cluster distance & fuel-unit configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FuelEconomyUnit {
     MpgUs = 0,
     LPer100Km = 1,
@@ -1303,6 +1374,7 @@ pub enum FuelEconomyUnit {
 
 ```rust
 /// Normalized i-ELOOP, fuel economy, i-stop (SISS), and cylinder deactivation telemetry snapshot
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnergyEconomyEvent {
     pub valid_mask: u32,
     pub odo_pulse_total: u32,
@@ -1382,6 +1454,7 @@ impl EnergyEconomyEvent {
 
 ```rust
 /// Normalized vehicle oil-life, oil-level monitor, and maintenance wrench snapshot
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MaintenanceEvent {
     pub valid_mask: u32,
     /// Oil life remaining percentage (`100` = fresh oil, `0` = oil change due, `0xFF` = SNA).
@@ -1413,6 +1486,7 @@ impl MaintenanceEvent {
 
 ```rust
 /// Typed maintenance action enum (`0..=8`) matching `MZD_MAINT_ACTION_*` in `sdk/include/mzd.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaintenanceActionKind {
     PollEngineConf = 0,
     ResetOilDeterioration = 1,
@@ -1424,12 +1498,14 @@ pub enum MaintenanceActionKind {
     ResetAvgFuel = 7,
     SetOilMonitorMode = 8,
 }
+// impl TryFrom<u8> for MaintenanceActionKind
 ```
 
 #### `MaintenanceAction` (struct)
 
 ```rust
 /// Maintenance / fuel-reset command payload (`CmdMaintenanceAction`, `0x0142`, fixed 8 B C-ABI
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MaintenanceAction {
     pub action: u8,
     pub value_u8: u8,
@@ -1477,6 +1553,7 @@ impl MaintenanceAction {
 #### `BluetoothDevice` (struct)
 
 ```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothDevice {
     pub address: String,
     pub name: String,
@@ -1489,6 +1566,7 @@ pub struct BluetoothDevice {
 
 ```rust
 /// Low-rate events emitted by `mzdd` on `/run/mzd/hal.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HalEvent {
     Reverse { engaged: bool, source: ReverseSource },
     Camera { signal: CameraSignalState, standard: VideoStandard, power_good: bool },
@@ -1526,6 +1604,7 @@ impl HalEvent {
 
 ```rust
 /// Simulator-only hardware injection event (`0x0F00`, honored ONLY by `mzdd-sim`;
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimInject {
     Reverse { engaged: bool, source: ReverseSource },
     Acc { on: bool, ignition: IgnitionState },
@@ -1552,6 +1631,7 @@ pub enum SimInject {
 
 ```rust
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HalCommand {
     SetVolume { level: u8, stream: Option<AudioStream> },
     AdjustVolume { delta: i32 },
@@ -1604,6 +1684,7 @@ pub enum HalCommand {
 
 ```rust
 /// Decoded binary frame exchanged over `/run/mzd/hal.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HalFrame {
     Hello(Box<HalHello>),
     Event(HalEvent),
@@ -1762,6 +1843,7 @@ pub const PRESENT_FLAG_CAM_SIGNAL: u32 = 0x200;
 
 ```rust
 /// Exact 64-byte header of `/run/mzd/camera.shm` (`struct mzd_cam_shm_hdr` in `sdk/include/mzd.h`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CamShmHeader {
     pub magic: u32,
     pub active: u32,
@@ -1784,6 +1866,7 @@ pub struct CamShmHeader {
 
 ```rust
 /// Camera video signal lock state carried on `/run/mzd/camera.sock` (`DmabufPresent::meta_word`),
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CameraSignalState {
     Unknown = 0,
     /// `mzd-cam` `CAM_SIGNAL_WARMING` / unlocked (wire value `1`).
@@ -1796,6 +1879,7 @@ pub enum CameraSignalState {
 #### `DmabufRegV1` (struct)
 
 ```rust
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DmabufRegV1 {
     pub cmd: u32,
     pub count: u32,
@@ -1812,6 +1896,7 @@ pub struct DmabufRegV1 {
 #### `DmabufRegV2` (struct)
 
 ```rust
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DmabufRegV2 {
     pub cmd: u32,
     pub count: u32,
@@ -1833,6 +1918,7 @@ impl DmabufRegV2 {
 #### `DmabufPresent` (struct)
 
 ```rust
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DmabufPresent {
     pub cmd: u32,
     pub buf_idx: u32,
@@ -1852,6 +1938,7 @@ impl DmabufPresent {
 #### `DmabufStop` (struct)
 
 ```rust
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DmabufStop {
     pub cmd: u32,
 }
@@ -1860,6 +1947,7 @@ pub struct DmabufStop {
 #### `DmabufRelease` (struct)
 
 ```rust
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DmabufRelease {
     pub cmd: u32,
     pub buf_idx: u32,
@@ -1874,6 +1962,7 @@ impl DmabufRelease {
 
 ```rust
 /// Decoded zero-copy DMABUF IPC event from `/run/mzd/camera.sock` or `/run/mzd/video.sock`.
+#[derive(Debug, PartialEq, Eq)]
 pub enum DmabufEvent {
     Registered { info: DmabufRegV2, fds: Vec<RawFd> },
     Present(DmabufPresent),
@@ -1911,6 +2000,7 @@ pub const DISPLAY_SHM_PIXEL_COUNT: usize;
 
 ```rust
 /// Exact 64-byte C-ABI header at byte offset `0` of `$MZD_SIM_DISPLAY_SHM`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayShmHeader {
     pub magic: u32,
     pub version: u16,
@@ -1926,6 +2016,7 @@ pub struct DisplayShmHeader {
     pub slot_stride_bytes: u32,
     pub _reserved: [u8; 24],
 }
+// impl Default for DisplayShmHeader
 
 impl DisplayShmHeader {
     /// Validate magic, version, header size, geometry, pixel format, and slot index.
@@ -1989,6 +2080,7 @@ pub const DEFAULT_TIME_PRIORITY: &[ClockSourceId];
 
 ```rust
 /// Source identifier for the optional Guest-side [`TimePolicyTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClockSourceId {
     Gnss,
     Phone,
@@ -2005,6 +2097,7 @@ pub enum ClockSourceId {
 
 ```rust
 /// Normalized time observation from any source (Layer-1 `EvtTimeObservation`, `cprxd`, or manual).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockSample {
     pub source: ClockSourceId,
     pub valid: bool,
@@ -2027,6 +2120,7 @@ impl ClockSample {
 
 ```rust
 /// Selected best time produced by [`TimePolicyTracker::select_best`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BestTimeSelection {
     pub source: ClockSourceId,
     pub projected_utc_ms: i64,
@@ -2041,9 +2135,11 @@ pub struct BestTimeSelection {
 
 ```rust
 /// Optional Guest-side convenience tracker implementing a customizable priority + freshness policy.
+#[derive(Debug, Clone)]
 pub struct TimePolicyTracker {
     /* private fields */
 }
+// impl Default for TimePolicyTracker
 
 impl TimePolicyTracker {
     pub fn new(priority: Vec<ClockSourceId>, max_age_ms: u64) -> Self;
@@ -2080,6 +2176,7 @@ pub const TLV_HDR_LEN: usize = 4;
 #### `TlvError` (enum)
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlvError {
     Truncated,
     Overflow,
@@ -2091,6 +2188,7 @@ pub enum TlvError {
 
 ```rust
 /// Zero-allocation iterator over 4-byte-aligned TLV attributes.
+#[derive(Clone, Copy)]
 pub struct TlvIter<'a> {
     /* private fields */
 }
@@ -2135,6 +2233,7 @@ pub const ALL_VEHICLE_SETTING_KEYS: &[VehicleSettingKey];
 
 ```rust
 /// Human-facing capability chapter (organized by what a Mazda owner or OS builder cares about).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapabilityDomain {
     ScreenAndCamera,
     ControlsAndTouch,
@@ -2158,6 +2257,7 @@ impl CapabilityDomain {
 
 ```rust
 /// Direction of communication between the car (Layer 1) and the Guest OS (Layer 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapabilityDirection {
     /// Polled snapshot readable by the Guest (`state.shm`).
     CarToOsRead,
@@ -2181,6 +2281,7 @@ impl CapabilityDirection {
 
 ```rust
 /// Honest 5-tier verification status (Design Principle #6: "Be explicit about what's proven").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VerificationStatus {
     /// Proven on real Mazda Connect Gen-1 car hardware with an in-repo trace/test receipt.
     VerifiedOnCar,
@@ -2208,6 +2309,7 @@ impl VerificationStatus {
 
 ```rust
 /// In-repo trace replay, unit test, or hardware driver receipt backing a verified status claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VerificationEvidence {
     /// Path relative to the repository root (e.g. `"mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs"`).
     pub file: &'static str,
@@ -2220,6 +2322,7 @@ pub struct VerificationEvidence {
 
 ```rust
 /// Typed link from a human capability row down to the wire spec, companion guide, or issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WireRef {
     /// Anchor inside `docs/PROTOCOL_V1.md` and the `#view-api` tab of `docs/site/index.html`.
     Protocol { label: &'static str, protocol_anchor: &'static str, site_anchor: &'static str },
@@ -2234,6 +2337,7 @@ pub enum WireRef {
 
 ```rust
 /// Stable identifier for every human-readable row in [`ALL_CAPABILITIES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapabilityId {
     DisplayDirectDrm,
     DisplayBacklightControl,
@@ -2284,6 +2388,7 @@ pub enum CapabilityId {
 
 ```rust
 /// Human-readable capability catalog entry rendered into `docs/CAPABILITIES.md` and the docs site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapabilityEntry {
     pub id: CapabilityId,
     pub domain: CapabilityDomain,
@@ -2306,6 +2411,7 @@ pub struct CapabilityEntry {
 
 ```rust
 /// Every byte-exact field of `MzdStateShm` (`struct mzd_state_shm`, 64 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StateShmField {
     Magic,
     Version,
@@ -2333,6 +2439,7 @@ pub enum StateShmField {
 #### `StateShmFieldMeta` (struct)
 
 ```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateShmFieldMeta {
     pub field: StateShmField,
     pub name: &'static str,
@@ -2349,6 +2456,7 @@ pub struct StateShmFieldMeta {
 
 ```rust
 /// Every defined bit in `MzdStateShm::flags` (`MzdFlags::*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StateShmFlag {
     ReverseGpio,
     ReverseVip,
@@ -2378,6 +2486,7 @@ pub enum StateShmFlag {
 #### `StateShmFlagMeta` (struct)
 
 ```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateShmFlagMeta {
     pub flag: StateShmFlag,
     pub bit: u8,
@@ -2391,6 +2500,7 @@ pub struct StateShmFlagMeta {
 
 ```rust
 /// Wire & catalog metadata for every `/run/mzd/hal.sock` opcode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HalOpcodeMeta {
     pub opcode: HalOpcode,
     pub wire_name: &'static str,
@@ -2408,6 +2518,7 @@ pub struct HalOpcodeMeta {
 #### `AudioEqParamMeta` (struct)
 
 ```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioEqParamMeta {
     pub param: AudioEqParam,
     pub name: &'static str,
@@ -2421,6 +2532,7 @@ pub struct AudioEqParamMeta {
 #### `VehicleSettingKeyMeta` (struct)
 
 ```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VehicleSettingKeyMeta {
     pub key: VehicleSettingKey,
     pub enum_and_key: &'static str,
@@ -2508,6 +2620,7 @@ impl Display {
 
 ```rust
 /// Configuration for [`GlDisplay::open_with_config`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GlConfig {
     /// Minimum depth buffer bits (`0`, `16`, or `24`; default `0` for 2D/UI compositors).
     pub depth_bits: u8,
@@ -2614,9 +2727,11 @@ pub trait DrmMasterControl {
 
 ```rust
 /// Reusable, zero-allocation cooperative DRM yield/reclaim state machine for `CAP_REVERSE_RENDER = 0`
+#[derive(Debug, Clone, Copy)]
 pub struct CooperativeDrmYield {
     /* private fields */
 }
+// impl Default for CooperativeDrmYield
 
 impl CooperativeDrmYield {
     /// Create a new controller starting in the DRM-master-held state (`is_yielded() == false`).
@@ -2660,6 +2775,7 @@ pub const VSYNC_MISS_THRESHOLD_US: u64 = 17_500;
 
 ```rust
 /// Single-plane or multi-plane DMABUF slot descriptor for zero-GPU KMS overlay scanout
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectOverlaySlotDesc {
     /// Borrowed DMABUF file descriptor (read strictly during registration).
     pub dmabuf_fd: RawFd,
@@ -2682,6 +2798,7 @@ pub struct DirectOverlaySlotDesc {
 
 ```rust
 /// Pending asynchronous KMS flip kind governing `PageFlipTracker` GBM BO release & `DP-FG` state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PendingFlipKind {
     None,
     /// Normal GLES primary-plane page flip (`overlay_active == false`).
@@ -2697,6 +2814,7 @@ pub enum PendingFlipKind {
 
 ```rust
 /// Pure-Rust state machine coordinating `DP-FG` atomic overlay activity with Primary GBM BO flips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OverlayFlipState {
     /* private fields */
 }
@@ -2719,6 +2837,7 @@ impl OverlayFlipState {
 
 ```rust
 /// Active display transport backend selected by `open()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayBackendKind {
     /// Host simulator ping-pong shared memory (`$MZD_SIM_DISPLAY_SHM`, exported by `mzd-vm`).
     SimShm,
@@ -2731,6 +2850,7 @@ pub enum DisplayBackendKind {
 
 ```rust
 /// Candidate probe result for `/dev/dri/card0..=card7` KMS node selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrmCardProbe {
     pub card_index: usize,
     pub has_kms: bool,
@@ -2742,6 +2862,7 @@ pub struct DrmCardProbe {
 
 ```rust
 /// Per-frame presentation timing telemetry returned by `poll_flip()` / `swap_buffers()`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SwapTelemetry {
     /// Elapsed microseconds between consecutive kernel VSync completions (or consecutive
     pub frame_delta_us: u64,
@@ -2756,6 +2877,7 @@ pub struct SwapTelemetry {
 
 ```rust
 /// Result of a non-blocking [`crate::GlDisplay::begin_flip`] submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlipSubmission {
     /// An asynchronous kernel `drmModePageFlip` is in flight. Poll `drm_fd()` for `POLLIN`
     Pending,
@@ -2768,9 +2890,11 @@ pub enum FlipSubmission {
 
 ```rust
 /// Pure-Rust scanout BO ownership state machine for `drmModePageFlip` VSync flips.
+#[derive(Debug, Clone, Copy)]
 pub struct PageFlipTracker<B: Copy> {
     /* private fields */
 }
+// impl Default for PageFlipTracker
 
 impl PageFlipTracker {
     pub const fn new() -> Self;
@@ -2810,6 +2934,7 @@ pub fn compute_swap_telemetry(frame_delta_us: u64, gpu_wait_us: u64) -> SwapTele
 
 ```rust
 /// Errors returned by [`crate::Display`] and [`crate::GlDisplay`] operations.
+#[derive(Debug)]
 pub enum DisplayError {
     /// No usable display backend was detected (`$MZD_SIM_DISPLAY_SHM` unset and no KMS DRM card).
     NoBackend(String),
@@ -2846,6 +2971,7 @@ pub enum DisplayError {
 
 ```rust
 /// Metadata for a zero-copy DMABUF frame currently bound to a GLES 2.0 texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundTextureFrame {
     pub texture_id: u32,
     pub texture_target: TextureTarget,
@@ -2873,6 +2999,7 @@ impl BoundTextureFrame {
 
 ```rust
 /// Errors returned by [`DmabufTextureStream`].
+#[derive(Debug)]
 pub enum StreamError {
     Io(io::Error),
     Egl(EglImportError),
@@ -2951,6 +3078,7 @@ pub type GlTexParameteriFn = unsafe extern "C" fn(u32, u32, i32);
 
 ```rust
 /// Minimal EGL + GLES 2.0 function pointer table required for zero-copy DMABUF texture import.
+#[derive(Clone, Copy)]
 pub struct EglGlesProcs {
     pub egl_query_string: EglQueryStringFn,
     pub egl_get_error: EglGetErrorFn,
@@ -2968,6 +3096,7 @@ pub struct EglGlesProcs {
 
 ```rust
 /// Errors produced during EGL DMABUF importer setup or frame binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EglImportError {
     NoDisplay,
     MissingExtension(&'static str),
@@ -3024,6 +3153,7 @@ pub const ENV_CAM_SOCK: &str = "MZD_CAM_SOCK";
 
 ```rust
 /// Decoded zero-copy DMABUF IPC event with leak-free [`OwnedFd`] ownership.
+#[derive(Debug)]
 pub enum DmabufIpcEvent {
     /// Producer registered (or re-registered) its DMABUF pool (`REGISTER_BUFFERS` v1 or v2).
     Registered { info: DmabufRegV2, fds: Vec<OwnedFd> },
@@ -3087,6 +3217,7 @@ pub const MAX_PENDING_DMABUFS: usize = 2;
 
 ```rust
 /// Per-frame metadata carried alongside each `PRESENT` notification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PresentMeta {
     pub seq: u32,
     pub fps_x10: u32,
@@ -3099,6 +3230,7 @@ pub struct PresentMeta {
 
 ```rust
 /// Ownership transfer returned by [`DmabufSlotRing::register`] and [`DmabufSlotRing::clear`].
+#[derive(Debug)]
 pub struct RingTransition {
     pub old_generation: u64,
     pub new_generation: u64,
@@ -3111,6 +3243,7 @@ pub struct RingTransition {
 
 ```rust
 /// Snapshot of the next pending frame returned by [`DmabufSlotRing::peek_pending`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingSlot {
     pub generation: u64,
     pub slot_index: u32,
@@ -3123,9 +3256,11 @@ pub struct PendingSlot {
 
 ```rust
 /// Pure-Rust VSYNC-paced DMABUF slot ring with strict `OwnedFd`, generation tracking, and
+#[derive(Debug)]
 pub struct DmabufSlotRing {
     /* private fields */
 }
+// impl Default for DmabufSlotRing
 
 impl DmabufSlotRing {
     /// Create a depth-1 latest-frame-wins ring (`max_pending = 1`, zero added latency;
@@ -3225,6 +3360,7 @@ pub const MAX_DMABUF_EGL_ATTRIBS: usize = 35;
 
 ```rust
 /// Target GLES 2.0 texture binding required by Vivante GC2000 for a DMABUF pixel format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextureTarget {
     /// `GL_TEXTURE_2D` (`0x0DE1`) — used for 1-plane packed `DRM_FORMAT_RGB565` (`'RG16'`,
     Texture2d,
@@ -3242,6 +3378,7 @@ impl TextureTarget {
 
 ```rust
 /// Active visible pixel rectangle within a DMABUF surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct CropRect {
     pub x: u32,
     pub y: u32,
@@ -3260,6 +3397,7 @@ impl CropRect {
 
 ```rust
 /// Plane layout & format geometry for a registered zero-copy DMABUF ring (`video.sock` or `camera.sock`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct DmabufGeometry {
     pub width: u32,
     pub height: u32,
@@ -3293,6 +3431,7 @@ impl DmabufGeometry {
 
 ```rust
 /// Complete single-frame descriptor passed to [`build_dmabuf_egl_attribs_with_modifier`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DmabufFrameDesc {
     pub dmabuf_fd: i32,
     pub geometry: DmabufGeometry,
@@ -3303,6 +3442,7 @@ pub struct DmabufFrameDesc {
 
 ```rust
 /// Validation failure when constructing `EGL_EXT_image_dma_buf_import` attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttribError {
     InvalidFd(i32),
     InvalidDimensions { width: u32, height: u32 },

@@ -19,7 +19,7 @@ quiesce_budget_ms = 250
 width = 800
 height = 480
 refresh_hz = 60
-drm_required = false
+drm_required = true
 
 [storage]
 quota_mib = 4

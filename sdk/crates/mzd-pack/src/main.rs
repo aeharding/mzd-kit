@@ -407,6 +407,10 @@ fn cmd_verify(args: &[String]) -> i32 {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "<none>".to_string())
             );
+            println!(
+                "Next step: copy {}/* to the root of a FAT32 USB drive.",
+                dir.display()
+            );
             0
         }
         Err(e) => {

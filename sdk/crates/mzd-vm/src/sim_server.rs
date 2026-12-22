@@ -2233,6 +2233,16 @@ impl ApiMockState {
                     self.energy_economy.merge_from(&ev);
                     out.broadcast
                         .push(HalEvent::EnergyEconomy(self.energy_economy));
+                    if (ev.valid_mask & EEM_VALID_UNITS) != 0 && matches!(ev.dist_unit_cfg, 1 | 2) {
+                        let val = VehicleSettingValue::Bool(ev.dist_unit_cfg == 2);
+                        self.vehicle_settings
+                            .insert(VehicleSettingKey::DistanceUnitMiles, val);
+                        out.broadcast.push(HalEvent::VehicleSetting {
+                            key_id: VehicleSettingKey::DistanceUnitMiles,
+                            key: VehicleSettingKey::DistanceUnitMiles.as_str().to_owned(),
+                            value: val,
+                        });
+                    }
                 }
                 ok_ack("sim injected", false)
             }
@@ -3464,5 +3474,80 @@ mod tests {
         assert_eq!(st.energy_economy.dcdc_flags, 0);
         assert_eq!(st.energy_economy.dcdc_out_u_rq, 160);
         assert_eq!(st.energy_economy.dcdc_soc_chrg_over_u_rq, 17);
+    }
+
+    #[test]
+    fn eco_dist_unit_syncs_distance_unit_miles_setting_and_emits_event() {
+        let mut st = ApiMockState::new(PathBuf::from("/tmp/mzd-sim-eco-dist-unit"));
+        assert_eq!(
+            st.vehicle_settings
+                .get(&VehicleSettingKey::DistanceUnitMiles),
+            Some(&VehicleSettingValue::Bool(true))
+        );
+
+        // `eco --dist-unit km` updates both energy_economy.dist_unit_cfg=1 AND DistanceUnitMiles=false.
+        let eco_km = match crate::inject::parse_command(&["eco", "--dist-unit", "km"]).unwrap() {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected action: {other:?}"),
+        };
+        let (ack_km, step_km) = st.handle_command(HalCommand::SimInject(eco_km), 2, None, 100);
+        assert_eq!(ack_km.status, AckStatus::Ok);
+        assert_eq!(st.energy_economy.dist_unit_cfg, 1);
+        assert_eq!(
+            st.vehicle_settings
+                .get(&VehicleSettingKey::DistanceUnitMiles),
+            Some(&VehicleSettingValue::Bool(false))
+        );
+        assert!(step_km.broadcast.iter().any(|ev| matches!(
+            ev,
+            HalEvent::VehicleSetting {
+                key_id: VehicleSettingKey::DistanceUnitMiles,
+                value: VehicleSettingValue::Bool(false),
+                ..
+            }
+        )));
+
+        // `eco --fuel-unit kml` alone does NOT clobber DistanceUnitMiles.
+        let eco_kml = match crate::inject::parse_command(&["eco", "--fuel-unit", "kml"]).unwrap() {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected action: {other:?}"),
+        };
+        let (ack_kml, step_kml) = st.handle_command(HalCommand::SimInject(eco_kml), 2, None, 110);
+        assert_eq!(ack_kml.status, AckStatus::Ok);
+        assert_eq!(st.energy_economy.fuel_unit_cfg, 2);
+        assert_eq!(
+            st.vehicle_settings
+                .get(&VehicleSettingKey::DistanceUnitMiles),
+            Some(&VehicleSettingValue::Bool(false))
+        );
+        assert!(!step_kml.broadcast.iter().any(|ev| matches!(
+            ev,
+            HalEvent::VehicleSetting {
+                key_id: VehicleSettingKey::DistanceUnitMiles,
+                ..
+            }
+        )));
+
+        // `eco --dist-unit mi` flips DistanceUnitMiles back to true and broadcasts VehicleSetting.
+        let eco_mi = match crate::inject::parse_command(&["eco", "--dist-unit", "mi"]).unwrap() {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected action: {other:?}"),
+        };
+        let (ack_mi, step_mi) = st.handle_command(HalCommand::SimInject(eco_mi), 2, None, 120);
+        assert_eq!(ack_mi.status, AckStatus::Ok);
+        assert_eq!(st.energy_economy.dist_unit_cfg, 2);
+        assert_eq!(
+            st.vehicle_settings
+                .get(&VehicleSettingKey::DistanceUnitMiles),
+            Some(&VehicleSettingValue::Bool(true))
+        );
+        assert!(step_mi.broadcast.iter().any(|ev| matches!(
+            ev,
+            HalEvent::VehicleSetting {
+                key_id: VehicleSettingKey::DistanceUnitMiles,
+                value: VehicleSettingValue::Bool(true),
+                ..
+            }
+        )));
     }
 }

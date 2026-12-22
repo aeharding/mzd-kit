@@ -8,6 +8,8 @@ Combines a cryptographically pinned `mzd-kit-base-<ver>.tar.zst` (verified again
 
 ```bash
 cargo install mzd-pack
+# Or install directly from a local mzd-kit checkout:
+cargo install --path sdk/crates/mzd-pack
 ```
 
 ## Quickstart

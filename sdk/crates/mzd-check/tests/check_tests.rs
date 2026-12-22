@@ -582,3 +582,46 @@ fn cli_package_binary_resolution_and_compat_warnings() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_subcommand_help_flags_exit_zero_with_usage() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mzd-check");
+    for (subcmd, expected_needle) in [
+        ("elf", "--max-glibc"),
+        ("glsl", "GLSL ES 1.00"),
+        ("manifest", "mzd-guest.toml"),
+        ("package", "BINARY RESOLUTION PRECEDENCE"),
+        ("live", "--test-sim-interlocks"),
+    ] {
+        for flag in ["--help", "-h"] {
+            let out = Command::new(bin).args([subcmd, flag]).output().unwrap();
+            assert!(
+                out.status.success(),
+                "`mzd-check {subcmd} {flag}` failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains(expected_needle),
+                "`mzd-check {subcmd} {flag}` missing `{expected_needle}`: {stdout}"
+            );
+        }
+
+        let out_help = Command::new(bin).args(["help", subcmd]).output().unwrap();
+        assert!(
+            out_help.status.success(),
+            "`mzd-check help {subcmd}` failed: stderr={}",
+            String::from_utf8_lossy(&out_help.stderr)
+        );
+        let stdout_help = String::from_utf8_lossy(&out_help.stdout);
+        assert!(
+            stdout_help.contains(expected_needle),
+            "`mzd-check help {subcmd}` missing `{expected_needle}`: {stdout_help}"
+        );
+    }
+
+    let out_bad = Command::new(bin).args(["help", "bogus"]).output().unwrap();
+    assert!(!out_bad.status.success());
+}

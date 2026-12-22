@@ -108,7 +108,9 @@ mzd-vm run -- /bin/sh -c 'mzd-check live --test-sim-interlocks'
 # 4. Launch the native graphical 800x480 simulator (Cocoa / Linux Wayland-only / Win32 — zero X11!)
 #    Click/drag on the 800x480 canvas for touch, scroll Commander/Volume knobs, toggle Reverse/Night/ACC, press S for PNG!
 #    Pass `--bose off` to start in Standard non-Bose amp trim (default is `--bose on`).
+#    Pass `--data-dir <DIR>` to persist `$MZD_GUEST_DIR` across runs (otherwise defaults to `<run-dir>/guest-data`).
 mzd-vm run --gui -- cargo run --bin <your-guest>
+mzd-vm run --gui --data-dir ./tmp-guest-data -- cargo run --bin <your-guest>
 
 # 5. Headless AI / CI visual verification (zero display server required — works on macOS, Linux CI & SSH)
 #    Use `wait-ready` in the script to synchronize on CmdGuestReady, and `--exit-after-script` so mzd-vm
@@ -148,7 +150,7 @@ Blank lines and `#` comments are ignored. Every command below is generated direc
 | `powertrain` | `powertrain [--rpm N] [--speed KPH] [--pedal N] [--coolant C] [--baro KPA] [--odo KM] [--ambient C] [--batt-mv MV] [--fuel N] [--torque N] [--epas N] [--reset]` | Merge (or --reset) EvtPowertrain fields (RPM, PCM speed, temps, odometer) |
 | `night` | `night <on\|off> [dimmer_0_100]` | Set CAN illumination night mode and dimmer level (0..=100) |
 | `dial` | `dial <commander\|volume> <delta>` | Rotate Commander or Volume dial by signed detent delta |
-| `button` | `button <key> [down\|up\|tap]` | Press/release/tap a CarKey (nav\|home\|music\|back\|fav\|select\|up\|down\|left\|right\|swc-*) |
+| `button` | `button <key> [down\|up\|tap]` | Press/release/tap a CarKey (nav\|home\|music\|back\|fav\|select\|up\|down\|left\|right\|swc-vol-up\|swc-vol-down\|swc-mute\|swc-next\|swc-prev\|swc-voice\|swc-answer\|swc-hangup) |
 | `touch` | `touch <down\|move\|up\|cancel> <x> <y> [slot]` | Inject 800x480 touchscreen event (slot 0..=3) |
 | `bose` | `bose <on\|off>` | Switch Bose vs Standard amp profile (re-broadcasts HalHello + EvtAudio) |
 | `camera` | `camera <unknown\|no-signal\|locked> [ntsc\|pal]` | Set backup camera decoder lock state & video standard |
@@ -157,7 +159,7 @@ Blank lines and `#` comments are ignored. Every command below is generated direc
 | `eco` | `eco [--bars 0..6] [--regen-bar 0..10] [--cap-to-elec on\|off] [--avg-fuel RAW] [--dist-unit km\|mi\|1\|2] [--fuel-unit l100km\|kml\|1\|2] [--soc 0..100] [--regen-ctl 0..2] [--regen-w W] [--load-w W] [--regen-type N] [--fuel-type N] [--ctl-start\|--dir-rly\|--forced-term\|--rstrt-swtch\|--capa-dchrg on\|off] [--out-u N] [--over-u N] [--reset]` | Merge (or --reset) i-ELOOP / Fuel Economy / DC-DC EvtEnergyEconomy fields |
 | `maintenance` | `maintenance [--oil-life 0..100\|sna] [--oil-warn on\|off] [--oil-active on\|off] [--oil-reset-echo on\|off] [--oil-level N] [--oil-level-warn on\|off] [--wrench on\|off] [--fuel-type N] [--ols-variant N] [--reset]` | Merge (or --reset) oil-life & wrench EvtMaintenance fields |
 | `bt-ssp` | `bt-ssp <clear \| <address> <passkey> [name...]>` | Emit EvtBtSspRequest pairing prompt or clear with EvtBtSspCleared |
-| `bt-device` | `bt-device <clear \| <address> <name> [connected\|connecting\|paired]>` | Replace simulated Bluetooth paired-device list and emit EvtBluetooth |
+| `bt-device` | `bt-device <clear \| <address> <name...> [connected\|connecting\|paired]>` | Replace simulated Bluetooth paired-device list (supports multi-word/quoted names) and emit EvtBluetooth |
 | `usb-bundle` | `usb-bundle <insert [name] [--version V] [--dir PATH] [--sha256 HEX] [--no-install] \| remove>` | Simulate inserting or removing a verified USB OS bundle |
 | `screenshot` | `screenshot <FILE.png>` | Capture current 800x480 framebuffer (display.shm / camera.shm) to PNG |
 | `sleep` | `sleep <ms>` | Pause script execution for <ms> milliseconds |

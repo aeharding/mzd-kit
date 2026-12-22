@@ -10,6 +10,9 @@ cargo install mzd-vm
 
 # Headless-only (zero GUI dependencies — ideal for CI / SSH)
 cargo install mzd-vm --no-default-features
+
+# Or install directly from a local mzd-kit checkout:
+cargo install --path sdk/crates/mzd-vm
 ```
 
 ## Quickstart
@@ -18,6 +21,9 @@ cargo install mzd-vm --no-default-features
 # Run a Guest interactively in the native 800x480 virtual CMU window (pass --bose off for Standard amp trim)
 mzd-vm run --gui -- cargo run --bin <your-guest>
 mzd-vm run --gui --bose off -- cargo run --bin <your-guest>
+
+# Persist $MZD_GUEST_DIR across simulator runs (defaults to <run-dir>/guest-data unless --data-dir is passed)
+mzd-vm run --gui --data-dir ./guest-data -- cargo run --bin <your-guest>
 
 # Headless scripted verification + PNG screenshot (works on CI & SSH)
 # Use --exit-after-script so mzd-vm captures --screenshot-on-end BEFORE stopping the Guest!

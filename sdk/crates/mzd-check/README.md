@@ -8,6 +8,8 @@ Runs identically on macOS/Linux hosts (against `mzd-vm` / `mzdd-sim`) and direct
 
 ```bash
 cargo install mzd-check
+# Or install directly from a local mzd-kit checkout:
+cargo install --path sdk/crates/mzd-check
 ```
 
 ## Commands

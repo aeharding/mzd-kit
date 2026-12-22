@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `mzd-check` CLI — Static ABI/GLSL/manifest checker & live `PROTOCOL_V1` conformance suite.
 
+use mzd_check::elf::ELF_CHECK_RULES;
 use mzd_check::{
     DEFAULT_MAX_SHM_NS, ElfCheckOptions, GlibcVersion, LiveCheckOptions, check_elf_file,
     check_elf_file_with_options, check_glsl_file, run_live_checks,
@@ -24,9 +25,111 @@ USAGE:
   mzd-check manifest <mzd-guest.toml>
   mzd-check package  <mzd-guest.toml> [--binary <PATH>] [--lock <mzd-kit.lock>] [--max-glibc 2.34]
   mzd-check live     [--run-dir <DIR>] [--max-shm-ns {:.0}] [--require-healthy] [--test-sim-interlocks]
+
+Run `mzd-check <subcommand> --help` for per-subcommand flags and enforced rules.
 ",
         env!("CARGO_PKG_VERSION"),
         DEFAULT_MAX_SHM_NS
+    );
+}
+
+fn has_help_flag(args: &[String]) -> bool {
+    args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+}
+
+fn print_elf_usage() {
+    println!(
+        "\
+mzd-check elf — Static ARMv7-A hard-float ELF & ABI conformance check
+
+USAGE:
+  mzd-check elf <BINARY> [--max-glibc 2.34] [--layer1]
+
+OPTIONS:
+  --max-glibc <VER>   Maximum allowed GLIBC_* symbol version (default: 2.34)
+  --layer1            Layer-1 daemon profile (allows VIP spidev1.0; still forbids spidev0.0, MTD, X11, card0)
+  -h, --help          Show this help text
+
+ENFORCED RULES:"
+    );
+    for r in ELF_CHECK_RULES {
+        println!("  - {}: {}", r.rule, r.requirement);
+    }
+}
+
+fn print_glsl_usage() {
+    println!(
+        "\
+mzd-check glsl — Vivante GC2000 GLSL ES 1.00 shader hygiene & budget check
+
+USAGE:
+  mzd-check glsl <FILE...>
+
+OPTIONS:
+  -h, --help          Show this help text
+
+CHECKS:
+  Accepts raw shader files (.vert/.frag/.glsl) or Rust/C/C++ source files containing
+  inline GLSL shader literals. Enforces GLSL ES 1.00 precision qualifiers, zero
+  GLSL 3.00+ keywords/built-ins, Vivante GC2000 uniform/varying/attribute/instruction
+  budgets, and cross-platform `#ifdef GL_ES` hygiene."
+    );
+}
+
+fn print_manifest_usage() {
+    println!(
+        "\
+mzd-check manifest — Standalone mzd-guest.toml schema & safety check
+
+USAGE:
+  mzd-check manifest <mzd-guest.toml>
+
+OPTIONS:
+  -h, --help          Show this help text
+
+CHECKS:
+  Validates schema version, guest ID slug, board target, entrypoint/binary paths,
+  runtime watchdog/quiesce bounds, storage quota, and [[layers]] declarations."
+    );
+}
+
+fn print_package_usage() {
+    println!(
+        "\
+mzd-check package — Manifest + compiled ARMv7 binary + lock compatibility check
+
+USAGE:
+  mzd-check package <mzd-guest.toml> [--binary <PATH>] [--lock <mzd-kit.lock>] [--max-glibc 2.34]
+
+OPTIONS:
+  --binary <PATH>     Override compiled Guest ELF path (highest precedence)
+  --lock <FILE>       Explicit mzd-kit.lock path (auto-discovers sibling mzd-kit.lock if omitted)
+  --max-glibc <VER>   Maximum allowed GLIBC_* symbol version (default: 2.34)
+  -h, --help          Show this help text
+
+BINARY RESOLUTION PRECEDENCE:
+  1. --binary <PATH>
+  2. [guest] binary = \"...\" in mzd-guest.toml
+  3. <manifest dir>/<rootfs>/<entrypoint> (when [guest] rootfs is set)
+  4. <manifest dir>/<entrypoint basename>"
+    );
+}
+
+fn print_live_usage() {
+    println!(
+        "\
+mzd-check live — Live /run/mzd/* binary PROTOCOL_V1 C-ABI conformance suite
+
+USAGE:
+  mzd-check live [--run-dir <DIR>] [--max-shm-ns {:.0}] [--require-healthy] [--test-sim-interlocks]
+
+OPTIONS:
+  --run-dir <DIR>       Runtime IPC directory (default: $MZD_RUN_DIR or /run/mzd)
+  --max-shm-ns <NS>     Maximum allowed average state.shm seqlock read latency in ns (default: {:.0})
+  --require-healthy     Fail if <run-dir>/healthy has not been created by mzdd yet
+  --test-sim-interlocks Exercise simulator Reverse/DRM failover interlocks via CmdSimInject
+  -h, --help            Show this help text",
+        DEFAULT_MAX_SHM_NS, DEFAULT_MAX_SHM_NS
     );
 }
 
@@ -52,6 +155,10 @@ fn parse_glibc_arg(raw: &str) -> Result<GlibcVersion, String> {
 }
 
 fn cmd_elf(args: &[String]) -> i32 {
+    if has_help_flag(args) {
+        print_elf_usage();
+        return 0;
+    }
     let mut bin: Option<PathBuf> = None;
     let mut max_glibc = GlibcVersion(2, 34, 0);
     let mut layer1_daemon = false;
@@ -119,6 +226,10 @@ fn cmd_elf(args: &[String]) -> i32 {
 }
 
 fn cmd_glsl(args: &[String]) -> i32 {
+    if has_help_flag(args) {
+        print_glsl_usage();
+        return 0;
+    }
     if args.is_empty() {
         eprintln!("error: provide one or more shader/source paths");
         return 2;
@@ -152,10 +263,18 @@ fn cmd_glsl(args: &[String]) -> i32 {
 }
 
 fn cmd_manifest(args: &[String]) -> i32 {
+    if has_help_flag(args) {
+        print_manifest_usage();
+        return 0;
+    }
     let Some(path) = args.first() else {
         eprintln!("error: missing mzd-guest.toml path");
         return 2;
     };
+    if let Some(extra) = args.get(1) {
+        eprintln!("error: unexpected argument `{extra}`");
+        return 2;
+    }
     let text = match read_toml_bounded(Path::new(path)) {
         Ok(t) => t,
         Err(e) => {
@@ -210,6 +329,10 @@ fn read_toml_bounded(path: &Path) -> Result<String, String> {
 }
 
 fn cmd_package(args: &[String]) -> i32 {
+    if has_help_flag(args) {
+        print_package_usage();
+        return 0;
+    }
     let mut manifest_path: Option<PathBuf> = None;
     let mut binary_override: Option<PathBuf> = None;
     let mut lock_override: Option<PathBuf> = None;
@@ -377,6 +500,10 @@ fn cmd_package(args: &[String]) -> i32 {
 }
 
 fn cmd_live(args: &[String]) -> i32 {
+    if has_help_flag(args) {
+        print_live_usage();
+        return 0;
+    }
     let mut opts = LiveCheckOptions::default();
     let mut i = 0;
     while i < args.len() {
@@ -441,8 +568,24 @@ fn cmd_live(args: &[String]) -> i32 {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if args[0] == "help" {
+        match args.get(1).map(String::as_str) {
+            None => print_usage(),
+            Some("elf") => print_elf_usage(),
+            Some("glsl") => print_glsl_usage(),
+            Some("manifest") => print_manifest_usage(),
+            Some("package") => print_package_usage(),
+            Some("live") => print_live_usage(),
+            Some(other) => {
+                eprintln!("error: unknown subcommand `{other}`");
+                print_usage();
+                return ExitCode::from(2);
+            }
+        }
         return ExitCode::SUCCESS;
     }
     if matches!(args[0].as_str(), "-V" | "--version") {
