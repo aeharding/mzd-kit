@@ -139,10 +139,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             busybox-static \
             curl \
-            liblz4-tool \
+            lz4 \
             python3 \
             xz-utils \
             zstd
+          command -v lz4 >/dev/null
 
       - name: Build Pinned Debian 12 Bookworm ARMv7 Docker Builders
         run: |
