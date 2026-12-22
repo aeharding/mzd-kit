@@ -453,11 +453,29 @@
       color: #64748b;
       margin-right: 4px;
     }
+    .os-receipt {
+      margin: 2px 0 0;
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.45;
+      color: #64748b;
+    }
     .os-grid-foot {
       margin-top: 14px;
       font-size: 12.5px;
+      line-height: 1.55;
       color: var(--dim);
       text-align: center;
+    }
+    .os-grid-foot strong {
+      color: #cbd5e1;
+      font-weight: 600;
+    }
+    .os-grid-foot a {
+      color: var(--accent-ice);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      white-space: nowrap;
     }
 
     /* Full 800x480 Mazda Bezel Lightbox */
@@ -518,7 +536,19 @@
     .os-lb-caption {
       margin: 0;
       font-size: 13.5px;
+      line-height: 1.5;
       color: var(--muted);
+    }
+    .os-lb-meta {
+      margin: -4px 0 0;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: #94a3b8;
     }
 
     /* Visual 2: "Nothing In Your Way" 2-Layer Editorial Stack Strip */
@@ -1941,96 +1971,107 @@
       <p class="hero-reassure">Unbrickable boot/USB boundary &middot; <a href="#safety" style="color:inherit;text-decoration:underline;text-underline-offset:3px;">Safety &amp; Reliability proofs</a> &middot; <a href="#mzd-boot" style="color:inherit;text-decoration:underline;text-underline-offset:3px;"><code>mzd-boot</code> guide</a> &middot; 0-byte-diff Restore Factory</p>
     </section>
 
-    <!-- Visual 1: 2x2 Diverse Ground-Up Car OS Showcase Grid -->
-    <section class="dash-showcase" aria-label="Four radically different ground-up car OS designs on the same 7-inch Mazda Connect display">
+    <!-- Visual 1: 2x2 Diverse Ground-Up Car OS Showcase Grid (100% Real Captures) -->
+    <section class="dash-showcase" aria-label="Four real ground-up car OS captures running on the same 7-inch 800x480 Mazda Connect display">
       <div class="os-grid-head">
-        <p class="os-grid-title">Same 7&Prime; Mazda screen. Four completely different OSes.</p>
-        <span class="os-grid-hint">Click any screen for full 800&times;480</span>
+        <p class="os-grid-title">Same 7&Prime; Mazda screen. Four real OSes &mdash; zero mockups.</p>
+        <span class="os-grid-hint">Click any screen for full 800&times;480, prompt &amp; verification receipt</span>
       </div>
 
       <div class="os-grid">
         <button class="os-card real-card" type="button"
           data-lb-img="assets/greenlight-home.webp"
           data-lb-title="Greenlight OS"
-          data-lb-pill="Real · GPU Capture"
+          data-lb-pill="Real · GC2000 GPU"
           data-lb-pill-cls="real"
-          data-lb-desc="Ships today on real 2016 Mazda3 hardware: pure Rust + GLES2 60 fps Kodo UI, wireless CarPlay, Bose EQ &amp; 0 ms backup camera safety.">
+          data-lb-desc="Flagship daily-driver Kodo Obsidian Car OS (aeharding/greenlight), captured directly from real Vivante GC2000 GPU hardware on a 2016 Mazda3: pure Rust + GLES2 60 fps UI, wireless CarPlay via cprxd, Bose EQ &amp; 0 ms backup camera failover."
+          data-lb-meta="Hardware: 2016 Mazda3 (i.MX6Q / Vivante GC2000) · Stack: Rust + GLES2 + cprxd · 800×480 @ 60 Hz real GPU capture">
           <div class="mini-bezel">
             <div class="mini-screen">
-              <img src="assets/greenlight-home.webp" alt="Greenlight OS — Real 800x480 GPU capture on mzd-kit" width="800" height="480" />
+              <img src="assets/greenlight-home.webp" alt="Greenlight OS — Real 800x480 Vivante GC2000 GPU capture on mzd-kit" width="800" height="480" />
             </div>
           </div>
           <div class="os-meta">
             <div class="os-meta-top">
               <span class="os-name">Greenlight OS</span>
-              <span class="os-pill real">Real &middot; GPU Capture</span>
+              <span class="os-pill real">Real &middot; GC2000 GPU</span>
             </div>
-            <p class="os-prompt"><em>Live today:</em>Flagship daily-driver OS built in Rust + GLES2 with Kodo minimalism &amp; wireless CarPlay.</p>
+            <p class="os-prompt"><em>Daily driver:</em>Flagship Kodo Obsidian OS in Rust + GLES2 with wireless CarPlay, Bose EQ &amp; 0&nbsp;ms Reverse camera.</p>
+            <p class="os-receipt">aeharding/greenlight &middot; Real 2016 Mazda3 Vivante GC2000 GPU capture &middot; 60&nbsp;fps GLES2</p>
           </div>
         </button>
 
-        <button class="os-card" type="button"
-          data-lb-img="assets/os-apex.webp"
-          data-lb-title="Apex"
-          data-lb-pill="Concept · Track / Miata OS"
-          data-lb-pill-cls=""
-          data-lb-desc="Prompt: &ldquo;Build a motorsport track OS with a top shift-light RPM bar, giant gear display, live lap delta, oil/coolant temps, steering bar &amp; Commander track modes.&rdquo;">
+        <button class="os-card real-card" type="button"
+          data-lb-img="assets/os-pulse.webp"
+          data-lb-title="Pulse OS"
+          data-lb-pill="Real · mzd-vm GLES2"
+          data-lb-pill-cls="real"
+          data-lb-desc="Prompt: &ldquo;Build a 60 fps GLES2 telemetry &amp; wireless CarPlay OS from crates.io 0.4.0 with an RPM/speed gauge, i-ELOOP power bars, Bose EQ, BCM settings, live cprxd CarPlay &amp; automatic Reverse failover.&rdquo;"
+          data-lb-meta="Model: Antigravity CLI · Gemini Neon | Zero-clone crates.io 0.4.0 + mzd-kit-base-0.4.0 + cprxd-layer-0.3.0 (cprxd --sim, hid_err=0) · 0 source digs · 0 Pass-1 errors · 1.9 MiB ARMv7 ELF (max_glibc=2.30) · mzd-check elf/glsl/manifest/package/live PASS · MZD_PACK_OK (255 ms)">
           <div class="mini-bezel">
             <div class="mini-screen">
-              <img src="assets/os-apex.webp" alt="Apex — Track and Miata telemetry Car OS concept at 800x480" width="800" height="480" />
+              <img src="assets/os-pulse.webp" alt="Pulse OS — Real 800x480 headless mzd-vm GLES2 telemetry and CarPlay capture built zero-clone from crates.io 0.4.0" width="800" height="480" />
             </div>
           </div>
           <div class="os-meta">
             <div class="os-meta-top">
-              <span class="os-name">Apex</span>
-              <span class="os-pill">Concept &middot; Track / Miata OS</span>
+              <span class="os-name">Pulse OS</span>
+              <span class="os-pill real">Real &middot; mzd-vm GLES2</span>
             </div>
-            <p class="os-prompt"><em>Prompt:</em>&ldquo;Motorsport track OS with top shift lights, giant gear, lap delta &amp; steering bar.&rdquo;</p>
+            <p class="os-prompt"><em>Prompt:</em>&ldquo;60&nbsp;fps GLES2 telemetry &amp; CarPlay OS from <code>crates.io 0.4.0</code> with RPM/speed arc, i-ELOOP bars, Bose EQ &amp; <code>cprxd</code>.&rdquo;</p>
+            <p class="os-receipt">Antigravity CLI &middot; Gemini Neon &middot; Zero-clone crates.io 0.4.0 &middot; 0 digs &middot; 0 Pass-1 err &middot; 1.9&nbsp;MiB ARMv7 &middot; MZD_PACK_OK 255&nbsp;ms</p>
           </div>
         </button>
 
-        <button class="os-card" type="button"
-          data-lb-img="assets/os-amber86.webp"
-          data-lb-title="86 Amber"
-          data-lb-pill="Concept · Retro JDM VFD"
-          data-lb-pill-cls="amber"
-          data-lb-desc="Prompt: &ldquo;Build a 1980s JDM vacuum-fluorescent amber &amp; mint digital dash with 7-segment FM frequency, glowing tuner scale, 12-band spectrum analyzer &amp; Commander presets.&rdquo;">
+        <button class="os-card real-card" type="button"
+          data-lb-img="assets/os-amber.webp"
+          data-lb-title="Amber OS"
+          data-lb-pill="Real · mzd-vm 2D CPU"
+          data-lb-pill-cls="real"
+          data-lb-desc="Prompt: &ldquo;Clone aeharding/mzd-kit and read docs/BUILD_AN_OS.md. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in mzd-vm, verify it passes mzd-check, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.&rdquo;"
+          data-lb-meta="Model: Antigravity CLI · Gemini Neon | Pure 2D CPU (mzd-display default-features = false) · 0 source digs · 0 Pass-1 errors · 1.2 MiB ARMv7 ELF (max_glibc=2.30) · mzd-check elf/manifest/package/live + mzd-pack verify PASS">
           <div class="mini-bezel">
             <div class="mini-screen">
-              <img src="assets/os-amber86.webp" alt="86 Amber — Retro 1980s JDM vacuum-fluorescent Car OS concept at 800x480" width="800" height="480" />
+              <img src="assets/os-amber.webp" alt="Amber OS — Real 800x480 headless mzd-vm pure 2D CPU capture built from the Quickstart prompt" width="800" height="480" />
             </div>
           </div>
           <div class="os-meta">
             <div class="os-meta-top">
-              <span class="os-name">86 Amber</span>
-              <span class="os-pill amber">Concept &middot; Retro JDM VFD</span>
+              <span class="os-name">Amber OS</span>
+              <span class="os-pill real">Real &middot; mzd-vm 2D CPU</span>
             </div>
-            <p class="os-prompt"><em>Prompt:</em>&ldquo;1980s JDM amber vacuum-fluorescent dash with 7-segment FM dial &amp; spectrum bars.&rdquo;</p>
+            <p class="os-prompt"><em>Quickstart prompt:</em>&ldquo;Minimalist dark-amber car OS with large GNSS clock, Commander-knob volume &amp; FM tuner, and backup camera safety.&rdquo;</p>
+            <p class="os-receipt">Antigravity CLI &middot; Gemini Neon &middot; Pure 2D CPU &middot; 0 digs &middot; 0 Pass-1 err &middot; 1.2&nbsp;MiB ARMv7 &middot; mzd-check + mzd-pack PASS</p>
           </div>
         </button>
 
-        <button class="os-card" type="button"
-          data-lb-img="assets/os-still.webp"
-          data-lb-title="Still"
-          data-lb-pill="Concept · Swiss Midnight OS"
-          data-lb-pill-cls=""
-          data-lb-desc="Prompt: &ldquo;Build a calm Swiss midnight driving OS in matte obsidian — oversized grotesque clock, quiet Now Playing strip, compass heading &amp; subtle Commander bar.&rdquo;">
+        <button class="os-card real-card" type="button"
+          data-lb-img="assets/os-mazda-dash.webp"
+          data-lb-title="Mazda Dash OS"
+          data-lb-pill="Real · mzd-vm 2D CPU"
+          data-lb-pill-cls="real"
+          data-lb-desc="Prompt: &ldquo;Build a 4-screen Mazda telemetry OS in Rust covering live Bose/Standard EQ switching, 25 capability-gated BCM vehicle settings, i-ELOOP regen vs. load Watts, US MPG, oil-life &amp; parked maintenance resets, and automatic Reverse failover.&rdquo;"
+          data-lb-meta="Model: Antigravity CLI · Gemini Neon | 4-screen Vehicle/EQ/i-ELOOP OS (mzd-display default-features = false) · 0 source digs · 0 Pass-1 errors · 1.2 MiB ARMv7 ELF (max_glibc=2.30) · mzd-check elf/manifest/package/live PASS">
           <div class="mini-bezel">
             <div class="mini-screen">
-              <img src="assets/os-still.webp" alt="Still — Calm Swiss Midnight Car OS concept at 800x480" width="800" height="480" />
+              <img src="assets/os-mazda-dash.webp" alt="Mazda Dash OS — Real 800x480 headless mzd-vm capture of a 4-screen Vehicle, EQ, i-ELOOP, and Maintenance telemetry OS" width="800" height="480" />
             </div>
           </div>
           <div class="os-meta">
             <div class="os-meta-top">
-              <span class="os-name">Still</span>
-              <span class="os-pill">Concept &middot; Swiss Midnight OS</span>
+              <span class="os-name">Mazda Dash OS</span>
+              <span class="os-pill real">Real &middot; mzd-vm 2D CPU</span>
             </div>
-            <p class="os-prompt"><em>Prompt:</em>&ldquo;Zero-glare Swiss midnight dash — giant clock, quiet Now Playing &amp; Commander bar.&rdquo;</p>
+            <p class="os-prompt"><em>Prompt:</em>&ldquo;4-screen Vehicle/EQ/i-ELOOP OS: Bose/Standard EQ, 25 live BCM settings, regen vs. load Watts, US MPG &amp; parked maintenance resets.&rdquo;</p>
+            <p class="os-receipt">Antigravity CLI &middot; Gemini Neon &middot; 4-screen telemetry OS &middot; 0 digs &middot; 0 Pass-1 err &middot; 1.2&nbsp;MiB ARMv7 &middot; mzd-check PASS</p>
           </div>
         </button>
       </div>
 
-      <p class="os-grid-foot">Concept tiles preview how real one-shot clean-room AI prompt captures (<code>aeharding/mzd-kit#1</code>) will showcase alongside Greenlight OS.</p>
+      <p class="os-grid-foot">
+        <strong>100% real captures &mdash; zero mockups.</strong> Tile 1 runs on Vivante GC2000 silicon; Tiles 2&ndash;4 are untouched 800&times;480 headless <code>mzd-vm</code> captures built clean-room from public docs &amp; <code>crates.io</code> with <code>0</code> source-code digs.
+        <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/BUILD_AN_OS.md#7-submitting-a-verified-os-capture-to-the-showcase" target="_blank" rel="noopener">Add a verified capture &rarr;</a>
+      </p>
     </section>
 
     <!-- Full 800x480 Mazda Bezel Lightbox -->
@@ -2039,7 +2080,7 @@
         <div class="os-lb-top">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
             <strong id="lbTitle" style="font-size:18px;color:#f8fafc;">Greenlight OS</strong>
-            <span id="lbPill" class="os-pill real">Real &middot; GPU Capture</span>
+            <span id="lbPill" class="os-pill real">Real &middot; GC2000 GPU</span>
           </div>
           <button class="os-lb-close" id="lbClose" type="button">Close (Esc)</button>
         </div>
@@ -2047,6 +2088,7 @@
           <img id="lbImg" src="assets/greenlight-home.webp" alt="Full 800x480 preview" width="800" height="480" />
         </div>
         <p class="os-lb-caption" id="lbDesc"></p>
+        <p class="os-lb-meta" id="lbMeta"></p>
       </div>
     </div>
 
@@ -4802,6 +4844,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
   var lbTitle = document.getElementById('lbTitle');
   var lbPill = document.getElementById('lbPill');
   var lbDesc = document.getElementById('lbDesc');
+  var lbMeta = document.getElementById('lbMeta');
   function closeLb() { if (lb) lb.classList.remove('open'); }
   document.querySelectorAll('[data-lb-img]').forEach(function (card) {
     card.addEventListener('click', function () {
@@ -4811,7 +4854,12 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
       lbTitle.textContent = card.getAttribute('data-lb-title');
       lbPill.textContent = card.getAttribute('data-lb-pill');
       lbPill.className = 'os-pill ' + (card.getAttribute('data-lb-pill-cls') || '');
-      lbDesc.innerHTML = card.getAttribute('data-lb-desc');
+      lbDesc.textContent = card.getAttribute('data-lb-desc') || '';
+      if (lbMeta) {
+        var metaText = card.getAttribute('data-lb-meta') || '';
+        lbMeta.textContent = metaText;
+        lbMeta.style.display = metaText ? '' : 'none';
+      }
       lb.classList.add('open');
     });
   });

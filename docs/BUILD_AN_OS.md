@@ -294,3 +294,17 @@ Drop an empty `MZD_DRIVE_DIAG` file on your FAT32 Live-USB / `CMUBOOT` thumb dri
 - **Don't thrash the soldered internal eMMC:** Keep `$MZD_GUEST_DIR` strictly for tiny, infrequent settings; put ephemeral scratch/caches in `tmpfs` (RAM) and frequent writes or bulk data (logs, flight recorders, SQLite, maps, media caches) on a removable **SD card or USB drive** — see [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) for all hardware footguns `mzd-kit` leaves to your OS.
 - **Always pass the safety gate** before shipping or merging changes: `./scripts/check-safety-invariants.sh --strict`.
 - **Own any safety opt-out you enable:** With default `mzdd`, a blank OS gets automatic Reverse camera takeover, parked USB OS popup (`GUEST_CAP_BOOT_UI = 0`), day/night brightness, watchdog keepalive, and clean ACC-OFF shutdown out of the box (and `mzd-boot` provides universal **Hold `Back` while booting** recovery + 3× crash auto-recovery below the OS). If you opt out (`CAP_REVERSE_RENDER = 1`, `GUEST_CAP_BOOT_UI = 1`) or disable `mzdd`, `mzd-kit` gets completely out of your way — even if your app crashes — so your OS owns Reverse presentation, watchdogs, and crash recovery (see [`docs/HARDWARE_GUIDANCE.md §4`](HARDWARE_GUIDANCE.md#4-owning-explicit-safety-opt-outs-cap_reverse_render--1-guest_cap_boot_ui--1-brightness--disabling-mzdd)).
+
+---
+
+## 7. Submitting a Verified OS Capture to the Showcase
+
+The [live showcase](https://aeharding.github.io/mzd-kit/) displays only **real `800×480` captures** (either physical Vivante GC2000 GPU captures or untouched headless `mzd-vm` renders — zero concept mockups). To submit a new verified capture via PR:
+
+1. **Capture an untouched `800×480` frame** directly from `mzd-vm` (or on-car hardware) and encode it cleanly to lossless WebP:
+   ```bash
+   mzd-vm run --script scenario.txt --exit-after-script --screenshot-on-end capture.png -- ./target/release/<your-os>
+   cwebp -lossless -z 9 capture.png -o docs/site/assets/os-<slug>.webp
+   ```
+2. **Attach passing verification receipts** in the PR description (`mzd-check elf`, `mzd-check glsl` for GLES2 guests, `mzd-check manifest`, `mzd-check package`, `mzd-check live --test-sim-interlocks`, and `mzd-pack verify` if packed).
+3. **Include the verbatim prompt & tool/model** (for AI-assisted clean-room runs) alongside a `docs/site/index.html` card entry, and confirm `./scripts/check-docs-site.sh` passes with zero personal paths, VINs, or secrets.
