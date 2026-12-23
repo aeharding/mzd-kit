@@ -2317,6 +2317,19 @@ impl ApiMockState {
                 }
                 out.broadcast_hello = true;
                 out.broadcast.push(self.audio_event(now_ms));
+                if self.vehicle_capabilities.has_block(VEH_CAP_BLK_BF10) {
+                    let prev = self.vehicle_capabilities;
+                    self.vehicle_capabilities.amp_type = if bose_amp { 2 } else { 0 };
+                    if bose_amp {
+                        self.vehicle_capabilities.feature_flags |= VEH_CAP_FEAT_BOSE;
+                    } else {
+                        self.vehicle_capabilities.feature_flags &= !VEH_CAP_FEAT_BOSE;
+                    }
+                    if self.vehicle_capabilities != prev {
+                        out.broadcast
+                            .push(HalEvent::VehicleCapabilities(self.vehicle_capabilities));
+                    }
+                }
                 ok_ack("sim injected", false)
             }
             SimInject::CameraSignal {
@@ -4019,6 +4032,44 @@ mod tests {
             79,
         );
         assert!(dyn_noop.broadcast.is_empty());
+
+        // 5e. Dynamic SimInject::AmpProfile syncs EvtVehicleCapabilities (live + reconnect replay).
+        let (ack_bose_off, step_bose_off) = st.handle_command(
+            HalCommand::SimInject(SimInject::AmpProfile { bose_amp: false }),
+            2,
+            None,
+            79,
+        );
+        assert_eq!(ack_bose_off.status, AckStatus::Ok);
+        assert!(step_bose_off.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleCapabilities(c) if c.amp_type == 0 && c.has_bose_amp() == Some(false)
+        )));
+        let (_, replay_off) = st.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            4,
+            None,
+            79,
+        );
+        assert!(replay_off.unicast.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleCapabilities(c) if c.amp_type == 0 && c.has_bose_amp() == Some(false)
+        )));
+        let (ack_bose_on, step_bose_on) = st.handle_command(
+            HalCommand::SimInject(SimInject::AmpProfile { bose_amp: true }),
+            2,
+            None,
+            79,
+        );
+        assert_eq!(ack_bose_on.status, AckStatus::Ok);
+        assert!(step_bose_on.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleCapabilities(c) if c.amp_type == 2 && c.has_bose_amp() == Some(true)
+        )));
+        assert_eq!(st.vehicle_capabilities.amp_type, 2);
+        assert_eq!(st.vehicle_capabilities.has_bose_amp(), Some(true));
 
         // 6. --reset clears cached snapshots so subsequent opt-in CmdGuestReady omits them.
         for argv in [

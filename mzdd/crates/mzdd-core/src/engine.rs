@@ -33,7 +33,7 @@ use mzd_protocol::{
     GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, INPUT_FLAG_REVERSE_ACTIVE,
     INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, SAFETY_VALID_SCBS,
     SAFETY_VALID_SMARTBRAKE, VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
-    VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+    VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF10, VEH_CAP_FEAT_BOSE,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -4669,6 +4669,19 @@ impl MzdCoreEngine {
                 self.audio.set_bose_amp(bose_amp);
                 out.broadcast_hello = true;
                 out.hal_events.push(self.audio.to_hal_event(now_ms));
+                if self.vehicle_capabilities.has_block(VEH_CAP_BLK_BF10) {
+                    let prev = self.vehicle_capabilities;
+                    self.vehicle_capabilities.amp_type = if bose_amp { 2 } else { 0 };
+                    if bose_amp {
+                        self.vehicle_capabilities.feature_flags |= VEH_CAP_FEAT_BOSE;
+                    } else {
+                        self.vehicle_capabilities.feature_flags &= !VEH_CAP_FEAT_BOSE;
+                    }
+                    if self.vehicle_capabilities != prev {
+                        out.hal_events
+                            .push(HalEvent::VehicleCapabilities(self.vehicle_capabilities));
+                    }
+                }
             }
             SimInject::CameraSignal {
                 signal,
@@ -10377,6 +10390,28 @@ mod tests {
         );
         assert!(dyn_noop.hal_events.is_empty());
         assert!(!eng.vehicle_dynamics().is_empty());
+
+        // 5b. SimInject::AmpProfile keeps latched BF10 EvtVehicleCapabilities synced with Bose profile.
+        let (_, amp_off) = eng.handle_command(
+            HalCommand::SimInject(SimInject::AmpProfile { bose_amp: false }),
+            1_325,
+        );
+        assert!(amp_off.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleCapabilities(c) if c.amp_type == 0 && c.has_bose_amp() == Some(false)
+        )));
+        assert_eq!(eng.vehicle_capabilities().amp_type, 0);
+        assert_eq!(eng.vehicle_capabilities().has_bose_amp(), Some(false));
+        let (_, amp_on) = eng.handle_command(
+            HalCommand::SimInject(SimInject::AmpProfile { bose_amp: true }),
+            1_326,
+        );
+        assert!(amp_on.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleCapabilities(c) if c.amp_type == 2 && c.has_bose_amp() == Some(true)
+        )));
+        assert_eq!(eng.vehicle_capabilities().amp_type, 2);
+        assert_eq!(eng.vehicle_capabilities().has_bose_amp(), Some(true));
 
         // Reset all 3 via zero masks -> zero broadcasts, clean empty state.
         let (_, r1) = eng.handle_command(

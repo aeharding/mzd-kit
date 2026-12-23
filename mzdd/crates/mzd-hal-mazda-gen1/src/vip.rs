@@ -1292,8 +1292,8 @@ pub enum GccTelemetryFrame {
         ig_on_timer_s: u16,
     },
     DestDrive {
-        destination_region: u8,
-        drive_type: u8,
+        destination_region: Option<u8>,
+        drive_type: Option<u8>,
     },
     ChassisDsc,
     LightLiftgate,
@@ -1331,22 +1331,22 @@ pub enum GccTelemetryFrame {
         bisg_type: Option<u8>,
     },
     CmuConnectivityPage1 {
-        top_view: bool,
-        rear_wide_view: bool,
-        destination_1: u8,
-        driver_id_ui: bool,
-        carplay_oem: bool,
+        top_view: Option<bool>,
+        rear_wide_view: Option<bool>,
+        destination_1: Option<u8>,
+        driver_id_ui: Option<bool>,
+        carplay_oem: Option<bool>,
     },
     CmuConnectivityPage2 {
         android_auto_oem: bool,
     },
     VehicleSpec {
-        brand: u8,
-        vehicle_type: u16,
+        brand: Option<u8>,
+        vehicle_type: Option<u16>,
         engine_fuel_cap: Option<u8>,
-        body_style: u8,
-        gearbox_type: u8,
-        steering_wheel_location: u8,
+        body_style: Option<u8>,
+        gearbox_type: Option<u8>,
+        steering_wheel_location: Option<u8>,
     },
     TireCircumference {
         tire_circumference_mm: u16,
@@ -1375,8 +1375,8 @@ impl GccTelemetryFrame {
                     return None;
                 }
                 Some(Self::DestDrive {
-                    destination_region: if payload[2] != 0xff { payload[2] } else { 0 },
-                    drive_type: if payload[3] != 0xff { payload[3] } else { 0 },
+                    destination_region: (payload[2] != 0xff).then_some(payload[2]),
+                    drive_type: (payload[3] != 0xff).then_some(payload[3]),
                 })
             }
             GCC_SUBOP_CHASSIS_DSC => (payload.len() >= 8
@@ -1458,13 +1458,27 @@ impl GccTelemetryFrame {
             GCC_SUBOP_CMU_CONNECTIVITY => {
                 let page = *payload.get(2)?;
                 match page {
-                    0x01 if payload.len() >= 16 && !payload[3..16].iter().all(|&b| b == 0xff) => {
+                    0x01 if payload.len() >= 16 => {
+                        let opt_equip = |b: u8| (b != 0xff).then_some(b != 0);
+                        let top_view = opt_equip(payload[5]);
+                        let rear_wide_view = opt_equip(payload[6]);
+                        let destination_1 = (payload[7] != 0xff).then_some(payload[7]);
+                        let driver_id_ui = opt_equip(payload[12]);
+                        let carplay_oem = opt_equip(payload[15]);
+                        if top_view.is_none()
+                            && rear_wide_view.is_none()
+                            && destination_1.is_none()
+                            && driver_id_ui.is_none()
+                            && carplay_oem.is_none()
+                        {
+                            return None;
+                        }
                         Some(Self::CmuConnectivityPage1 {
-                            top_view: (1..=0xfe).contains(&payload[5]),
-                            rear_wide_view: (1..=0xfe).contains(&payload[6]),
-                            destination_1: if payload[7] != 0xff { payload[7] } else { 0 },
-                            driver_id_ui: (1..=0xfe).contains(&payload[12]),
-                            carplay_oem: (1..=0xfe).contains(&payload[15]),
+                            top_view,
+                            rear_wide_view,
+                            destination_1,
+                            driver_id_ui,
+                            carplay_oem,
                         })
                     }
                     0x11 if payload.len() >= 12 && payload[4] != 0xff => {
@@ -1516,12 +1530,12 @@ impl GccTelemetryFrame {
                 }
                 let raw_vtype = u16::from_le_bytes([payload[3], payload[4]]);
                 Some(Self::VehicleSpec {
-                    brand: if payload[2] != 0xff { payload[2] } else { 0 },
-                    vehicle_type: if raw_vtype != u16::MAX { raw_vtype } else { 0 },
+                    brand: (payload[2] != 0xff).then_some(payload[2]),
+                    vehicle_type: (raw_vtype != u16::MAX).then_some(raw_vtype),
                     engine_fuel_cap: (payload[5] != 0xff).then_some(payload[5]),
-                    body_style: if payload[6] != 0xff { payload[6] } else { 0 },
-                    gearbox_type: if payload[7] != 0xff { payload[7] } else { 0 },
-                    steering_wheel_location: if payload[8] != 0xff { payload[8] } else { 0 },
+                    body_style: (payload[6] != 0xff).then_some(payload[6]),
+                    gearbox_type: (payload[7] != 0xff).then_some(payload[7]),
+                    steering_wheel_location: (payload[8] != 0xff).then_some(payload[8]),
                 })
             }
             GCC_SUBOP_TIRE_CIRCUMFERENCE => {
@@ -1547,12 +1561,18 @@ impl GccTelemetryFrame {
             Self::DestDrive {
                 destination_region,
                 drive_type,
-            } => Some(VehicleCapabilitiesEvent {
-                observed_blocks_mask: VEH_CAP_BLK_BF01,
-                destination_region,
-                drive_type,
-                ..VehicleCapabilitiesEvent::default()
-            }),
+            } => {
+                let (Some(destination_region), Some(drive_type)) = (destination_region, drive_type)
+                else {
+                    return None;
+                };
+                Some(VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF01,
+                    destination_region,
+                    drive_type,
+                    ..VehicleCapabilitiesEvent::default()
+                })
+            }
             Self::ChassisDsc => Some(VehicleCapabilitiesEvent {
                 observed_blocks_mask: VEH_CAP_BLK_BF02,
                 ..VehicleCapabilitiesEvent::default()
@@ -1582,6 +1602,9 @@ impl GccTelemetryFrame {
             } => {
                 let has_fsc_lka =
                     matches!(fsc_type, Some(1..=0xfe)) || matches!(lka_type, Some(1..=0xfe));
+                if !has_fsc_lka && (fsc_type.is_none() || lka_type.is_none()) {
+                    return None;
+                }
                 Some(VehicleCapabilitiesEvent {
                     observed_blocks_mask: VEH_CAP_BLK_BF06,
                     feature_flags: if has_fsc_lka { VEH_CAP_FEAT_FSC_LKA } else { 0 },
@@ -1607,21 +1630,26 @@ impl GccTelemetryFrame {
                 amp_type,
                 bisg_type,
             } => {
+                let (Some(regen_type), Some(amp_type), Some(bisg_type)) =
+                    (regen_type, amp_type, bisg_type)
+                else {
+                    return None;
+                };
                 let mut feat = 0u32;
-                if amp_type == Some(2) {
+                if amp_type == 2 {
                     feat |= VEH_CAP_FEAT_BOSE;
                 }
-                if regen_type == Some(2) {
+                if regen_type == 2 {
                     feat |= VEH_CAP_FEAT_IELOOP;
                 }
-                if matches!(bisg_type, Some(1..=0xfe)) {
+                if (1..=0xfe).contains(&bisg_type) {
                     feat |= VEH_CAP_FEAT_BISG;
                 }
                 Some(VehicleCapabilitiesEvent {
                     observed_blocks_mask: VEH_CAP_BLK_BF10,
                     feature_flags: feat,
-                    amp_type: amp_type.unwrap_or(0),
-                    regen_type: regen_type.unwrap_or(0),
+                    amp_type,
+                    regen_type,
                     ..VehicleCapabilitiesEvent::default()
                 })
             }
@@ -1632,6 +1660,22 @@ impl GccTelemetryFrame {
                 driver_id_ui,
                 carplay_oem,
             } => {
+                let (
+                    Some(top_view),
+                    Some(rear_wide_view),
+                    Some(destination_1),
+                    Some(driver_id_ui),
+                    Some(carplay_oem),
+                ) = (
+                    top_view,
+                    rear_wide_view,
+                    destination_1,
+                    driver_id_ui,
+                    carplay_oem,
+                )
+                else {
+                    return None;
+                };
                 let mut feat = 0u32;
                 if top_view {
                     feat |= VEH_CAP_FEAT_TOP_VIEW;
@@ -1668,20 +1712,40 @@ impl GccTelemetryFrame {
                 body_style,
                 gearbox_type,
                 steering_wheel_location,
-            } => Some(VehicleCapabilitiesEvent {
-                observed_blocks_mask: VEH_CAP_BLK_C103,
-                feature_flags: if steering_wheel_location == 0x01 {
-                    VEH_CAP_FEAT_LHD
-                } else {
-                    0
-                },
-                vehicle_type,
-                brand,
-                body_style,
-                fuel_capability: engine_fuel_cap.unwrap_or(0),
-                gearbox_type,
-                ..VehicleCapabilitiesEvent::default()
-            }),
+            } => {
+                let (
+                    Some(brand),
+                    Some(vehicle_type),
+                    Some(fuel_capability),
+                    Some(body_style),
+                    Some(gearbox_type),
+                    Some(steering_wheel_location),
+                ) = (
+                    brand,
+                    vehicle_type,
+                    engine_fuel_cap,
+                    body_style,
+                    gearbox_type,
+                    steering_wheel_location,
+                )
+                else {
+                    return None;
+                };
+                Some(VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_C103,
+                    feature_flags: if steering_wheel_location == 0x01 {
+                        VEH_CAP_FEAT_LHD
+                    } else {
+                        0
+                    },
+                    vehicle_type,
+                    brand,
+                    body_style,
+                    fuel_capability,
+                    gearbox_type,
+                    ..VehicleCapabilitiesEvent::default()
+                })
+            }
             Self::TireCircumference {
                 tire_circumference_mm,
             } => Some(VehicleCapabilitiesEvent {
@@ -9352,6 +9416,98 @@ mod tests {
         );
         assert!(GccTelemetryFrame::decode(&[0x11, 0xbf, 0x01, 0, 0]).is_none());
         assert!(GccTelemetryFrame::decode(&[0x07, 0xbf, 0, 0, 0, 0, 0xff, 0, 0, 0, 0]).is_none());
+
+        // Partial-SNA 0x0123 blocks MUST NOT fabricate Some(false)/0 or clobber latched caps,
+        // while still delivering valid EcoBusDelta fields (BF10 bisg_type / C103 engine_fuel_cap).
+        let partial_bf10 = [0x10, 0xbf, 0xff, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0x00];
+        let evs_partial_bf10 =
+            link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, &partial_bf10), 290);
+        assert!(
+            evs_partial_bf10
+                .iter()
+                .any(|e| matches!(e, HwBusEvent::EcoUpdate(d) if d.bisg_type == Some(0))),
+            "partial-SNA BF10 must still deliver valid EcoBusDelta bisg_type"
+        );
+        assert!(
+            !evs_partial_bf10
+                .iter()
+                .any(|e| matches!(e, HwBusEvent::VehicleCapabilitiesUpdate(_))),
+            "partial-SNA BF10 must not emit EvtVehicleCapabilities or clobber Bose/i-ELOOP"
+        );
+
+        let partial_c103 = [0x03, 0xc1, 0xff, 0xff, 0xff, 0x0a, 0xff, 0xff, 0xff];
+        let evs_partial_c103 =
+            link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, &partial_c103), 291);
+        assert!(
+            evs_partial_c103.iter().any(
+                |e| matches!(e, HwBusEvent::EcoUpdate(d) if d.fuel_type_fallback == Some(0x0a))
+            ),
+            "partial-SNA C103 must still deliver valid EcoBusDelta fuel_type_fallback"
+        );
+        assert!(
+            !evs_partial_c103
+                .iter()
+                .any(|e| matches!(e, HwBusEvent::VehicleCapabilitiesUpdate(_))),
+            "partial-SNA C103 must not emit EvtVehicleCapabilities or clobber LHD/vehicle_spec"
+        );
+
+        let partial_bf01 = [0x01, 0xbf, 0xff, 0x01];
+        let evs_partial_bf01 =
+            link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, &partial_bf01), 292);
+        assert!(!evs_partial_bf01
+            .iter()
+            .any(|e| matches!(e, HwBusEvent::VehicleCapabilitiesUpdate(_))));
+
+        // BF06 partial-SNA: fsc=0 + lka=0xFF must fail closed; fsc=2 + lka=0xFF still proves FSC_LKA=true.
+        assert!(
+            GccTelemetryFrame::decode(&[0x06, 0xbf, 0x00, 0, 0, 0, 0, 0, 0xff, 0])
+                .and_then(|f| f.to_capabilities_delta())
+                .is_none()
+        );
+        let bf06_proven = GccTelemetryFrame::decode(&[0x06, 0xbf, 0x02, 0, 0, 0, 0, 0, 0xff, 0])
+            .and_then(|f| f.to_capabilities_delta())
+            .expect("BF06 with proven fsc_type=2 should still assert FSC_LKA");
+        assert!(bf06_proven.has_feature(VEH_CAP_FEAT_FSC_LKA));
+
+        // BF11 P1 with all extracted fields 0xFF (non-0xFF noise in unrelated byte p[3]) must fail closed,
+        // and partial-SNA BF11 P1 (one extracted byte 0xFF) must also return None.
+        assert!(GccTelemetryFrame::decode(&[
+            0x11, 0xbf, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff,
+        ])
+        .is_none());
+        assert!(GccTelemetryFrame::decode(&[
+            0x11, 0xbf, 0x01, 0, 0, 0x01, 0x02, 0xff, 0, 0, 0, 0, 0x01, 0, 0, 0x01,
+        ])
+        .and_then(|f| f.to_capabilities_delta())
+        .is_none());
+
+        // Cold vehicle with BF11 P1 destination=9 followed by partial-SNA BF01 (dest=0xFF) + partial BF10/C103:
+        // destination_region=9 preserved, has_bose_amp/has_ieloop/is_lhd all remain None (never fabricated Some(false)).
+        let mut cold_eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let bf11_only = [
+            0x11, 0xbf, 0x01, 0, 0, 0x00, 0x00, 0x09, 0, 0, 0, 0, 0x00, 0, 0, 0x00,
+        ];
+        let _ = cold_eng.on_bus_events(
+            &link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, &bf11_only), 293),
+            293,
+        );
+        let _ = cold_eng.on_bus_events(&evs_partial_bf01, 294);
+        let _ = cold_eng.on_bus_events(&evs_partial_bf10, 295);
+        let _ = cold_eng.on_bus_events(&evs_partial_c103, 296);
+        let cold_caps = cold_eng.vehicle_capabilities();
+        assert_eq!(cold_caps.observed_blocks_mask, VEH_CAP_BLK_BF11_P1);
+        assert_eq!(cold_caps.destination_region, 9);
+        assert_eq!(cold_caps.has_bose_amp(), None);
+        assert_eq!(cold_caps.has_ieloop(), None);
+        assert_eq!(cold_caps.is_lhd(), None);
+
+        // Latched full vehicle capabilities remain completely untouched after partial-SNA frames.
+        let _ = eng.on_bus_events(&evs_partial_bf01, 294);
+        let _ = eng.on_bus_events(&evs_partial_bf10, 295);
+        let _ = eng.on_bus_events(&evs_partial_c103, 296);
+        assert_eq!(eng.vehicle_capabilities(), caps);
 
         // 2. 0x0114 sonar zone reordering ([FL=p5, FC=p3, FR=p4, RL=p8, RC=p6, RR=p7]) + 0x0102 view.
         let p_0114 = [0x01, 1, 0, 2, 3, 1, 5, 6, 4, 0x02, 1];

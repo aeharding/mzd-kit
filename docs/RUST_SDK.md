@@ -12,7 +12,7 @@ Every API signature below the cookbook is **mechanically extracted from Rust sou
 
 - `MZD_OP_EVT_*` / `MZD_OP_CMD_*` → `HalEvent::*` / `HalCommand::*` (inside `HalFrame::Event` / `HalFrame::Command`)
 - `MZD_FLAG_*` → `MzdFlags::*` (plus typed helpers on `MzdStateShm`: `is_reverse()`, `is_drm_failover()`, `is_night_mode()`, `is_muted()`, `is_bose_amp()`, `is_acc_on()`, `is_guest_ready()`, etc.)
-- `MZD_EEM_VALID_*`, `MZD_DCDC_FLAG_*`, `MZD_ISTOP_FLAG_*`, `MZD_MAINT_VALID_*`, `MZD_MAINT_ACTION_*`, `MZD_PT_VALID_*`, `MZD_GNSS_VALID_*`, `MZD_VEHICLE_CLOCK_*`, `MZD_GUEST_CAP_*` → identical names without the `MZD_` prefix, re-exported at the `mzd_protocol` crate root.
+- `MZD_EEM_VALID_*`, `MZD_DCDC_FLAG_*`, `MZD_ISTOP_FLAG_*`, `MZD_MAINT_VALID_*`, `MZD_MAINT_ACTION_*`, `MZD_PT_VALID_*`, `MZD_GNSS_VALID_*`, `MZD_VEH_CAP_*`, `MZD_KEYLESS_*`, `MZD_KEY_FLAG_*`, `MZD_BODY_VALID_*`, `MZD_DOOR_AJAR_*`, `MZD_SAFETY_VALID_*`, `MZD_PARKING_*`, `MZD_DYNAMICS_*`, `MZD_VEHICLE_CLOCK_*`, `MZD_GUEST_CAP_*` → identical names without the `MZD_` prefix, re-exported at the `mzd_protocol` crate root.
 - `MZD_VEH_SETTING_*` → `VehicleSettingKey::*` (use `discrete_values()` & `step_value()` so rotary/button stepping always stays within Mazda's valid LUT/bounds).
 - **Important maintenance semantics:** `MaintenanceEvent::oil_deterioration_pct` reports **oil life remaining** (`100` = fresh oil after reset, `0` = oil change due, `0xFF` = SNA). Always prefer `oil_life_pct()`, `is_oil_warning_active()`, and `is_wrench_active()`.
 - Both `HalClient` and `InputClient` implement `std::os::unix::io::AsRawFd` and `.set_nonblocking(bool)` for unified `poll(2)` / `epoll(7)` event loops alongside `GlDisplay::drm_fd()`.
