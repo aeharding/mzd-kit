@@ -251,6 +251,7 @@ jobs:
 
           # Strictly omit --blobs-dir so proprietary firmware is NEVER baked into cached overlays.
           ./bsp/scripts/build-bookworm-sysroot.sh \
+            --image mzd-kernel-builder:release \
             --out "${WORK_ROOT}/sysroot" \
             >"${LOG_DIR}/sysroot.log" 2>&1 &
           PID_SYSROOT=$!
@@ -486,7 +487,7 @@ jobs:
           )
           OVERLAY_LIST="$(mktemp "${WORK_ROOT}/overlays-list.XXXXXX")"
           zstd -dc "${OVERLAYS_CACHE_DIR}/env-overlays.tar.zst" | tar -tf - > "$OVERLAY_LIST"
-          if grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)' "$OVERLAY_LIST"; then
+          if grep -Eq '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)' "$OVERLAY_LIST"; then
             echo "ERROR: refusing unsafe path traversal inside cached overlays archive" >&2
             rm -rf "${OVERLAYS_CACHE_DIR}" "$OVERLAY_LIST"
             exit 1
@@ -576,7 +577,7 @@ jobs:
           if [ -n "$ARCHIVE" ] && [ -f "$ARCHIVE" ]; then
             FW_LIST="$(mktemp "${WORK_ROOT}/fw-list.XXXXXX")"
             tar -tf "$ARCHIVE" > "$FW_LIST"
-            if grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)' "$FW_LIST"; then
+            if grep -Eq '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)' "$FW_LIST"; then
               echo "ERROR: refusing unsafe path traversal inside firmware bundle archive" >&2
               rm -f "$ARCHIVE" "$FW_LIST"
               exit 1
