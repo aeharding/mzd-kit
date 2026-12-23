@@ -1036,7 +1036,7 @@ mod linux_kms {
             let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
         }
 
-        fn present(&mut self, mode: DrmFailoverMode, cam_shm: Option<&[u8]>) -> bool {
+        fn present(&mut self, mode: DrmFailoverMode, cam_shm: Option<&[u8]>) -> io::Result<()> {
             let back = 1 - self.front;
             let buf = &self.bufs[back];
             let stride_px = buf.pitch / 4;
@@ -1071,12 +1071,9 @@ mod linux_kms {
             match drm_ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETCRTC, &mut crtc) {
                 Ok(()) => {
                     self.front = back;
-                    true
+                    Ok(())
                 }
-                Err(e) => {
-                    eprintln!("mzdd: WARNING: DRM failover MODE_SETCRTC failed: {e}");
-                    false
-                }
+                Err(e) => Err(e),
             }
         }
     }
@@ -1175,6 +1172,7 @@ mod linux_kms {
         let mut tick: u32 = 0;
         let mut woke_this_kms = false;
         let mut open_fail_count: u64 = 0;
+        let mut setcrtc_fail_count: u64 = 0;
 
         while !super::is_stopped(signal) {
             let mode = decode_mode_byte(mode_atomic.load(Ordering::Acquire));
@@ -1213,17 +1211,27 @@ mod linux_kms {
             tick = tick.wrapping_add(1);
 
             if let Some(ref mut k) = kms {
-                if k.present(mode, slice) {
-                    if !woke_this_kms {
-                        // First DRM_IOCTL_MODE_SETCRTC succeeded -> LVDS pixel clock is locked;
-                        // signal `mzd-lvds` to send cold-wake + backlight PWM!
-                        woke_this_kms = true;
-                        lvds_wake_gen.fetch_add(1, Ordering::Release);
+                match k.present(mode, slice) {
+                    Ok(()) => {
+                        setcrtc_fail_count = 0;
+                        if !woke_this_kms {
+                            // First DRM_IOCTL_MODE_SETCRTC succeeded -> LVDS pixel clock is locked;
+                            // signal `mzd-lvds` to send cold-wake + backlight PWM!
+                            woke_this_kms = true;
+                            lvds_wake_gen.fetch_add(1, Ordering::Release);
+                        }
                     }
-                } else {
-                    // Lost DRM master transiently -> release & retry cleanly next tick.
-                    kms = None;
-                    woke_this_kms = false;
+                    Err(e) => {
+                        setcrtc_fail_count = setcrtc_fail_count.saturating_add(1);
+                        if setcrtc_fail_count == 1 || setcrtc_fail_count % 30 == 0 {
+                            eprintln!(
+                                "mzdd: WARNING: DRM failover MODE_SETCRTC failed (attempt={setcrtc_fail_count}, mode={mode:?}): {e}"
+                            );
+                        }
+                        // Lost DRM master transiently -> release & retry cleanly next tick.
+                        kms = None;
+                        woke_this_kms = false;
+                    }
                 }
             }
             let sleep_ms = match mode {

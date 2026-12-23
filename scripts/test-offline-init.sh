@@ -35,7 +35,7 @@ sha256_file() {
 }
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gl-offline-test.XXXXXX")"
-trap 'rm -rf "$TMP_ROOT"' EXIT
+trap 'rc=$?; rm -rf "$TMP_ROOT"; exit $rc' EXIT
 
 echo "=== Greenlight OS Offline Runtime Verification (#26) ==="
 
@@ -7548,7 +7548,7 @@ awk '
     /SH_HITS="\$\(awk / { cap = 1; next }
     cap && /'\'' "\$\{tsf\}"\)"/ { cap = 0; exit }
     cap { print }
-' "${REPO_ROOT}/scripts/check-safety-invariants.sh" > "${W21W_AWK}"
+' "${REPO_DIR}/scripts/check-safety-invariants.sh" > "${W21W_AWK}"
 
 cat > "${W21W_DIR}/bad.sh" << 'BAD_SH'
 #!/bin/sh

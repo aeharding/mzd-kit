@@ -1131,7 +1131,7 @@ launch_alsa &
             else
                 init_log "MZD_BOOT_LIVEUSB_WARN: refusing unsafe /tmp/mzd-boot-liveusb.log; inheriting init stderr"
                 run_low_prio /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
-                    --stock-toob "$MZD_STOCK_TOOB" 2>&1 &
+                    --stock-toob "$MZD_STOCK_TOOB" >&2 &
             fi
         fi
 
@@ -1288,7 +1288,8 @@ launch_alsa &
                 if [ ! -L /tmp/telnetd.log ] && [ ! -d /tmp/telnetd.log ]; then
                     /bin/telnetd -b "$BENCH_IP_ONLY" -l /bin/sh -p 2323 >/tmp/telnetd.log 2>&1 &
                 else
-                    /bin/telnetd -b "$BENCH_IP_ONLY" -l /bin/sh -p 2323 2>&1 &
+                    init_log "BENCH_TELNETD_WARN: refusing unsafe /tmp/telnetd.log; inheriting init stderr"
+                    /bin/telnetd -b "$BENCH_IP_ONLY" -l /bin/sh -p 2323 >&2 &
                 fi
                 echo "BENCH_TELNETD_ONLINE: bind=${BENCH_IP_ONLY}:2323"
             else

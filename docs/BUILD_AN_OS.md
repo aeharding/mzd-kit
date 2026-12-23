@@ -117,8 +117,11 @@ mzd-vm screenshot --run-dir "$MZD_RUN_DIR" --out frame.png
 
 # 6. Optional local Wireless CarPlay testing alongside mzd-vm (zero Rust builds of cprxd required):
 #    Download prebuilt `cprxd-sim-macos-arm64` or `cprxd-sim-linux-x86_64` from
-#    https://github.com/aeharding/cprxd/releases/latest (v0.4.1+) and run `cprxd-sim --sim`
-#    against the same `$MZD_RUN_DIR` to stream live simulated CarPlay frames & control/HID sockets.
+#    https://github.com/aeharding/cprxd/releases/latest (v0.4.1+) and launch it in its own
+#    quarantined `--run-dir` (separate from `$MZD_RUN_DIR`), then point your Guest's CarPlay
+#    IPC client at `/tmp/cprxd-sim/{control,hid}.sock` (optionally pass `--vpu-sock <path>`
+#    if testing a custom H.264 video sink; `mzd-vm` does not host `vpu-stream.sock`):
+./cprxd-sim-macos-arm64 --sim --run-dir /tmp/cprxd-sim --sim-auto-attach
 ```
 
 #### `mzd-check elf` Enforced Rules
