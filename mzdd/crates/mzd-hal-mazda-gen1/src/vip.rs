@@ -3227,8 +3227,8 @@ pub struct VipLinkState {
     door_rule: Option<DoorUnlockRule>,
     input_seq: u32,
     last_dimmer_level: u8,
-    last_0134_hud_active: bool,
-    last_0134_hud_type: u8,
+    last_0134_hud_active: Option<bool>,
+    last_0134_hud_type: Option<u8>,
     /// Bitmask covering `0x008b..=0x00bb` (49 IDs) for once-per-ID loud logging of
     /// unmapped VIP switch / resistor-ladder fault MsgIDs (zero heap allocations).
     unmapped_switch_logged_mask: u64,
@@ -3249,8 +3249,8 @@ impl VipLinkState {
             door_rule: None,
             input_seq: 0,
             last_dimmer_level: 0,
-            last_0134_hud_active: false,
-            last_0134_hud_type: 0,
+            last_0134_hud_active: None,
+            last_0134_hud_type: None,
             unmapped_switch_logged_mask: 0,
         }
     }
@@ -3594,28 +3594,28 @@ impl VipLinkState {
                     }
                     if st.hud_active.is_some() || st.hud_type.is_some() {
                         if let Some(active) = st.hud_active {
-                            self.last_0134_hud_active = active;
+                            self.last_0134_hud_active = Some(active);
                         }
                         if let Some(hud_type) = st.hud_type {
-                            self.last_0134_hud_type = hud_type;
+                            self.last_0134_hud_type = Some(hud_type);
                         }
                         out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
                             hud_active: st.hud_active,
                             hud_type: st.hud_type,
                             ..VehicleSettingsBusDelta::default()
                         }));
-                        out.push(HwBusEvent::VehicleCapabilitiesUpdate(
-                            VehicleCapabilitiesEvent {
-                                observed_blocks_mask: VEH_CAP_BLK_HEC_0134,
-                                feature_flags: if self.last_0134_hud_active {
-                                    VEH_CAP_FEAT_HUD_ACTIVE
-                                } else {
-                                    0
+                        if let (Some(active), Some(hud_type)) =
+                            (self.last_0134_hud_active, self.last_0134_hud_type)
+                        {
+                            out.push(HwBusEvent::VehicleCapabilitiesUpdate(
+                                VehicleCapabilitiesEvent {
+                                    observed_blocks_mask: VEH_CAP_BLK_HEC_0134,
+                                    feature_flags: if active { VEH_CAP_FEAT_HUD_ACTIVE } else { 0 },
+                                    hud_type,
+                                    ..VehicleCapabilitiesEvent::default()
                                 },
-                                hud_type: self.last_0134_hud_type,
-                                ..VehicleCapabilitiesEvent::default()
-                            },
-                        ));
+                            ));
+                        }
                     }
                 }
             }
@@ -9332,6 +9332,63 @@ mod tests {
             let t = 100 + (i as u64) * 10;
             let evs = link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, payload), t);
             let _ = eng.on_bus_events(&evs, t);
+        }
+
+        // 0x0134 partial-SNA & initial-sparse fail-closed behavior:
+        // Neither a single-field sparse frame nor a partial-SNA full frame may fabricate
+        // has_hud_active() == Some(false) or hud_type == 0; complementary sparse frames converge.
+        {
+            let mut l_type_first = VipLinkState::new();
+            let ev_sna_act = l_type_first.handle_rx(
+                VipMessage::new(
+                    MSG_HEC_DISP_STATUS,
+                    &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 2, 0, 0],
+                ),
+                240,
+            );
+            assert!(
+                !ev_sna_act
+                    .iter()
+                    .any(|e| matches!(e, HwBusEvent::VehicleCapabilitiesUpdate(_))),
+                "0x0134 with p[10]=0xFF SNA must not fabricate has_hud_active() == Some(false)"
+            );
+            let ev_then_act = l_type_first.handle_rx(
+                VipMessage::new(MSG_HEC_DISP_STATUS, &[0x80, 0x02, 0x01]),
+                245,
+            );
+            assert!(ev_then_act.iter().any(|e| matches!(
+                e,
+                HwBusEvent::VehicleCapabilitiesUpdate(c)
+                    if c.observed_blocks_mask == VEH_CAP_BLK_HEC_0134
+                        && c.has_hud_active() == Some(true)
+                        && c.hud_type == 2
+            )));
+
+            let mut l_act_first = VipLinkState::new();
+            let ev_sna_type = l_act_first.handle_rx(
+                VipMessage::new(
+                    MSG_HEC_DISP_STATUS,
+                    &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, 0, 0],
+                ),
+                240,
+            );
+            assert!(
+                !ev_sna_type
+                    .iter()
+                    .any(|e| matches!(e, HwBusEvent::VehicleCapabilitiesUpdate(_))),
+                "0x0134 with p[11]=0xFF SNA must not fabricate hud_type == 0"
+            );
+            let ev_then_type = l_act_first.handle_rx(
+                VipMessage::new(MSG_HEC_DISP_STATUS, &[0x80, 0x04, 0x02]),
+                245,
+            );
+            assert!(ev_then_type.iter().any(|e| matches!(
+                e,
+                HwBusEvent::VehicleCapabilitiesUpdate(c)
+                    if c.observed_blocks_mask == VEH_CAP_BLK_HEC_0134
+                        && c.has_hud_active() == Some(true)
+                        && c.hud_type == 2
+            )));
         }
 
         // 0x0134 sparse preservation: fuel-unit-only frame MUST NOT mark HUD observed;
