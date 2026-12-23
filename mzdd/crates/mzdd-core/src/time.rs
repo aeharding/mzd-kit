@@ -286,9 +286,17 @@ fn parse_zda_tz(tz_hr_str: &str, tz_min_str: &str) -> Option<i16> {
 }
 
 fn verify_nmea_checksum(sentence: &str) -> Option<&str> {
+    if !sentence.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return None;
+    }
     let rest = sentence.strip_prefix('$')?;
     let (body, hex) = rest.split_once('*')?;
-    if hex.len() != 2 {
+    if body.is_empty()
+        || body.contains('$')
+        || body.contains('*')
+        || hex.len() != 2
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let expected = u8::from_str_radix(hex, 16).ok()?;
@@ -301,7 +309,7 @@ fn parse_nmea_time(s: &str) -> Option<(u32, u32, u32, u32, bool)> {
         Some((a, b)) => (a, Some(b)),
         None => (s, None),
     };
-    if hms.len() != 6 {
+    if hms.len() != 6 || !hms.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let hour: u32 = hms[0..2].parse().ok()?;
@@ -324,7 +332,7 @@ fn parse_nmea_time(s: &str) -> Option<(u32, u32, u32, u32, bool)> {
 }
 
 fn parse_nmea_dmy(s: &str) -> Option<(u32, u32, u32)> {
-    if s.len() != 6 {
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let d: u32 = s[0..2].parse().ok()?;
@@ -450,5 +458,20 @@ mod tests {
         assert!(parser.push_bytes(&oversized, 8_000).is_empty());
         let after = parser.push_bytes(zda.as_bytes(), 8_100);
         assert_eq!(after.len(), 1);
+
+        // 7. Non-ASCII UTF-8 bytes with valid NMEA checksums (in tag, time, or date fields) and
+        //    embedded '$'/'*' in body must return None fail-closed with zero char-boundary panic.
+        assert!(parser.push_bytes(b"$a\xc3\xa9MC*05\r\n", 8_200).is_empty());
+        assert!(parser.parse_sentence("$a\u{00e9}MC*05", 8_200).is_none());
+        let bad_utf8_time = nmea_with_checksum("GPRMC,1\u{00e9}345,A,0,N,0,E,0,0,100426,,,A");
+        assert!(parser
+            .push_bytes(bad_utf8_time.as_bytes(), 8_300)
+            .is_empty());
+        let bad_utf8_dmy = nmea_with_checksum("GPRMC,120000,A,0,N,0,E,0,0,1\u{00e9}345,,,A");
+        assert!(parser.push_bytes(bad_utf8_dmy.as_bytes(), 8_400).is_empty());
+        let bad_nested = nmea_with_checksum("GP$RMC,120000,A,0,N,0,E,0,0,100426,,,A");
+        assert!(parser.push_bytes(bad_nested.as_bytes(), 8_500).is_empty());
+        assert!(parse_nmea_time("1\u{00e9}345").is_none());
+        assert!(parse_nmea_dmy("1\u{00e9}345").is_none());
     }
 }
