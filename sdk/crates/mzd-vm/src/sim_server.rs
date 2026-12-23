@@ -3728,7 +3728,11 @@ mod tests {
             let _ = st.handle_command(HalCommand::SimInject(inj), 2, None, 70);
         }
         assert_eq!(st.safety_adas.driver_seatbelt_buckled(), Some(true));
+        assert_eq!(st.safety_adas.ocs_status, 1);
+        assert_eq!(st.safety_adas.pad_ind, 2);
         assert!(st.safety_adas.is_bsm_left_alert());
+        assert_eq!(st.safety_adas.bsm_status, 1);
+        assert_eq!(st.safety_adas.rcta_status, 1);
         assert!(st.safety_adas.is_tpms_warning());
 
         // 6. --reset clears cached snapshots so subsequent opt-in CmdGuestReady omits them.

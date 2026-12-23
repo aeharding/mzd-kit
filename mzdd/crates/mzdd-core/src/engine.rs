@@ -4402,14 +4402,26 @@ impl MzdCoreEngine {
                     self.rear_fog_0101 = false;
                     self.rear_fog_0122 = false;
                 } else {
-                    self.body_lighting_wipers.merge_from(&ev);
+                    let rear_fog_in = (ev.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
+                    if (ev.valid_mask & BODY_VALID_DOORS) != 0 {
+                        self.rear_fog_0122 = rear_fog_in;
+                    }
                     if (ev.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0 {
-                        self.rear_fog_0101 = (ev.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
-                        if (ev.valid_mask & BODY_VALID_DOORS) == 0 && !self.rear_fog_0101 {
+                        self.rear_fog_0101 = rear_fog_in;
+                        if (ev.valid_mask & BODY_VALID_DOORS) == 0 && !rear_fog_in {
                             self.rear_fog_0122 = false;
                         }
-                    } else if (ev.valid_mask & BODY_VALID_DOORS) != 0 {
-                        self.rear_fog_0122 = (ev.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
+                    }
+                    self.body_lighting_wipers.merge_from(&ev);
+                    if (self.body_lighting_wipers.valid_mask
+                        & (BODY_VALID_DOORS | BODY_VALID_LIGHTS_WIPERS))
+                        != 0
+                    {
+                        if self.rear_fog_0101 || self.rear_fog_0122 {
+                            self.body_lighting_wipers.exterior_lamp_mask |= EXT_LAMP_REAR_FOG;
+                        } else {
+                            self.body_lighting_wipers.exterior_lamp_mask &= !EXT_LAMP_REAR_FOG;
+                        }
                     }
                     out.hal_events
                         .push(HalEvent::BodyLightingWipers(self.body_lighting_wipers));
@@ -8964,5 +8976,148 @@ mod tests {
             .unicast_events
             .iter()
             .any(|e| matches!(e, HalEvent::KeylessAndDriver(_))));
+
+        // 6. Regression (rear-fog coalescing across HwBusEvent & SimInject):
+        //    (a) 0x0101(off) -> 0x0122(on) -> 0x0122(off) sets then clears EXT_LAMP_REAR_FOG.
+        let mut eng2 = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let _ = eng2.on_bus_events(
+            &[HwBusEvent::BodyLightingWipersUpdate(
+                BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_LIGHTS_WIPERS,
+                    exterior_lamp_mask: 0,
+                    ..BodyLightingWipersEvent::default()
+                },
+            )],
+            600,
+        );
+        let out_on = eng2.on_bus_events(
+            &[HwBusEvent::BodyLightingWipersUpdate(
+                BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_DOORS,
+                    exterior_lamp_mask: EXT_LAMP_REAR_FOG,
+                    ..BodyLightingWipersEvent::default()
+                },
+            )],
+            610,
+        );
+        let b_on = out_on
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(b_on.exterior_lamp_mask & EXT_LAMP_REAR_FOG, 0);
+
+        let out_off = eng2.on_bus_events(
+            &[HwBusEvent::BodyLightingWipersUpdate(
+                BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_DOORS,
+                    exterior_lamp_mask: 0,
+                    ..BodyLightingWipersEvent::default()
+                },
+            )],
+            620,
+        );
+        let b_off = out_off
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(b_off.exterior_lamp_mask & EXT_LAMP_REAR_FOG, 0);
+
+        //    (b) SimInject combined BODY_VALID_DOORS|BODY_VALID_LIGHTS_WIPERS clearing rear fog
+        //        must also clear rear_fog_0122 so a subsequent 0x0101 frame does not resurrect it!
+        let _ = eng2.on_bus_events(
+            &[HwBusEvent::BodyLightingWipersUpdate(
+                BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_DOORS,
+                    exterior_lamp_mask: EXT_LAMP_REAR_FOG,
+                    ..BodyLightingWipersEvent::default()
+                },
+            )],
+            630,
+        );
+        let (_, sim_clr) = eng2.handle_command(
+            HalCommand::SimInject(SimInject::BodyLightingWipers(BodyLightingWipersEvent {
+                valid_mask: BODY_VALID_DOORS | BODY_VALID_LIGHTS_WIPERS,
+                exterior_lamp_mask: 0,
+                ..BodyLightingWipersEvent::default()
+            })),
+            640,
+        );
+        let b_clr = sim_clr
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(b_clr.exterior_lamp_mask & EXT_LAMP_REAR_FOG, 0);
+        let post_101 = eng2.on_bus_events(
+            &[HwBusEvent::BodyLightingWipersUpdate(
+                BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_LIGHTS_WIPERS,
+                    headlight_mode: 2,
+                    exterior_lamp_mask: 0,
+                    ..BodyLightingWipersEvent::default()
+                },
+            )],
+            650,
+        );
+        let b_post = post_101
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            b_post.exterior_lamp_mask & EXT_LAMP_REAR_FOG,
+            0,
+            "stale rear_fog_0122 must never resurrect EXT_LAMP_REAR_FOG after combined SimInject clear"
+        );
+
+        //    (c) SimInject BODY_VALID_DOORS-only clearing rear fog after 0x0122(on) clears
+        //        EXT_LAMP_REAR_FOG immediately without desyncing rear_fog_0122!
+        let _ = eng2.on_bus_events(
+            &[HwBusEvent::BodyLightingWipersUpdate(
+                BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_DOORS,
+                    exterior_lamp_mask: EXT_LAMP_REAR_FOG,
+                    ..BodyLightingWipersEvent::default()
+                },
+            )],
+            660,
+        );
+        let (_, sim_doors_off) = eng2.handle_command(
+            HalCommand::SimInject(SimInject::BodyLightingWipers(BodyLightingWipersEvent {
+                valid_mask: BODY_VALID_DOORS,
+                exterior_lamp_mask: 0,
+                ..BodyLightingWipersEvent::default()
+            })),
+            670,
+        );
+        let b_doff = sim_doors_off
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(b_doff.exterior_lamp_mask & EXT_LAMP_REAR_FOG, 0);
     }
 }

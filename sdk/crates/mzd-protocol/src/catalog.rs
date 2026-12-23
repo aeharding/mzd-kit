@@ -869,7 +869,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
                 site_anchor: "hal-sock",
             },
             evidence: None,
-            conformance_scenario: None,
+            conformance_scenario: Some("fn scenario_extended_keyless_body_safety_gating_and_latched_replay"),
         },
         CapabilityId::TelemetryBodyLightingWipers => CapabilityEntry {
             id,
@@ -885,7 +885,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
                 site_anchor: "hal-sock",
             },
             evidence: None,
-            conformance_scenario: None,
+            conformance_scenario: Some("fn scenario_extended_keyless_body_safety_gating_and_latched_replay"),
         },
         CapabilityId::TelemetrySafetyAndAdas => CapabilityEntry {
             id,
@@ -901,7 +901,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
                 site_anchor: "hal-sock",
             },
             evidence: None,
-            conformance_scenario: None,
+            conformance_scenario: Some("fn scenario_extended_keyless_body_safety_gating_and_latched_replay"),
         },
         CapabilityId::TelemetryUnmappedVipFrames => CapabilityEntry {
             id,

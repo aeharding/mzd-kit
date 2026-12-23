@@ -137,17 +137,17 @@ pub const SCRIPT_COMMANDS: &[ScriptCommandDoc] = &[
     ScriptCommandDoc {
         command: "keyless",
         syntax: "keyless [--driver 0..5|unknown] [--tx-no N] [--door-lock N] [--key-green|--key-batt-low|--key-not-found on|off] [--reset]",
-        summary: "Merge (or --reset) SmartKey & driver-ID EvtKeylessAndDriver fields",
+        summary: "Merge per VIP source group (0x0105 / 0x0176; or --reset) EvtKeylessAndDriver fields — pass co-grouped flags in one command",
     },
     ScriptCommandDoc {
         command: "body",
         syntax: "body [--door-drv|--door-psngr|--door-rl|--door-rr|--turn-left|--turn-right|--hazard|--high-beam|--front-fog|--rear-fog|--park-lamps|--brake-lamp|--rear-wiper on|off] [--headlight-mode N] [--front-wiper N] [--washer-fluid N] [--brake-fluid N] [--oil-press-warn N] [--reset]",
-        summary: "Merge (or --reset) doors, exterior lights, wipers & fluid EvtBodyLightingWipers fields",
+        summary: "Merge per VIP source group (0x0122 doors / 0x0101 lights+wipers / 0x0120 stop+hazard / 0x0162 FBCM; or --reset) EvtBodyLightingWipers fields — pass co-grouped flags in one command",
     },
     ScriptCommandDoc {
         command: "safety",
         syntax: "safety [--belt-drv|--belt-psngr|--airbag-warn|--bsm-off|--rcta-off|--tpms-buzz on|off] [--bsm-left N] [--bsm-right N] [--bsm-status N] [--rcta-status N] [--tpms-lamp N] [--tpms-disp N] [--reset]",
-        summary: "Merge (or --reset) seatbelts, airbag, BSM/RCTA & indirect TPMS EvtSafetyAndAdas fields",
+        summary: "Merge per VIP source group (0x010D RCM / 0x0110 BSM+RCTA / 0x0120 TPMS; or --reset) EvtSafetyAndAdas fields — pass co-grouped flags in one command",
     },
     ScriptCommandDoc {
         command: "bt-ssp",
@@ -1334,7 +1334,15 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
             }
         }
         "safety" => {
-            let mut s = SafetyAdasEvent::default();
+            // Preserve healthy parked Mazda3 GT RCM/BSM baselines (`ocs_status = 1`, `pad_ind = 2`,
+            // `bsm_status = 1`, `rcta_status = 1`) unless explicitly overridden or `--reset`.
+            let mut s = SafetyAdasEvent {
+                ocs_status: 1,
+                pad_ind: 2,
+                bsm_status: 1,
+                rcta_status: 1,
+                ..SafetyAdasEvent::default()
+            };
             let mut reset = false;
             let mut i = 1;
             while i < tokens.len() {
@@ -2383,6 +2391,23 @@ mod tests {
             parse_command(&["safety", "--reset"]).unwrap(),
             SimAction::Inject(SimInject::SafetyAndAdas(SafetyAdasEvent::default()))
         );
+        // Sparse safety commands preserve healthy RCM/BSM status baselines by default.
+        match parse_command(&["safety", "--belt-drv", "on"]).expect("parse sparse safety belt") {
+            SimAction::Inject(SimInject::SafetyAndAdas(s)) => {
+                assert_eq!(s.driver_seatbelt_buckled(), Some(true));
+                assert_eq!(s.ocs_status, 1);
+                assert_eq!(s.pad_ind, 2);
+            }
+            other => panic!("unexpected sparse safety belt action: {other:?}"),
+        }
+        match parse_command(&["safety", "--bsm-left", "1"]).expect("parse sparse safety bsm") {
+            SimAction::Inject(SimInject::SafetyAndAdas(s)) => {
+                assert!(s.is_bsm_left_alert());
+                assert_eq!(s.bsm_status, 1);
+                assert_eq!(s.rcta_status, 1);
+            }
+            other => panic!("unexpected sparse safety bsm action: {other:?}"),
+        }
 
         // Verify every command in SCRIPT_COMMANDS is recognized by parse_command (not unknown).
         for doc in SCRIPT_COMMANDS {

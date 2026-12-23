@@ -2615,8 +2615,7 @@ impl BodyLightingWipersEvent {
         if (m & BODY_VALID_DOORS) != 0 {
             self.doors_ajar_mask = delta.doors_ajar_mask & 0x0F;
             if (m & BODY_VALID_LIGHTS_WIPERS) == 0
-                && ((self.valid_mask & BODY_VALID_LIGHTS_WIPERS) == 0
-                    || (delta.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0)
+                && (self.valid_mask & BODY_VALID_LIGHTS_WIPERS) == 0
             {
                 self.exterior_lamp_mask = (self.exterior_lamp_mask & !EXT_LAMP_REAR_FOG)
                     | (delta.exterior_lamp_mask & EXT_LAMP_REAR_FOG);
@@ -8222,6 +8221,37 @@ mod tests {
             HalFrame::decode(&body_wire).unwrap(),
             HalFrame::Event(body_ev)
         );
+
+        // Regression: stateless merge_from() never creates a one-way EXT_LAMP_REAR_FOG latch
+        // when BODY_VALID_LIGHTS_WIPERS is already present (dual-source 0x0101||0x0122
+        // coalescing lives in stateful Layer 1 MzdCoreEngine).
+        let mut no_latch = BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_LIGHTS_WIPERS,
+            ..BodyLightingWipersEvent::default()
+        };
+        no_latch.merge_from(&BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_DOORS,
+            doors_ajar_mask: DOOR_AJAR_DRIVER,
+            exterior_lamp_mask: EXT_LAMP_REAR_FOG,
+            ..BodyLightingWipersEvent::default()
+        });
+        assert_eq!(no_latch.exterior_lamp_mask & EXT_LAMP_REAR_FOG, 0);
+        assert!(no_latch.driver_door_ajar());
+
+        // Before BODY_VALID_LIGHTS_WIPERS arrives, BODY_VALID_DOORS sets and clears rear fog cleanly.
+        let mut doors_first = BodyLightingWipersEvent::default();
+        doors_first.merge_from(&BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_DOORS,
+            exterior_lamp_mask: EXT_LAMP_REAR_FOG,
+            ..BodyLightingWipersEvent::default()
+        });
+        assert_ne!(doors_first.exterior_lamp_mask & EXT_LAMP_REAR_FOG, 0);
+        doors_first.merge_from(&BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_DOORS,
+            exterior_lamp_mask: 0,
+            ..BodyLightingWipersEvent::default()
+        });
+        assert_eq!(doors_first.exterior_lamp_mask & EXT_LAMP_REAR_FOG, 0);
 
         // 3. SafetyAdasEvent (0x001B, 32 B)
         let mut safety = SafetyAdasEvent::default();

@@ -2632,7 +2632,7 @@ conformance_test!(
     scenario_powertrain_telemetry_merge_replay_and_steering_angle
 );
 
-/// Scenario 12: Additive extended telemetry (`EvtKeylessAndDriver` `0x0019`,
+/// Scenario 14: Additive extended telemetry (`EvtKeylessAndDriver` `0x0019`,
 /// `EvtBodyLightingWipers` `0x001A`, `EvtSafetyAndAdas` `0x001B`) strictly gated on
 /// `GUEST_CAP_EXTENDED_TELEMETRY`: legacy clients never receive them; opted-in clients receive
 /// live updates AND latched connect snapshots on `CmdGuestReady`.

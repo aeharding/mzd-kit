@@ -416,7 +416,7 @@ Additive, strictly read-only fixed-size C-ABI telemetry events gated behind `MZD
 - **`EvtKeylessAndDriver` (`0x0019`, fixed `20 B` `struct mzd_evt_keyless_driver`):**
   - `valid_mask: u32` (`MZD_KEYLESS_VALID_*`): `bit 0` = `0x0105` SmartKey status (`KeyLessControl_Status`, observed on car), `bit 1` = `0x0176` start-key driver ID (`Eng_StartKey`, statically decoded, `0` corpus hits in baseline 31-drive captures), `bit 2` = reserved for future `0x0136` DSM memory recall.
   - `engine_start_key: u16` (`0` = Unknown, `1..=5` = Driver `1..=5`, values `> 5` clamped to `0`, `0xFFFF` = `MZD_KEYLESS_START_KEY_UNSEEN`), `transmitter_no: u8` (`0x0105 p[11]`, separate CAN `0x274` bitfield unused by stock DriverID), `door_lock_state: u8` (`0x0105 p[12]`), `key_flags: u8` (`MZD_KEY_FLAG_*`: green ready, battery low, fob not found, power not off, buzzer, system check), `lamp_key_red: u8` (`0x0105 p[5]`), `escl_display: u8` (`0x0105 p[6]`).
-  - Rust helpers: `KeylessDriverEvent::{driver_id, is_key_green, is_key_battery_low, is_key_not_found, merge_from}`. Simulator injection uses `CmdSimInject` kind `19` (`MZD_SIM_INJECT_KEYLESS_DRIVER`; empty `valid_mask == 0` resets).
+  - Rust helpers: `KeylessDriverEvent::{driver_id, is_key_green, is_key_battery_low, is_key_not_found, merge_from}`. Simulator injection uses `CmdSimInject` kind `19` (`MZD_SIM_INJECT_KEYLESS_AND_DRIVER`; empty `valid_mask == 0` resets).
 - **`EvtBodyLightingWipers` (`0x001A`, fixed `24 B` `struct mzd_evt_body_lighting_wipers`):**
   - `valid_mask: u32` (`MZD_BODY_VALID_*`): `bit 0` = `0x0122` 4 cabin doors + rear fog indicator, `bit 1` = `0x0101` turn signals/ESS/headlights/fogs/park/wipers/RLS/fluids, `bit 2` = `0x0120` hazard + stop lamp, `bit 3` = `0x0162` FBCM rear wiper, oil pressure warning, headlight fault.
   - `doors_ajar_mask: u8` (`MZD_DOOR_AJAR_*`: `bit 0` Driver `0x0122 p[4]`, `bit 1` Passenger `p[3]`, `bit 2` Rear-Left `p[2]`, `bit 3` Rear-Right `p[1]`; **Gen-1 VIP does not expose trunk/liftgate or hood ajar**). `EXT_LAMP_REAR_FOG` coalesces `0x0101 p[7]` and `0x0122 p[5]` without clobbering across frames.
@@ -424,7 +424,7 @@ Additive, strictly read-only fixed-size C-ABI telemetry events gated behind `MZD
 - **`EvtSafetyAndAdas` (`0x001B`, fixed `32 B` `struct mzd_evt_safety_adas`):**
   - `valid_mask: u32` (`MZD_SAFETY_VALID_*`): `bit 0` = `0x010D` RCM seatbelts/airbags/OCS/PAD, `bit 1` = `0x0110` BSM/RCTA, `bit 2` = `0x0120` indirect ABS TPMS, `bit 3` = `0x0104` ABS/DSC/TCS, `bit 4` = `0x010C` SCBS, `bit 5` = `0x010E` SmartBrake/ACC/LDW/HBC, `bit 6` = `0x0151` CCM radar blocked & DRSS fail.
   - **Polarity & hardware limits:** `OCCUPANT_BUCKLE_DRIVER` (`0x010D p[9]`) and `OCCUPANT_BUCKLE_PASSENGER` (`p[10]`) are 1-bit booleans (`0` = unbuckled, `1` = buckled); `OCCUPANT_CRASH_FUEL_CUTOFF` is asserted strictly when `0x010D p[1] == 0x0A` (`6` = normal). Gen-1 Mazda3 uses **indirect ABS wheel-speed TPMS** (`0x0120` warning lamp/display/buzzer only — **zero per-wheel PSI bytes exist**).
-  - Rust helpers: `SafetyAdasEvent::{is_tpms_warning, is_bsm_left_alert, is_bsm_right_alert, is_airbag_warning, driver_seatbelt_buckled, passenger_seatbelt_buckled, merge_from}`. Simulator injection uses `CmdSimInject` kind `21` (`MZD_SIM_INJECT_SAFETY_ADAS`).
+  - Rust helpers: `SafetyAdasEvent::{is_tpms_warning, is_bsm_left_alert, is_bsm_right_alert, is_airbag_warning, driver_seatbelt_buckled, passenger_seatbelt_buckled, merge_from}`. Simulator injection uses `CmdSimInject` kind `21` (`MZD_SIM_INJECT_SAFETY_AND_ADAS`).
 
 ---
 
