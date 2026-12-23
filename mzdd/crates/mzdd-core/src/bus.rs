@@ -3,8 +3,9 @@
 //! and board-specific HAL adapters (such as `mzd-hal-mazda-gen1`).
 
 use mzd_protocol::{
-    AudioEqParam, CarKey, IgnitionState, MaintenanceAction, MzdInputEvent, PowertrainTelemetry,
-    RadioBand, TimeObservation, VehicleGear,
+    AudioEqParam, BodyLightingWipersEvent, CarKey, IgnitionState, KeylessDriverEvent,
+    MaintenanceAction, MzdInputEvent, PowertrainTelemetry, RadioBand, SafetyAdasEvent,
+    TimeObservation, VehicleGear,
 };
 
 /// Decoded external-amp status frame (`0x019b` `AMP_Status_2` on Mazda Gen-1 Bose).
@@ -514,6 +515,12 @@ pub enum HwBusEvent {
     EcoUpdate(EcoBusDelta),
     /// Normalized partial delta for `EvtMaintenance` (`0x0021`).
     MaintUpdate(MaintBusDelta),
+    /// Normalized partial delta for `EvtKeylessAndDriver` (`0x0019`).
+    KeylessDriverUpdate(KeylessDriverEvent),
+    /// Normalized partial delta for `EvtBodyLightingWipers` (`0x001A`).
+    BodyLightingWipersUpdate(BodyLightingWipersEvent),
+    /// Normalized partial delta for `EvtSafetyAndAdas` (`0x001B`).
+    SafetyAdasUpdate(SafetyAdasEvent),
     /// Vehicle customization / cluster-unit / HUD setting status observed from RBCM/SSU/HEC/FSC2/HUD.
     VehicleSettingsRx(VehicleSettingsBusDelta),
 }

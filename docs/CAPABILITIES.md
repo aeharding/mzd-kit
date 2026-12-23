@@ -17,10 +17,10 @@ Every `Verified on car` and `Verified on bench` row is backed by a real trace re
 | --- | ---: | --- |
 | **Verified on car** | `22` | Proven on real Mazda Connect Gen-1 vehicle hardware with an in-repo trace or test receipt |
 | Verified on bench | `6` | Proven on real Gen-1 bench CMU silicon (no vehicle CAN/BCM) with an in-repo receipt |
-| Simulator only | `10` | Implemented in `mzd-vm` / `mzdd-sim`; not yet confirmed on car or bench hardware |
-| **Known in stock, not yet decoded** | `2` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
+| Simulator only | `13` | Implemented in `mzd-vm` / `mzdd-sim`; not yet confirmed on car or bench hardware |
+| **Known in stock, not yet decoded** | `1` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
 | Not possible on Gen-1 | `2` | Physically limited or permanently blocked by Gen-1 zero-brick safety invariants |
-| **Total cataloged capabilities** | **`42`** | Covers 100% of `PROTOCOL_V1` (68 HAL opcodes, 20 `state.shm` fields, 22 status flags) plus documented Gen-1 gaps |
+| **Total cataloged capabilities** | **`44`** | Covers 100% of `PROTOCOL_V1` (71 HAL opcodes, 20 `state.shm` fields, 22 status flags) plus documented Gen-1 gaps |
 <!-- generated:capabilities-summary:end -->
 
 > **Hardware stewardship, eMMC wear, `1970-01-01` cold-boot TLS traps, thermal/1 GiB RAM budgets, and zero-interference safety opt-outs (including disabling `mzdd` to drive hardware via `libmzd`)** are documented in [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md).
@@ -79,6 +79,9 @@ Live vehicle telemetry, headlights, customizable car preferences, and the windsh
 | **Gear & parking brake** | Car → OS (read) | **Verified on car** | Read automatic shifter position (P/R/N/D/L) and parking brake state live from the car. Always use dedicated reverse-gear detection rather than shifter telemetry for backup camera safety. | [PROTOCOL_V1 §4 (35, bit 13)](PROTOCOL_V1.md#4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns) |
 | **Engine RPM, coolant, fuel & odometer** | Car → OS (event) | **Verified on car** | Read live engine RPM, PCM speed, accelerator pedal, coolant and outside ambient temperatures, barometric pressure, fuel tank gauge level, total odometer, CAN supply voltage, and EPAS steering torque/assist power. | [PROTOCOL_V1 §6.2 (0x0016) & §6.10](PROTOCOL_V1.md#610-powertrain-environmental-fuel--epas-telemetry-evtpowertrain-0x0016) |
 | **Steering wheel angle** | Car → OS (read) | Simulator only | Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator; Gen-1 VIP firmware does not broadcast steering wheel angle on the car bus (only steering torque). | [PROTOCOL_V1 §4 (28..30)](PROTOCOL_V1.md#4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns) |
+| **Driver & key-fob identity** | Car → OS (event) | Simulator only | Read SmartKey readiness, low-battery alerts, key-absent status, steering-lock state, and driver fob identity when broadcast by the car so your OS can react to key state or switch driver profiles. | [PROTOCOL_V1 §6.13 (0x0019)](PROTOCOL_V1.md#613-extended-keyless-body-lighting--safetyadas-telemetry-0x00190x001b) |
+| **Doors, lights & wipers** | Car → OS (event) | Simulator only | Read all four cabin doors ajar, turn signals, hazards, headlights, fog lamps, brake stop lamp, front and rear wipers, washer and brake fluid levels, and oil pressure warnings. Gen-1 cars expose only the four cabin doors, not trunk or hood ajar. | [PROTOCOL_V1 §6.13 (0x001A)](PROTOCOL_V1.md#613-extended-keyless-body-lighting--safetyadas-telemetry-0x00190x001b) |
+| **Safety, seatbelts, TPMS & BSM** | Car → OS (event) | Simulator only | Read front seatbelt buckles, airbag and crash fuel-cutoff state, blind-spot and rear cross-traffic alerts, indirect tire pressure warnings, stability control activity, and forward safety camera status. Gen-1 cars report tire warnings only, not per-wheel PSI. | [PROTOCOL_V1 §6.13 (0x001B)](PROTOCOL_V1.md#613-extended-keyless-body-lighting--safetyadas-telemetry-0x00190x001b) |
 | **Clock, GPS time & GNSS fix** | Car → OS (event) | Simulator only | Receive normalized GPS fixes, bounded NMEA sentences, and separate time readings from GPS, the hardware clock, and the car—and set the Linux system clock directly as root. Legacy Teseo II UART3 wiring is active; live sky-antenna fix, WCP u-blox strap support, and RTC retention await car confirmation. | [PROTOCOL_V1 §6.2 & §6.8 (0x0014/0x0017)](PROTOCOL_V1.md#68-time-sources--plain-linux-system-clock) |
 | **i-ELOOP, i-stop & maintenance** | Bidirectional | Simulator only | Read live i-ELOOP capacitor power, fuel economy pulses, i-stop readiness flags, oil life percentage, and maintenance wrench state—and send interlock-guarded maintenance reset commands when parked. | [PROTOCOL_V1 §6.12 (0x001E/0x0021/0x0142)](PROTOCOL_V1.md#612-extended-energy-economy--maintenance-telemetry-0x001e-0x0021-0x0142) |
 | **Car customization settings** | Bidirectional | Simulator only | Read and toggle factory Mazda door locks, interior and exterior lighting, turn signals, blind-spot monitoring, lane warnings, wipers, cluster units, and windshield HUD settings automatically detected for your car's trim. | [PROTOCOL_V1 §6.7](PROTOCOL_V1.md#67-vehicle-settings-schema-and-maintenance-reminders) |
@@ -125,8 +128,7 @@ Some signals exist in Stock Mazda Connect firmware but haven't been decoded and 
 
 | Capability | Direction | Notes | Tracking |
 | --- | --- | --- | --- |
-| Driver & key-fob identity | Car → OS (read) | Detect which key fob started the car so your OS can switch driver profiles automatically. Wire format is documented for factory Mazda hardware, awaiting a live two-fob car capture and IPC wiring. | [Issue #7](https://github.com/aeharding/mzd-kit/issues/7) |
-| Body, safety & IMU signals | Car → OS (read) | Doors ajar, exterior lights, wipers, seatbelts, blind-spot alerts, parking sonar, tire pressure, and factory-calibrated yaw/acceleration/brake dynamics are now wire-documented and queued for IPC promotion. | [Issue #8](https://github.com/aeharding/mzd-kit/issues/8) |
+| Parking sonar, IMU & capabilities | Car → OS (read) | Factory-calibrated yaw rate, acceleration, brake line pressure, six-zone parking sonar, forward laser target range, and full as-built vehicle capabilities are wire-documented and queued for future IPC promotion. | [Issue #8](https://github.com/aeharding/mzd-kit/issues/8) |
 
 ### Not Possible / Hardware-Limited on Gen-1
 

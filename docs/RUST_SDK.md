@@ -569,6 +569,77 @@ pub const ISTOP_FLAG_DENY_NRANGE: u16 = 1 << 8;
 pub const ISTOP_FLAG_LAMP_GREEN: u16 = 1 << 9;
 pub const ISTOP_FLAG_LAMP_AMBER: u16 = 1 << 10;
 pub const ISTOP_FLAG_HEC_AVG_RESET: u16 = 1 << 11;
+/// Presence bitmask bits for [`KeylessDriverEvent`] (`MZD_KEYLESS_VALID_*` in `sdk/include/mzd.h`).
+pub const KEYLESS_VALID_STATUS: u32 = 1 << 0;
+pub const KEYLESS_VALID_START_KEY: u32 = 1 << 1;
+pub const KEYLESS_VALID_DSM_MEMORY: u32 = 1 << 2;
+/// Keyless status flag bits for [`KeylessDriverEvent::key_flags`] (`MZD_KEY_FLAG_*`).
+pub const KEY_FLAG_GREEN: u8 = 1 << 0;
+pub const KEY_FLAG_BATTERY_LOW: u8 = 1 << 1;
+pub const KEY_FLAG_NOT_FOUND: u8 = 1 << 2;
+pub const KEY_FLAG_POWER_NOT_OFF: u8 = 1 << 3;
+pub const KEY_FLAG_BUZZER: u8 = 1 << 4;
+pub const KEY_FLAG_SYSTEM_CHECK: u8 = 1 << 5;
+/// Sentinel for [`KeylessDriverEvent::engine_start_key`] before any `0x0176` frame is received.
+pub const KEYLESS_START_KEY_UNSEEN: u16 = 0xFFFF;
+/// Presence bitmask bits for [`BodyLightingWipersEvent`] (`MZD_BODY_VALID_*` in `sdk/include/mzd.h`).
+pub const BODY_VALID_DOORS: u32 = 1 << 0;
+pub const BODY_VALID_LIGHTS_WIPERS: u32 = 1 << 1;
+pub const BODY_VALID_STOP_HAZARD: u32 = 1 << 2;
+pub const BODY_VALID_FBCM: u32 = 1 << 3;
+/// Four cabin door ajar bits for [`BodyLightingWipersEvent::doors_ajar_mask`] (`MZD_DOOR_AJAR_*`).
+pub const DOOR_AJAR_DRIVER: u8 = 1 << 0;
+pub const DOOR_AJAR_PASSENGER: u8 = 1 << 1;
+pub const DOOR_AJAR_REAR_LEFT: u8 = 1 << 2;
+pub const DOOR_AJAR_REAR_RIGHT: u8 = 1 << 3;
+/// Turn signal, hazard, and ESS bits for [`BodyLightingWipersEvent::turn_hazard_mask`].
+pub const TURN_HAZARD_LEFT: u8 = 1 << 0;
+pub const TURN_HAZARD_RIGHT: u8 = 1 << 1;
+pub const TURN_HAZARD_HAZARD: u8 = 1 << 2;
+pub const TURN_HAZARD_ESS: u8 = 1 << 3;
+/// Exterior lamp bits for [`BodyLightingWipersEvent::exterior_lamp_mask`].
+pub const EXT_LAMP_PARK: u8 = 1 << 0;
+pub const EXT_LAMP_HIGH_BEAM: u8 = 1 << 1;
+pub const EXT_LAMP_FRONT_FOG: u8 = 1 << 2;
+pub const EXT_LAMP_REAR_FOG: u8 = 1 << 3;
+pub const EXT_LAMP_STOP: u8 = 1 << 4;
+pub const EXT_LAMP_HEADLIGHT_FAULT: u8 = 1 << 5;
+/// Presence bitmask bits for [`SafetyAdasEvent`] (`MZD_SAFETY_VALID_*` in `sdk/include/mzd.h`).
+pub const SAFETY_VALID_RCM: u32 = 1 << 0;
+pub const SAFETY_VALID_BSM: u32 = 1 << 1;
+pub const SAFETY_VALID_TPMS: u32 = 1 << 2;
+pub const SAFETY_VALID_DSC: u32 = 1 << 3;
+pub const SAFETY_VALID_SCBS: u32 = 1 << 4;
+pub const SAFETY_VALID_SMARTBRAKE: u32 = 1 << 5;
+pub const SAFETY_VALID_CCM: u32 = 1 << 6;
+/// Occupant/restraint flag bits for [`SafetyAdasEvent::occupant_flags`] (`MZD_OCCUPANT_*`).
+pub const OCCUPANT_BUCKLE_DRIVER: u8 = 1 << 0;
+pub const OCCUPANT_BUCKLE_PASSENGER: u8 = 1 << 1;
+pub const OCCUPANT_AIRBAG_WARN: u8 = 1 << 2;
+pub const OCCUPANT_CRASH_FUEL_CUTOFF: u8 = 1 << 3;
+pub const OCCUPANT_DEPLOY_FRONT: u8 = 1 << 4;
+pub const OCCUPANT_DEPLOY_REAR: u8 = 1 << 5;
+/// BSM / RCTA flag bits for [`SafetyAdasEvent::bsm_rcta_flags`] (`MZD_BSM_RCTA_*`).
+pub const BSM_RCTA_BSM_BUZZER: u8 = 1 << 0;
+pub const BSM_RCTA_BSM_OFF: u8 = 1 << 1;
+pub const BSM_RCTA_LEFT: u8 = 1 << 2;
+pub const BSM_RCTA_RIGHT: u8 = 1 << 3;
+pub const BSM_RCTA_BUZZER: u8 = 1 << 4;
+pub const BSM_RCTA_OFF: u8 = 1 << 5;
+/// ABS / DSC / TCS intervention bits for [`SafetyAdasEvent::dsc_active_flags`] (`MZD_DSC_ACTIVE_*`).
+pub const DSC_ACTIVE_ABS: u8 = 1 << 0;
+pub const DSC_ACTIVE_BRAKE_ASSIST: u8 = 1 << 1;
+pub const DSC_ACTIVE_DSC: u8 = 1 << 2;
+pub const DSC_ACTIVE_TCS: u8 = 1 << 3;
+pub const DSC_ACTIVE_BRAKE_LAMP_REQ: u8 = 1 << 4;
+/// ADAS fault/blockage bits for [`SafetyAdasEvent::adas_fault_flags`] (`MZD_ADAS_FAULT_*`).
+pub const ADAS_FAULT_SCBS_UNAVAIL: u8 = 1 << 0;
+pub const ADAS_FAULT_SCBS_BLOCKED: u8 = 1 << 1;
+pub const ADAS_FAULT_CAM_OVERTEMP: u8 = 1 << 2;
+pub const ADAS_FAULT_RADAR_BLOCKED: u8 = 1 << 3;
+pub const ADAS_FAULT_DRSS_FAIL: u8 = 1 << 4;
+pub const ADAS_FAULT_ACC_FAIL: u8 = 1 << 5;
+pub const ADAS_FAULT_PCS_FAIL: u8 = 1 << 6;
 /// Presence bitmask bits for [`MaintenanceEvent`] (`MZD_MAINT_VALID_*` in `sdk/include/mzd.h`).
 pub const MAINT_VALID_OIL_DTR_PCT: u32 = 1 << 0;
 pub const MAINT_VALID_OIL_DTR_WARN: u32 = 1 << 1;
@@ -660,6 +731,9 @@ pub enum HalOpcode {
     EvtUsbBundleReady = 0x0015,
     EvtPowertrain = 0x0016,
     EvtGnssFix = 0x0017,
+    EvtKeylessAndDriver = 0x0019,
+    EvtBodyLightingWipers = 0x001A,
+    EvtSafetyAndAdas = 0x001B,
     EvtEnergyEconomy = 0x001E,
     EvtMaintenance = 0x0021,
     Ack = 0x00FF,
@@ -1450,6 +1524,116 @@ impl EnergyEconomyEvent {
 }
 ```
 
+#### `KeylessDriverEvent` (struct)
+
+```rust
+/// Normalized SmartKey / keyless entry and driver start-key identity snapshot
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeylessDriverEvent {
+    pub valid_mask: u32,
+    pub engine_start_key: u16,
+    pub transmitter_no: u8,
+    pub door_lock_state: u8,
+    pub key_flags: u8,
+    pub lamp_key_red: u8,
+    pub escl_display: u8,
+}
+// impl Default for KeylessDriverEvent
+
+impl KeylessDriverEvent {
+    pub const fn is_empty(&self) -> bool;
+    /// Validated driver slot (`1..=5`) from `0x0176` (`Eng_StartKey`), returning `None` when
+    pub const fn driver_id(&self) -> Option<u8>;
+    /// True when `0x0105` (`Key_Green_Cntrl`) indicates the SmartKey is ready to start.
+    pub const fn is_key_green(&self) -> bool;
+    /// True when `0x0105` (`Key_Battery_Low`) indicates low key-fob battery.
+    pub const fn is_key_battery_low(&self) -> bool;
+    /// True when `0x0105` (`Key_Not_Found`) indicates the SmartKey fob is absent from the cabin.
+    pub const fn is_key_not_found(&self) -> bool;
+    /// Merge all fields covered by `delta.valid_mask` into `self` without wiping unrelated fields.
+    pub fn merge_from(&mut self, delta: &Self);
+}
+```
+
+#### `BodyLightingWipersEvent` (struct)
+
+```rust
+/// Normalized cabin doors, exterior lighting, wipers, fluids, and oil-pressure snapshot
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BodyLightingWipersEvent {
+    pub valid_mask: u32,
+    pub doors_ajar_mask: u8,
+    pub turn_hazard_mask: u8,
+    pub exterior_lamp_mask: u8,
+    pub headlight_mode: u8,
+    pub rls_headlight_req: u8,
+    pub front_wiper_state: u8,
+    pub rls_wiper_req: u8,
+    pub rear_wiper_active: u8,
+    pub washer_fluid_level: u8,
+    pub brake_fluid_level: u8,
+    pub oil_pressure_warn: u8,
+}
+
+impl BodyLightingWipersEvent {
+    pub const fn is_empty(&self) -> bool;
+    pub const fn any_door_ajar(&self) -> bool;
+    pub const fn driver_door_ajar(&self) -> bool;
+    pub const fn passenger_door_ajar(&self) -> bool;
+    pub const fn rear_left_door_ajar(&self) -> bool;
+    pub const fn rear_right_door_ajar(&self) -> bool;
+    pub const fn is_high_beam(&self) -> bool;
+    pub const fn is_hazard_active(&self) -> bool;
+    pub const fn is_brake_lamp_on(&self) -> bool;
+    pub const fn is_front_wiper_active(&self) -> bool;
+    /// Merge all fields covered by `delta.valid_mask` into `self` without clobbering unrelated
+    pub fn merge_from(&mut self, delta: &Self);
+}
+```
+
+#### `SafetyAdasEvent` (struct)
+
+```rust
+/// Normalized restraint, BSM/RCTA, indirect ABS TPMS, DSC/ABS, and ADAS status snapshot
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SafetyAdasEvent {
+    pub valid_mask: u32,
+    pub occupant_flags: u8,
+    pub rcm_ril_req: u8,
+    pub ocs_status: u8,
+    pub pad_ind: u8,
+    pub bsm_warn_left: u8,
+    pub bsm_warn_right: u8,
+    pub bsm_status: u8,
+    pub rcta_status: u8,
+    pub bsm_rcta_flags: u8,
+    pub tpms_lamp: u8,
+    pub tpms_display: u8,
+    pub tpms_buzzer: u8,
+    pub dsc_active_flags: u8,
+    pub abs_lamp: u8,
+    pub slip_lamp: u8,
+    pub scbs_status: u8,
+    pub adas_lamps_acc_ldw_hbc: [u8; 3],
+    pub adas_fault_flags: u8,
+}
+
+impl SafetyAdasEvent {
+    pub const fn is_empty(&self) -> bool;
+    /// True when indirect ABS TPMS (`0x0120`) reports an active lamp, display warning, or buzzer.
+    pub const fn is_tpms_warning(&self) -> bool;
+    pub const fn is_bsm_left_alert(&self) -> bool;
+    pub const fn is_bsm_right_alert(&self) -> bool;
+    pub const fn is_airbag_warning(&self) -> bool;
+    /// Driver seatbelt buckle state (`Some(true)` = buckled, `Some(false)` = unbuckled, `None` =
+    pub const fn driver_seatbelt_buckled(&self) -> Option<bool>;
+    /// Front passenger seatbelt buckle state (`Some(true)` = buckled, `Some(false)` = unbuckled,
+    pub const fn passenger_seatbelt_buckled(&self) -> Option<bool>;
+    /// Merge all fields covered by `delta.valid_mask` into `self` without clobbering unrelated
+    pub fn merge_from(&mut self, delta: &Self);
+}
+```
+
 #### `MaintenanceEvent` (struct)
 
 ```rust
@@ -1590,12 +1774,15 @@ pub enum HalEvent {
     UsbBundleReady(UsbBundleInfo),
     Powertrain(PowertrainTelemetry),
     GnssFix(GnssFixObservation),
+    KeylessAndDriver(KeylessDriverEvent),
+    BodyLightingWipers(BodyLightingWipersEvent),
+    SafetyAndAdas(SafetyAdasEvent),
     EnergyEconomy(EnergyEconomyEvent),
     Maintenance(MaintenanceEvent),
 }
 
 impl HalEvent {
-    /// Returns `true` for additive extended telemetry events (`EvtEnergyEconomy` `0x001E`,
+    /// Returns `true` for additive extended telemetry events (`EvtKeylessAndDriver` `0x0019`,
     pub const fn requires_extended_telemetry(&self) -> bool;
 }
 ```
@@ -1624,6 +1811,9 @@ pub enum SimInject {
     Maintenance(MaintenanceEvent),
     BtSsp { address: String, name: String, passkey: u32, clear: bool },
     BtDevices(Vec<BluetoothDevice>),
+    KeylessAndDriver(KeylessDriverEvent),
+    BodyLightingWipers(BodyLightingWipersEvent),
+    SafetyAndAdas(SafetyAdasEvent),
 }
 ```
 
@@ -2362,6 +2552,8 @@ pub enum CapabilityId {
     TelemetryGearAndParkingBrake,
     TelemetryPowertrainAndOdometer,
     TelemetryDriverKeyIdentity,
+    TelemetryBodyLightingWipers,
+    TelemetrySafetyAndAdas,
     TelemetryUnmappedVipFrames,
     TelemetryWallClockAndGpsUtc,
     TelemetryCanMaintenanceReset,

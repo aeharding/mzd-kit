@@ -19,17 +19,18 @@ use crate::reverse::{DualSourceReverse, VipReverseDebouncer};
 use crate::time::TimeSourceRegistry;
 use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
 use mzd_protocol::{
-    AckStatus, AudioStream, BluetoothDevice, CameraSignalState, CapabilitySupport, CarKey,
-    DrmYieldReason, GnssFixObservation, GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand,
-    HalEvent, HalHello, IgnitionState, InputKind, InputPhase, InterlockBlock,
-    MaintenanceActionKind, MzdFlags, MzdInputEvent, PowertrainTelemetry, ReverseSource, RotaryId,
-    SimInject, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode,
-    VehicleGear, VehicleRegion, VideoStandard, VolumeEventOrigin,
+    AckStatus, AudioStream, BluetoothDevice, BodyLightingWipersEvent, CameraSignalState,
+    CapabilitySupport, CarKey, DrmYieldReason, GnssFixObservation, GuestStorageBacking,
+    GuestStorageInfo, HalAck, HalCommand, HalEvent, HalHello, IgnitionState, InputKind, InputPhase,
+    InterlockBlock, KeylessDriverEvent, MaintenanceActionKind, MzdFlags, MzdInputEvent,
+    PowertrainTelemetry, ReverseSource, RotaryId, SafetyAdasEvent, SimInject, StateSnapshot,
+    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion,
+    VideoStandard, VolumeEventOrigin, BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS,
     BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS, BRIGHTNESS_STEP_MAX,
     BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
-    DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY,
-    GUEST_CAP_REVERSE_RENDER, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
-    INPUT_FLAG_WAKE_CONSUMED,
+    DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, EXT_LAMP_REAR_FOG, GUEST_CAP_BOOT_UI,
+    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, INPUT_FLAG_REVERSE_ACTIVE,
+    INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -323,6 +324,11 @@ pub struct MzdCoreEngine {
     gear: VehicleGear,
     parking_brake: bool,
     powertrain: PowertrainTelemetry,
+    keyless_driver: KeylessDriverEvent,
+    body_lighting_wipers: BodyLightingWipersEvent,
+    rear_fog_0101: bool,
+    rear_fog_0122: bool,
+    safety_adas: SafetyAdasEvent,
     last_global_real_time_ds: Option<(u32, u64)>,
     last_gnss_fix: Option<GnssFixObservation>,
     cam_signal: CameraSignalState,
@@ -482,6 +488,11 @@ impl MzdCoreEngine {
             gear: VehicleGear::Park,
             parking_brake: true,
             powertrain: PowertrainTelemetry::default(),
+            keyless_driver: KeylessDriverEvent::default(),
+            body_lighting_wipers: BodyLightingWipersEvent::default(),
+            rear_fog_0101: false,
+            rear_fog_0122: false,
+            safety_adas: SafetyAdasEvent::default(),
             last_global_real_time_ds: None,
             last_gnss_fix: None,
             cam_signal: CameraSignalState::Unknown,
@@ -2500,6 +2511,54 @@ impl MzdCoreEngine {
                     let eco_step = self.eco.on_maint_delta(delta);
                     self.apply_eco_step(eco_step, now_ms, &mut out);
                 }
+                HwBusEvent::KeylessDriverUpdate(delta) => {
+                    if !delta.is_empty() {
+                        let prev = self.keyless_driver;
+                        self.keyless_driver.merge_from(delta);
+                        if self.keyless_driver != prev {
+                            out.hal_events
+                                .push(HalEvent::KeylessAndDriver(self.keyless_driver));
+                        }
+                    }
+                }
+                HwBusEvent::BodyLightingWipersUpdate(delta) => {
+                    if !delta.is_empty() {
+                        let prev = self.body_lighting_wipers;
+                        if (delta.valid_mask & BODY_VALID_DOORS) != 0 {
+                            self.rear_fog_0122 =
+                                (delta.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
+                        }
+                        if (delta.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0 {
+                            self.rear_fog_0101 =
+                                (delta.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
+                        }
+                        self.body_lighting_wipers.merge_from(delta);
+                        if (self.body_lighting_wipers.valid_mask
+                            & (BODY_VALID_DOORS | BODY_VALID_LIGHTS_WIPERS))
+                            != 0
+                        {
+                            if self.rear_fog_0101 || self.rear_fog_0122 {
+                                self.body_lighting_wipers.exterior_lamp_mask |= EXT_LAMP_REAR_FOG;
+                            } else {
+                                self.body_lighting_wipers.exterior_lamp_mask &= !EXT_LAMP_REAR_FOG;
+                            }
+                        }
+                        if self.body_lighting_wipers != prev {
+                            out.hal_events
+                                .push(HalEvent::BodyLightingWipers(self.body_lighting_wipers));
+                        }
+                    }
+                }
+                HwBusEvent::SafetyAdasUpdate(delta) => {
+                    if !delta.is_empty() {
+                        let prev = self.safety_adas;
+                        self.safety_adas.merge_from(delta);
+                        if self.safety_adas != prev {
+                            out.hal_events
+                                .push(HalEvent::SafetyAndAdas(self.safety_adas));
+                        }
+                    }
+                }
                 HwBusEvent::VehicleSettingsRx(delta) => {
                     let policy_changed = self
                         .oem
@@ -3941,6 +4000,18 @@ impl MzdCoreEngine {
                     if let Some(maint) = self.eco.maint_snapshot() {
                         out.unicast_events.push(HalEvent::Maintenance(maint));
                     }
+                    if !self.keyless_driver.is_empty() {
+                        out.unicast_events
+                            .push(HalEvent::KeylessAndDriver(self.keyless_driver));
+                    }
+                    if !self.body_lighting_wipers.is_empty() {
+                        out.unicast_events
+                            .push(HalEvent::BodyLightingWipers(self.body_lighting_wipers));
+                    }
+                    if !self.safety_adas.is_empty() {
+                        out.unicast_events
+                            .push(HalEvent::SafetyAndAdas(self.safety_adas));
+                    }
                 }
                 // If HW Reverse is already active, immediately enforce Fork C policy!
                 self.evaluate_drm_failover(now_ms, &mut out);
@@ -4314,6 +4385,43 @@ impl MzdCoreEngine {
                 let merged = self.eco.set_sim_maint(ev);
                 if !merged.is_empty() {
                     out.hal_events.push(HalEvent::Maintenance(merged));
+                }
+            }
+            SimInject::KeylessAndDriver(ev) => {
+                if ev.is_empty() {
+                    self.keyless_driver = KeylessDriverEvent::default();
+                } else {
+                    self.keyless_driver.merge_from(&ev);
+                    out.hal_events
+                        .push(HalEvent::KeylessAndDriver(self.keyless_driver));
+                }
+            }
+            SimInject::BodyLightingWipers(ev) => {
+                if ev.is_empty() {
+                    self.body_lighting_wipers = BodyLightingWipersEvent::default();
+                    self.rear_fog_0101 = false;
+                    self.rear_fog_0122 = false;
+                } else {
+                    self.body_lighting_wipers.merge_from(&ev);
+                    if (ev.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0 {
+                        self.rear_fog_0101 = (ev.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
+                        if (ev.valid_mask & BODY_VALID_DOORS) == 0 && !self.rear_fog_0101 {
+                            self.rear_fog_0122 = false;
+                        }
+                    } else if (ev.valid_mask & BODY_VALID_DOORS) != 0 {
+                        self.rear_fog_0122 = (ev.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
+                    }
+                    out.hal_events
+                        .push(HalEvent::BodyLightingWipers(self.body_lighting_wipers));
+                }
+            }
+            SimInject::SafetyAndAdas(ev) => {
+                if ev.is_empty() {
+                    self.safety_adas = SafetyAdasEvent::default();
+                } else {
+                    self.safety_adas.merge_from(&ev);
+                    out.hal_events
+                        .push(HalEvent::SafetyAndAdas(self.safety_adas));
                 }
             }
             SimInject::BtSsp {
@@ -8631,5 +8739,230 @@ mod tests {
             assert_eq!(ack.status, AckStatus::Unsupported);
             assert!(out.bt_commands.is_empty());
         }
+    }
+
+    #[test]
+    fn keyless_body_safety_change_only_dedup_rear_fog_coalescing_and_opt_in_replay() {
+        use mzd_protocol::{
+            ADAS_FAULT_CAM_OVERTEMP, BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS,
+            BODY_VALID_STOP_HAZARD, DOOR_AJAR_PASSENGER, EXT_LAMP_HIGH_BEAM, EXT_LAMP_REAR_FOG,
+            EXT_LAMP_STOP, KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN,
+            OCCUPANT_BUCKLE_DRIVER, SAFETY_VALID_RCM, SAFETY_VALID_SCBS,
+        };
+
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+
+        // 1. Keyless 0x0105 then duplicate -> emits once, then 0x0176 -> merges without wiping 0x0105.
+        let k1 = KeylessDriverEvent {
+            valid_mask: KEYLESS_VALID_STATUS,
+            key_flags: KEY_FLAG_GREEN,
+            escl_display: 3,
+            ..KeylessDriverEvent::default()
+        };
+        let out = eng.on_bus_events(&[HwBusEvent::KeylessDriverUpdate(k1)], 100);
+        assert_eq!(
+            out.hal_events
+                .iter()
+                .filter(|e| matches!(e, HalEvent::KeylessAndDriver(_)))
+                .count(),
+            1
+        );
+        let dup = eng.on_bus_events(&[HwBusEvent::KeylessDriverUpdate(k1)], 110);
+        assert!(
+            !dup.hal_events
+                .iter()
+                .any(|e| matches!(e, HalEvent::KeylessAndDriver(_))),
+            "duplicate keyless snapshot must not spam hal_events"
+        );
+        let k2 = KeylessDriverEvent {
+            valid_mask: KEYLESS_VALID_START_KEY,
+            engine_start_key: 2,
+            ..KeylessDriverEvent::default()
+        };
+        let out2 = eng.on_bus_events(&[HwBusEvent::KeylessDriverUpdate(k2)], 120);
+        let merged_k = out2
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::KeylessAndDriver(v) => Some(*v),
+                _ => None,
+            })
+            .expect("0x0176 must emit merged EvtKeylessAndDriver");
+        assert!(merged_k.is_key_green());
+        assert_eq!(merged_k.escl_display, 3);
+        assert_eq!(merged_k.driver_id(), Some(2));
+
+        // 2. Body rear-fog coalescing across 0x0122 and 0x0101:
+        //    0x0122 asserts rear fog -> 0x0101 with rear_fog=0 must NOT clobber it ->
+        //    0x0122 clearing rear fog clears EXT_LAMP_REAR_FOG cleanly!
+        let b_122_on = BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_DOORS,
+            doors_ajar_mask: DOOR_AJAR_PASSENGER,
+            exterior_lamp_mask: EXT_LAMP_REAR_FOG,
+            ..BodyLightingWipersEvent::default()
+        };
+        let b_101_off = BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_LIGHTS_WIPERS,
+            exterior_lamp_mask: EXT_LAMP_HIGH_BEAM,
+            headlight_mode: 3,
+            ..BodyLightingWipersEvent::default()
+        };
+        let b_122_off = BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_DOORS,
+            doors_ajar_mask: 0,
+            exterior_lamp_mask: 0,
+            ..BodyLightingWipersEvent::default()
+        };
+        let b_120 = BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_STOP_HAZARD,
+            exterior_lamp_mask: EXT_LAMP_STOP,
+            ..BodyLightingWipersEvent::default()
+        };
+        let _ = eng.on_bus_events(&[HwBusEvent::BodyLightingWipersUpdate(b_122_on)], 200);
+        let out_b2 = eng.on_bus_events(&[HwBusEvent::BodyLightingWipersUpdate(b_101_off)], 210);
+        let b2 = out_b2
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert!(b2.passenger_door_ajar());
+        assert!(b2.is_high_beam());
+        assert_ne!(
+            b2.exterior_lamp_mask & EXT_LAMP_REAR_FOG,
+            0,
+            "0x0101 rear_fog=0 must not clobber active 0x0122 rear fog"
+        );
+        let out_b3 = eng.on_bus_events(&[HwBusEvent::BodyLightingWipersUpdate(b_122_off)], 220);
+        let b3 = out_b3
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!b3.any_door_ajar());
+        assert_eq!(
+            b3.exterior_lamp_mask & EXT_LAMP_REAR_FOG,
+            0,
+            "clearing both 0x0101 and 0x0122 rear fog must clear EXT_LAMP_REAR_FOG"
+        );
+        let _ = eng.on_bus_events(&[HwBusEvent::BodyLightingWipersUpdate(b_120)], 230);
+
+        // 3. Safety change-only suppression (simulating 4,895x repeated 0x010C ticks!).
+        let s_scbs = SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_SCBS,
+            scbs_status: 1,
+            ..SafetyAdasEvent::default()
+        };
+        let out_s1 = eng.on_bus_events(&[HwBusEvent::SafetyAdasUpdate(s_scbs)], 300);
+        assert_eq!(
+            out_s1
+                .hal_events
+                .iter()
+                .filter(|e| matches!(e, HalEvent::SafetyAndAdas(_)))
+                .count(),
+            1
+        );
+        for t in 310..320 {
+            let dup_s = eng.on_bus_events(&[HwBusEvent::SafetyAdasUpdate(s_scbs)], t);
+            assert!(
+                !dup_s
+                    .hal_events
+                    .iter()
+                    .any(|e| matches!(e, HalEvent::SafetyAndAdas(_))),
+                "unchanged 0x010C must never emit redundant EvtSafetyAndAdas"
+            );
+        }
+        let s_rcm = SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_RCM,
+            occupant_flags: OCCUPANT_BUCKLE_DRIVER,
+            pad_ind: 2,
+            ocs_status: 1,
+            ..SafetyAdasEvent::default()
+        };
+        let s_scbs_hot = SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_SCBS,
+            scbs_status: 1,
+            adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP,
+            ..SafetyAdasEvent::default()
+        };
+        let _ = eng.on_bus_events(&[HwBusEvent::SafetyAdasUpdate(s_rcm)], 330);
+        let out_hot = eng.on_bus_events(&[HwBusEvent::SafetyAdasUpdate(s_scbs_hot)], 340);
+        let hot = out_hot
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(hot.driver_seatbelt_buckled(), Some(true));
+        assert_ne!(hot.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+
+        // 4. CmdGuestReady gating: caps=0x0003 gets 0 extended events; caps with bit 2 gets all 3!
+        let (_, legacy_out) = eng.handle_command(HalCommand::GuestReady { caps: 0x0003 }, 400);
+        assert!(!legacy_out.unicast_events.iter().any(|e| matches!(
+            e,
+            HalEvent::KeylessAndDriver(_)
+                | HalEvent::BodyLightingWipers(_)
+                | HalEvent::SafetyAndAdas(_)
+        )));
+        let (_, ext_out) = eng.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            410,
+        );
+        assert!(ext_out
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::KeylessAndDriver(v) if v.driver_id() == Some(2))));
+        assert!(ext_out
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::BodyLightingWipers(v) if v.is_brake_lamp_on())));
+        assert!(ext_out.unicast_events.iter().any(|e| matches!(
+            e,
+            HalEvent::SafetyAndAdas(v) if v.driver_seatbelt_buckled() == Some(true)
+        )));
+
+        // 5. SimInject fails closed on hardware engine, works on simulator engine (merge + reset).
+        let (ack_hw, _) =
+            eng.handle_command(HalCommand::SimInject(SimInject::KeylessAndDriver(k1)), 420);
+        assert_eq!(ack_hw.status, AckStatus::Unsupported);
+
+        let sim_cfg = EngineConfig {
+            allow_sim_inject: true,
+            ..EngineConfig::default()
+        };
+        let mut sim = MzdCoreEngine::new(sim_cfg, Arc::new(DualSourceReverse::new()));
+        let (ack_s1, out_sim1) =
+            sim.handle_command(HalCommand::SimInject(SimInject::KeylessAndDriver(k1)), 500);
+        assert_eq!(ack_s1.status, AckStatus::Ok);
+        assert!(out_sim1
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::KeylessAndDriver(v) if v.is_key_green())));
+        let (ack_rst, out_rst) = sim.handle_command(
+            HalCommand::SimInject(SimInject::KeylessAndDriver(KeylessDriverEvent::default())),
+            510,
+        );
+        assert_eq!(ack_rst.status, AckStatus::Ok);
+        assert!(out_rst.hal_events.is_empty());
+        let (_, after_rst) = sim.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            520,
+        );
+        assert!(!after_rst
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::KeylessAndDriver(_))));
     }
 }

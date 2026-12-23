@@ -1227,6 +1227,32 @@ mod tests {
                 first_boot_notice: false,
                 interlock_block: mzd_protocol::InterlockBlock::None,
             }),
+            HalFrame::Event(HalEvent::KeylessAndDriver(
+                mzd_protocol::KeylessDriverEvent {
+                    valid_mask: mzd_protocol::KEYLESS_VALID_STATUS
+                        | mzd_protocol::KEYLESS_VALID_START_KEY,
+                    engine_start_key: 2,
+                    key_flags: mzd_protocol::KEY_FLAG_GREEN,
+                    ..mzd_protocol::KeylessDriverEvent::default()
+                },
+            )),
+            HalFrame::Event(HalEvent::BodyLightingWipers(
+                mzd_protocol::BodyLightingWipersEvent {
+                    valid_mask: mzd_protocol::BODY_VALID_DOORS
+                        | mzd_protocol::BODY_VALID_LIGHTS_WIPERS,
+                    doors_ajar_mask: mzd_protocol::DOOR_AJAR_DRIVER,
+                    exterior_lamp_mask: mzd_protocol::EXT_LAMP_HIGH_BEAM,
+                    headlight_mode: 3,
+                    ..mzd_protocol::BodyLightingWipersEvent::default()
+                },
+            )),
+            HalFrame::Event(HalEvent::SafetyAndAdas(mzd_protocol::SafetyAdasEvent {
+                valid_mask: mzd_protocol::SAFETY_VALID_RCM | mzd_protocol::SAFETY_VALID_BSM,
+                occupant_flags: mzd_protocol::OCCUPANT_BUCKLE_DRIVER,
+                bsm_warn_left: 1,
+                bsm_status: 2,
+                ..mzd_protocol::SafetyAdasEvent::default()
+            })),
         ];
 
         for frame in &frames {

@@ -14,21 +14,28 @@
 
 use mzd_hal_mazda_gen1::vip::{
     encode_can_day_mode, VipFrame, VipLinkState, VipMessage, MSG_ALL_BUTTONS_RELEASED,
-    MSG_AMP_STATUS_1, MSG_CAN_DAY_MODE, MSG_COMMANDER_ROTARY_CCW, MSG_COMMANDER_ROTARY_CW,
-    MSG_ENGINE_VEHICLE_THROTTLE, MSG_EPAS_CONTROL, MSG_GCC_TELEMETRY, MSG_HEC_MULTI_SWITCH_FUEL,
-    MSG_POWERTRAIN_DATA, MSG_POWER_MODE, MSG_SYS_HELLO, MSG_SYS_POWER_STATE, MSG_VOLUME_ROTARY_CCW,
-    MSG_VOLUME_ROTARY_CW, STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
+    MSG_AMP_STATUS_1, MSG_BSM_BLIND_SPOT_STATUS, MSG_CAN_DAY_MODE, MSG_COMMANDER_ROTARY_CCW,
+    MSG_COMMANDER_ROTARY_CW, MSG_ENGINE_VEHICLE_THROTTLE, MSG_EPAS_CONTROL,
+    MSG_GATEWAY_INFORMATION_1, MSG_GCC_TELEMETRY, MSG_HEC_MULTI_SWITCH_FUEL,
+    MSG_KEYLESS_CONTROL_STATUS, MSG_POWERTRAIN_DATA, MSG_POWER_MODE,
+    MSG_RCM_AIRBAG_SEATBELT_STATUS, MSG_SMART_KEYLESS_KEY_ID, MSG_SYS_HELLO, MSG_SYS_POWER_STATE,
+    MSG_TPMS_LAMP_CONTROL, MSG_VOLUME_ROTARY_CCW, MSG_VOLUME_ROTARY_CW,
+    MSG_WIPER_LIGHTS_TURN_STATUS, STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
 };
 use mzd_protocol::{
-    endpoint_path, AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason,
-    GnssFixObservation, GnssFixQuality, HalAck, HalClient, HalCommand, HalEvent, HalFlags,
-    HalFrame, HalHello, HalOpcode, IgnitionState, InputClient, InputKind, InputPhase, MzdFlags,
-    MzdHalHdr, MzdInputEvent, NightModePolicy, PowerPhase, PowertrainTelemetry, RadioBand,
-    ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmReader, TimeObservation,
-    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VolumeEventOrigin,
-    VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, BOOT_PROMPT_YIELD_TIMEOUT_MS,
-    DRM_YIELD_TIMEOUT_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS,
-    HAL_SOCK_FILE, HEALTHY_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
+    endpoint_path, AckStatus, AudioEqParam, AudioStream, BodyLightingWipersEvent, CarKey,
+    DrmYieldReason, GnssFixObservation, GnssFixQuality, HalAck, HalClient, HalCommand, HalEvent,
+    HalFlags, HalFrame, HalHello, HalOpcode, IgnitionState, InputClient, InputKind, InputPhase,
+    KeylessDriverEvent, MzdFlags, MzdHalHdr, MzdInputEvent, NightModePolicy, PowerPhase,
+    PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, SafetyAdasEvent, ShutdownReason,
+    SimInject, StateShmReader, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode,
+    VehicleGear, VehicleRegion, VolumeEventOrigin, VolumeUiEvent, AMP_MAX_VOLUME_BOSE,
+    AMP_MAX_VOLUME_STANDARD, BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
+    BOOT_PROMPT_YIELD_TIMEOUT_MS, DOOR_AJAR_PASSENGER, DRM_YIELD_TIMEOUT_MS, EXT_LAMP_HIGH_BEAM,
+    EXT_LAMP_STOP, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
+    GUEST_QUIESCE_BUDGET_MS, HAL_SOCK_FILE, HEALTHY_FILE, INPUT_SOCK_FILE, KEYLESS_VALID_START_KEY,
+    KEYLESS_VALID_STATUS, KEY_FLAG_GREEN, OCCUPANT_BUCKLE_DRIVER, SAFETY_VALID_BSM,
+    SAFETY_VALID_RCM, SAFETY_VALID_TPMS, STATE_SHM_FILE,
 };
 use mzd_vm::sim_server::SimServerHandle;
 use mzdd_core::bus::HwBusEvent;
@@ -101,6 +108,11 @@ enum CarStimulus {
         assist_power: u8,
         steering_torque: i8,
     },
+    KeylessStartGreen {
+        driver_id: u8,
+    },
+    BodyPassengerDoorHighBeamStop,
+    SafetyBuckledBsmLeftTpms,
 }
 
 trait ConformanceBackend {
@@ -525,6 +537,55 @@ impl ConformanceBackend for RealMzddBackend {
                 };
                 self.push_stim(TraceHwStim::VipWire(msg.encode()));
             }
+            CarStimulus::KeylessStartGreen { driver_id } => {
+                // Real 0x0105 (Key_Green_Cntrl p[4]=1) + 0x0176 (Eng_StartKey).
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(
+                        MSG_KEYLESS_CONTROL_STATUS,
+                        &[0x01, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    )
+                    .encode(),
+                ));
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_SMART_KEYLESS_KEY_ID, &[0x01, driver_id]).encode(),
+                ));
+            }
+            CarStimulus::BodyPassengerDoorHighBeamStop => {
+                // Real 0x0122 (Front-Psngr p[3]=1) + 0x0101 (High beam p[4]=1) + 0x0120 (Stop lamp p[6]=1).
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_GATEWAY_INFORMATION_1, &[0x01, 0, 0, 1, 0, 0]).encode(),
+                ));
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(
+                        MSG_WIPER_LIGHTS_TURN_STATUS,
+                        &[0x0f, 0, 0, 0, 1, 3, 0, 0, 1, 1, 3, 0, 0, 0, 0],
+                    )
+                    .encode(),
+                ));
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_TPMS_LAMP_CONTROL, &[0x01, 0, 0, 0, 0, 0, 1]).encode(),
+                ));
+            }
+            CarStimulus::SafetyBuckledBsmLeftTpms => {
+                // Real 0x010D (driver buckled p[9]=1) + 0x0110 (left BSM p[4]=1) + 0x0120 (TPMS lamp p[3]=1).
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(
+                        MSG_RCM_AIRBAG_SEATBELT_STATUS,
+                        &[0x01, 6, 1, 0, 0, 0, 0, 2, 1, 1, 0],
+                    )
+                    .encode(),
+                ));
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(
+                        MSG_BSM_BLIND_SPOT_STATUS,
+                        &[0x01, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 1, 0],
+                    )
+                    .encode(),
+                ));
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_TPMS_LAMP_CONTROL, &[0x01, 0, 1, 1, 0, 0, 1]).encode(),
+                ));
+            }
         }
     }
 
@@ -767,6 +828,39 @@ impl ConformanceBackend for MzdVmBackend {
                     steering_torque: Some(steering_torque),
                     epas_assist_power: Some(assist_power),
                     ..PowertrainTelemetry::default()
+                }));
+            }
+            CarStimulus::KeylessStartGreen { driver_id } => {
+                self.send_inject(SimInject::KeylessAndDriver(KeylessDriverEvent {
+                    valid_mask: KEYLESS_VALID_STATUS | KEYLESS_VALID_START_KEY,
+                    engine_start_key: u16::from(driver_id),
+                    key_flags: KEY_FLAG_GREEN,
+                    ..KeylessDriverEvent::default()
+                }));
+            }
+            CarStimulus::BodyPassengerDoorHighBeamStop => {
+                self.send_inject(SimInject::BodyLightingWipers(BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_DOORS
+                        | BODY_VALID_LIGHTS_WIPERS
+                        | BODY_VALID_STOP_HAZARD,
+                    doors_ajar_mask: DOOR_AJAR_PASSENGER,
+                    exterior_lamp_mask: EXT_LAMP_HIGH_BEAM | EXT_LAMP_STOP,
+                    headlight_mode: 3,
+                    ..BodyLightingWipersEvent::default()
+                }));
+            }
+            CarStimulus::SafetyBuckledBsmLeftTpms => {
+                self.send_inject(SimInject::SafetyAndAdas(SafetyAdasEvent {
+                    valid_mask: SAFETY_VALID_RCM | SAFETY_VALID_BSM | SAFETY_VALID_TPMS,
+                    occupant_flags: OCCUPANT_BUCKLE_DRIVER,
+                    pad_ind: 2,
+                    ocs_status: 1,
+                    bsm_warn_left: 1,
+                    bsm_status: 2,
+                    rcta_status: 1,
+                    tpms_lamp: 1,
+                    tpms_display: 1,
+                    ..SafetyAdasEvent::default()
                 }));
             }
         }
@@ -2536,6 +2630,170 @@ fn scenario_powertrain_telemetry_merge_replay_and_steering_angle<B: ConformanceB
 conformance_test!(
     powertrain_telemetry_merge_replay_and_steering_angle,
     scenario_powertrain_telemetry_merge_replay_and_steering_angle
+);
+
+/// Scenario 12: Additive extended telemetry (`EvtKeylessAndDriver` `0x0019`,
+/// `EvtBodyLightingWipers` `0x001A`, `EvtSafetyAndAdas` `0x001B`) strictly gated on
+/// `GUEST_CAP_EXTENDED_TELEMETRY`: legacy clients never receive them; opted-in clients receive
+/// live updates AND latched connect snapshots on `CmdGuestReady`.
+fn scenario_extended_keyless_body_safety_gating_and_latched_replay<B: ConformanceBackend>(
+    b: &mut B,
+) {
+    let ctx = b.name();
+
+    // 1. Legacy client (no GUEST_CAP_EXTENDED_TELEMETRY) connects and sends CmdGuestReady(0x0003).
+    let (mut legacy, _, legacy_init) = connect_hal(b.run_dir());
+    assert!(
+        !legacy_init.iter().any(|e| matches!(
+            e,
+            HalEvent::KeylessAndDriver(_)
+                | HalEvent::BodyLightingWipers(_)
+                | HalEvent::SafetyAndAdas(_)
+        )),
+        "[{ctx}] connect burst must never include 0x0019..=0x001B"
+    );
+    let (_ack_leg, leg_events) = send_cmd_expect(
+        &mut legacy,
+        101,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(
+        !leg_events.iter().any(|e| matches!(
+            e,
+            HalEvent::KeylessAndDriver(_)
+                | HalEvent::BodyLightingWipers(_)
+                | HalEvent::SafetyAndAdas(_)
+        )),
+        "[{ctx}] legacy CmdGuestReady must never receive 0x0019..=0x001B"
+    );
+
+    // 2. Opted-in client declares GUEST_CAP_EXTENDED_TELEMETRY.
+    let (mut opt_in, _, opt_init) = connect_hal(b.run_dir());
+    assert!(
+        !opt_init.iter().any(|e| matches!(
+            e,
+            HalEvent::KeylessAndDriver(_)
+                | HalEvent::BodyLightingWipers(_)
+                | HalEvent::SafetyAndAdas(_)
+        )),
+        "[{ctx}] pre-opt-in connect burst must never include 0x0019..=0x001B"
+    );
+    let _ = send_cmd_expect(
+        &mut opt_in,
+        102,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    while matches!(opt_in.try_recv(), Ok(Some(_))) {}
+    while matches!(legacy.try_recv(), Ok(Some(_))) {}
+
+    // 3. Stimulate Keyless, Body, and Safety transitions -> opted-in receives all 3 live!
+    b.stimulate(CarStimulus::KeylessStartGreen { driver_id: 2 });
+    let got_k = recv_event_matching(&mut opt_in, Duration::from_secs(1), |ev| match ev {
+        HalEvent::KeylessAndDriver(k) if k.driver_id() == Some(2) && k.is_key_green() => Some(*k),
+        _ => None,
+    });
+    assert_eq!(got_k.driver_id(), Some(2), "[{ctx}]");
+
+    b.stimulate(CarStimulus::BodyPassengerDoorHighBeamStop);
+    let got_b = recv_event_matching(&mut opt_in, Duration::from_secs(1), |ev| match ev {
+        HalEvent::BodyLightingWipers(bv)
+            if bv.passenger_door_ajar() && bv.is_high_beam() && bv.is_brake_lamp_on() =>
+        {
+            Some(*bv)
+        }
+        _ => None,
+    });
+    assert!(got_b.any_door_ajar(), "[{ctx}]");
+
+    b.stimulate(CarStimulus::SafetyBuckledBsmLeftTpms);
+    let got_s = recv_event_matching(&mut opt_in, Duration::from_secs(1), |ev| match ev {
+        HalEvent::SafetyAndAdas(sv)
+            if sv.driver_seatbelt_buckled() == Some(true)
+                && sv.is_bsm_left_alert()
+                && sv.is_tpms_warning() =>
+        {
+            Some(*sv)
+        }
+        _ => None,
+    });
+    assert!(got_s.is_tpms_warning(), "[{ctx}]");
+
+    // Verify legacy client received ZERO extended telemetry events (0x0019..=0x001B)!
+    thread::sleep(Duration::from_millis(30));
+    while let Ok(Some(frame)) = legacy.try_recv() {
+        assert!(
+            !matches!(
+                frame,
+                HalFrame::Event(
+                    HalEvent::KeylessAndDriver(_)
+                        | HalEvent::BodyLightingWipers(_)
+                        | HalEvent::SafetyAndAdas(_)
+                )
+            ),
+            "[{ctx}] legacy client must NEVER receive 0x0019..=0x001B: {frame:?}"
+        );
+    }
+
+    // 4. Late-connecting opted-in client receives all 3 latched snapshots on CmdGuestReady!
+    let (mut late, _, _) = connect_hal(b.run_dir());
+    late.send_cmd(
+        103,
+        true,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_EXTENDED_TELEMETRY,
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let (mut saw_k, mut saw_b, mut saw_s, mut saw_ack) = (false, false, false, false);
+    while Instant::now() < deadline && !(saw_k && saw_b && saw_s && saw_ack) {
+        match late.try_recv() {
+            Ok(Some(HalFrame::Event(HalEvent::KeylessAndDriver(k)))) => {
+                assert!(!saw_ack, "[{ctx}] Keyless replay must precede Ack::Ok");
+                assert_eq!(k.driver_id(), Some(2), "[{ctx}]");
+                assert!(k.is_key_green(), "[{ctx}]");
+                saw_k = true;
+            }
+            Ok(Some(HalFrame::Event(HalEvent::BodyLightingWipers(bv)))) => {
+                assert!(!saw_ack, "[{ctx}] Body replay must precede Ack::Ok");
+                assert!(bv.passenger_door_ajar(), "[{ctx}]");
+                assert!(bv.is_high_beam(), "[{ctx}]");
+                assert!(bv.is_brake_lamp_on(), "[{ctx}]");
+                saw_b = true;
+            }
+            Ok(Some(HalFrame::Event(HalEvent::SafetyAndAdas(sv)))) => {
+                assert!(!saw_ack, "[{ctx}] Safety replay must precede Ack::Ok");
+                assert_eq!(sv.driver_seatbelt_buckled(), Some(true), "[{ctx}]");
+                assert!(sv.is_bsm_left_alert(), "[{ctx}]");
+                assert!(sv.is_tpms_warning(), "[{ctx}]");
+                saw_s = true;
+            }
+            Ok(Some(HalFrame::Ack { id: 103, ack })) => {
+                assert_eq!(ack.status, AckStatus::Ok, "[{ctx}]");
+                saw_ack = true;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("[{ctx}] late opt-in recv failed: {e}"),
+        }
+    }
+    assert!(
+        saw_k && saw_b && saw_s && saw_ack,
+        "[{ctx}] late opted-in client missing latched replay: k={saw_k} b={saw_b} s={saw_s} ack={saw_ack}"
+    );
+}
+
+conformance_test!(
+    extended_keyless_body_safety_gating_and_latched_replay,
+    scenario_extended_keyless_body_safety_gating_and_latched_replay
 );
 
 /// Scenario 12: Additive `CmdEnterBootMenu` (`0x0169`) fails closed when moving or in Reverse and

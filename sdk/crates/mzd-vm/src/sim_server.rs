@@ -12,26 +12,29 @@ use crate::cam_shm::{CAM_SHM_SIM_FPS_X10, CAM_SHM_SIM_H, CAM_SHM_SIM_W, CameraSh
 use crate::render::cached_camera_shm_rgb565;
 use mzd_protocol::{
     AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AckStatus, AudioEqParam, AudioStream,
-    BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
-    BluetoothDevice, CAM_SHM_FILE, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
-    CameraSignalState, CapabilitySupport, DCDC_FLAG_CTL_START, DRM_YIELD_TIMEOUT_MS,
-    DrmYieldReason, EEM_VALID_CLUSTER_AVG, EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS,
-    EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
-    EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, EnergyEconomyEvent,
-    GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
+    BATTERY_FRESH_TTL_MS, BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS,
+    BODY_VALID_STOP_HAZARD, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
+    BluetoothDevice, BodyLightingWipersEvent, CAM_SHM_FILE, CAM_SHM_SIGNAL_LOCKED,
+    CAM_SHM_SIGNAL_UNKNOWN, CameraSignalState, CapabilitySupport, DCDC_FLAG_CTL_START,
+    DRM_YIELD_TIMEOUT_MS, DrmYieldReason, EEM_VALID_CLUSTER_AVG, EEM_VALID_DCDC,
+    EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
+    EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS,
+    EnergyEconomyEvent, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
     GUEST_QUIESCE_BUDGET_MS, GnssFixObservation, GuestStorageBacking, GuestStorageInfo,
     HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalHello,
     HalServer, HudGuidanceSource, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
     INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, ISTOP_FLAG_HEC_AVG_RESET,
-    IgnitionState, InputKind, InputPhase, InputServer, InterlockBlock, MAINT_VALID_FUEL_TYPE,
-    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
-    MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OLS_VARIANT,
-    MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MaintenanceActionKind, MaintenanceEvent,
-    MzdFlags, MzdInputEvent, NightModePolicy, PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry,
-    ProtocolError, RadioBand, ReverseSource, STATE_SHM_FILE, STICKY_LATCH_MS, ShutdownReason,
-    SimInject, StateShmWriter, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo,
-    UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
-    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    IgnitionState, InputKind, InputPhase, InputServer, InterlockBlock, KEYLESS_START_KEY_UNSEEN,
+    KEYLESS_VALID_STATUS, KeylessDriverEvent, MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH,
+    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO,
+    MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OLS_VARIANT, MAX_PLAUSIBLE_BATTERY_MV,
+    MIN_SAFE_BATTERY_MV, MaintenanceActionKind, MaintenanceEvent, MzdFlags, MzdInputEvent,
+    NightModePolicy, PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand,
+    ReverseSource, SAFETY_VALID_BSM, SAFETY_VALID_CCM, SAFETY_VALID_DSC, SAFETY_VALID_RCM,
+    SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS, STATE_SHM_FILE, STICKY_LATCH_MS,
+    SafetyAdasEvent, ShutdownReason, SimInject, StateShmWriter, StateSnapshot, TimeObservation,
+    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
     brightness_step_to_percent, endpoint_path,
 };
 use std::collections::BTreeMap;
@@ -284,6 +287,9 @@ struct ApiMockState {
     gnss_fix: Option<GnssFixObservation>,
     energy_economy: EnergyEconomyEvent,
     maintenance: MaintenanceEvent,
+    keyless_driver: KeylessDriverEvent,
+    body_lighting_wipers: BodyLightingWipersEvent,
+    safety_adas: SafetyAdasEvent,
     hud_owner: Option<HudGuidanceSource>,
     vehicle_settings: BTreeMap<VehicleSettingKey, VehicleSettingValue>,
     input_seq: u32,
@@ -330,6 +336,45 @@ fn default_sim_maintenance() -> MaintenanceEvent {
         fuel_type: 1,
         ols_variant: 1,
         ..MaintenanceEvent::default()
+    }
+}
+
+fn default_sim_keyless_driver() -> KeylessDriverEvent {
+    // Realistic parked Mazda3 GT: 0x0105 SmartKey status observed, 0x0176 Eng_StartKey unseen.
+    KeylessDriverEvent {
+        valid_mask: KEYLESS_VALID_STATUS,
+        engine_start_key: KEYLESS_START_KEY_UNSEEN,
+        ..KeylessDriverEvent::default()
+    }
+}
+
+fn default_sim_body_lighting_wipers() -> BodyLightingWipersEvent {
+    // All 4 cabin doors closed, exterior lamps/wipers idle, zero fluid/oil warnings.
+    BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_DOORS
+            | BODY_VALID_LIGHTS_WIPERS
+            | BODY_VALID_STOP_HAZARD
+            | BODY_VALID_FBCM,
+        ..BodyLightingWipersEvent::default()
+    }
+}
+
+fn default_sim_safety_adas() -> SafetyAdasEvent {
+    // Healthy parked Mazda3 GT: PAD=2, OCS=1, BSM=1, RCTA=1, SCBS=1, belts unbuckled, 0 faults.
+    SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_RCM
+            | SAFETY_VALID_BSM
+            | SAFETY_VALID_TPMS
+            | SAFETY_VALID_DSC
+            | SAFETY_VALID_SCBS
+            | SAFETY_VALID_SMARTBRAKE
+            | SAFETY_VALID_CCM,
+        ocs_status: 1,
+        pad_ind: 2,
+        bsm_status: 1,
+        rcta_status: 1,
+        scbs_status: 1,
+        ..SafetyAdasEvent::default()
     }
 }
 
@@ -521,6 +566,9 @@ impl ApiMockState {
             gnss_fix: None,
             energy_economy: default_sim_energy_economy(),
             maintenance: default_sim_maintenance(),
+            keyless_driver: default_sim_keyless_driver(),
+            body_lighting_wipers: default_sim_body_lighting_wipers(),
+            safety_adas: default_sim_safety_adas(),
             hud_owner: None,
             vehicle_settings: default_sim_vehicle_settings(),
             input_seq: 0,
@@ -1868,6 +1916,17 @@ impl ApiMockState {
                     if !self.maintenance.is_empty() {
                         out.unicast.push(HalEvent::Maintenance(self.maintenance));
                     }
+                    if !self.keyless_driver.is_empty() {
+                        out.unicast
+                            .push(HalEvent::KeylessAndDriver(self.keyless_driver));
+                    }
+                    if !self.body_lighting_wipers.is_empty() {
+                        out.unicast
+                            .push(HalEvent::BodyLightingWipers(self.body_lighting_wipers));
+                    }
+                    if !self.safety_adas.is_empty() {
+                        out.unicast.push(HalEvent::SafetyAndAdas(self.safety_adas));
+                    }
                 }
                 self.evaluate_drm_failover(now_ms, &mut out);
                 ok_ack("normal mode signaled", false)
@@ -2255,6 +2314,36 @@ impl ApiMockState {
                 } else {
                     self.maintenance.merge_from(&ev);
                     out.broadcast.push(HalEvent::Maintenance(self.maintenance));
+                }
+                ok_ack("sim injected", false)
+            }
+            SimInject::KeylessAndDriver(ev) => {
+                if ev.is_empty() {
+                    self.keyless_driver = KeylessDriverEvent::default();
+                } else {
+                    self.keyless_driver.merge_from(&ev);
+                    out.broadcast
+                        .push(HalEvent::KeylessAndDriver(self.keyless_driver));
+                }
+                ok_ack("sim injected", false)
+            }
+            SimInject::BodyLightingWipers(ev) => {
+                if ev.is_empty() {
+                    self.body_lighting_wipers = BodyLightingWipersEvent::default();
+                } else {
+                    self.body_lighting_wipers.merge_from(&ev);
+                    out.broadcast
+                        .push(HalEvent::BodyLightingWipers(self.body_lighting_wipers));
+                }
+                ok_ack("sim injected", false)
+            }
+            SimInject::SafetyAndAdas(ev) => {
+                if ev.is_empty() {
+                    self.safety_adas = SafetyAdasEvent::default();
+                } else {
+                    self.safety_adas.merge_from(&ev);
+                    out.broadcast
+                        .push(HalEvent::SafetyAndAdas(self.safety_adas));
                 }
                 ok_ack("sim injected", false)
             }
@@ -3548,6 +3637,127 @@ mod tests {
                 value: VehicleSettingValue::Bool(true),
                 ..
             }
+        )));
+    }
+
+    #[test]
+    fn sim_server_keyless_body_safety_gating_merge_and_reset() {
+        let dir = std::env::temp_dir().join(format!("mzd-vm-kbs-sim-test-{}", std::process::id()));
+        let mut st = ApiMockState::new(dir);
+
+        // 1. Legacy guest (caps=0x0003) receives ZERO 0x0019/0x001A/0x001B on CmdGuestReady.
+        let (ack_leg, step_leg) =
+            st.handle_command(HalCommand::GuestReady { caps: 0x0003 }, 1, None, 10);
+        assert_eq!(ack_leg.status, AckStatus::Ok);
+        assert!(!step_leg.unicast.iter().any(|e| matches!(
+            e,
+            HalEvent::KeylessAndDriver(_)
+                | HalEvent::BodyLightingWipers(_)
+                | HalEvent::SafetyAndAdas(_)
+        )));
+
+        // 2. Opted-in guest receives default parked snapshots for all 3 groups.
+        let (ack_opt, step_opt) = st.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            2,
+            None,
+            20,
+        );
+        assert_eq!(ack_opt.status, AckStatus::Ok);
+        assert!(
+            step_opt
+                .unicast
+                .iter()
+                .any(|e| matches!(e, HalEvent::KeylessAndDriver(k) if k.driver_id().is_none()))
+        );
+        assert!(
+            step_opt
+                .unicast
+                .iter()
+                .any(|e| matches!(e, HalEvent::BodyLightingWipers(b) if !b.any_door_ajar()))
+        );
+        assert!(step_opt.unicast.iter().any(|e| matches!(
+            e,
+            HalEvent::SafetyAndAdas(s) if s.driver_seatbelt_buckled() == Some(false) && s.bsm_status == 1
+        )));
+
+        // 3. Inject keyless --driver 3 then --key-green on -> both merge cleanly!
+        let k_drv = match crate::inject::parse_command(&["keyless", "--driver", "3"]).unwrap() {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let k_grn = match crate::inject::parse_command(&["keyless", "--key-green", "on"]).unwrap() {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let (_, _) = st.handle_command(HalCommand::SimInject(k_drv), 2, None, 30);
+        let (_, step_k) = st.handle_command(HalCommand::SimInject(k_grn), 2, None, 40);
+        assert!(step_k.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::KeylessAndDriver(k) if k.driver_id() == Some(3) && k.is_key_green()
+        )));
+
+        // 4. Inject body --door-drv on then --high-beam on -> both merge across disjoint valid bits!
+        let b_drv = match crate::inject::parse_command(&["body", "--door-drv", "on"]).unwrap() {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let b_hb = match crate::inject::parse_command(&["body", "--high-beam", "on"]).unwrap() {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let (_, _) = st.handle_command(HalCommand::SimInject(b_drv), 2, None, 50);
+        let (_, step_b) = st.handle_command(HalCommand::SimInject(b_hb), 2, None, 60);
+        assert!(step_b.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::BodyLightingWipers(b) if b.driver_door_ajar() && b.is_high_beam()
+        )));
+
+        // 5. Inject safety --belt-drv on then --bsm-left 1 then --tpms-lamp 1 -> all 3 merge!
+        for argv in [
+            &["safety", "--belt-drv", "on"][..],
+            &["safety", "--bsm-left", "1"][..],
+            &["safety", "--tpms-lamp", "1"][..],
+        ] {
+            let inj = match crate::inject::parse_command(argv).unwrap() {
+                crate::inject::SimAction::Inject(inj) => inj,
+                other => panic!("unexpected: {other:?}"),
+            };
+            let _ = st.handle_command(HalCommand::SimInject(inj), 2, None, 70);
+        }
+        assert_eq!(st.safety_adas.driver_seatbelt_buckled(), Some(true));
+        assert!(st.safety_adas.is_bsm_left_alert());
+        assert!(st.safety_adas.is_tpms_warning());
+
+        // 6. --reset clears cached snapshots so subsequent opt-in CmdGuestReady omits them.
+        for argv in [
+            &["keyless", "--reset"][..],
+            &["body", "--reset"][..],
+            &["safety", "--reset"][..],
+        ] {
+            let inj = match crate::inject::parse_command(argv).unwrap() {
+                crate::inject::SimAction::Inject(inj) => inj,
+                other => panic!("unexpected: {other:?}"),
+            };
+            let (ack, step) = st.handle_command(HalCommand::SimInject(inj), 2, None, 80);
+            assert_eq!(ack.status, AckStatus::Ok);
+            assert!(step.broadcast.is_empty());
+        }
+        let (_, after_rst) = st.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            3,
+            None,
+            90,
+        );
+        assert!(!after_rst.unicast.iter().any(|e| matches!(
+            e,
+            HalEvent::KeylessAndDriver(_)
+                | HalEvent::BodyLightingWipers(_)
+                | HalEvent::SafetyAndAdas(_)
         )));
     }
 }

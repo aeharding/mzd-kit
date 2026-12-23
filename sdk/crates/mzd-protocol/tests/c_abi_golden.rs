@@ -13,43 +13,54 @@
 
 use mzd_protocol::{
     tlv_tags, AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, BluetoothDevice,
-    CamShmHeader, CameraSignalState, CapabilitySupport, DisplayShmHeader, DisplayShmHost,
-    DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, DmabufStop, DrmYieldReason,
-    EnergyEconomyEvent, GnssFixObservation, GnssFixQuality, GuestStorageBacking, GuestStorageInfo,
-    HalAck, HalCommand, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HudGuidanceSource,
-    IgnitionState, InputKind, InputPhase, InterlockBlock, MaintenanceAction, MaintenanceEvent,
-    MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy, PowerPhase,
-    PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, ShutdownReason, SimInject,
-    StateShmWriter, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear,
-    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
-    VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, AMP_MAX_VOLUME_BOSE,
-    AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ,
-    AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ,
-    BACKLIGHT_SCALE_MAX_RAMP_MS, BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS,
-    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE,
-    BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC,
-    CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
-    CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES,
-    CRASH_LOOP_BANNER_THRESHOLD, CRITICAL_BATTERY_MV, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START,
-    DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DISPLAY_PIXFMT_RGBA8888,
-    DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
-    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
-    DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
-    DRM_YIELD_TIMEOUT_MS, EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT, EEM_VALID_DCDC,
+    BodyLightingWipersEvent, CamShmHeader, CameraSignalState, CapabilitySupport, DisplayShmHeader,
+    DisplayShmHost, DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, DmabufStop,
+    DrmYieldReason, EnergyEconomyEvent, GnssFixObservation, GnssFixQuality, GuestStorageBacking,
+    GuestStorageInfo, HalAck, HalCommand, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode,
+    HudGuidanceSource, IgnitionState, InputKind, InputPhase, InterlockBlock, KeylessDriverEvent,
+    MaintenanceAction, MaintenanceEvent, MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm,
+    NightModePolicy, PowerPhase, PowertrainTelemetry, RadioBand, ReverseSource, RotaryId,
+    SafetyAdasEvent, ShutdownReason, SimInject, StateShmWriter, TimeObservation, TimeSource,
+    UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    ACC_OFF_POWER_CUT_MS, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL,
+    ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
+    ADAS_FAULT_SCBS_UNAVAIL, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ,
+    AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ,
+    AM_NA_MIN_KHZ, AM_NA_STEP_KHZ, BACKLIGHT_SCALE_MAX_RAMP_MS, BATTERY_FRESH_TTL_MS,
+    BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
+    BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, BSM_RCTA_BSM_BUZZER,
+    BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_OFF, BSM_RCTA_RIGHT,
+    BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE, BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG,
+    CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED,
+    CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
+    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, CRASH_LOOP_BANNER_THRESHOLD,
+    CRITICAL_BATTERY_MV, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY,
+    DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DISPLAY_PIXFMT_RGBA8888, DISPLAY_PIXFMT_XRGB8888,
+    DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC, DISPLAY_SHM_PIXEL_COUNT,
+    DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES, DISPLAY_SHM_STRIDE_BYTES,
+    DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH, DOOR_AJAR_DRIVER,
+    DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT, DRM_YIELD_TIMEOUT_MS,
+    DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ, DSC_ACTIVE_DSC,
+    DSC_ACTIVE_TCS, EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT, EEM_VALID_DCDC,
     EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
     EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS,
     EEM_VALID_ISTOP_STATE, EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES, EEM_VALID_REGEN_EQUIP,
-    EEM_VALID_UNITS, ESCAPE_HATCH_HOLD_MS, FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ,
-    FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ, FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
-    FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP,
-    GNSS_VALID_HEADING, GNSS_VALID_POS, GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS,
-    INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
-    INPUT_FLAG_WAKE_CONSUMED, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_BRAKE,
-    ISTOP_FLAG_DENY_DPF, ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE, ISTOP_FLAG_DENY_STEER,
-    ISTOP_FLAG_HEC_AVG_RESET, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY,
-    ISTOP_FLAG_READY, LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV,
-    MAINT_ACTION_POLL_ENGINE_CONF, MAINT_ACTION_RESET_AVG_FUEL, MAINT_ACTION_RESET_OIL_CHANGE,
+    EEM_VALID_UNITS, ESCAPE_HATCH_HOLD_MS, EXT_LAMP_FRONT_FOG, EXT_LAMP_HEADLIGHT_FAULT,
+    EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP, FM_EU_MAX_KHZ,
+    FM_EU_MIN_KHZ, FM_EU_STEP_KHZ, FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ, FM_NA_MAX_KHZ,
+    FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GNSS_VALID_ALT,
+    GNSS_VALID_GEOID, GNSS_VALID_HDOP, GNSS_VALID_HEADING, GNSS_VALID_POS, GNSS_VALID_SPEED,
+    GNSS_VALID_UTC, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
+    GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT,
+    ISTOP_FLAG_DENY_BRAKE, ISTOP_FLAG_DENY_DPF, ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE,
+    ISTOP_FLAG_DENY_STEER, ISTOP_FLAG_HEC_AVG_RESET, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN,
+    ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY, KEYLESS_START_KEY_UNSEEN, KEYLESS_VALID_DSM_MEMORY,
+    KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KEY_FLAG_BATTERY_LOW, KEY_FLAG_BUZZER,
+    KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEY_FLAG_POWER_NOT_OFF, KEY_FLAG_SYSTEM_CHECK,
+    LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV, MAINT_ACTION_POLL_ENGINE_CONF,
+    MAINT_ACTION_RESET_AVG_FUEL, MAINT_ACTION_RESET_OIL_CHANGE,
     MAINT_ACTION_RESET_OIL_DETERIORATION, MAINT_ACTION_RESET_SCHEDULED_MAINT,
     MAINT_ACTION_RESET_TIRE_ROTATION, MAINT_ACTION_SET_OIL_MONITOR_MODE,
     MAINT_ACTION_SET_SCHEDULED_DIST, MAINT_ACTION_SET_SCHEDULED_PERIOD, MAINT_SCHED_DIST_MAX,
@@ -59,13 +70,17 @@ use mzd_protocol::{
     MAINT_VALID_OLS_VARIANT, MAX_DMABUF_FDS, MAX_GNSS_NMEA_SENTENCES, MAX_GNSS_NMEA_SENTENCE_BYTES,
     MAX_HAL_PAYLOAD_BYTES, MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES,
     MIN_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER,
-    MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION, NAV_SILENCE_HOLD_MS,
-    PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME, PROTOCOL_VERSION,
-    PT_VALID_ACCEL_PEDAL, PT_VALID_AMBIENT_TEMP, PT_VALID_BARO_KPA, PT_VALID_CAN_BATTERY_MV,
-    PT_VALID_COOLANT_TEMP, PT_VALID_EPAS_POWER, PT_VALID_FUEL_LEVEL, PT_VALID_ODOMETER_KM,
-    PT_VALID_PCM_SPEED, PT_VALID_RPM, PT_VALID_STEERING_TORQUE, STICKY_LATCH_MS,
-    TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY, TIME_FLAG_HAS_UTC_OFFSET, TIME_FLAG_VALID,
-    TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS, USB_BUNDLE_FLAG_CAN_INSTALL,
+    MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION, NAV_SILENCE_HOLD_MS, OCCUPANT_AIRBAG_WARN,
+    OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, OCCUPANT_CRASH_FUEL_CUTOFF,
+    OCCUPANT_DEPLOY_FRONT, OCCUPANT_DEPLOY_REAR, PRESENT_FLAG_CAM_SIGNAL,
+    PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME, PROTOCOL_VERSION, PT_VALID_ACCEL_PEDAL,
+    PT_VALID_AMBIENT_TEMP, PT_VALID_BARO_KPA, PT_VALID_CAN_BATTERY_MV, PT_VALID_COOLANT_TEMP,
+    PT_VALID_EPAS_POWER, PT_VALID_FUEL_LEVEL, PT_VALID_ODOMETER_KM, PT_VALID_PCM_SPEED,
+    PT_VALID_RPM, PT_VALID_STEERING_TORQUE, SAFETY_VALID_BSM, SAFETY_VALID_CCM, SAFETY_VALID_DSC,
+    SAFETY_VALID_RCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS,
+    STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY, TIME_FLAG_HAS_UTC_OFFSET,
+    TIME_FLAG_VALID, TLV_HDR_LEN, TURN_HAZARD_ESS, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT,
+    TURN_HAZARD_RIGHT, UNCALIBRATED_POWER_HOLD_MS, USB_BUNDLE_FLAG_CAN_INSTALL,
     USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT, VIP_POWER_CUT_CEILING_MS,
     WDI_PERIOD_MS,
 };
@@ -481,6 +496,9 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_USB_BUNDLE_READY", MZD_OP_EVT_USB_BUNDLE_READY);
     ADD_U64("MZD_OP_EVT_POWERTRAIN", MZD_OP_EVT_POWERTRAIN);
     ADD_U64("MZD_OP_EVT_GNSS_FIX", MZD_OP_EVT_GNSS_FIX);
+    ADD_U64("MZD_OP_EVT_KEYLESS_AND_DRIVER", MZD_OP_EVT_KEYLESS_AND_DRIVER);
+    ADD_U64("MZD_OP_EVT_BODY_LIGHTING_WIPERS", MZD_OP_EVT_BODY_LIGHTING_WIPERS);
+    ADD_U64("MZD_OP_EVT_SAFETY_AND_ADAS", MZD_OP_EVT_SAFETY_AND_ADAS);
     ADD_U64("MZD_OP_EVT_ENERGY_ECONOMY", MZD_OP_EVT_ENERGY_ECONOMY);
     ADD_U64("MZD_OP_EVT_MAINTENANCE", MZD_OP_EVT_MAINTENANCE);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
@@ -599,6 +617,68 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_GUEST_CAP_REVERSE_RENDER", MZD_GUEST_CAP_REVERSE_RENDER);
     ADD_U64("MZD_GUEST_CAP_BOOT_UI", MZD_GUEST_CAP_BOOT_UI);
     ADD_U64("MZD_GUEST_CAP_EXTENDED_TELEMETRY", MZD_GUEST_CAP_EXTENDED_TELEMETRY);
+    ADD_U64("MZD_KEYLESS_VALID_STATUS", MZD_KEYLESS_VALID_STATUS);
+    ADD_U64("MZD_KEYLESS_VALID_START_KEY", MZD_KEYLESS_VALID_START_KEY);
+    ADD_U64("MZD_KEYLESS_VALID_DSM_MEMORY", MZD_KEYLESS_VALID_DSM_MEMORY);
+    ADD_U64("MZD_KEY_FLAG_GREEN", MZD_KEY_FLAG_GREEN);
+    ADD_U64("MZD_KEY_FLAG_BATTERY_LOW", MZD_KEY_FLAG_BATTERY_LOW);
+    ADD_U64("MZD_KEY_FLAG_NOT_FOUND", MZD_KEY_FLAG_NOT_FOUND);
+    ADD_U64("MZD_KEY_FLAG_POWER_NOT_OFF", MZD_KEY_FLAG_POWER_NOT_OFF);
+    ADD_U64("MZD_KEY_FLAG_BUZZER", MZD_KEY_FLAG_BUZZER);
+    ADD_U64("MZD_KEY_FLAG_SYSTEM_CHECK", MZD_KEY_FLAG_SYSTEM_CHECK);
+    ADD_U64("MZD_KEYLESS_START_KEY_UNSEEN", MZD_KEYLESS_START_KEY_UNSEEN);
+    ADD_U64("MZD_BODY_VALID_DOORS", MZD_BODY_VALID_DOORS);
+    ADD_U64("MZD_BODY_VALID_LIGHTS_WIPERS", MZD_BODY_VALID_LIGHTS_WIPERS);
+    ADD_U64("MZD_BODY_VALID_STOP_HAZARD", MZD_BODY_VALID_STOP_HAZARD);
+    ADD_U64("MZD_BODY_VALID_FBCM", MZD_BODY_VALID_FBCM);
+    ADD_U64("MZD_DOOR_AJAR_DRIVER", MZD_DOOR_AJAR_DRIVER);
+    ADD_U64("MZD_DOOR_AJAR_PASSENGER", MZD_DOOR_AJAR_PASSENGER);
+    ADD_U64("MZD_DOOR_AJAR_REAR_LEFT", MZD_DOOR_AJAR_REAR_LEFT);
+    ADD_U64("MZD_DOOR_AJAR_REAR_RIGHT", MZD_DOOR_AJAR_REAR_RIGHT);
+    ADD_U64("MZD_TURN_HAZARD_LEFT", MZD_TURN_HAZARD_LEFT);
+    ADD_U64("MZD_TURN_HAZARD_RIGHT", MZD_TURN_HAZARD_RIGHT);
+    ADD_U64("MZD_TURN_HAZARD_HAZARD", MZD_TURN_HAZARD_HAZARD);
+    ADD_U64("MZD_TURN_HAZARD_ESS", MZD_TURN_HAZARD_ESS);
+    ADD_U64("MZD_EXT_LAMP_PARK", MZD_EXT_LAMP_PARK);
+    ADD_U64("MZD_EXT_LAMP_HIGH_BEAM", MZD_EXT_LAMP_HIGH_BEAM);
+    ADD_U64("MZD_EXT_LAMP_FRONT_FOG", MZD_EXT_LAMP_FRONT_FOG);
+    ADD_U64("MZD_EXT_LAMP_REAR_FOG", MZD_EXT_LAMP_REAR_FOG);
+    ADD_U64("MZD_EXT_LAMP_STOP", MZD_EXT_LAMP_STOP);
+    ADD_U64("MZD_EXT_LAMP_HEADLIGHT_FAULT", MZD_EXT_LAMP_HEADLIGHT_FAULT);
+    ADD_U64("MZD_SAFETY_VALID_RCM", MZD_SAFETY_VALID_RCM);
+    ADD_U64("MZD_SAFETY_VALID_BSM", MZD_SAFETY_VALID_BSM);
+    ADD_U64("MZD_SAFETY_VALID_TPMS", MZD_SAFETY_VALID_TPMS);
+    ADD_U64("MZD_SAFETY_VALID_DSC", MZD_SAFETY_VALID_DSC);
+    ADD_U64("MZD_SAFETY_VALID_SCBS", MZD_SAFETY_VALID_SCBS);
+    ADD_U64("MZD_SAFETY_VALID_SMARTBRAKE", MZD_SAFETY_VALID_SMARTBRAKE);
+    ADD_U64("MZD_SAFETY_VALID_CCM", MZD_SAFETY_VALID_CCM);
+    ADD_U64("MZD_OCCUPANT_BUCKLE_DRIVER", MZD_OCCUPANT_BUCKLE_DRIVER);
+    ADD_U64("MZD_OCCUPANT_BUCKLE_PASSENGER", MZD_OCCUPANT_BUCKLE_PASSENGER);
+    ADD_U64("MZD_OCCUPANT_AIRBAG_WARN", MZD_OCCUPANT_AIRBAG_WARN);
+    ADD_U64("MZD_OCCUPANT_CRASH_FUEL_CUTOFF", MZD_OCCUPANT_CRASH_FUEL_CUTOFF);
+    ADD_U64("MZD_OCCUPANT_DEPLOY_FRONT", MZD_OCCUPANT_DEPLOY_FRONT);
+    ADD_U64("MZD_OCCUPANT_DEPLOY_REAR", MZD_OCCUPANT_DEPLOY_REAR);
+    ADD_U64("MZD_BSM_RCTA_BSM_BUZZER", MZD_BSM_RCTA_BSM_BUZZER);
+    ADD_U64("MZD_BSM_RCTA_BSM_OFF", MZD_BSM_RCTA_BSM_OFF);
+    ADD_U64("MZD_BSM_RCTA_LEFT", MZD_BSM_RCTA_LEFT);
+    ADD_U64("MZD_BSM_RCTA_RIGHT", MZD_BSM_RCTA_RIGHT);
+    ADD_U64("MZD_BSM_RCTA_BUZZER", MZD_BSM_RCTA_BUZZER);
+    ADD_U64("MZD_BSM_RCTA_OFF", MZD_BSM_RCTA_OFF);
+    ADD_U64("MZD_DSC_ACTIVE_ABS", MZD_DSC_ACTIVE_ABS);
+    ADD_U64("MZD_DSC_ACTIVE_BRAKE_ASSIST", MZD_DSC_ACTIVE_BRAKE_ASSIST);
+    ADD_U64("MZD_DSC_ACTIVE_DSC", MZD_DSC_ACTIVE_DSC);
+    ADD_U64("MZD_DSC_ACTIVE_TCS", MZD_DSC_ACTIVE_TCS);
+    ADD_U64("MZD_DSC_ACTIVE_BRAKE_LAMP_REQ", MZD_DSC_ACTIVE_BRAKE_LAMP_REQ);
+    ADD_U64("MZD_ADAS_FAULT_SCBS_UNAVAIL", MZD_ADAS_FAULT_SCBS_UNAVAIL);
+    ADD_U64("MZD_ADAS_FAULT_SCBS_BLOCKED", MZD_ADAS_FAULT_SCBS_BLOCKED);
+    ADD_U64("MZD_ADAS_FAULT_CAM_OVERTEMP", MZD_ADAS_FAULT_CAM_OVERTEMP);
+    ADD_U64("MZD_ADAS_FAULT_RADAR_BLOCKED", MZD_ADAS_FAULT_RADAR_BLOCKED);
+    ADD_U64("MZD_ADAS_FAULT_DRSS_FAIL", MZD_ADAS_FAULT_DRSS_FAIL);
+    ADD_U64("MZD_ADAS_FAULT_ACC_FAIL", MZD_ADAS_FAULT_ACC_FAIL);
+    ADD_U64("MZD_ADAS_FAULT_PCS_FAIL", MZD_ADAS_FAULT_PCS_FAIL);
+    ADD_U64("MZD_SIM_INJECT_KEYLESS_AND_DRIVER", MZD_SIM_INJECT_KEYLESS_AND_DRIVER);
+    ADD_U64("MZD_SIM_INJECT_BODY_LIGHTING_WIPERS", MZD_SIM_INJECT_BODY_LIGHTING_WIPERS);
+    ADD_U64("MZD_SIM_INJECT_SAFETY_AND_ADAS", MZD_SIM_INJECT_SAFETY_AND_ADAS);
     ADD_U64("MZD_EEM_VALID_PULSES", MZD_EEM_VALID_PULSES);
     ADD_U64("MZD_EEM_VALID_CLUSTER_AVG", MZD_EEM_VALID_CLUSTER_AVG);
     ADD_U64("MZD_EEM_VALID_IELOOP_BARS", MZD_EEM_VALID_IELOOP_BARS);
@@ -787,6 +867,15 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_evt_usb_bundle_ready", sizeof(struct mzd_evt_usb_bundle_ready));
     ADD_U64("sizeof_evt_powertrain", sizeof(struct mzd_evt_powertrain));
     ADD_U64("sizeof_evt_gnss_fix", sizeof(struct mzd_evt_gnss_fix));
+    ADD_U64("sizeof_evt_keyless_driver", sizeof(struct mzd_evt_keyless_driver));
+    ADD_U64("off_keyless_start_key", offsetof(struct mzd_evt_keyless_driver, engine_start_key));
+    ADD_U64("off_keyless_key_flags", offsetof(struct mzd_evt_keyless_driver, key_flags));
+    ADD_U64("sizeof_evt_body_lighting_wipers", sizeof(struct mzd_evt_body_lighting_wipers));
+    ADD_U64("off_body_headlight_mode", offsetof(struct mzd_evt_body_lighting_wipers, headlight_mode));
+    ADD_U64("off_body_oil_pressure_warn", offsetof(struct mzd_evt_body_lighting_wipers, oil_pressure_warn));
+    ADD_U64("sizeof_evt_safety_adas", sizeof(struct mzd_evt_safety_adas));
+    ADD_U64("off_safety_tpms_lamp", offsetof(struct mzd_evt_safety_adas, tpms_lamp));
+    ADD_U64("off_safety_adas_fault_flags", offsetof(struct mzd_evt_safety_adas, adas_fault_flags));
     ADD_U64("sizeof_evt_energy_economy", sizeof(struct mzd_evt_energy_economy));
     ADD_U64("off_eem_istop_flags", offsetof(struct mzd_evt_energy_economy, istop_flags));
     ADD_U64("off_eem_trip_reset_sync_mode", offsetof(struct mzd_evt_energy_economy, trip_reset_sync_mode));
@@ -1360,6 +1449,68 @@ static void emit_hal_events(void) {
     emit_hal_frame("evt_energy_economy", MZD_OP_EVT_ENERGY_ECONOMY, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&eem, sizeof(eem));
 
+    /* 0x0019 EvtKeylessAndDriver (20 B fixed C-ABI) */
+    struct mzd_evt_keyless_driver kd;
+    memset(&kd, 0, sizeof(kd));
+    kd.valid_mask = MZD_KEYLESS_VALID_STATUS | MZD_KEYLESS_VALID_START_KEY;
+    kd.engine_start_key = 2u;
+    kd.transmitter_no = 1u;
+    kd.door_lock_state = 1u;
+    kd.key_flags = (uint8_t)(MZD_KEY_FLAG_GREEN | MZD_KEY_FLAG_BATTERY_LOW);
+    kd.lamp_key_red = 0u;
+    kd.escl_display = 3u;
+    emit_hal_frame("evt_keyless_driver", MZD_OP_EVT_KEYLESS_AND_DRIVER, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&kd, sizeof(kd));
+
+    /* 0x001A EvtBodyLightingWipers (24 B fixed C-ABI) */
+    struct mzd_evt_body_lighting_wipers blw;
+    memset(&blw, 0, sizeof(blw));
+    blw.valid_mask = MZD_BODY_VALID_DOORS | MZD_BODY_VALID_LIGHTS_WIPERS
+                   | MZD_BODY_VALID_STOP_HAZARD | MZD_BODY_VALID_FBCM;
+    blw.doors_ajar_mask = (uint8_t)(MZD_DOOR_AJAR_PASSENGER | MZD_DOOR_AJAR_REAR_LEFT);
+    blw.turn_hazard_mask = (uint8_t)(MZD_TURN_HAZARD_LEFT | MZD_TURN_HAZARD_HAZARD);
+    blw.exterior_lamp_mask = (uint8_t)(MZD_EXT_LAMP_PARK | MZD_EXT_LAMP_HIGH_BEAM
+                                     | MZD_EXT_LAMP_FRONT_FOG | MZD_EXT_LAMP_STOP);
+    blw.headlight_mode = 3u;
+    blw.rls_headlight_req = 3u;
+    blw.front_wiper_state = 1u;
+    blw.rls_wiper_req = 0u;
+    blw.rear_wiper_active = 1u;
+    blw.washer_fluid_level = 0u;
+    blw.brake_fluid_level = 0u;
+    blw.oil_pressure_warn = 0u;
+    emit_hal_frame("evt_body_lighting_wipers", MZD_OP_EVT_BODY_LIGHTING_WIPERS, MZD_HAL_FLAG_EVENT,
+                   0u, 0u, (const uint8_t *)&blw, sizeof(blw));
+
+    /* 0x001B EvtSafetyAndAdas (32 B fixed C-ABI) */
+    struct mzd_evt_safety_adas sad;
+    memset(&sad, 0, sizeof(sad));
+    sad.valid_mask = MZD_SAFETY_VALID_RCM | MZD_SAFETY_VALID_BSM | MZD_SAFETY_VALID_TPMS
+                   | MZD_SAFETY_VALID_DSC | MZD_SAFETY_VALID_SCBS | MZD_SAFETY_VALID_SMARTBRAKE
+                   | MZD_SAFETY_VALID_CCM;
+    sad.occupant_flags = (uint8_t)(MZD_OCCUPANT_BUCKLE_DRIVER | MZD_OCCUPANT_AIRBAG_WARN);
+    sad.rcm_ril_req = 1u;
+    sad.ocs_status = 1u;
+    sad.pad_ind = 2u;
+    sad.bsm_warn_left = 1u;
+    sad.bsm_warn_right = 0u;
+    sad.bsm_status = 2u;
+    sad.rcta_status = 1u;
+    sad.bsm_rcta_flags = (uint8_t)(MZD_BSM_RCTA_BSM_BUZZER | MZD_BSM_RCTA_LEFT);
+    sad.tpms_lamp = 1u;
+    sad.tpms_display = 1u;
+    sad.tpms_buzzer = 1u;
+    sad.dsc_active_flags = (uint8_t)(MZD_DSC_ACTIVE_ABS | MZD_DSC_ACTIVE_DSC);
+    sad.abs_lamp = 0u;
+    sad.slip_lamp = 1u;
+    sad.scbs_status = 1u;
+    sad.adas_lamps_acc_ldw_hbc[0] = 0u;
+    sad.adas_lamps_acc_ldw_hbc[1] = 0u;
+    sad.adas_lamps_acc_ldw_hbc[2] = 1u;
+    sad.adas_fault_flags = (uint8_t)(MZD_ADAS_FAULT_CAM_OVERTEMP | MZD_ADAS_FAULT_RADAR_BLOCKED);
+    emit_hal_frame("evt_safety_adas", MZD_OP_EVT_SAFETY_AND_ADAS, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&sad, sizeof(sad));
+
     /* 0x0021 EvtMaintenance (24 B fixed C-ABI) */
     struct mzd_evt_maintenance maint;
     memset(&maint, 0, sizeof(maint));
@@ -1690,6 +1841,43 @@ static void emit_hal_commands(void) {
         buf_push_tlv(p, sizeof(p), &pos, MZD_TLV_BT_DEVICE, dev_tlv, dpos);
     }
     emit_hal_frame("cmd_sim_inject_bt_devices", MZD_OP_CMD_SIM_INJECT, cack, 0u, 52u, p, pos);
+
+    /* 0x0F00 CmdSimInject (KeylessAndDriver variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shkd = { MZD_SIM_INJECT_KEYLESS_AND_DRIVER, { 0u, 0u, 0u } };
+    struct mzd_evt_keyless_driver skd;
+    memset(&skd, 0, sizeof(skd));
+    skd.valid_mask = MZD_KEYLESS_VALID_STATUS | MZD_KEYLESS_VALID_START_KEY;
+    skd.engine_start_key = 2u;
+    skd.key_flags = MZD_KEY_FLAG_GREEN;
+    buf_append(p, sizeof(p), &pos, &shkd, sizeof(shkd));
+    buf_append(p, sizeof(p), &pos, &skd, sizeof(skd));
+    emit_hal_frame("cmd_sim_inject_keyless_driver", MZD_OP_CMD_SIM_INJECT, cack, 0u, 53u, p, pos);
+
+    /* 0x0F00 CmdSimInject (BodyLightingWipers variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shblw = { MZD_SIM_INJECT_BODY_LIGHTING_WIPERS, { 0u, 0u, 0u } };
+    struct mzd_evt_body_lighting_wipers sblw;
+    memset(&sblw, 0, sizeof(sblw));
+    sblw.valid_mask = MZD_BODY_VALID_DOORS | MZD_BODY_VALID_LIGHTS_WIPERS;
+    sblw.doors_ajar_mask = MZD_DOOR_AJAR_DRIVER;
+    sblw.exterior_lamp_mask = MZD_EXT_LAMP_HIGH_BEAM;
+    buf_append(p, sizeof(p), &pos, &shblw, sizeof(shblw));
+    buf_append(p, sizeof(p), &pos, &sblw, sizeof(sblw));
+    emit_hal_frame("cmd_sim_inject_body_lighting_wipers", MZD_OP_CMD_SIM_INJECT, cack, 0u, 54u, p, pos);
+
+    /* 0x0F00 CmdSimInject (SafetyAndAdas variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shsad = { MZD_SIM_INJECT_SAFETY_AND_ADAS, { 0u, 0u, 0u } };
+    struct mzd_evt_safety_adas ssad;
+    memset(&ssad, 0, sizeof(ssad));
+    ssad.valid_mask = MZD_SAFETY_VALID_RCM | MZD_SAFETY_VALID_BSM | MZD_SAFETY_VALID_TPMS;
+    ssad.occupant_flags = MZD_OCCUPANT_BUCKLE_DRIVER;
+    ssad.bsm_warn_left = 1u;
+    ssad.tpms_lamp = 1u;
+    buf_append(p, sizeof(p), &pos, &shsad, sizeof(shsad));
+    buf_append(p, sizeof(p), &pos, &ssad, sizeof(ssad));
+    emit_hal_frame("cmd_sim_inject_safety_adas", MZD_OP_CMD_SIM_INJECT, cack, 0u, 55u, p, pos);
 }
 
 int main(int argc, char **argv) {
@@ -1718,6 +1906,9 @@ int main() {
     mzd_evt_usb_bundle_ready u{};
     mzd_evt_powertrain pt{};
     mzd_evt_gnss_fix gf{};
+    mzd_evt_keyless_driver kd{};
+    mzd_evt_body_lighting_wipers blw{};
+    mzd_evt_safety_adas sad{};
     mzd_evt_energy_economy eem{};
     mzd_evt_maintenance maint{};
     mzd_cmd_maintenance_action ma{};
@@ -1726,7 +1917,8 @@ int main() {
     return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(d) == 64 &&
             sizeof(h) == 40 && sizeof(v) == 8 && sizeof(y) == 4 &&
             sizeof(f) == 12 && sizeof(t) == 32 && sizeof(u) == 16 &&
-            sizeof(pt) == 32 && sizeof(gf) == 48 && sizeof(eem) == 48 &&
+            sizeof(pt) == 32 && sizeof(gf) == 48 && sizeof(kd) == 20 &&
+            sizeof(blw) == 24 && sizeof(sad) == 32 && sizeof(eem) == 48 &&
             sizeof(maint) == 24 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 7u) ? 0 : 1;
 }
 "#;
@@ -2207,6 +2399,18 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("MZD_OP_EVT_POWERTRAIN", HalOpcode::EvtPowertrain as u64),
         ("MZD_OP_EVT_GNSS_FIX", HalOpcode::EvtGnssFix as u64),
         (
+            "MZD_OP_EVT_KEYLESS_AND_DRIVER",
+            HalOpcode::EvtKeylessAndDriver as u64,
+        ),
+        (
+            "MZD_OP_EVT_BODY_LIGHTING_WIPERS",
+            HalOpcode::EvtBodyLightingWipers as u64,
+        ),
+        (
+            "MZD_OP_EVT_SAFETY_AND_ADAS",
+            HalOpcode::EvtSafetyAndAdas as u64,
+        ),
+        (
             "MZD_OP_EVT_ENERGY_ECONOMY",
             HalOpcode::EvtEnergyEconomy as u64,
         ),
@@ -2511,6 +2715,125 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_GUEST_CAP_EXTENDED_TELEMETRY",
             u64::from(GUEST_CAP_EXTENDED_TELEMETRY),
         ),
+        ("MZD_KEYLESS_VALID_STATUS", u64::from(KEYLESS_VALID_STATUS)),
+        (
+            "MZD_KEYLESS_VALID_START_KEY",
+            u64::from(KEYLESS_VALID_START_KEY),
+        ),
+        (
+            "MZD_KEYLESS_VALID_DSM_MEMORY",
+            u64::from(KEYLESS_VALID_DSM_MEMORY),
+        ),
+        ("MZD_KEY_FLAG_GREEN", u64::from(KEY_FLAG_GREEN)),
+        ("MZD_KEY_FLAG_BATTERY_LOW", u64::from(KEY_FLAG_BATTERY_LOW)),
+        ("MZD_KEY_FLAG_NOT_FOUND", u64::from(KEY_FLAG_NOT_FOUND)),
+        (
+            "MZD_KEY_FLAG_POWER_NOT_OFF",
+            u64::from(KEY_FLAG_POWER_NOT_OFF),
+        ),
+        ("MZD_KEY_FLAG_BUZZER", u64::from(KEY_FLAG_BUZZER)),
+        (
+            "MZD_KEY_FLAG_SYSTEM_CHECK",
+            u64::from(KEY_FLAG_SYSTEM_CHECK),
+        ),
+        (
+            "MZD_KEYLESS_START_KEY_UNSEEN",
+            u64::from(KEYLESS_START_KEY_UNSEEN),
+        ),
+        ("MZD_BODY_VALID_DOORS", u64::from(BODY_VALID_DOORS)),
+        (
+            "MZD_BODY_VALID_LIGHTS_WIPERS",
+            u64::from(BODY_VALID_LIGHTS_WIPERS),
+        ),
+        (
+            "MZD_BODY_VALID_STOP_HAZARD",
+            u64::from(BODY_VALID_STOP_HAZARD),
+        ),
+        ("MZD_BODY_VALID_FBCM", u64::from(BODY_VALID_FBCM)),
+        ("MZD_DOOR_AJAR_DRIVER", u64::from(DOOR_AJAR_DRIVER)),
+        ("MZD_DOOR_AJAR_PASSENGER", u64::from(DOOR_AJAR_PASSENGER)),
+        ("MZD_DOOR_AJAR_REAR_LEFT", u64::from(DOOR_AJAR_REAR_LEFT)),
+        ("MZD_DOOR_AJAR_REAR_RIGHT", u64::from(DOOR_AJAR_REAR_RIGHT)),
+        ("MZD_TURN_HAZARD_LEFT", u64::from(TURN_HAZARD_LEFT)),
+        ("MZD_TURN_HAZARD_RIGHT", u64::from(TURN_HAZARD_RIGHT)),
+        ("MZD_TURN_HAZARD_HAZARD", u64::from(TURN_HAZARD_HAZARD)),
+        ("MZD_TURN_HAZARD_ESS", u64::from(TURN_HAZARD_ESS)),
+        ("MZD_EXT_LAMP_PARK", u64::from(EXT_LAMP_PARK)),
+        ("MZD_EXT_LAMP_HIGH_BEAM", u64::from(EXT_LAMP_HIGH_BEAM)),
+        ("MZD_EXT_LAMP_FRONT_FOG", u64::from(EXT_LAMP_FRONT_FOG)),
+        ("MZD_EXT_LAMP_REAR_FOG", u64::from(EXT_LAMP_REAR_FOG)),
+        ("MZD_EXT_LAMP_STOP", u64::from(EXT_LAMP_STOP)),
+        (
+            "MZD_EXT_LAMP_HEADLIGHT_FAULT",
+            u64::from(EXT_LAMP_HEADLIGHT_FAULT),
+        ),
+        ("MZD_SAFETY_VALID_RCM", u64::from(SAFETY_VALID_RCM)),
+        ("MZD_SAFETY_VALID_BSM", u64::from(SAFETY_VALID_BSM)),
+        ("MZD_SAFETY_VALID_TPMS", u64::from(SAFETY_VALID_TPMS)),
+        ("MZD_SAFETY_VALID_DSC", u64::from(SAFETY_VALID_DSC)),
+        ("MZD_SAFETY_VALID_SCBS", u64::from(SAFETY_VALID_SCBS)),
+        (
+            "MZD_SAFETY_VALID_SMARTBRAKE",
+            u64::from(SAFETY_VALID_SMARTBRAKE),
+        ),
+        ("MZD_SAFETY_VALID_CCM", u64::from(SAFETY_VALID_CCM)),
+        (
+            "MZD_OCCUPANT_BUCKLE_DRIVER",
+            u64::from(OCCUPANT_BUCKLE_DRIVER),
+        ),
+        (
+            "MZD_OCCUPANT_BUCKLE_PASSENGER",
+            u64::from(OCCUPANT_BUCKLE_PASSENGER),
+        ),
+        ("MZD_OCCUPANT_AIRBAG_WARN", u64::from(OCCUPANT_AIRBAG_WARN)),
+        (
+            "MZD_OCCUPANT_CRASH_FUEL_CUTOFF",
+            u64::from(OCCUPANT_CRASH_FUEL_CUTOFF),
+        ),
+        (
+            "MZD_OCCUPANT_DEPLOY_FRONT",
+            u64::from(OCCUPANT_DEPLOY_FRONT),
+        ),
+        ("MZD_OCCUPANT_DEPLOY_REAR", u64::from(OCCUPANT_DEPLOY_REAR)),
+        ("MZD_BSM_RCTA_BSM_BUZZER", u64::from(BSM_RCTA_BSM_BUZZER)),
+        ("MZD_BSM_RCTA_BSM_OFF", u64::from(BSM_RCTA_BSM_OFF)),
+        ("MZD_BSM_RCTA_LEFT", u64::from(BSM_RCTA_LEFT)),
+        ("MZD_BSM_RCTA_RIGHT", u64::from(BSM_RCTA_RIGHT)),
+        ("MZD_BSM_RCTA_BUZZER", u64::from(BSM_RCTA_BUZZER)),
+        ("MZD_BSM_RCTA_OFF", u64::from(BSM_RCTA_OFF)),
+        ("MZD_DSC_ACTIVE_ABS", u64::from(DSC_ACTIVE_ABS)),
+        (
+            "MZD_DSC_ACTIVE_BRAKE_ASSIST",
+            u64::from(DSC_ACTIVE_BRAKE_ASSIST),
+        ),
+        ("MZD_DSC_ACTIVE_DSC", u64::from(DSC_ACTIVE_DSC)),
+        ("MZD_DSC_ACTIVE_TCS", u64::from(DSC_ACTIVE_TCS)),
+        (
+            "MZD_DSC_ACTIVE_BRAKE_LAMP_REQ",
+            u64::from(DSC_ACTIVE_BRAKE_LAMP_REQ),
+        ),
+        (
+            "MZD_ADAS_FAULT_SCBS_UNAVAIL",
+            u64::from(ADAS_FAULT_SCBS_UNAVAIL),
+        ),
+        (
+            "MZD_ADAS_FAULT_SCBS_BLOCKED",
+            u64::from(ADAS_FAULT_SCBS_BLOCKED),
+        ),
+        (
+            "MZD_ADAS_FAULT_CAM_OVERTEMP",
+            u64::from(ADAS_FAULT_CAM_OVERTEMP),
+        ),
+        (
+            "MZD_ADAS_FAULT_RADAR_BLOCKED",
+            u64::from(ADAS_FAULT_RADAR_BLOCKED),
+        ),
+        ("MZD_ADAS_FAULT_DRSS_FAIL", u64::from(ADAS_FAULT_DRSS_FAIL)),
+        ("MZD_ADAS_FAULT_ACC_FAIL", u64::from(ADAS_FAULT_ACC_FAIL)),
+        ("MZD_ADAS_FAULT_PCS_FAIL", u64::from(ADAS_FAULT_PCS_FAIL)),
+        ("MZD_SIM_INJECT_KEYLESS_AND_DRIVER", 19),
+        ("MZD_SIM_INJECT_BODY_LIGHTING_WIPERS", 20),
+        ("MZD_SIM_INJECT_SAFETY_AND_ADAS", 21),
         ("MZD_EEM_VALID_PULSES", u64::from(EEM_VALID_PULSES)),
         (
             "MZD_EEM_VALID_CLUSTER_AVG",
@@ -2925,6 +3248,15 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_evt_usb_bundle_ready", 16),
         ("sizeof_evt_powertrain", 32),
         ("sizeof_evt_gnss_fix", 48),
+        ("sizeof_evt_keyless_driver", 20),
+        ("off_keyless_start_key", 4),
+        ("off_keyless_key_flags", 8),
+        ("sizeof_evt_body_lighting_wipers", 24),
+        ("off_body_headlight_mode", 7),
+        ("off_body_oil_pressure_warn", 14),
+        ("sizeof_evt_safety_adas", 32),
+        ("off_safety_tpms_lamp", 13),
+        ("off_safety_adas_fault_flags", 23),
         ("sizeof_evt_energy_economy", 48),
         ("off_eem_istop_flags", 22),
         ("off_eem_trip_reset_sync_mode", 39),
@@ -3569,6 +3901,74 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     );
     assert_frame_parity(
         &mut records,
+        "evt_keyless_driver",
+        HalFrame::Event(HalEvent::KeylessAndDriver(KeylessDriverEvent {
+            valid_mask: KEYLESS_VALID_STATUS | KEYLESS_VALID_START_KEY,
+            engine_start_key: 2,
+            transmitter_no: 1,
+            door_lock_state: 1,
+            key_flags: KEY_FLAG_GREEN | KEY_FLAG_BATTERY_LOW,
+            lamp_key_red: 0,
+            escl_display: 3,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
+        "evt_body_lighting_wipers",
+        HalFrame::Event(HalEvent::BodyLightingWipers(BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_DOORS
+                | BODY_VALID_LIGHTS_WIPERS
+                | BODY_VALID_STOP_HAZARD
+                | BODY_VALID_FBCM,
+            doors_ajar_mask: DOOR_AJAR_PASSENGER | DOOR_AJAR_REAR_LEFT,
+            turn_hazard_mask: TURN_HAZARD_LEFT | TURN_HAZARD_HAZARD,
+            exterior_lamp_mask: EXT_LAMP_PARK
+                | EXT_LAMP_HIGH_BEAM
+                | EXT_LAMP_FRONT_FOG
+                | EXT_LAMP_STOP,
+            headlight_mode: 3,
+            rls_headlight_req: 3,
+            front_wiper_state: 1,
+            rls_wiper_req: 0,
+            rear_wiper_active: 1,
+            washer_fluid_level: 0,
+            brake_fluid_level: 0,
+            oil_pressure_warn: 0,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
+        "evt_safety_adas",
+        HalFrame::Event(HalEvent::SafetyAndAdas(SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_RCM
+                | SAFETY_VALID_BSM
+                | SAFETY_VALID_TPMS
+                | SAFETY_VALID_DSC
+                | SAFETY_VALID_SCBS
+                | SAFETY_VALID_SMARTBRAKE
+                | SAFETY_VALID_CCM,
+            occupant_flags: OCCUPANT_BUCKLE_DRIVER | OCCUPANT_AIRBAG_WARN,
+            rcm_ril_req: 1,
+            ocs_status: 1,
+            pad_ind: 2,
+            bsm_warn_left: 1,
+            bsm_warn_right: 0,
+            bsm_status: 2,
+            rcta_status: 1,
+            bsm_rcta_flags: BSM_RCTA_BSM_BUZZER | BSM_RCTA_LEFT,
+            tpms_lamp: 1,
+            tpms_display: 1,
+            tpms_buzzer: 1,
+            dsc_active_flags: DSC_ACTIVE_ABS | DSC_ACTIVE_DSC,
+            abs_lamp: 0,
+            slip_lamp: 1,
+            scbs_status: 1,
+            adas_lamps_acc_ldw_hbc: [0, 0, 1],
+            adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP | ADAS_FAULT_RADAR_BLOCKED,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
         "evt_maintenance",
         HalFrame::Event(HalEvent::Maintenance(MaintenanceEvent {
             valid_mask: MAINT_VALID_OIL_DTR_PCT
@@ -4037,6 +4437,43 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 connected: true,
                 connecting: false,
             }])),
+        ),
+        (
+            "cmd_sim_inject_keyless_driver",
+            53,
+            true,
+            HalCommand::SimInject(SimInject::KeylessAndDriver(KeylessDriverEvent {
+                valid_mask: KEYLESS_VALID_STATUS | KEYLESS_VALID_START_KEY,
+                engine_start_key: 2,
+                transmitter_no: 0,
+                door_lock_state: 0,
+                key_flags: KEY_FLAG_GREEN,
+                lamp_key_red: 0,
+                escl_display: 0,
+            })),
+        ),
+        (
+            "cmd_sim_inject_body_lighting_wipers",
+            54,
+            true,
+            HalCommand::SimInject(SimInject::BodyLightingWipers(BodyLightingWipersEvent {
+                valid_mask: BODY_VALID_DOORS | BODY_VALID_LIGHTS_WIPERS,
+                doors_ajar_mask: DOOR_AJAR_DRIVER,
+                exterior_lamp_mask: EXT_LAMP_HIGH_BEAM,
+                ..BodyLightingWipersEvent::default()
+            })),
+        ),
+        (
+            "cmd_sim_inject_safety_adas",
+            55,
+            true,
+            HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_RCM | SAFETY_VALID_BSM | SAFETY_VALID_TPMS,
+                occupant_flags: OCCUPANT_BUCKLE_DRIVER,
+                bsm_warn_left: 1,
+                tpms_lamp: 1,
+                ..SafetyAdasEvent::default()
+            })),
         ),
     ];
 

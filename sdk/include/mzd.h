@@ -296,10 +296,13 @@ struct mzd_input_event {
 #define MZD_OP_EVT_FLIGHT_RECORDER    0x0013u
 #define MZD_OP_EVT_TIME_OBSERVATION   0x0014u
 #define MZD_OP_EVT_USB_BUNDLE_READY   0x0015u
-#define MZD_OP_EVT_POWERTRAIN         0x0016u
-#define MZD_OP_EVT_GNSS_FIX           0x0017u
-#define MZD_OP_EVT_ENERGY_ECONOMY     0x001Eu
-#define MZD_OP_EVT_MAINTENANCE        0x0021u
+#define MZD_OP_EVT_POWERTRAIN           0x0016u
+#define MZD_OP_EVT_GNSS_FIX             0x0017u
+#define MZD_OP_EVT_KEYLESS_AND_DRIVER   0x0019u
+#define MZD_OP_EVT_BODY_LIGHTING_WIPERS 0x001Au
+#define MZD_OP_EVT_SAFETY_AND_ADAS      0x001Bu
+#define MZD_OP_EVT_ENERGY_ECONOMY       0x001Eu
+#define MZD_OP_EVT_MAINTENANCE          0x0021u
 #define MZD_OP_ACK                    0x00FFu
 
 /* Commands (Guest -> mzdd) */
@@ -364,8 +367,11 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_GNSS_FIX       14u
 #define MZD_SIM_INJECT_ENERGY_ECONOMY 15u
 #define MZD_SIM_INJECT_MAINTENANCE    16u
-#define MZD_SIM_INJECT_BT_SSP         17u
-#define MZD_SIM_INJECT_BT_DEVICES     18u
+#define MZD_SIM_INJECT_BT_SSP               17u
+#define MZD_SIM_INJECT_BT_DEVICES           18u
+#define MZD_SIM_INJECT_KEYLESS_AND_DRIVER   19u
+#define MZD_SIM_INJECT_BODY_LIGHTING_WIPERS 20u
+#define MZD_SIM_INJECT_SAFETY_AND_ADAS      21u
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -505,7 +511,7 @@ struct mzd_input_event {
 /* GuestReady capability bitmask (fail-safe default: 0) */
 #define MZD_GUEST_CAP_REVERSE_RENDER     (1u << 0) /* Guest owns Reverse rendering (zero interference) */
 #define MZD_GUEST_CAP_BOOT_UI            (1u << 1) /* Guest owns USB OS bundle prompt (zero interference) */
-#define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtEnergyEconomy (0x001E) & EvtMaintenance (0x0021) */
+#define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtKeylessAndDriver (0x0019), EvtBodyLightingWipers (0x001A), EvtSafetyAndAdas (0x001B), EvtEnergyEconomy (0x001E), & EvtMaintenance (0x0021) */
 
 /* EvtYieldDrmMaster reasons */
 #define MZD_DRM_YIELD_REVERSE     1u
@@ -567,6 +573,79 @@ struct mzd_input_event {
 
 #define MZD_GNSS_MAX_NMEA_SENTENCES  4u
 #define MZD_GNSS_MAX_NMEA_BYTES      120u
+
+/* EvtKeylessAndDriver (0x0019) presence bitmask, key flags & sentinel */
+#define MZD_KEYLESS_VALID_STATUS         (1u << 0) /* 0x0105 KeyLessControl_Status seen */
+#define MZD_KEYLESS_VALID_START_KEY      (1u << 1) /* 0x0176 Eng_StartKey seen */
+#define MZD_KEYLESS_VALID_DSM_MEMORY     (1u << 2) /* reserved: 0x0136 0xD91B DSM recall */
+
+#define MZD_KEY_FLAG_GREEN               (1u << 0) /* 0x0105 p[4] Key_Green_Cntrl */
+#define MZD_KEY_FLAG_BATTERY_LOW         (1u << 1) /* 0x0105 p[9] Key_Battery_Low */
+#define MZD_KEY_FLAG_NOT_FOUND           (1u << 2) /* 0x0105 p[10] Key_Not_Found */
+#define MZD_KEY_FLAG_POWER_NOT_OFF       (1u << 3) /* 0x0105 p[8] Power_Not_Off */
+#define MZD_KEY_FLAG_BUZZER              (1u << 4) /* 0x0105 p[3] Buzzer_Cntrl */
+#define MZD_KEY_FLAG_SYSTEM_CHECK        (1u << 5) /* 0x0105 p[13] System_Check */
+#define MZD_KEYLESS_START_KEY_UNSEEN     0xFFFFu
+
+/* EvtBodyLightingWipers (0x001A) presence bitmask & flag bits */
+#define MZD_BODY_VALID_DOORS             (1u << 0) /* 0x0122 4 cabin doors + rear fog */
+#define MZD_BODY_VALID_LIGHTS_WIPERS     (1u << 1) /* 0x0101 turn/lamps/wipers/fluids */
+#define MZD_BODY_VALID_STOP_HAZARD       (1u << 2) /* 0x0120 p[5..6] hazard + stop lamp */
+#define MZD_BODY_VALID_FBCM              (1u << 3) /* 0x0162 p[1,7,8] rear wiper/oil/headlight fault */
+
+#define MZD_DOOR_AJAR_DRIVER             (1u << 0) /* 0x0122 p[4] DrStatDrv_B_Actl */
+#define MZD_DOOR_AJAR_PASSENGER          (1u << 1) /* 0x0122 p[3] DrStatPsngr_B_Actl */
+#define MZD_DOOR_AJAR_REAR_LEFT          (1u << 2) /* 0x0122 p[2] DrStatRl_B_Actl */
+#define MZD_DOOR_AJAR_REAR_RIGHT         (1u << 3) /* 0x0122 p[1] DrStatRr_B_Actl */
+
+#define MZD_TURN_HAZARD_LEFT             (1u << 0) /* 0x0101 p[2] Warn_Turn_Ind_Cmd_Left */
+#define MZD_TURN_HAZARD_RIGHT            (1u << 1) /* 0x0101 p[1] Warn_Turn_Ind_Cmd_Right */
+#define MZD_TURN_HAZARD_HAZARD           (1u << 2) /* 0x0120 p[5] Warn_SCHazard_D_Rq */
+#define MZD_TURN_HAZARD_ESS              (1u << 3) /* 0x0101 p[3] Warn_ESS_Active */
+
+#define MZD_EXT_LAMP_PARK                (1u << 0) /* 0x0101 p[8] Warn_TNS_LampStatus */
+#define MZD_EXT_LAMP_HIGH_BEAM           (1u << 1) /* 0x0101 p[4] Warn_HiBeamIpcDsply_B_Rq */
+#define MZD_EXT_LAMP_FRONT_FOG           (1u << 2) /* 0x0101 p[6] Warn_FrntFogLght_B_Actl */
+#define MZD_EXT_LAMP_REAR_FOG            (1u << 3) /* 0x0101 p[7] | 0x0122 p[5] rear fog */
+#define MZD_EXT_LAMP_STOP                (1u << 4) /* 0x0120 p[6] Warn_StopLamp_D_RqArb */
+#define MZD_EXT_LAMP_HEADLIGHT_FAULT     (1u << 5) /* 0x0162 p[8] Warn_HeadLghtWarn_B_Rq */
+
+/* EvtSafetyAndAdas (0x001B) presence bitmask & flag bits */
+#define MZD_SAFETY_VALID_RCM             (1u << 0) /* 0x010D seatbelts/airbags/crash cutoff */
+#define MZD_SAFETY_VALID_BSM             (1u << 1) /* 0x0110 BSM/RCTA */
+#define MZD_SAFETY_VALID_TPMS            (1u << 2) /* 0x0120 p[1..3] indirect ABS TPMS */
+#define MZD_SAFETY_VALID_DSC             (1u << 3) /* 0x0104 ABS/DSC/TCS */
+#define MZD_SAFETY_VALID_SCBS            (1u << 4) /* 0x010C SCBS status/faults */
+#define MZD_SAFETY_VALID_SMARTBRAKE      (1u << 5) /* 0x010E ACC/LDW/HBC lamps & fails */
+#define MZD_SAFETY_VALID_CCM             (1u << 6) /* 0x0151 radar blocked & DRSS fail */
+
+#define MZD_OCCUPANT_BUCKLE_DRIVER       (1u << 0) /* 0x010D p[9] != 0 (0=unbuckled, 1=buckled) */
+#define MZD_OCCUPANT_BUCKLE_PASSENGER    (1u << 1) /* 0x010D p[10] != 0 (0=unbuckled, 1=buckled) */
+#define MZD_OCCUPANT_AIRBAG_WARN         (1u << 2) /* 0x010D p[6] Airbag_Warning */
+#define MZD_OCCUPANT_CRASH_FUEL_CUTOFF   (1u << 3) /* 0x010D p[1] == 0x0A Fuel_Cutof_Rq */
+#define MZD_OCCUPANT_DEPLOY_FRONT        (1u << 4) /* 0x010D p[3] Deply_Front */
+#define MZD_OCCUPANT_DEPLOY_REAR         (1u << 5) /* 0x010D p[4] Deply_Rear */
+
+#define MZD_BSM_RCTA_BSM_BUZZER          (1u << 0) /* 0x0110 p[1] Warn_BSM_BuzzerRequest */
+#define MZD_BSM_RCTA_BSM_OFF             (1u << 1) /* 0x0110 p[2] Warn_BSM_OffIndicator */
+#define MZD_BSM_RCTA_LEFT                (1u << 2) /* 0x0110 p[8] | p[9] RCTA left */
+#define MZD_BSM_RCTA_RIGHT               (1u << 3) /* 0x0110 p[6] | p[7] RCTA right */
+#define MZD_BSM_RCTA_BUZZER              (1u << 4) /* 0x0110 p[10] Warn_RCTA_BuzzerRequest */
+#define MZD_BSM_RCTA_OFF                 (1u << 5) /* 0x0110 p[11] Warn_RCTA_OffIndicator */
+
+#define MZD_DSC_ACTIVE_ABS               (1u << 0) /* 0x0104 p[1] ABS_Active */
+#define MZD_DSC_ACTIVE_BRAKE_ASSIST      (1u << 1) /* 0x0104 p[2] BRK_Asst */
+#define MZD_DSC_ACTIVE_DSC               (1u << 2) /* 0x0104 p[3] StabCtlBrk_Actv */
+#define MZD_DSC_ACTIVE_TCS               (1u << 3) /* 0x0104 p[5] TracCtl_Actv */
+#define MZD_DSC_ACTIVE_BRAKE_LAMP_REQ    (1u << 4) /* 0x0104 p[11] BrkLamp_B_Rq */
+
+#define MZD_ADAS_FAULT_SCBS_UNAVAIL      (1u << 0) /* 0x010C p[3] SCBSUnavailableFlg */
+#define MZD_ADAS_FAULT_SCBS_BLOCKED      (1u << 1) /* 0x010C p[2] SensorBlkgMsg */
+#define MZD_ADAS_FAULT_CAM_OVERTEMP      (1u << 2) /* 0x010C p[10] Camera_high_temperature */
+#define MZD_ADAS_FAULT_RADAR_BLOCKED     (1u << 3) /* 0x0151 p[5] Radar_Blocked */
+#define MZD_ADAS_FAULT_DRSS_FAIL         (1u << 4) /* 0x0151 p[2] DRSS_Failed */
+#define MZD_ADAS_FAULT_ACC_FAIL          (1u << 5) /* 0x010E p[13] ACC_Failed */
+#define MZD_ADAS_FAULT_PCS_FAIL          (1u << 6) /* 0x010E p[14] PCS_Failed */
 
 /* EvtEnergyEconomy (0x001E) presence bitmask (`valid_mask`) */
 #define MZD_EEM_VALID_PULSES          (1u << 0)  /* 0x0107 payload[2..4] odo_roll_count + fuel_pulse */
@@ -899,6 +978,58 @@ struct mzd_evt_energy_economy {
     uint8_t  _reserved[4];          /* 44..48 zero-filled */
 };
 
+struct mzd_evt_keyless_driver {
+    uint32_t valid_mask;       /*  0..4  MZD_KEYLESS_VALID_* */
+    uint16_t engine_start_key; /*  4..6  0x0176 p[1] (0=Unknown, 1..=5=Driver 1..=5, >5->0; 0xFFFF=unseen) */
+    uint8_t  transmitter_no;   /*  6     0x0105 p[11] raw TransmitterNo (distinct from 0x0176) */
+    uint8_t  door_lock_state;  /*  7     0x0105 p[12] DrLockStat_D_Actl */
+    uint8_t  key_flags;        /*  8     MZD_KEY_FLAG_* */
+    uint8_t  lamp_key_red;     /*  9     0x0105 p[5] Lamp_Key_Red_Cntrl (0..=3) */
+    uint8_t  escl_display;     /* 10     0x0105 p[6] ESCL_Display */
+    uint8_t  _pad;             /* 11     0 */
+    uint8_t  _reserved[8];     /* 12..20 zero-filled (future DSM summary) */
+};
+
+struct mzd_evt_body_lighting_wipers {
+    uint32_t valid_mask;         /*  0..4  MZD_BODY_VALID_* */
+    uint8_t  doors_ajar_mask;    /*  4     MZD_DOOR_AJAR_* (4 cabin doors only; no trunk/hood on Gen-1) */
+    uint8_t  turn_hazard_mask;   /*  5     MZD_TURN_HAZARD_* */
+    uint8_t  exterior_lamp_mask; /*  6     MZD_EXT_LAMP_* */
+    uint8_t  headlight_mode;     /*  7     0x0101 p[5] Warn_HeadLght_D_Actl */
+    uint8_t  rls_headlight_req;  /*  8     0x0101 p[10] Warn_RLS_HeadReq_D_Actl */
+    uint8_t  front_wiper_state;  /*  9     0x0101 p[12] Warn_FrntWipr_D_Actl */
+    uint8_t  rls_wiper_req;      /* 10     0x0101 p[13] Warn_RLS_WiperReq_D_Actl */
+    uint8_t  rear_wiper_active;  /* 11     0x0162 p[1] Warn_RearWiprLo_B_Rq */
+    uint8_t  washer_fluid_level; /* 12     0x0101 p[11] Warn_WshrLvl_D_Actl (0..=3) */
+    uint8_t  brake_fluid_level;  /* 13     0x0101 p[14] Warn_BrkFluidLvl_D_Actl (0..=3) */
+    uint8_t  oil_pressure_warn;  /* 14     0x0162 p[7] Warn_OilPrss_D_Actl */
+    uint8_t  _pad;               /* 15     0 */
+    uint8_t  _reserved[8];       /* 16..24 zero-filled */
+};
+
+struct mzd_evt_safety_adas {
+    uint32_t valid_mask;                /*  0..4  MZD_SAFETY_VALID_* */
+    uint8_t  occupant_flags;            /*  4     MZD_OCCUPANT_* */
+    uint8_t  rcm_ril_req;               /*  5     0x010D p[5] RIL_Req (0..=3) */
+    uint8_t  ocs_status;                /*  6     0x010D p[8] OCS_Status */
+    uint8_t  pad_ind;                   /*  7     0x010D p[7] PAD_Ind */
+    uint8_t  bsm_warn_left;             /*  8     0x0110 p[4] Warn_BSM_Warn_L */
+    uint8_t  bsm_warn_right;            /*  9     0x0110 p[3] Warn_BSM_Warn_R */
+    uint8_t  bsm_status;                /* 10     0x0110 p[5] Warn_BSM_Status (0..=3) */
+    uint8_t  rcta_status;               /* 11     0x0110 p[12] Warn_RCTA_Status (0..=3) */
+    uint8_t  bsm_rcta_flags;            /* 12     MZD_BSM_RCTA_* */
+    uint8_t  tpms_lamp;                 /* 13     0x0120 p[3] Warn_TPMSCtlLamp_D_Rq (0..=3; indirect ABS TPMS) */
+    uint8_t  tpms_display;              /* 14     0x0120 p[2] Warn_TPMSDis_D_Rq */
+    uint8_t  tpms_buzzer;               /* 15     0x0120 p[1] != 0 Warn_TPMSWarnBuzzer_B_Rq */
+    uint8_t  dsc_active_flags;          /* 16     MZD_DSC_ACTIVE_* */
+    uint8_t  abs_lamp;                  /* 17     0x0104 p[10] DrvAntiLckLamp_D_Rq (0..=7) */
+    uint8_t  slip_lamp;                 /* 18     0x0104 p[13] DrvSlipCtlLamp_D_Rq (0..=3) */
+    uint8_t  scbs_status;               /* 19     0x010C p[11] SCBS_Status */
+    uint8_t  adas_lamps_acc_ldw_hbc[3]; /* 20..23 0x010E p[1], p[2], p[3] */
+    uint8_t  adas_fault_flags;          /* 23     MZD_ADAS_FAULT_* */
+    uint8_t  _reserved[8];              /* 24..32 zero-filled */
+};
+
 struct mzd_evt_maintenance {
     uint32_t valid_mask;                  /*  0..4  MZD_MAINT_VALID_* */
     uint8_t  oil_deterioration_pct;       /*  4     oil life remaining 0..=100 (100=fresh, 0=due; 10*(raw-1) for raw 1..=11), 0xFF SNA */
@@ -1190,6 +1321,28 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, heading_mdeg) == 40, "gnss h
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, hdop_e2) == 44, "gnss hdop_e2 offset must be 44");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, fix_quality) == 46, "gnss fix_quality offset must be 46");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, satellites) == 47, "gnss satellites offset must be 47");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_keyless_driver) == 20, "mzd_evt_keyless_driver must be 20 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_keyless_driver) == 4, "mzd_evt_keyless_driver align must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_keyless_driver, engine_start_key) == 4, "keyless engine_start_key offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_keyless_driver, transmitter_no) == 6, "keyless transmitter_no offset must be 6");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_keyless_driver, key_flags) == 8, "keyless key_flags offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_keyless_driver, escl_display) == 10, "keyless escl_display offset must be 10");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_keyless_driver, _reserved) == 12, "keyless _reserved offset must be 12");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_body_lighting_wipers) == 24, "mzd_evt_body_lighting_wipers must be 24 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_body_lighting_wipers) == 4, "mzd_evt_body_lighting_wipers align must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_body_lighting_wipers, doors_ajar_mask) == 4, "body doors_ajar_mask offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_body_lighting_wipers, headlight_mode) == 7, "body headlight_mode offset must be 7");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_body_lighting_wipers, oil_pressure_warn) == 14, "body oil_pressure_warn offset must be 14");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_body_lighting_wipers, _reserved) == 16, "body _reserved offset must be 16");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_safety_adas) == 32, "mzd_evt_safety_adas must be 32 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_safety_adas) == 4, "mzd_evt_safety_adas align must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, occupant_flags) == 4, "safety occupant_flags offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, bsm_warn_left) == 8, "safety bsm_warn_left offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, tpms_lamp) == 13, "safety tpms_lamp offset must be 13");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, dsc_active_flags) == 16, "safety dsc_active_flags offset must be 16");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, adas_lamps_acc_ldw_hbc) == 20, "safety adas_lamps offset must be 20");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, adas_fault_flags) == 23, "safety adas_fault_flags offset must be 23");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, _reserved) == 24, "safety _reserved offset must be 24");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_energy_economy) == 48, "mzd_evt_energy_economy must be 48 bytes");
 MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_energy_economy) == 4, "mzd_evt_energy_economy align must be 4");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, odo_pulse_total) == 4, "eem odo_pulse_total offset must be 4");

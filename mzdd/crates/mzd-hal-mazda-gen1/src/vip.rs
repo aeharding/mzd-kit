@@ -4,9 +4,23 @@
 //! and `HwBusCommand` <-> `VipMessage` translation for Mazda Connect Gen-1.
 
 use mzd_protocol::{
-    AudioEqParam, AudioStream, CarKey, IgnitionState, MaintenanceActionKind, MzdInputEvent,
-    PowertrainTelemetry, RadioBand, RotaryId, VehicleGear, MAX_PLAUSIBLE_BATTERY_MV,
-    MIN_PLAUSIBLE_BATTERY_MV,
+    AudioEqParam, AudioStream, BodyLightingWipersEvent, CarKey, IgnitionState, KeylessDriverEvent,
+    MaintenanceActionKind, MzdInputEvent, PowertrainTelemetry, RadioBand, RotaryId,
+    SafetyAdasEvent, VehicleGear, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP,
+    ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
+    ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS,
+    BODY_VALID_STOP_HAZARD, BSM_RCTA_BSM_BUZZER, BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT,
+    BSM_RCTA_OFF, BSM_RCTA_RIGHT, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT,
+    DOOR_AJAR_REAR_RIGHT, DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ,
+    DSC_ACTIVE_DSC, DSC_ACTIVE_TCS, EXT_LAMP_FRONT_FOG, EXT_LAMP_HEADLIGHT_FAULT,
+    EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP, KEYLESS_START_KEY_UNSEEN,
+    KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KEY_FLAG_BATTERY_LOW, KEY_FLAG_BUZZER,
+    KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEY_FLAG_POWER_NOT_OFF, KEY_FLAG_SYSTEM_CHECK,
+    MAX_PLAUSIBLE_BATTERY_MV, MIN_PLAUSIBLE_BATTERY_MV, OCCUPANT_AIRBAG_WARN,
+    OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, OCCUPANT_CRASH_FUEL_CUTOFF,
+    OCCUPANT_DEPLOY_FRONT, OCCUPANT_DEPLOY_REAR, SAFETY_VALID_BSM, SAFETY_VALID_CCM,
+    SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE,
+    SAFETY_VALID_TPMS, TURN_HAZARD_ESS, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT,
 };
 use mzdd_core::audio::AMP_MAX_VOLUME;
 use mzdd_core::bus::{
@@ -62,8 +76,15 @@ pub const MSG_CAN_DAY_MODE: u16 = 0x00e0;
 pub const MSG_SAFE_SHUTDOWN: u16 = 0x00e1;
 pub const MSG_CAN_IGNITION: u16 = 0x00e2;
 pub const MSG_WHEEL_SPEED: u16 = 0x0100;
+pub const MSG_WIPER_LIGHTS_TURN_STATUS: u16 = 0x0101;
+pub const MSG_DSC_CONTROL_STATUS: u16 = 0x0104;
+pub const MSG_KEYLESS_CONTROL_STATUS: u16 = 0x0105;
 pub const MSG_POWERTRAIN_DATA: u16 = 0x0107;
 pub const MSG_EATC_SIS_GROUP: u16 = 0x0108;
+pub const MSG_SCBS_CONTROL_STATUS: u16 = 0x010c;
+pub const MSG_RCM_AIRBAG_SEATBELT_STATUS: u16 = 0x010d;
+pub const MSG_SMART_BRAKE_SYSTEM_STATUS: u16 = 0x010e;
+pub const MSG_BSM_BLIND_SPOT_STATUS: u16 = 0x0110;
 pub const MSG_REGEN_CONTROL: u16 = 0x0112;
 pub const MSG_HUD_TILT_STATUS: u16 = 0x0115;
 pub const MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
@@ -71,7 +92,9 @@ pub const MSG_EPAS_CONTROL: u16 = 0x0119;
 pub const MSG_TRANS_GEAR_ENGINE_INFO: u16 = 0x011a;
 pub const MSG_HEC_MULTI_SWITCH_FUEL: u16 = 0x011b;
 pub const MSG_EATC_ENGINE_INFO: u16 = 0x011e;
+pub const MSG_TPMS_LAMP_CONTROL: u16 = 0x0120;
 pub const MSG_ENGINE_CONF: u16 = 0x0121;
+pub const MSG_GATEWAY_INFORMATION_1: u16 = 0x0122;
 pub const MSG_GCC_TELEMETRY: u16 = 0x0123;
 pub const MSG_HEC_DISP_CONFIG: u16 = 0x0124;
 pub const MSG_FSC2_CUSTOMIZE_TX: u16 = 0x0127;
@@ -91,6 +114,7 @@ pub const MSG_VBS_READY: u16 = 0x0144;
 pub const MSG_HUD_NAV_DISPLAY: u16 = 0x0145;
 pub const MSG_IELOOP_BARS: u16 = 0x0147;
 pub const MSG_IELOOP_TOTALS: u16 = 0x0149;
+pub const MSG_CCM_INFORMATION: u16 = 0x0151;
 pub const MSG_DCDC_CONTROL: u16 = 0x0153;
 pub const MSG_HUD_LANE_TSR: u16 = 0x0156;
 pub const MSG_PCM_WARNING_STATUS_2: u16 = 0x0157;
@@ -98,8 +122,10 @@ pub const MSG_SISS_GROUP: u16 = 0x0159;
 pub const MSG_ENGINE_VEHICLE_THROTTLE: u16 = 0x015b;
 pub const MSG_SPI_COMM_READY: u16 = 0x0160;
 pub const MSG_HUD_BRIGHTNESS_STATUS: u16 = 0x0161;
+pub const MSG_FBCM_INFO_GROUP: u16 = 0x0162;
 pub const MSG_HEC_CUSTOMISED_2: u16 = 0x016e;
 pub const MSG_IDM_CYL_STATE: u16 = 0x0175;
+pub const MSG_SMART_KEYLESS_KEY_ID: u16 = 0x0176;
 pub const MSG_HUD_CALIBRATION_STATUS: u16 = 0x0177;
 pub const MSG_HUD_AUTO_BRIGHT_STATUS: u16 = 0x0178;
 pub const MSG_IELOOP_FLOW: u16 = 0x0179;
@@ -1919,6 +1945,355 @@ impl PcmWarningStatus2Frame {
     }
 }
 
+/// Validates a single-byte PID mask (`payload[0]`) with slot 0 (`bit 0`) set and the 2-byte
+/// continuation bit (`0x80`) clear, used by bulk single-slot Public CAN frames (`0x0101` `0x0F`,
+/// `0x0151` `0x7F`).
+#[inline]
+fn validate_slot0_1b_mask(payload: &[u8], min_len: usize) -> bool {
+    payload.len() >= min_len && (payload[0] & 0x80) == 0 && (payload[0] & 0x01) != 0
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0105` (`KeyLessControl_Status`, `14 B`, `p[0] == 0x01`).
+pub fn decode_keyless_control_status(payload: &[u8]) -> Option<KeylessDriverEvent> {
+    if payload.len() < 14 || payload[0] != 0x01 {
+        return None;
+    }
+    let mut key_flags = 0u8;
+    if payload[4] != 0 {
+        key_flags |= KEY_FLAG_GREEN;
+    }
+    if payload[9] != 0 {
+        key_flags |= KEY_FLAG_BATTERY_LOW;
+    }
+    if payload[10] != 0 {
+        key_flags |= KEY_FLAG_NOT_FOUND;
+    }
+    if payload[8] != 0 {
+        key_flags |= KEY_FLAG_POWER_NOT_OFF;
+    }
+    if payload[3] != 0 {
+        key_flags |= KEY_FLAG_BUZZER;
+    }
+    if payload[13] != 0 {
+        key_flags |= KEY_FLAG_SYSTEM_CHECK;
+    }
+    Some(KeylessDriverEvent {
+        valid_mask: KEYLESS_VALID_STATUS,
+        engine_start_key: KEYLESS_START_KEY_UNSEEN,
+        transmitter_no: payload[11],
+        door_lock_state: payload[12],
+        key_flags,
+        lamp_key_red: payload[5],
+        escl_display: payload[6],
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0176` (`SmartKeyless_Status` `Eng_StartKey`, `2 B`, `p[0] == 0x01`).
+///
+/// Maps `0 = Unknown`, `1..=5 = Driver 1..=5`, and clamps any value `> 5` to `0`.
+pub fn decode_smart_keyless_key_id(payload: &[u8]) -> Option<KeylessDriverEvent> {
+    if payload.len() < 2 || payload[0] != 0x01 {
+        return None;
+    }
+    let start_key = if payload[1] <= 5 {
+        u16::from(payload[1])
+    } else {
+        0
+    };
+    Some(KeylessDriverEvent {
+        valid_mask: KEYLESS_VALID_START_KEY,
+        engine_start_key: start_key,
+        ..KeylessDriverEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0122` (`GatewayInformation1`, `6 B`, `p[0] == 0x01`).
+///
+/// Door byte order: `p[1]` Rear-Right, `p[2]` Rear-Left, `p[3]` Front-Passenger,
+/// `p[4]` Front-Driver, `p[5]` Rear Fog indicator. Trunk/hood ajar are not exposed on Gen-1 VIP.
+pub fn decode_gateway_information_1(payload: &[u8]) -> Option<BodyLightingWipersEvent> {
+    if payload.len() < 6 || payload[0] != 0x01 {
+        return None;
+    }
+    let mut doors = 0u8;
+    if payload[4] != 0 {
+        doors |= DOOR_AJAR_DRIVER;
+    }
+    if payload[3] != 0 {
+        doors |= DOOR_AJAR_PASSENGER;
+    }
+    if payload[2] != 0 {
+        doors |= DOOR_AJAR_REAR_LEFT;
+    }
+    if payload[1] != 0 {
+        doors |= DOOR_AJAR_REAR_RIGHT;
+    }
+    let ext_lamps = if payload[5] != 0 {
+        EXT_LAMP_REAR_FOG
+    } else {
+        0
+    };
+    Some(BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_DOORS,
+        doors_ajar_mask: doors,
+        exterior_lamp_mask: ext_lamps,
+        ..BodyLightingWipersEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0101` (`WiperControl_Status`, `15 B`, bulk `p[0] = 0x0F`).
+pub fn decode_wiper_lights_turn_status(payload: &[u8]) -> Option<BodyLightingWipersEvent> {
+    if !validate_slot0_1b_mask(payload, 15) {
+        return None;
+    }
+    let mut turn_hazard = 0u8;
+    if payload[2] != 0 {
+        turn_hazard |= TURN_HAZARD_LEFT;
+    }
+    if payload[1] != 0 {
+        turn_hazard |= TURN_HAZARD_RIGHT;
+    }
+    if payload[3] != 0 {
+        turn_hazard |= TURN_HAZARD_ESS;
+    }
+    let mut ext_lamps = 0u8;
+    if payload[8] != 0 {
+        ext_lamps |= EXT_LAMP_PARK;
+    }
+    if payload[4] != 0 {
+        ext_lamps |= EXT_LAMP_HIGH_BEAM;
+    }
+    if payload[6] != 0 {
+        ext_lamps |= EXT_LAMP_FRONT_FOG;
+    }
+    if payload[7] != 0 {
+        ext_lamps |= EXT_LAMP_REAR_FOG;
+    }
+    Some(BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_LIGHTS_WIPERS,
+        turn_hazard_mask: turn_hazard,
+        exterior_lamp_mask: ext_lamps,
+        headlight_mode: payload[5],
+        rls_headlight_req: payload[10],
+        front_wiper_state: payload[12],
+        rls_wiper_req: payload[13],
+        washer_fluid_level: payload[11],
+        brake_fluid_level: payload[14],
+        ..BodyLightingWipersEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0120` (`TPMSLamp_Control`, `7 B`, `p[0] == 0x01`).
+///
+/// Produces both the body hazard/stop-lamp delta (`BODY_VALID_STOP_HAZARD`) and the indirect ABS
+/// TPMS warning delta (`SAFETY_VALID_TPMS`).
+pub fn decode_tpms_lamp_control(
+    payload: &[u8],
+) -> Option<(BodyLightingWipersEvent, SafetyAdasEvent)> {
+    if payload.len() < 7 || payload[0] != 0x01 {
+        return None;
+    }
+    let body = BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_STOP_HAZARD,
+        turn_hazard_mask: if payload[5] != 0 {
+            TURN_HAZARD_HAZARD
+        } else {
+            0
+        },
+        exterior_lamp_mask: if payload[6] != 0 { EXT_LAMP_STOP } else { 0 },
+        ..BodyLightingWipersEvent::default()
+    };
+    let safety = SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_TPMS,
+        tpms_buzzer: u8::from(payload[1] != 0),
+        tpms_display: payload[2],
+        tpms_lamp: payload[3],
+        ..SafetyAdasEvent::default()
+    };
+    Some((body, safety))
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0162` (`FBCM_InfoGroup`, `9 B`, `p[0] == 0x01`).
+pub fn decode_fbcm_info_group(payload: &[u8]) -> Option<BodyLightingWipersEvent> {
+    if payload.len() < 9 || payload[0] != 0x01 {
+        return None;
+    }
+    Some(BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_FBCM,
+        exterior_lamp_mask: if payload[8] != 0 {
+            EXT_LAMP_HEADLIGHT_FAULT
+        } else {
+            0
+        },
+        rear_wiper_active: u8::from(payload[1] != 0),
+        oil_pressure_warn: payload[7],
+        ..BodyLightingWipersEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x010D` (`RCM_Control_Status`, `11 B`, `p[0] == 0x01`).
+///
+/// `OCCUPANT_CRASH_FUEL_CUTOFF` is asserted strictly when `payload[1] == 0x0A` (`6` is normal).
+pub fn decode_rcm_airbag_seatbelt_status(payload: &[u8]) -> Option<SafetyAdasEvent> {
+    if payload.len() < 11 || payload[0] != 0x01 {
+        return None;
+    }
+    let mut occ = 0u8;
+    if payload[9] != 0 {
+        occ |= OCCUPANT_BUCKLE_DRIVER;
+    }
+    if payload[10] != 0 {
+        occ |= OCCUPANT_BUCKLE_PASSENGER;
+    }
+    if payload[6] != 0 {
+        occ |= OCCUPANT_AIRBAG_WARN;
+    }
+    if payload[1] == 0x0A {
+        occ |= OCCUPANT_CRASH_FUEL_CUTOFF;
+    }
+    if payload[3] != 0 {
+        occ |= OCCUPANT_DEPLOY_FRONT;
+    }
+    if payload[4] != 0 {
+        occ |= OCCUPANT_DEPLOY_REAR;
+    }
+    Some(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_RCM,
+        occupant_flags: occ,
+        rcm_ril_req: payload[5],
+        pad_ind: payload[7],
+        ocs_status: payload[8],
+        ..SafetyAdasEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0110` (`BSM_Control`, `14 B`, `p[0] == 0x01`).
+pub fn decode_bsm_blind_spot_status(payload: &[u8]) -> Option<SafetyAdasEvent> {
+    if payload.len() < 14 || payload[0] != 0x01 {
+        return None;
+    }
+    let mut flags = 0u8;
+    if payload[1] != 0 {
+        flags |= BSM_RCTA_BSM_BUZZER;
+    }
+    if payload[2] != 0 {
+        flags |= BSM_RCTA_BSM_OFF;
+    }
+    if payload[8] != 0 || payload[9] != 0 {
+        flags |= BSM_RCTA_LEFT;
+    }
+    if payload[6] != 0 || payload[7] != 0 {
+        flags |= BSM_RCTA_RIGHT;
+    }
+    if payload[10] != 0 {
+        flags |= BSM_RCTA_BUZZER;
+    }
+    if payload[11] != 0 {
+        flags |= BSM_RCTA_OFF;
+    }
+    Some(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_BSM,
+        bsm_warn_right: payload[3],
+        bsm_warn_left: payload[4],
+        bsm_status: payload[5],
+        rcta_status: payload[12],
+        bsm_rcta_flags: flags,
+        ..SafetyAdasEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0104` (`DSCControl_Status`, `14 B`, `p[0] == 0x01`).
+pub fn decode_dsc_control_status(payload: &[u8]) -> Option<SafetyAdasEvent> {
+    if payload.len() < 14 || payload[0] != 0x01 {
+        return None;
+    }
+    let mut flags = 0u8;
+    if payload[1] != 0 {
+        flags |= DSC_ACTIVE_ABS;
+    }
+    if payload[2] != 0 {
+        flags |= DSC_ACTIVE_BRAKE_ASSIST;
+    }
+    if payload[3] != 0 {
+        flags |= DSC_ACTIVE_DSC;
+    }
+    if payload[5] != 0 {
+        flags |= DSC_ACTIVE_TCS;
+    }
+    if payload[11] != 0 {
+        flags |= DSC_ACTIVE_BRAKE_LAMP_REQ;
+    }
+    Some(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_DSC,
+        dsc_active_flags: flags,
+        abs_lamp: payload[10],
+        slip_lamp: payload[13],
+        ..SafetyAdasEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x010C` (`SCBS_Control`, `12 B`, `p[0] == 0x01`).
+pub fn decode_scbs_control_status(payload: &[u8]) -> Option<SafetyAdasEvent> {
+    if payload.len() < 12 || payload[0] != 0x01 {
+        return None;
+    }
+    let mut faults = 0u8;
+    if payload[3] != 0 {
+        faults |= ADAS_FAULT_SCBS_UNAVAIL;
+    }
+    if payload[2] != 0 {
+        faults |= ADAS_FAULT_SCBS_BLOCKED;
+    }
+    if payload[10] != 0 {
+        faults |= ADAS_FAULT_CAM_OVERTEMP;
+    }
+    Some(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_SCBS,
+        scbs_status: payload[11],
+        adas_fault_flags: faults,
+        ..SafetyAdasEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x010E` (`SmartBrake_System`, `15 B`, `p[0] == 0x01`).
+pub fn decode_smart_brake_system_status(payload: &[u8]) -> Option<SafetyAdasEvent> {
+    if payload.len() < 15 || payload[0] != 0x01 {
+        return None;
+    }
+    let mut faults = 0u8;
+    if payload[13] != 0 {
+        faults |= ADAS_FAULT_ACC_FAIL;
+    }
+    if payload[14] != 0 {
+        faults |= ADAS_FAULT_PCS_FAIL;
+    }
+    Some(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_SMARTBRAKE,
+        adas_lamps_acc_ldw_hbc: [payload[1], payload[2], payload[3]],
+        adas_fault_flags: faults,
+        ..SafetyAdasEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0151` (`CCM_Information`, `9 B`, bulk `p[0] = 0x7F`).
+pub fn decode_ccm_information(payload: &[u8]) -> Option<SafetyAdasEvent> {
+    if !validate_slot0_1b_mask(payload, 9) {
+        return None;
+    }
+    let mut faults = 0u8;
+    if payload[5] != 0 {
+        faults |= ADAS_FAULT_RADAR_BLOCKED;
+    }
+    if payload[2] != 0 {
+        faults |= ADAS_FAULT_DRSS_FAIL;
+    }
+    Some(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_CCM,
+        adas_fault_flags: faults,
+        ..SafetyAdasEvent::default()
+    })
+}
+
 /// Decoded Mazda Gen-1 Public CAN `0x0143` (`MSG_CLUSTER_WARNINGS`, 2B cont mask `ff 0f`, 13 B).
 ///
 /// Extracts `MntSwtch_B_Actl` (`payload[3]` on full mask `ff 0f` = `0x07FF`, 11 × 1 B fields).
@@ -2704,6 +3079,67 @@ impl VipLinkState {
                         maint_wrench_active: Some(cw.maint_wrench_active),
                         ..MaintBusDelta::default()
                     }));
+                }
+            }
+            MSG_WIPER_LIGHTS_TURN_STATUS => {
+                if let Some(body) = decode_wiper_lights_turn_status(p) {
+                    out.push(HwBusEvent::BodyLightingWipersUpdate(body));
+                }
+            }
+            MSG_DSC_CONTROL_STATUS => {
+                if let Some(safety) = decode_dsc_control_status(p) {
+                    out.push(HwBusEvent::SafetyAdasUpdate(safety));
+                }
+            }
+            MSG_KEYLESS_CONTROL_STATUS => {
+                if let Some(k) = decode_keyless_control_status(p) {
+                    out.push(HwBusEvent::KeylessDriverUpdate(k));
+                }
+            }
+            MSG_SCBS_CONTROL_STATUS => {
+                if let Some(safety) = decode_scbs_control_status(p) {
+                    out.push(HwBusEvent::SafetyAdasUpdate(safety));
+                }
+            }
+            MSG_RCM_AIRBAG_SEATBELT_STATUS => {
+                if let Some(safety) = decode_rcm_airbag_seatbelt_status(p) {
+                    out.push(HwBusEvent::SafetyAdasUpdate(safety));
+                }
+            }
+            MSG_SMART_BRAKE_SYSTEM_STATUS => {
+                if let Some(safety) = decode_smart_brake_system_status(p) {
+                    out.push(HwBusEvent::SafetyAdasUpdate(safety));
+                }
+            }
+            MSG_BSM_BLIND_SPOT_STATUS => {
+                if let Some(safety) = decode_bsm_blind_spot_status(p) {
+                    out.push(HwBusEvent::SafetyAdasUpdate(safety));
+                }
+            }
+            MSG_TPMS_LAMP_CONTROL => {
+                if let Some((body, safety)) = decode_tpms_lamp_control(p) {
+                    out.push(HwBusEvent::BodyLightingWipersUpdate(body));
+                    out.push(HwBusEvent::SafetyAdasUpdate(safety));
+                }
+            }
+            MSG_GATEWAY_INFORMATION_1 => {
+                if let Some(body) = decode_gateway_information_1(p) {
+                    out.push(HwBusEvent::BodyLightingWipersUpdate(body));
+                }
+            }
+            MSG_CCM_INFORMATION => {
+                if let Some(safety) = decode_ccm_information(p) {
+                    out.push(HwBusEvent::SafetyAdasUpdate(safety));
+                }
+            }
+            MSG_FBCM_INFO_GROUP => {
+                if let Some(body) = decode_fbcm_info_group(p) {
+                    out.push(HwBusEvent::BodyLightingWipersUpdate(body));
+                }
+            }
+            MSG_SMART_KEYLESS_KEY_ID => {
+                if let Some(k) = decode_smart_keyless_key_id(p) {
+                    out.push(HwBusEvent::KeylessDriverUpdate(k));
                 }
             }
             MSG_IELOOP_BARS => {
@@ -7711,5 +8147,335 @@ mod tests {
         assert_ne!(e4.valid_mask & EEM_VALID_IELOOP_WARN, 0);
         assert_eq!(e4.regen_ctl_stat, 2);
         assert_eq!(e4.cap_soc_pct_warn, 0x4a);
+    }
+
+    #[test]
+    fn real_car_corpus_golden_replay_keyless_body_and_safety_decoders() {
+        use mzd_protocol::{HalEvent, GUEST_CAP_EXTENDED_TELEMETRY};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        let mut link = VipLinkState::default();
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+
+        // Real-car 0x0105 (14 B): Key_Green_Cntrl (p[4]=1), then ESCL_Display (p[6]=3).
+        let f_0105_green: [u8; 14] = [0x01, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let f_0105_escl: [u8; 14] = [0x01, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0];
+        let evs = link.handle_rx(
+            VipMessage::new(MSG_KEYLESS_CONTROL_STATUS, &f_0105_green),
+            100,
+        );
+        let out = eng.on_bus_events(&evs, 100);
+        let k1 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::KeylessAndDriver(v) => Some(*v),
+                _ => None,
+            })
+            .expect("0x0105 green frame emits EvtKeylessAndDriver");
+        assert!(k1.is_key_green());
+        assert!(!k1.is_key_battery_low());
+        assert!(!k1.is_key_not_found());
+        assert_eq!(k1.driver_id(), None);
+        assert_eq!(k1.engine_start_key, KEYLESS_START_KEY_UNSEEN);
+
+        let evs = link.handle_rx(
+            VipMessage::new(MSG_KEYLESS_CONTROL_STATUS, &f_0105_escl),
+            110,
+        );
+        let out = eng.on_bus_events(&evs, 110);
+        let k2 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::KeylessAndDriver(v) => Some(*v),
+                _ => None,
+            })
+            .expect("0x0105 ESCL transition emits EvtKeylessAndDriver");
+        assert!(!k2.is_key_green());
+        assert_eq!(k2.escl_display, 3);
+
+        // Statically decoded 0x0176 (2 B): Driver 3 valid, value > 5 clamped to 0 (Unknown).
+        let evs = link.handle_rx(
+            VipMessage::new(MSG_SMART_KEYLESS_KEY_ID, &[0x01, 0x03]),
+            120,
+        );
+        let out = eng.on_bus_events(&evs, 120);
+        let k3 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::KeylessAndDriver(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(k3.engine_start_key, 3);
+        assert_eq!(k3.driver_id(), Some(3));
+        assert_eq!(k3.escl_display, 3);
+
+        let evs = link.handle_rx(
+            VipMessage::new(MSG_SMART_KEYLESS_KEY_ID, &[0x01, 0x07]),
+            130,
+        );
+        let out = eng.on_bus_events(&evs, 130);
+        let k4 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::KeylessAndDriver(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(k4.engine_start_key, 0);
+        assert_eq!(k4.driver_id(), None);
+
+        // Real-car 0x0122 (6 B): Front Passenger door ajar (p[3]=1), plus explicit 4-door bit order check.
+        let f_0122_psngr: [u8; 6] = [0x01, 0x00, 0x00, 0x01, 0x00, 0x00];
+        let evs = link.handle_rx(
+            VipMessage::new(MSG_GATEWAY_INFORMATION_1, &f_0122_psngr),
+            200,
+        );
+        let out = eng.on_bus_events(&evs, 200);
+        let b1 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert!(b1.any_door_ajar());
+        assert!(b1.passenger_door_ajar());
+        assert!(!b1.driver_door_ajar());
+        assert!(!b1.rear_left_door_ajar());
+        assert!(!b1.rear_right_door_ajar());
+
+        let d_rr = decode_gateway_information_1(&[0x01, 1, 0, 0, 0, 0]).unwrap();
+        assert!(d_rr.rear_right_door_ajar() && !d_rr.rear_left_door_ajar());
+        let d_rl = decode_gateway_information_1(&[0x01, 0, 1, 0, 0, 0]).unwrap();
+        assert!(d_rl.rear_left_door_ajar() && !d_rl.driver_door_ajar());
+        let d_drv = decode_gateway_information_1(&[0x01, 0, 0, 0, 1, 1]).unwrap();
+        assert!(d_drv.driver_door_ajar());
+        assert_ne!(d_drv.exterior_lamp_mask & EXT_LAMP_REAR_FOG, 0);
+
+        // Real-car 0x0101 (15 B, mask=0x0F): left turn + headlight=3 + park=1 + front fog=1 + rls=3.
+        let f_0101_live: [u8; 15] = [
+            0x0f, 0x00, 0x01, 0x00, 0x00, 0x03, 0x01, 0x00, 0x01, 0x01, 0x03, 0x00, 0x01, 0x00,
+            0x00,
+        ];
+        let evs = link.handle_rx(
+            VipMessage::new(MSG_WIPER_LIGHTS_TURN_STATUS, &f_0101_live),
+            210,
+        );
+        let out = eng.on_bus_events(&evs, 210);
+        let b2 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert!(b2.passenger_door_ajar());
+        assert_ne!(b2.turn_hazard_mask & TURN_HAZARD_LEFT, 0);
+        assert_eq!(b2.turn_hazard_mask & TURN_HAZARD_RIGHT, 0);
+        assert_eq!(b2.headlight_mode, 3);
+        assert_eq!(b2.rls_headlight_req, 3);
+        assert_ne!(b2.exterior_lamp_mask & EXT_LAMP_PARK, 0);
+        assert_ne!(b2.exterior_lamp_mask & EXT_LAMP_FRONT_FOG, 0);
+        assert!(b2.is_front_wiper_active());
+
+        // Real-car 0x0120 (7 B): stop lamp ON (p[6]=1) + indirect TPMS idle, then indirect TPMS warning.
+        let f_0120_stop: [u8; 7] = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let evs = link.handle_rx(VipMessage::new(MSG_TPMS_LAMP_CONTROL, &f_0120_stop), 220);
+        assert_eq!(evs.len(), 2, "0x0120 must emit both Body and Safety deltas");
+        let out = eng.on_bus_events(&evs, 220);
+        let b3 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert!(b3.is_brake_lamp_on());
+        assert!(!b3.is_hazard_active());
+        let s1 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!s1.is_tpms_warning());
+
+        let (_, tpms_warn) =
+            decode_tpms_lamp_control(&[0x01, 0x01, 0x02, 0x01, 0x00, 0x01, 0x00]).unwrap();
+        assert!(tpms_warn.is_tpms_warning());
+        assert_eq!(tpms_warn.tpms_buzzer, 1);
+        assert_eq!(tpms_warn.tpms_display, 2);
+        assert_eq!(tpms_warn.tpms_lamp, 1);
+
+        // Real-car 0x0162 (9 B): healthy idle + rear wiper/oil/headlight fault check.
+        let f_0162_idle: [u8; 9] = [0x01, 0, 0, 0, 0, 0, 0, 0, 0];
+        let evs = link.handle_rx(VipMessage::new(MSG_FBCM_INFO_GROUP, &f_0162_idle), 230);
+        let out = eng.on_bus_events(&evs, 230);
+        let b4 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(b4.valid_mask & BODY_VALID_FBCM, 0);
+        assert_eq!(b4.rear_wiper_active, 0);
+        assert_eq!(b4.oil_pressure_warn, 0);
+
+        let fbcm_fault = decode_fbcm_info_group(&[0x01, 1, 0, 0, 0, 0, 0, 2, 1]).unwrap();
+        assert_eq!(fbcm_fault.rear_wiper_active, 1);
+        assert_eq!(fbcm_fault.oil_pressure_warn, 2);
+        assert_ne!(fbcm_fault.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT, 0);
+
+        // Real-car 0x010D (11 B): unbuckled -> buckled (p[9]=1, p[7]=4, p[8]=2), plus 0x0A crash trigger!
+        let f_010d_unbuckled: [u8; 11] = [0x01, 0x06, 0x01, 0, 0, 0, 0, 0x02, 0x01, 0x00, 0x00];
+        let f_010d_buckled: [u8; 11] = [0x01, 0x06, 0x01, 0, 0, 0, 0, 0x04, 0x02, 0x01, 0x00];
+        let evs = link.handle_rx(
+            VipMessage::new(MSG_RCM_AIRBAG_SEATBELT_STATUS, &f_010d_unbuckled),
+            300,
+        );
+        let out = eng.on_bus_events(&evs, 300);
+        let s_rcm0 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(s_rcm0.driver_seatbelt_buckled(), Some(false));
+        assert_eq!(s_rcm0.passenger_seatbelt_buckled(), Some(false));
+        assert_eq!(s_rcm0.pad_ind, 2);
+        assert_eq!(s_rcm0.ocs_status, 1);
+        assert_eq!(s_rcm0.occupant_flags & OCCUPANT_CRASH_FUEL_CUTOFF, 0);
+        assert!(!s_rcm0.is_airbag_warning());
+
+        let evs = link.handle_rx(
+            VipMessage::new(MSG_RCM_AIRBAG_SEATBELT_STATUS, &f_010d_buckled),
+            310,
+        );
+        let out = eng.on_bus_events(&evs, 310);
+        let s_rcm1 = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(s_rcm1.driver_seatbelt_buckled(), Some(true));
+        assert_eq!(s_rcm1.pad_ind, 4);
+        assert_eq!(s_rcm1.ocs_status, 2);
+
+        let crash = decode_rcm_airbag_seatbelt_status(&[
+            0x01, 0x0a, 0x00, 0x01, 0x00, 0x01, 0x01, 0x02, 0x01, 0x01, 0x01,
+        ])
+        .unwrap();
+        assert_ne!(crash.occupant_flags & OCCUPANT_CRASH_FUEL_CUTOFF, 0);
+        assert_ne!(crash.occupant_flags & OCCUPANT_DEPLOY_FRONT, 0);
+        assert!(crash.is_airbag_warning());
+        assert_eq!(crash.passenger_seatbelt_buckled(), Some(true));
+
+        // Real-car 0x0110 (14 B): left BSM alert (p[4]=1, bsm_status=2, rcta_status=1).
+        let f_0110_bsm_l: [u8; 14] = [0x01, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 1, 0];
+        let evs = link.handle_rx(
+            VipMessage::new(MSG_BSM_BLIND_SPOT_STATUS, &f_0110_bsm_l),
+            320,
+        );
+        let out = eng.on_bus_events(&evs, 320);
+        let s_bsm = out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert!(s_bsm.is_bsm_left_alert());
+        assert!(!s_bsm.is_bsm_right_alert());
+        assert_eq!(s_bsm.bsm_status, 2);
+        assert_eq!(s_bsm.rcta_status, 1);
+
+        // Real-car 0x0104 (14 B), 0x010C (12 B), 0x010E (15 B), 0x0151 (9 B, mask=0x7F).
+        let f_0104_idle: [u8; 14] = [0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let f_010c_overtemp: [u8; 12] = [0x01, 0, 0, 0, 0, 1, 0x7f, 3, 0, 0, 1, 1];
+        let f_010e_hbc: [u8; 15] = [0x01, 0, 0, 1, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0];
+        let f_0151_idle: [u8; 9] = [0x7f, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (id, bytes) in [
+            (MSG_DSC_CONTROL_STATUS, &f_0104_idle[..]),
+            (MSG_SCBS_CONTROL_STATUS, &f_010c_overtemp[..]),
+            (MSG_SMART_BRAKE_SYSTEM_STATUS, &f_010e_hbc[..]),
+            (MSG_CCM_INFORMATION, &f_0151_idle[..]),
+        ] {
+            let evs = link.handle_rx(VipMessage::new(id, bytes), 330);
+            let _ = eng.on_bus_events(&evs, 330);
+        }
+        let (_, ready_out) = eng.handle_command(
+            mzd_protocol::HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            340,
+        );
+        let final_safety = ready_out
+            .unicast_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            final_safety.valid_mask,
+            SAFETY_VALID_RCM
+                | SAFETY_VALID_BSM
+                | SAFETY_VALID_TPMS
+                | SAFETY_VALID_DSC
+                | SAFETY_VALID_SCBS
+                | SAFETY_VALID_SMARTBRAKE
+                | SAFETY_VALID_CCM
+        );
+        assert_eq!(final_safety.scbs_status, 1);
+        assert_ne!(final_safety.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+        assert_eq!(final_safety.adas_lamps_acc_ldw_hbc, [0, 0, 1]);
+
+        let ccm_fault = decode_ccm_information(&[0x7f, 0, 1, 0, 0, 1, 0, 0, 0]).unwrap();
+        assert_eq!(
+            ccm_fault.adas_fault_flags,
+            ADAS_FAULT_DRSS_FAIL | ADAS_FAULT_RADAR_BLOCKED
+        );
+
+        // Truncated & malformed-mask frames MUST fail closed (None / 0 events)!
+        assert!(decode_keyless_control_status(&[0x01; 13]).is_none());
+        assert!(decode_keyless_control_status(&[0x02; 14]).is_none());
+        assert!(decode_smart_keyless_key_id(&[0x01]).is_none());
+        assert!(decode_smart_keyless_key_id(&[0x00, 0x01]).is_none());
+        assert!(decode_gateway_information_1(&[0x01; 5]).is_none());
+        assert!(decode_gateway_information_1(&[0x81; 6]).is_none());
+        assert!(decode_wiper_lights_turn_status(&[0x0f; 14]).is_none());
+        assert!(decode_wiper_lights_turn_status(&[0x00; 15]).is_none());
+        assert!(decode_wiper_lights_turn_status(&[0x8f; 15]).is_none());
+        assert!(decode_tpms_lamp_control(&[0x01; 6]).is_none());
+        assert!(decode_fbcm_info_group(&[0x01; 8]).is_none());
+        assert!(decode_rcm_airbag_seatbelt_status(&[0x01; 10]).is_none());
+        assert!(decode_bsm_blind_spot_status(&[0x01; 13]).is_none());
+        assert!(decode_dsc_control_status(&[0x01; 13]).is_none());
+        assert!(decode_scbs_control_status(&[0x01; 11]).is_none());
+        assert!(decode_smart_brake_system_status(&[0x01; 14]).is_none());
+        assert!(decode_ccm_information(&[0x7f; 8]).is_none());
+        assert!(decode_ccm_information(&[0x80; 9]).is_none());
     }
 }

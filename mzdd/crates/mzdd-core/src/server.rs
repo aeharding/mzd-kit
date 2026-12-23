@@ -2049,6 +2049,78 @@ mod tests {
         srv.dispatch_outputs(&mut post_opt_out);
         assert_eq!(w28.try_recv().unwrap(), None);
 
+        // 5. Keyless (0x0019), Body (0x001A), and Safety (0x001B) obey the exact same
+        //    GUEST_CAP_EXTENDED_TELEMETRY unicast-replay & live-broadcast gating!
+        use mzd_protocol::{
+            BodyLightingWipersEvent, KeylessDriverEvent, SafetyAdasEvent, BODY_VALID_DOORS,
+            DOOR_AJAR_DRIVER, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN, OCCUPANT_BUCKLE_DRIVER,
+            SAFETY_VALID_RCM,
+        };
+        let mut seed_kbs = srv.engine.on_bus_events(
+            &[
+                crate::bus::HwBusEvent::KeylessDriverUpdate(KeylessDriverEvent {
+                    valid_mask: KEYLESS_VALID_STATUS,
+                    key_flags: KEY_FLAG_GREEN,
+                    ..KeylessDriverEvent::default()
+                }),
+                crate::bus::HwBusEvent::BodyLightingWipersUpdate(BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_DOORS,
+                    doors_ajar_mask: DOOR_AJAR_DRIVER,
+                    ..BodyLightingWipersEvent::default()
+                }),
+                crate::bus::HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                    valid_mask: SAFETY_VALID_RCM,
+                    occupant_flags: OCCUPANT_BUCKLE_DRIVER,
+                    ..SafetyAdasEvent::default()
+                }),
+            ],
+            1_000,
+        );
+        srv.dispatch_outputs(&mut seed_kbs);
+        // Neither w27 nor revoked w28 receives any of 0x0019..=0x001B.
+        assert_eq!(w27.try_recv().unwrap(), None);
+        assert_eq!(w28.try_recv().unwrap(), None);
+
+        // Re-enabling GUEST_CAP_EXTENDED_TELEMETRY replays all 3 latched snapshots before Ack::Ok.
+        w28.send_cmd(
+            4,
+            true,
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+        )
+        .unwrap();
+        let _ = srv.poll_sockets();
+        let (mut saw_k, mut saw_b, mut saw_s, mut saw_ack4) = (false, false, false, false);
+        while let Ok(Some(frame)) = w28.try_recv() {
+            match frame {
+                HalFrame::Event(HalEvent::KeylessAndDriver(k)) => {
+                    assert!(!saw_ack4);
+                    assert!(k.is_key_green());
+                    saw_k = true;
+                }
+                HalFrame::Event(HalEvent::BodyLightingWipers(b)) => {
+                    assert!(!saw_ack4);
+                    assert!(b.driver_door_ajar());
+                    saw_b = true;
+                }
+                HalFrame::Event(HalEvent::SafetyAndAdas(s)) => {
+                    assert!(!saw_ack4);
+                    assert_eq!(s.driver_seatbelt_buckled(), Some(true));
+                    saw_s = true;
+                }
+                HalFrame::Ack { id: 4, ack } => {
+                    assert_eq!(ack.status, AckStatus::Ok);
+                    saw_ack4 = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_k && saw_b && saw_s && saw_ack4,
+            "opt-in client must receive latched 0x0019/0x001A/0x001B before Ack::Ok"
+        );
+
         drop(w28);
         drop(w27);
         drop(srv);

@@ -12,4 +12,4 @@ keywords = ["mazda", "automotive", "bootloader", "drm", "embedded"]
 categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]
-mzd-boot-kexec = { path = "../mzd-boot-kexec", version = "0.4.0" }
+mzd-boot-kexec = { path = "../mzd-boot-kexec", version = "0.4.1" }

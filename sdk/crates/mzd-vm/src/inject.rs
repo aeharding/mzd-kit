@@ -7,17 +7,24 @@
 
 use crate::render::capture_screenshot;
 use mzd_protocol::{
-    AckStatus, BluetoothDevice, CameraSignalState, CarKey, DCDC_FLAG_CAPA_DCHRG,
-    DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH,
-    EEM_VALID_CLUSTER_AVG, EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP,
-    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP,
-    EEM_VALID_UNITS, EnergyEconomyEvent, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient,
-    HalCommand, HalFrame, IgnitionState, InputPhase, MAINT_VALID_FUEL_TYPE,
-    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
-    MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
-    MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT, MaintenanceEvent, MzdInputEvent,
-    PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject,
-    StateShmReader, TimeObservation, TimeSource, UsbBundleInfo, VehicleGear, VideoStandard,
+    AckStatus, BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
+    BSM_RCTA_BSM_OFF, BSM_RCTA_OFF, BluetoothDevice, BodyLightingWipersEvent, CameraSignalState,
+    CarKey, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY,
+    DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER,
+    DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT, EEM_VALID_CLUSTER_AVG, EEM_VALID_DCDC,
+    EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS,
+    EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, EXT_LAMP_FRONT_FOG,
+    EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP, EnergyEconomyEvent,
+    HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient, HalCommand, HalFrame, IgnitionState,
+    InputPhase, KEY_FLAG_BATTERY_LOW, KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEYLESS_VALID_START_KEY,
+    KEYLESS_VALID_STATUS, KeylessDriverEvent, MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH,
+    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO,
+    MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN,
+    MAINT_VALID_OLS_VARIANT, MaintenanceEvent, MzdInputEvent, OCCUPANT_AIRBAG_WARN,
+    OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, PowertrainTelemetry, RadioBand,
+    ReverseSource, RotaryId, SAFETY_VALID_BSM, SAFETY_VALID_RCM, SAFETY_VALID_TPMS, STATE_SHM_FILE,
+    SafetyAdasEvent, SimInject, StateShmReader, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT,
+    TURN_HAZARD_RIGHT, TimeObservation, TimeSource, UsbBundleInfo, VehicleGear, VideoStandard,
     endpoint_path,
 };
 use std::fs;
@@ -126,6 +133,21 @@ pub const SCRIPT_COMMANDS: &[ScriptCommandDoc] = &[
         command: "maintenance",
         syntax: "maintenance [--oil-life 0..100|sna] [--oil-warn on|off] [--oil-active on|off] [--oil-reset-echo on|off] [--oil-level N] [--oil-level-warn on|off] [--wrench on|off] [--fuel-type N] [--ols-variant N] [--reset]",
         summary: "Merge (or --reset) oil-life & wrench EvtMaintenance fields",
+    },
+    ScriptCommandDoc {
+        command: "keyless",
+        syntax: "keyless [--driver 0..5|unknown] [--tx-no N] [--door-lock N] [--key-green|--key-batt-low|--key-not-found on|off] [--reset]",
+        summary: "Merge (or --reset) SmartKey & driver-ID EvtKeylessAndDriver fields",
+    },
+    ScriptCommandDoc {
+        command: "body",
+        syntax: "body [--door-drv|--door-psngr|--door-rl|--door-rr|--turn-left|--turn-right|--hazard|--high-beam|--front-fog|--rear-fog|--park-lamps|--brake-lamp|--rear-wiper on|off] [--headlight-mode N] [--front-wiper N] [--washer-fluid N] [--brake-fluid N] [--oil-press-warn N] [--reset]",
+        summary: "Merge (or --reset) doors, exterior lights, wipers & fluid EvtBodyLightingWipers fields",
+    },
+    ScriptCommandDoc {
+        command: "safety",
+        syntax: "safety [--belt-drv|--belt-psngr|--airbag-warn|--bsm-off|--rcta-off|--tpms-buzz on|off] [--bsm-left N] [--bsm-right N] [--bsm-status N] [--rcta-status N] [--tpms-lamp N] [--tpms-disp N] [--reset]",
+        summary: "Merge (or --reset) seatbelts, airbag, BSM/RCTA & indirect TPMS EvtSafetyAndAdas fields",
     },
     ScriptCommandDoc {
         command: "bt-ssp",
@@ -1038,6 +1060,408 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                 Ok(SimAction::Inject(SimInject::Maintenance(m)))
             }
         }
+        "keyless" => {
+            let mut k = KeylessDriverEvent::default();
+            let mut reset = false;
+            let mut i = 1;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--reset" => reset = true,
+                    "--driver" => {
+                        i += 1;
+                        let raw_s = tokens
+                            .get(i)
+                            .ok_or_else(|| "--driver requires 0..5|unknown".to_string())?;
+                        let v = if raw_s.eq_ignore_ascii_case("unknown")
+                            || raw_s.eq_ignore_ascii_case("none")
+                        {
+                            0u16
+                        } else {
+                            let n = raw_s
+                                .parse::<u16>()
+                                .map_err(|_| format!("invalid --driver '{raw_s}'"))?;
+                            if n > 5 {
+                                return Err(format!("--driver out of range (0..=5): {n}"));
+                            }
+                            n
+                        };
+                        k.engine_start_key = v;
+                        k.valid_mask |= KEYLESS_VALID_START_KEY;
+                    }
+                    "--tx-no" => {
+                        i += 1;
+                        k.transmitter_no = tokens
+                            .get(i)
+                            .ok_or_else(|| "--tx-no requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --tx-no".to_string())?;
+                        k.valid_mask |= KEYLESS_VALID_STATUS;
+                    }
+                    "--door-lock" => {
+                        i += 1;
+                        k.door_lock_state = tokens
+                            .get(i)
+                            .ok_or_else(|| "--door-lock requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --door-lock".to_string())?;
+                        k.valid_mask |= KEYLESS_VALID_STATUS;
+                    }
+                    "--key-green" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--key-green")? {
+                            k.key_flags |= KEY_FLAG_GREEN;
+                        } else {
+                            k.key_flags &= !KEY_FLAG_GREEN;
+                        }
+                        k.valid_mask |= KEYLESS_VALID_STATUS;
+                    }
+                    "--key-batt-low" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--key-batt-low")? {
+                            k.key_flags |= KEY_FLAG_BATTERY_LOW;
+                        } else {
+                            k.key_flags &= !KEY_FLAG_BATTERY_LOW;
+                        }
+                        k.valid_mask |= KEYLESS_VALID_STATUS;
+                    }
+                    "--key-not-found" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--key-not-found")? {
+                            k.key_flags |= KEY_FLAG_NOT_FOUND;
+                        } else {
+                            k.key_flags &= !KEY_FLAG_NOT_FOUND;
+                        }
+                        k.valid_mask |= KEYLESS_VALID_STATUS;
+                    }
+                    other => return Err(format!("unknown keyless option '{other}'")),
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::KeylessAndDriver(
+                    KeylessDriverEvent::default(),
+                )))
+            } else if k.valid_mask == 0 {
+                Err(
+                    "keyless requires at least one flag (e.g. --driver, --key-green, --reset)"
+                        .to_string(),
+                )
+            } else {
+                Ok(SimAction::Inject(SimInject::KeylessAndDriver(k)))
+            }
+        }
+        "body" => {
+            let mut b = BodyLightingWipersEvent::default();
+            let mut reset = false;
+            let mut i = 1;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--reset" => reset = true,
+                    "--door-drv" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--door-drv")? {
+                            b.doors_ajar_mask |= DOOR_AJAR_DRIVER;
+                        } else {
+                            b.doors_ajar_mask &= !DOOR_AJAR_DRIVER;
+                        }
+                        b.valid_mask |= BODY_VALID_DOORS;
+                    }
+                    "--door-psngr" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--door-psngr")? {
+                            b.doors_ajar_mask |= DOOR_AJAR_PASSENGER;
+                        } else {
+                            b.doors_ajar_mask &= !DOOR_AJAR_PASSENGER;
+                        }
+                        b.valid_mask |= BODY_VALID_DOORS;
+                    }
+                    "--door-rl" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--door-rl")? {
+                            b.doors_ajar_mask |= DOOR_AJAR_REAR_LEFT;
+                        } else {
+                            b.doors_ajar_mask &= !DOOR_AJAR_REAR_LEFT;
+                        }
+                        b.valid_mask |= BODY_VALID_DOORS;
+                    }
+                    "--door-rr" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--door-rr")? {
+                            b.doors_ajar_mask |= DOOR_AJAR_REAR_RIGHT;
+                        } else {
+                            b.doors_ajar_mask &= !DOOR_AJAR_REAR_RIGHT;
+                        }
+                        b.valid_mask |= BODY_VALID_DOORS;
+                    }
+                    "--turn-left" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--turn-left")? {
+                            b.turn_hazard_mask |= TURN_HAZARD_LEFT;
+                        } else {
+                            b.turn_hazard_mask &= !TURN_HAZARD_LEFT;
+                        }
+                        b.valid_mask |= BODY_VALID_LIGHTS_WIPERS;
+                    }
+                    "--turn-right" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--turn-right")? {
+                            b.turn_hazard_mask |= TURN_HAZARD_RIGHT;
+                        } else {
+                            b.turn_hazard_mask &= !TURN_HAZARD_RIGHT;
+                        }
+                        b.valid_mask |= BODY_VALID_LIGHTS_WIPERS;
+                    }
+                    "--hazard" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--hazard")? {
+                            b.turn_hazard_mask |= TURN_HAZARD_HAZARD;
+                        } else {
+                            b.turn_hazard_mask &= !TURN_HAZARD_HAZARD;
+                        }
+                        b.valid_mask |= BODY_VALID_STOP_HAZARD;
+                    }
+                    "--high-beam" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--high-beam")? {
+                            b.exterior_lamp_mask |= EXT_LAMP_HIGH_BEAM;
+                        } else {
+                            b.exterior_lamp_mask &= !EXT_LAMP_HIGH_BEAM;
+                        }
+                        b.valid_mask |= BODY_VALID_LIGHTS_WIPERS;
+                    }
+                    "--front-fog" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--front-fog")? {
+                            b.exterior_lamp_mask |= EXT_LAMP_FRONT_FOG;
+                        } else {
+                            b.exterior_lamp_mask &= !EXT_LAMP_FRONT_FOG;
+                        }
+                        b.valid_mask |= BODY_VALID_LIGHTS_WIPERS;
+                    }
+                    "--rear-fog" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--rear-fog")? {
+                            b.exterior_lamp_mask |= EXT_LAMP_REAR_FOG;
+                        } else {
+                            b.exterior_lamp_mask &= !EXT_LAMP_REAR_FOG;
+                        }
+                        b.valid_mask |= BODY_VALID_LIGHTS_WIPERS;
+                    }
+                    "--park-lamps" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--park-lamps")? {
+                            b.exterior_lamp_mask |= EXT_LAMP_PARK;
+                        } else {
+                            b.exterior_lamp_mask &= !EXT_LAMP_PARK;
+                        }
+                        b.valid_mask |= BODY_VALID_LIGHTS_WIPERS;
+                    }
+                    "--brake-lamp" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--brake-lamp")? {
+                            b.exterior_lamp_mask |= EXT_LAMP_STOP;
+                        } else {
+                            b.exterior_lamp_mask &= !EXT_LAMP_STOP;
+                        }
+                        b.valid_mask |= BODY_VALID_STOP_HAZARD;
+                    }
+                    "--rear-wiper" => {
+                        i += 1;
+                        b.rear_wiper_active =
+                            u8::from(parse_on_off(tokens.get(i).copied(), "--rear-wiper")?);
+                        b.valid_mask |= BODY_VALID_FBCM;
+                    }
+                    "--headlight-mode" => {
+                        i += 1;
+                        b.headlight_mode = tokens
+                            .get(i)
+                            .ok_or_else(|| "--headlight-mode requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --headlight-mode".to_string())?;
+                        b.valid_mask |= BODY_VALID_LIGHTS_WIPERS;
+                    }
+                    "--front-wiper" => {
+                        i += 1;
+                        b.front_wiper_state = tokens
+                            .get(i)
+                            .ok_or_else(|| "--front-wiper requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --front-wiper".to_string())?;
+                        b.valid_mask |= BODY_VALID_LIGHTS_WIPERS;
+                    }
+                    "--washer-fluid" => {
+                        i += 1;
+                        b.washer_fluid_level = tokens
+                            .get(i)
+                            .ok_or_else(|| "--washer-fluid requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --washer-fluid".to_string())?;
+                        b.valid_mask |= BODY_VALID_LIGHTS_WIPERS;
+                    }
+                    "--brake-fluid" => {
+                        i += 1;
+                        b.brake_fluid_level = tokens
+                            .get(i)
+                            .ok_or_else(|| "--brake-fluid requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --brake-fluid".to_string())?;
+                        b.valid_mask |= BODY_VALID_LIGHTS_WIPERS;
+                    }
+                    "--oil-press-warn" => {
+                        i += 1;
+                        b.oil_pressure_warn = tokens
+                            .get(i)
+                            .ok_or_else(|| "--oil-press-warn requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --oil-press-warn".to_string())?;
+                        b.valid_mask |= BODY_VALID_FBCM;
+                    }
+                    other => return Err(format!("unknown body option '{other}'")),
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::BodyLightingWipers(
+                    BodyLightingWipersEvent::default(),
+                )))
+            } else if b.valid_mask == 0 {
+                Err(
+                    "body requires at least one flag (e.g. --door-drv, --high-beam, --hazard, --reset)"
+                        .to_string(),
+                )
+            } else {
+                Ok(SimAction::Inject(SimInject::BodyLightingWipers(b)))
+            }
+        }
+        "safety" => {
+            let mut s = SafetyAdasEvent::default();
+            let mut reset = false;
+            let mut i = 1;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--reset" => reset = true,
+                    "--belt-drv" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--belt-drv")? {
+                            s.occupant_flags |= OCCUPANT_BUCKLE_DRIVER;
+                        } else {
+                            s.occupant_flags &= !OCCUPANT_BUCKLE_DRIVER;
+                        }
+                        s.valid_mask |= SAFETY_VALID_RCM;
+                    }
+                    "--belt-psngr" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--belt-psngr")? {
+                            s.occupant_flags |= OCCUPANT_BUCKLE_PASSENGER;
+                        } else {
+                            s.occupant_flags &= !OCCUPANT_BUCKLE_PASSENGER;
+                        }
+                        s.valid_mask |= SAFETY_VALID_RCM;
+                    }
+                    "--airbag-warn" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--airbag-warn")? {
+                            s.occupant_flags |= OCCUPANT_AIRBAG_WARN;
+                        } else {
+                            s.occupant_flags &= !OCCUPANT_AIRBAG_WARN;
+                        }
+                        s.valid_mask |= SAFETY_VALID_RCM;
+                    }
+                    "--bsm-off" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--bsm-off")? {
+                            s.bsm_rcta_flags |= BSM_RCTA_BSM_OFF;
+                        } else {
+                            s.bsm_rcta_flags &= !BSM_RCTA_BSM_OFF;
+                        }
+                        s.valid_mask |= SAFETY_VALID_BSM;
+                    }
+                    "--rcta-off" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--rcta-off")? {
+                            s.bsm_rcta_flags |= BSM_RCTA_OFF;
+                        } else {
+                            s.bsm_rcta_flags &= !BSM_RCTA_OFF;
+                        }
+                        s.valid_mask |= SAFETY_VALID_BSM;
+                    }
+                    "--tpms-buzz" => {
+                        i += 1;
+                        s.tpms_buzzer =
+                            u8::from(parse_on_off(tokens.get(i).copied(), "--tpms-buzz")?);
+                        s.valid_mask |= SAFETY_VALID_TPMS;
+                    }
+                    "--bsm-left" => {
+                        i += 1;
+                        s.bsm_warn_left = tokens
+                            .get(i)
+                            .ok_or_else(|| "--bsm-left requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --bsm-left".to_string())?;
+                        s.valid_mask |= SAFETY_VALID_BSM;
+                    }
+                    "--bsm-right" => {
+                        i += 1;
+                        s.bsm_warn_right = tokens
+                            .get(i)
+                            .ok_or_else(|| "--bsm-right requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --bsm-right".to_string())?;
+                        s.valid_mask |= SAFETY_VALID_BSM;
+                    }
+                    "--bsm-status" => {
+                        i += 1;
+                        s.bsm_status = tokens
+                            .get(i)
+                            .ok_or_else(|| "--bsm-status requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --bsm-status".to_string())?;
+                        s.valid_mask |= SAFETY_VALID_BSM;
+                    }
+                    "--rcta-status" => {
+                        i += 1;
+                        s.rcta_status = tokens
+                            .get(i)
+                            .ok_or_else(|| "--rcta-status requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --rcta-status".to_string())?;
+                        s.valid_mask |= SAFETY_VALID_BSM;
+                    }
+                    "--tpms-lamp" => {
+                        i += 1;
+                        s.tpms_lamp = tokens
+                            .get(i)
+                            .ok_or_else(|| "--tpms-lamp requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --tpms-lamp".to_string())?;
+                        s.valid_mask |= SAFETY_VALID_TPMS;
+                    }
+                    "--tpms-disp" => {
+                        i += 1;
+                        s.tpms_display = tokens
+                            .get(i)
+                            .ok_or_else(|| "--tpms-disp requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --tpms-disp".to_string())?;
+                        s.valid_mask |= SAFETY_VALID_TPMS;
+                    }
+                    other => return Err(format!("unknown safety option '{other}'")),
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::SafetyAndAdas(
+                    SafetyAdasEvent::default(),
+                )))
+            } else if s.valid_mask == 0 {
+                Err(
+                    "safety requires at least one flag (e.g. --belt-drv, --bsm-left, --tpms-lamp, --reset)"
+                        .to_string(),
+                )
+            } else {
+                Ok(SimAction::Inject(SimInject::SafetyAndAdas(s)))
+            }
+        }
         "bt-ssp" | "bt_ssp" => {
             let Some(&first) = tokens.get(1) else {
                 return Err("usage: bt-ssp <clear | <address> <passkey> [name...]>".to_string());
@@ -1808,6 +2232,157 @@ mod tests {
         assert!(parse_command(&["eco", "--regen-ctl", "255"]).is_err());
         assert!(parse_command(&["eco", "--soc", "101"]).is_err());
         assert!(parse_command(&["eco", "--soc", "255"]).is_err());
+
+        // Verify keyless, body, and safety DSL commands & validation.
+        match parse_command(&[
+            "keyless",
+            "--driver",
+            "2",
+            "--tx-no",
+            "1",
+            "--door-lock",
+            "3",
+            "--key-green",
+            "on",
+            "--key-batt-low",
+            "on",
+            "--key-not-found",
+            "off",
+        ])
+        .expect("parse keyless")
+        {
+            SimAction::Inject(SimInject::KeylessAndDriver(k)) => {
+                assert_eq!(k.driver_id(), Some(2));
+                assert_eq!(k.transmitter_no, 1);
+                assert_eq!(k.door_lock_state, 3);
+                assert!(k.is_key_green());
+                assert!(k.is_key_battery_low());
+                assert!(!k.is_key_not_found());
+            }
+            other => panic!("unexpected keyless action: {other:?}"),
+        }
+        assert!(parse_command(&["keyless", "--driver", "6"]).is_err());
+        match parse_command(&["keyless", "--driver", "unknown"]).expect("parse keyless unknown") {
+            SimAction::Inject(SimInject::KeylessAndDriver(k)) => {
+                assert_eq!(k.valid_mask, KEYLESS_VALID_START_KEY);
+                assert_eq!(k.engine_start_key, 0);
+                assert_eq!(k.driver_id(), None);
+            }
+            other => panic!("unexpected keyless unknown action: {other:?}"),
+        }
+        assert_eq!(
+            parse_command(&["keyless", "--reset"]).unwrap(),
+            SimAction::Inject(SimInject::KeylessAndDriver(KeylessDriverEvent::default()))
+        );
+
+        match parse_command(&[
+            "body",
+            "--door-drv",
+            "on",
+            "--door-rr",
+            "on",
+            "--turn-left",
+            "on",
+            "--hazard",
+            "on",
+            "--high-beam",
+            "on",
+            "--front-fog",
+            "on",
+            "--rear-fog",
+            "on",
+            "--park-lamps",
+            "on",
+            "--brake-lamp",
+            "on",
+            "--rear-wiper",
+            "on",
+            "--headlight-mode",
+            "3",
+            "--front-wiper",
+            "2",
+            "--washer-fluid",
+            "1",
+            "--brake-fluid",
+            "2",
+            "--oil-press-warn",
+            "1",
+        ])
+        .expect("parse body")
+        {
+            SimAction::Inject(SimInject::BodyLightingWipers(b)) => {
+                assert!(b.driver_door_ajar());
+                assert!(!b.passenger_door_ajar());
+                assert!(b.rear_right_door_ajar());
+                assert!(b.is_high_beam());
+                assert!(b.is_hazard_active());
+                assert!(b.is_brake_lamp_on());
+                assert!(b.is_front_wiper_active());
+                assert_eq!(b.headlight_mode, 3);
+                assert_eq!(b.front_wiper_state, 2);
+                assert_eq!(b.washer_fluid_level, 1);
+                assert_eq!(b.brake_fluid_level, 2);
+                assert_eq!(b.rear_wiper_active, 1);
+                assert_eq!(b.oil_pressure_warn, 1);
+            }
+            other => panic!("unexpected body action: {other:?}"),
+        }
+        assert_eq!(
+            parse_command(&["body", "--reset"]).unwrap(),
+            SimAction::Inject(SimInject::BodyLightingWipers(
+                BodyLightingWipersEvent::default()
+            ))
+        );
+
+        match parse_command(&[
+            "safety",
+            "--belt-drv",
+            "on",
+            "--belt-psngr",
+            "off",
+            "--airbag-warn",
+            "on",
+            "--bsm-left",
+            "1",
+            "--bsm-right",
+            "0",
+            "--bsm-status",
+            "2",
+            "--rcta-status",
+            "1",
+            "--bsm-off",
+            "off",
+            "--rcta-off",
+            "on",
+            "--tpms-lamp",
+            "2",
+            "--tpms-disp",
+            "1",
+            "--tpms-buzz",
+            "on",
+        ])
+        .expect("parse safety")
+        {
+            SimAction::Inject(SimInject::SafetyAndAdas(s)) => {
+                assert_eq!(s.driver_seatbelt_buckled(), Some(true));
+                assert_eq!(s.passenger_seatbelt_buckled(), Some(false));
+                assert!(s.is_airbag_warning());
+                assert!(s.is_bsm_left_alert());
+                assert!(!s.is_bsm_right_alert());
+                assert_eq!(s.bsm_status, 2);
+                assert_eq!(s.rcta_status, 1);
+                assert_ne!(s.bsm_rcta_flags & BSM_RCTA_OFF, 0);
+                assert!(s.is_tpms_warning());
+                assert_eq!(s.tpms_lamp, 2);
+                assert_eq!(s.tpms_display, 1);
+                assert_eq!(s.tpms_buzzer, 1);
+            }
+            other => panic!("unexpected safety action: {other:?}"),
+        }
+        assert_eq!(
+            parse_command(&["safety", "--reset"]).unwrap(),
+            SimAction::Inject(SimInject::SafetyAndAdas(SafetyAdasEvent::default()))
+        );
 
         // Verify every command in SCRIPT_COMMANDS is recognized by parse_command (not unknown).
         for doc in SCRIPT_COMMANDS {

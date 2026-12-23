@@ -310,7 +310,7 @@ Wired in `PROTOCOL_V1` via `EvtMaintenance` (`0x0021`) and `CmdMaintenanceAction
 
 ## 10. Body, Cabin, Keyless Identity, Safety & ADAS
 
-All frames below are fully wire-decoded and ready for additive `PROTOCOL_V1` promotion (e.g. body, safety, keyless, and dynamics events).
+`0x0105`/`0x0176` (`EvtKeylessAndDriver` `0x0019`), `0x0122`/`0x0101`/`0x0120`/`0x0162` (`EvtBodyLightingWipers` `0x001A`), and `0x010D`/`0x0110`/`0x0120`/`0x0104`/`0x010C`/`0x010E`/`0x0151` (`EvtSafetyAndAdas` `0x001B`) are actively decoded by `mzdd` into `PROTOCOL_V1 §6.13` behind `GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2`). Remaining wire-decoded frames below (`0x0114` PSM, `0x010B` SCBS NIR laser, `0x0116`/`0x0169` IMU dynamics, `0x0136` DSM, `0x014F` TSR) are documented and ready for future additive `PROTOCOL_V1` promotion.
 
 | MsgID | Len / Mask | Exact Decoded Signals & Notes | Provenance |
 |---|---:|---|---|
