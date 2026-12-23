@@ -5,7 +5,7 @@
 use mzd_protocol::{
     AudioEqParam, BodyLightingWipersEvent, CarKey, IgnitionState, KeylessDriverEvent,
     MaintenanceAction, MzdInputEvent, PowertrainTelemetry, RadioBand, SafetyAdasEvent,
-    TimeObservation, VehicleGear,
+    TimeObservation, VehicleClockEvent, VehicleGear,
 };
 
 /// Decoded external-amp status frame (`0x019b` `AMP_Status_2` on Mazda Gen-1 Bose).
@@ -521,6 +521,18 @@ pub enum HwBusEvent {
     BodyLightingWipersUpdate(BodyLightingWipersEvent),
     /// Normalized partial delta for `EvtSafetyAndAdas` (`0x001B`).
     SafetyAdasUpdate(SafetyAdasEvent),
+    /// Normalized `0x010C` (`SCBS_Control`) update carrying raw `p[10]` (`Camera_high_temperature`)
+    /// separately so `MzdCoreEngine` gates `ADAS_FAULT_CAM_OVERTEMP` on Stock VWM corroboration.
+    ScbsControlUpdate {
+        safety: SafetyAdasEvent,
+        cam_overtemp_raw: bool,
+    },
+    /// `0x0118 p[6]` (`LowSpeedCMbBOnOff` / `SCBS_OnOff`) state for `0x010C p[10]` corroboration.
+    ScbsOnOff(bool),
+    /// `0x0123 0xBF09 p[7]` (`ICA_Types`) as-built trim byte (`4 | 5` = Gen-2 camera-based SCBS).
+    IcaType(u8),
+    /// Normalized partial delta for `EvtVehicleClock` (`0x0025`: `0x0123 0xC000` / `0xBF00`).
+    VehicleClockUpdate(VehicleClockEvent),
     /// Vehicle customization / cluster-unit / HUD setting status observed from RBCM/SSU/HEC/FSC2/HUD.
     VehicleSettingsRx(VehicleSettingsBusDelta),
 }

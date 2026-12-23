@@ -1253,6 +1253,15 @@ mod tests {
                 bsm_status: 2,
                 ..mzd_protocol::SafetyAdasEvent::default()
             })),
+            HalFrame::Event(HalEvent::VehicleClock(mzd_protocol::VehicleClockEvent {
+                observed_mono_ms: 12_345,
+                global_real_time_ds: 0xc060_bc3b,
+                ig_on_timer_s: 42,
+                flags: mzd_protocol::VEHICLE_CLOCK_FLAG_HAS_GRT
+                    | mzd_protocol::VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                    | mzd_protocol::VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: 7,
+            })),
         ];
 
         for frame in &frames {

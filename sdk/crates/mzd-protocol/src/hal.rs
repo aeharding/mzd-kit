@@ -46,11 +46,12 @@ pub const GUEST_CAP_BOOT_UI: u32 = 1 << 1;
 
 /// Guest capability flag (`CmdGuestReady::caps`): Guest explicitly opts in to receiving additive
 /// extended telemetry events (`EvtKeylessAndDriver` `0x0019`, `EvtBodyLightingWipers` `0x001A`,
-/// `EvtSafetyAndAdas` `0x001B`, `EvtEnergyEconomy` `0x001E`, `EvtMaintenance` `0x0021`).
+/// `EvtSafetyAndAdas` `0x001B`, `EvtEnergyEconomy` `0x001E`, `EvtMaintenance` `0x0021`,
+/// `EvtVehicleClock` `0x0025`).
 ///
 /// Backward-compatibility invariant: `mzdd` and `mzd-vm` MUST NEVER deliver extended telemetry
-/// opcodes (`0x0019`, `0x001A`, `0x001B`, `0x001E`, `0x0021`) to clients that have not declared
-/// `GUEST_CAP_EXTENDED_TELEMETRY`, guaranteeing zero unknown opcodes on older Guests.
+/// opcodes (`0x0019`, `0x001A`, `0x001B`, `0x001E`, `0x0021`, `0x0025`) to clients that have not
+/// declared `GUEST_CAP_EXTENDED_TELEMETRY`, guaranteeing zero unknown opcodes on older Guests.
 pub const GUEST_CAP_EXTENDED_TELEMETRY: u32 = 1 << 2;
 
 /// Bitmask flags for [`MzdHalHdr::flags`].
@@ -186,6 +187,7 @@ pub enum HalOpcode {
     EvtSafetyAndAdas = 0x001B,
     EvtEnergyEconomy = 0x001E,
     EvtMaintenance = 0x0021,
+    EvtVehicleClock = 0x0025,
     Ack = 0x00FF,
 
     // Commands (Guest -> `mzdd`)
@@ -268,6 +270,7 @@ impl TryFrom<u16> for HalOpcode {
             0x001B => Ok(Self::EvtSafetyAndAdas),
             0x001E => Ok(Self::EvtEnergyEconomy),
             0x0021 => Ok(Self::EvtMaintenance),
+            0x0025 => Ok(Self::EvtVehicleClock),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
             0x0101 => Ok(Self::CmdAdjustVolume),
@@ -2652,6 +2655,123 @@ impl BodyLightingWipersEvent {
     }
 }
 
+/// Presence flag bits for [`VehicleClockEvent::flags`] (`MZD_VEHICLE_CLOCK_FLAG_*` in `sdk/include/mzd.h`).
+pub const VEHICLE_CLOCK_FLAG_HAS_GRT: u8 = 1 << 0;
+pub const VEHICLE_CLOCK_FLAG_HAS_IG_TIMER: u8 = 1 << 1;
+pub const VEHICLE_CLOCK_FLAG_HAS_POWER_MODE: u8 = 1 << 2;
+
+/// Signal-Not-Available (SNA) wire sentinels for [`VehicleClockEvent`] fields.
+pub const VEHICLE_CLOCK_GRT_SNA: u32 = u32::MAX;
+pub const VEHICLE_CLOCK_IG_TIMER_SNA: u16 = u16::MAX;
+pub const VEHICLE_CLOCK_POWER_MODE_SNA: u8 = u8::MAX;
+
+const VEHICLE_CLOCK_KNOWN_FLAGS: u8 = VEHICLE_CLOCK_FLAG_HAS_GRT
+    | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+    | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE;
+
+/// Normalized Mazda BCM continuous clock and ignition-on runtime snapshot (`EvtVehicleClock`,
+/// `0x0025`, fixed 16 B C-ABI `struct mzd_evt_vehicle_clock`).
+///
+/// Delivered strictly to clients that opt in via `CmdGuestReady { caps }` with
+/// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+///
+/// Signals, not decisions: Layer 1 (`mzdd`) publishes raw BCM monotonic counters (`0x0123 0xC000`
+/// `GlobalRealTime` in `0.1 s` deciseconds + `pwMdeExtern_D_Actl`, and `0x0123 0xBF00` `ig_OnTimer`
+/// in `1 s` ticks) rate-limited during steady monotonic ticking while emitting immediately on first
+/// observation, power-mode transitions, or counter discontinuities. Guests may pair
+/// `global_real_time_ds` with [`crate::time_helper::GlobalRealTimeAnchor`] to reconstruct `~0.1 s`
+/// UTC offline on cold boot before GNSS or CarPlay connects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleClockEvent {
+    /// Monotonic milliseconds (`mzdd` / `state.shm.monotonic_ms` clock domain) when the anchored
+    /// `0x0123 0xC000` `GlobalRealTime` (or initial `0xBF00` before `0xC000` arrives) was observed.
+    pub observed_mono_ms: u64,
+    /// `0x0123 0xC000` BCM `GlobalRealTime` counter in `0.1 s` deciseconds (`u32`, ~13.619-year
+    /// period). Valid strictly when `flags & VEHICLE_CLOCK_FLAG_HAS_GRT != 0` and `!= u32::MAX`.
+    pub global_real_time_ds: u32,
+    /// `0x0123 0xBF00` ignition-on runtime timer in `1 s` ticks (`u16`). Valid strictly when
+    /// `flags & VEHICLE_CLOCK_FLAG_HAS_IG_TIMER != 0` and `!= u16::MAX`.
+    pub ig_on_timer_s: u16,
+    /// Presence bitmask (`VEHICLE_CLOCK_FLAG_*`).
+    pub flags: u8,
+    /// `0x0123 0xC000 p[6]` `pwMdeExtern_D_Actl` raw BCM power mode (e.g. `6` = IG-ON/engine off,
+    /// `7` = engine running). Valid strictly when `flags & VEHICLE_CLOCK_FLAG_HAS_POWER_MODE != 0`
+    /// and `!= 0xFF`.
+    pub power_mode_raw: u8,
+}
+
+impl VehicleClockEvent {
+    /// Returns `true` when no known presence flags are set.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        (self.flags & VEHICLE_CLOCK_KNOWN_FLAGS) == 0
+    }
+
+    /// Validated `0x0123 0xC000` `GlobalRealTime` in `0.1 s` deciseconds (rejects `u32::MAX` SNA).
+    #[inline]
+    pub const fn global_real_time_ds(&self) -> Option<u32> {
+        if (self.flags & VEHICLE_CLOCK_FLAG_HAS_GRT) != 0
+            && self.global_real_time_ds != VEHICLE_CLOCK_GRT_SNA
+        {
+            Some(self.global_real_time_ds)
+        } else {
+            None
+        }
+    }
+
+    /// Validated `0x0123 0xBF00` ignition-on timer in whole seconds (rejects `u16::MAX` SNA).
+    #[inline]
+    pub const fn ig_on_timer_s(&self) -> Option<u16> {
+        if (self.flags & VEHICLE_CLOCK_FLAG_HAS_IG_TIMER) != 0
+            && self.ig_on_timer_s != VEHICLE_CLOCK_IG_TIMER_SNA
+        {
+            Some(self.ig_on_timer_s)
+        } else {
+            None
+        }
+    }
+
+    /// Validated `0x0123 0xC000 p[6]` `pwMdeExtern_D_Actl` power-mode byte (rejects `0xFF` SNA).
+    #[inline]
+    pub const fn power_mode_raw(&self) -> Option<u8> {
+        if (self.flags & VEHICLE_CLOCK_FLAG_HAS_POWER_MODE) != 0
+            && self.power_mode_raw != VEHICLE_CLOCK_POWER_MODE_SNA
+        {
+            Some(self.power_mode_raw)
+        } else {
+            None
+        }
+    }
+
+    /// Merge a partial vehicle-clock delta (`0xC000` or `0xBF00`), rejecting SNA sentinels.
+    ///
+    /// Preserves `observed_mono_ms` anchored to the latest valid `global_real_time_ds` once `GRT`
+    /// has been observed, so interleaved `0xBF00` (`ig_on_timer_s`) frames never introduce phase
+    /// skew into `GlobalRealTimeAnchor` UTC projection.
+    pub fn merge_from(&mut self, delta: &Self) {
+        let mut updated_grt = false;
+        let mut updated_other = false;
+        if let Some(grt) = delta.global_real_time_ds() {
+            self.global_real_time_ds = grt;
+            self.flags |= VEHICLE_CLOCK_FLAG_HAS_GRT;
+            updated_grt = true;
+        }
+        if let Some(ig_s) = delta.ig_on_timer_s() {
+            self.ig_on_timer_s = ig_s;
+            self.flags |= VEHICLE_CLOCK_FLAG_HAS_IG_TIMER;
+            updated_other = true;
+        }
+        if let Some(pm) = delta.power_mode_raw() {
+            self.power_mode_raw = pm;
+            self.flags |= VEHICLE_CLOCK_FLAG_HAS_POWER_MODE;
+            updated_other = true;
+        }
+        if updated_grt || (updated_other && (self.flags & VEHICLE_CLOCK_FLAG_HAS_GRT) == 0) {
+            self.observed_mono_ms = delta.observed_mono_ms;
+        }
+    }
+}
+
 /// Presence bitmask bits for [`SafetyAdasEvent`] (`MZD_SAFETY_VALID_*` in `sdk/include/mzd.h`).
 pub const SAFETY_VALID_RCM: u32 = 1 << 0;
 pub const SAFETY_VALID_BSM: u32 = 1 << 1;
@@ -3346,13 +3466,15 @@ pub enum HalEvent {
     SafetyAndAdas(SafetyAdasEvent),
     EnergyEconomy(EnergyEconomyEvent),
     Maintenance(MaintenanceEvent),
+    VehicleClock(VehicleClockEvent),
 }
 
 impl HalEvent {
     /// Returns `true` for additive extended telemetry events (`EvtKeylessAndDriver` `0x0019`,
     /// `EvtBodyLightingWipers` `0x001A`, `EvtSafetyAndAdas` `0x001B`, `EvtEnergyEconomy`
-    /// `0x001E`, `EvtMaintenance` `0x0021`) that MUST ONLY be delivered to clients that opted in
-    /// via `CmdGuestReady { caps }` with [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+    /// `0x001E`, `EvtMaintenance` `0x0021`, `EvtVehicleClock` `0x0025`) that MUST ONLY be
+    /// delivered to clients that opted in via `CmdGuestReady { caps }` with
+    /// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
     #[inline]
     pub const fn requires_extended_telemetry(&self) -> bool {
         matches!(
@@ -3362,6 +3484,7 @@ impl HalEvent {
                 | Self::SafetyAndAdas(_)
                 | Self::EnergyEconomy(_)
                 | Self::Maintenance(_)
+                | Self::VehicleClock(_)
         )
     }
 }
@@ -3425,6 +3548,7 @@ pub enum SimInject {
     KeylessAndDriver(KeylessDriverEvent),
     BodyLightingWipers(BodyLightingWipersEvent),
     SafetyAndAdas(SafetyAdasEvent),
+    VehicleClock(VehicleClockEvent),
 }
 
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
@@ -4054,6 +4178,29 @@ fn decode_safety_adas_event(payload: &[u8]) -> Result<SafetyAdasEvent, ProtocolE
     })
 }
 
+fn encode_vehicle_clock_event(vc: &VehicleClockEvent) -> [u8; 16] {
+    let mut p = [0u8; 16];
+    p[0..8].copy_from_slice(&vc.observed_mono_ms.to_le_bytes());
+    p[8..12].copy_from_slice(&vc.global_real_time_ds.to_le_bytes());
+    p[12..14].copy_from_slice(&vc.ig_on_timer_s.to_le_bytes());
+    p[14] = vc.flags;
+    p[15] = vc.power_mode_raw;
+    p
+}
+
+fn decode_vehicle_clock_event(payload: &[u8]) -> Result<VehicleClockEvent, ProtocolError> {
+    if payload.len() < 16 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(VehicleClockEvent {
+        observed_mono_ms: read_u64_le(payload, 0)?,
+        global_real_time_ds: read_u32_le(payload, 8)?,
+        ig_on_timer_s: read_u16_le(payload, 12)?,
+        flags: payload[14],
+        power_mode_raw: payload[15],
+    })
+}
+
 fn encode_maintenance_event(m: &MaintenanceEvent) -> [u8; 24] {
     let mut p = [0u8; 24];
     p[0..4].copy_from_slice(&m.valid_mask.to_le_bytes());
@@ -4414,7 +4561,8 @@ impl HalFrame {
             | HalOpcode::EvtBodyLightingWipers
             | HalOpcode::EvtSafetyAndAdas
             | HalOpcode::EvtEnergyEconomy
-            | HalOpcode::EvtMaintenance => Ok(Self::Event(decode_event(op, payload)?)),
+            | HalOpcode::EvtMaintenance
+            | HalOpcode::EvtVehicleClock => Ok(Self::Event(decode_event(op, payload)?)),
             _ => Ok(Self::Command {
                 id: hdr.id,
                 want_ack: (hdr.flags & HalFlags::WANT_ACK) != 0,
@@ -4978,6 +5126,10 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             let p = encode_maintenance_event(maint);
             finish_frame(HalOpcode::EvtMaintenance, HalFlags::EVENT, 0, 0, &p)
         }
+        HalEvent::VehicleClock(vc) => {
+            let p = encode_vehicle_clock_event(vc);
+            finish_frame(HalOpcode::EvtVehicleClock, HalFlags::EVENT, 0, 0, &p)
+        }
     }
 }
 
@@ -5298,6 +5450,9 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
         }
         HalOpcode::EvtEnergyEconomy => Ok(HalEvent::EnergyEconomy(decode_energy_economy(payload)?)),
         HalOpcode::EvtMaintenance => Ok(HalEvent::Maintenance(decode_maintenance_event(payload)?)),
+        HalOpcode::EvtVehicleClock => {
+            Ok(HalEvent::VehicleClock(decode_vehicle_clock_event(payload)?))
+        }
         other => Err(ProtocolError::UnknownOpcode(other as u16)),
     }
 }
@@ -5668,6 +5823,10 @@ fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
             p.extend_from_slice(&[21, 0, 0, 0]);
             p.extend_from_slice(&encode_safety_adas_event(s));
         }
+        SimInject::VehicleClock(vc) => {
+            p.extend_from_slice(&[22, 0, 0, 0]);
+            p.extend_from_slice(&encode_vehicle_clock_event(vc));
+        }
     }
     Ok(p)
 }
@@ -5835,6 +5994,7 @@ fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolError> {
             decode_body_lighting_wipers_event(body)?,
         )),
         21 => Ok(SimInject::SafetyAndAdas(decode_safety_adas_event(body)?)),
+        22 => Ok(SimInject::VehicleClock(decode_vehicle_clock_event(body)?)),
         _ => Err(ProtocolError::InvalidField("sim.kind")),
     }
 }
@@ -8093,6 +8253,7 @@ mod tests {
             (HalOpcode::EvtSafetyAndAdas, HalFlags::EVENT, 31u32),
             (HalOpcode::EvtEnergyEconomy, HalFlags::EVENT, 47u32),
             (HalOpcode::EvtMaintenance, HalFlags::EVENT, 23u32),
+            (HalOpcode::EvtVehicleClock, HalFlags::EVENT, 15u32),
             (HalOpcode::CmdMaintenanceAction, HalFlags::CMD, 7u32),
         ] {
             let mut bad = Vec::new();
@@ -9116,5 +9277,80 @@ mod tests {
         assert_eq!(live.dcdc_flags, 0);
         assert_eq!(live.dcdc_out_u_rq, 160);
         assert_eq!(live.dcdc_soc_chrg_over_u_rq, 17);
+    }
+
+    #[test]
+    fn vehicle_clock_event_roundtrip_sna_rejection_and_grt_mono_anchoring() {
+        let mut vc = VehicleClockEvent::default();
+        assert!(vc.is_empty());
+        assert_eq!(vc.global_real_time_ds(), None);
+        assert_eq!(vc.ig_on_timer_s(), None);
+        assert_eq!(vc.power_mode_raw(), None);
+
+        // 1. Initial 0xBF00 (ig_on_timer_s only) sets observed_mono_ms before GRT arrives.
+        vc.merge_from(&VehicleClockEvent {
+            observed_mono_ms: 500,
+            ig_on_timer_s: 20,
+            flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+            ..VehicleClockEvent::default()
+        });
+        assert!(!vc.is_empty());
+        assert_eq!(vc.observed_mono_ms, 500);
+        assert_eq!(vc.ig_on_timer_s(), Some(20));
+        assert_eq!(vc.global_real_time_ds(), None);
+
+        // 2. 0xC000 arrives with GRT + power_mode -> anchors observed_mono_ms to 1200.
+        vc.merge_from(&VehicleClockEvent {
+            observed_mono_ms: 1_200,
+            global_real_time_ds: 0xc060_bc3b,
+            flags: VEHICLE_CLOCK_FLAG_HAS_GRT | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+            power_mode_raw: 6,
+            ..VehicleClockEvent::default()
+        });
+        assert_eq!(vc.observed_mono_ms, 1_200);
+        assert_eq!(vc.global_real_time_ds(), Some(0xc060_bc3b));
+        assert_eq!(vc.ig_on_timer_s(), Some(20));
+        assert_eq!(vc.power_mode_raw(), Some(6));
+
+        // 3. Subsequent interleaved 0xBF00 updates ig_on_timer_s WITHOUT skewing GRT observed_mono_ms!
+        vc.merge_from(&VehicleClockEvent {
+            observed_mono_ms: 1_750,
+            ig_on_timer_s: 21,
+            flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+            ..VehicleClockEvent::default()
+        });
+        assert_eq!(vc.observed_mono_ms, 1_200);
+        assert_eq!(vc.ig_on_timer_s(), Some(21));
+
+        // 4. SNA sentinels are rejected fail-closed and never overwrite valid latched values.
+        vc.merge_from(&VehicleClockEvent {
+            observed_mono_ms: 2_000,
+            global_real_time_ds: VEHICLE_CLOCK_GRT_SNA,
+            ig_on_timer_s: VEHICLE_CLOCK_IG_TIMER_SNA,
+            flags: VEHICLE_CLOCK_FLAG_HAS_GRT
+                | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+            power_mode_raw: VEHICLE_CLOCK_POWER_MODE_SNA,
+        });
+        assert_eq!(vc.observed_mono_ms, 1_200);
+        assert_eq!(vc.global_real_time_ds(), Some(0xc060_bc3b));
+        assert_eq!(vc.ig_on_timer_s(), Some(21));
+        assert_eq!(vc.power_mode_raw(), Some(6));
+
+        // 5. Wire roundtrip + SimInject + extended telemetry gating check.
+        let ev = HalEvent::VehicleClock(vc);
+        assert!(ev.requires_extended_telemetry());
+        let wire = HalFrame::Event(ev.clone()).encode().unwrap();
+        assert_eq!(wire.len(), MZD_HAL_HDR_SIZE + 16);
+        assert_eq!(HalFrame::decode(&wire).unwrap(), HalFrame::Event(ev));
+
+        let sim = HalFrame::Command {
+            id: 99,
+            want_ack: true,
+            cmd: HalCommand::SimInject(SimInject::VehicleClock(vc)),
+        };
+        let sim_wire = sim.encode().unwrap();
+        assert_eq!(sim_wire.len(), MZD_HAL_HDR_SIZE + 4 + 16);
+        assert_eq!(HalFrame::decode(&sim_wire).unwrap(), sim);
     }
 }

@@ -6,8 +6,8 @@
 use mzd_protocol::{
     AudioEqParam, AudioStream, BodyLightingWipersEvent, CarKey, IgnitionState, KeylessDriverEvent,
     MaintenanceActionKind, MzdInputEvent, PowertrainTelemetry, RadioBand, RotaryId,
-    SafetyAdasEvent, VehicleGear, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP,
-    ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
+    SafetyAdasEvent, VehicleClockEvent, VehicleGear, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_DRSS_FAIL,
+    ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
     ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS,
     BODY_VALID_STOP_HAZARD, BSM_RCTA_BSM_BUZZER, BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT,
     BSM_RCTA_OFF, BSM_RCTA_RIGHT, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT,
@@ -21,6 +21,8 @@ use mzd_protocol::{
     OCCUPANT_DEPLOY_FRONT, OCCUPANT_DEPLOY_REAR, SAFETY_VALID_BSM, SAFETY_VALID_CCM,
     SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE,
     SAFETY_VALID_TPMS, TURN_HAZARD_ESS, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT,
+    VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+    VEHICLE_CLOCK_IG_TIMER_SNA, VEHICLE_CLOCK_POWER_MODE_SNA,
 };
 use mzdd_core::audio::AMP_MAX_VOLUME;
 use mzdd_core::bus::{
@@ -157,6 +159,14 @@ pub const WHEEL_SPEED_OFFSET_RAW: u16 = 10_000;
 pub const STEERING_ANGLE_OFFSET_RAW: u16 = 16_000;
 /// Physical steering rack clamp (`±780.0°` = `±7800` in `0.1°` units) for `0xD904`.
 pub const STEERING_ANGLE_MAX_ABS_X10: i32 = 7_800;
+/// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying diagnostic
+/// running status (`p[2..=3]`), ignition-on timer (`p[4..=5]` `u16 LE`, `1 s/LSB`; SNA `0xFFFF`),
+/// and battery state-of-charge (`p[6]`) (`payload[0..2] == [0x00, 0xBF]`, `len >= 7`).
+pub const GCC_SUBOP_DIAG_IG_TIMER: u16 = 0xbf00;
+/// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying as-built
+/// ASC (`p[2]`) and ICA (`p[7]`, `4 | 5` = Gen-2 camera-based SCBS) types
+/// (`payload[0..2] == [0x09, 0xBF]`, `len >= 12`).
+pub const GCC_SUBOP_ASC_ICA: u16 = 0xbf09;
 /// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying as-built
 /// i-ELOOP (`REGEN_Types`), Bose amp (`AMP_Types`), and mild-hybrid (`BISG_Types`) flags
 /// (`payload[0..2] == [0x10, 0xBF]`, `len >= 14`).
@@ -1226,6 +1236,9 @@ impl PowerTrainDataFrame {
 /// Decoded Mazda Gen-1 Public CAN `0x0123` (`MSG_GCC_TELEMETRY`, little-endian `u16` sub-opcode).
 ///
 /// Verified across `3,687` live car frames (`payload[0..2]` is `u16 LE`, NOT big-endian):
+/// - `0xBF00` (`[0x00, 0xBF]`, `len >= 7`): `ig_on_timer_s` (`u16 LE@4`, `1 s/LSB`; SNA `0xFFFF`).
+/// - `0xBF09` (`[0x09, 0xBF]`, `len >= 12`): `asc_type` (`payload[2]`) and `ica_type` (`payload[7]`;
+///   `4 | 5` = Gen-2 camera-based SCBS).
 /// - `0xBF10` (`[0x10, 0xBF]`, `len >= 14`): `regen_type` (`payload[2]`), `amp_type` (`payload[7]`),
 ///   `bisg_type` (`payload[13]`) as-built equipment flags.
 /// - `0xC000` (`[0x00, 0xC0]`, `len >= 8`): `global_real_time_ds` (`u32 LE@2`, `0.1 s/LSB`
@@ -1238,6 +1251,13 @@ impl PowerTrainDataFrame {
 /// - `0xC103` (`[0x03, 0xC1]`, `len >= 9`): `engine_fuel_cap` (`payload[5]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GccTelemetryFrame {
+    DiagIgTimer {
+        ig_on_timer_s: u16,
+    },
+    AscIca {
+        asc_type: Option<u8>,
+        ica_type: Option<u8>,
+    },
     RuntimeVoltage {
         global_real_time_ds: Option<u32>,
         power_mode_raw: u8,
@@ -1262,6 +1282,29 @@ impl GccTelemetryFrame {
         let lo = *payload.first()?;
         let hi = *payload.get(1)?;
         match u16::from_le_bytes([lo, hi]) {
+            GCC_SUBOP_DIAG_IG_TIMER => {
+                if payload.len() < 7 {
+                    return None;
+                }
+                let raw_ig = u16::from_le_bytes([payload[4], payload[5]]);
+                if raw_ig == VEHICLE_CLOCK_IG_TIMER_SNA {
+                    return None;
+                }
+                Some(Self::DiagIgTimer {
+                    ig_on_timer_s: raw_ig,
+                })
+            }
+            GCC_SUBOP_ASC_ICA => {
+                if payload.len() < 12 {
+                    return None;
+                }
+                let asc_type = (payload[2] != 0xff).then_some(payload[2]);
+                let ica_type = (payload[7] != 0xff).then_some(payload[7]);
+                if asc_type.is_none() && ica_type.is_none() {
+                    return None;
+                }
+                Some(Self::AscIca { asc_type, ica_type })
+            }
             GCC_SUBOP_REGEN_AMP_ROOF => {
                 if payload.len() < 14 {
                     return None;
@@ -1358,7 +1401,10 @@ impl GccTelemetryFrame {
                 steering_torque: None,
                 epas_assist_power: None,
             },
-            Self::RegenAmpRoof { .. } | Self::VehicleSpec { .. } => PowertrainTelemetry {
+            Self::DiagIgTimer { .. }
+            | Self::AscIca { .. }
+            | Self::RegenAmpRoof { .. }
+            | Self::VehicleSpec { .. } => PowertrainTelemetry {
                 engine_rpm: None,
                 pcm_speed_kph_x100: None,
                 accel_pedal_raw: None,
@@ -2232,8 +2278,22 @@ pub fn decode_dsc_control_status(payload: &[u8]) -> Option<SafetyAdasEvent> {
     })
 }
 
-/// Decode Mazda Gen-1 Public CAN `0x010C` (`SCBS_Control`, `12 B`, `p[0] == 0x01`).
-pub fn decode_scbs_control_status(payload: &[u8]) -> Option<SafetyAdasEvent> {
+/// Decoded Mazda Gen-1 Public CAN `0x010C` (`SCBS_Control`, `12 B`, `p[0] == 0x01`).
+///
+/// `safety.adas_fault_flags` excludes uncorroborated `ADAS_FAULT_CAM_OVERTEMP` (`p[10]`): on
+/// healthy 2014–2016 Gen-1 IR-laser SCBS vehicles (`ICA_Types == 2`), `p[10]` toggles `0 <-> 1`
+/// continuously at ~5 Hz. `cam_overtemp_raw` is delivered separately so `MzdCoreEngine` sets
+/// `ADAS_FAULT_CAM_OVERTEMP` strictly when corroborated by Stock VWM predicates (`LDW_Status_Lamp
+/// == 3`, `HBC_Status_Lamp == 3`, or `LowSpeedCMbBOnOff == 1` with `ICA_Types in {4, 5}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScbsControlFrame {
+    pub safety: SafetyAdasEvent,
+    pub cam_overtemp_raw: bool,
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x010C` (`SCBS_Control`, `12 B`, `p[0] == 0x01`) with raw
+/// `Camera_high_temperature` (`p[10]`) separated for Stock VWM corroboration.
+pub fn decode_scbs_control_frame(payload: &[u8]) -> Option<ScbsControlFrame> {
     if payload.len() < 12 || payload[0] != 0x01 {
         return None;
     }
@@ -2244,15 +2304,23 @@ pub fn decode_scbs_control_status(payload: &[u8]) -> Option<SafetyAdasEvent> {
     if payload[2] != 0 {
         faults |= ADAS_FAULT_SCBS_BLOCKED;
     }
-    if payload[10] != 0 {
-        faults |= ADAS_FAULT_CAM_OVERTEMP;
-    }
-    Some(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_SCBS,
-        scbs_status: payload[11],
-        adas_fault_flags: faults,
-        ..SafetyAdasEvent::default()
+    Some(ScbsControlFrame {
+        safety: SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_SCBS,
+            scbs_status: payload[11],
+            adas_fault_flags: faults,
+            ..SafetyAdasEvent::default()
+        },
+        cam_overtemp_raw: payload[10] != 0,
     })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x010C` (`SCBS_Control`, `12 B`, `p[0] == 0x01`).
+///
+/// Uncorroborated `p[10]` (`Camera_high_temperature`) is never promoted directly into
+/// `adas_fault_flags`; use [`decode_scbs_control_frame`] when feeding `MzdCoreEngine`.
+pub fn decode_scbs_control_status(payload: &[u8]) -> Option<SafetyAdasEvent> {
+    decode_scbs_control_frame(payload).map(|f| f.safety)
 }
 
 /// Decode Mazda Gen-1 Public CAN `0x010E` (`SmartBrake_System`, `15 B`, `p[0] == 0x01`).
@@ -2766,6 +2834,7 @@ impl VipLinkState {
                     if let Some(ign) = decode_hec_ignition_ctrl(hec.ignition_ctrl_raw) {
                         out.push(HwBusEvent::IgnitionChanged(ign));
                     }
+                    out.push(HwBusEvent::ScbsOnOff(hec.scbs_enabled));
                 }
             }
             MSG_GPIO_STATUS => {
@@ -2865,11 +2934,47 @@ impl VipLinkState {
             MSG_GCC_TELEMETRY => {
                 if let Some(f) = GccTelemetryFrame::decode(p) {
                     match f {
-                        GccTelemetryFrame::RuntimeVoltage {
-                            global_real_time_ds: Some(ds),
+                        GccTelemetryFrame::DiagIgTimer { ig_on_timer_s } => {
+                            out.push(HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                                observed_mono_ms: now_ms,
+                                ig_on_timer_s,
+                                flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+                                ..VehicleClockEvent::default()
+                            }));
+                        }
+                        GccTelemetryFrame::AscIca {
+                            ica_type: Some(ica),
                             ..
                         } => {
-                            out.push(HwBusEvent::GlobalRealTimeDs(ds));
+                            out.push(HwBusEvent::IcaType(ica));
+                        }
+                        GccTelemetryFrame::RuntimeVoltage {
+                            global_real_time_ds,
+                            power_mode_raw,
+                            ..
+                        } => {
+                            if let Some(ds) = global_real_time_ds {
+                                out.push(HwBusEvent::GlobalRealTimeDs(ds));
+                            }
+                            let mut flags = 0u8;
+                            if global_real_time_ds.is_some() {
+                                flags |= VEHICLE_CLOCK_FLAG_HAS_GRT;
+                            }
+                            let pm = if power_mode_raw != VEHICLE_CLOCK_POWER_MODE_SNA {
+                                flags |= VEHICLE_CLOCK_FLAG_HAS_POWER_MODE;
+                                power_mode_raw
+                            } else {
+                                0
+                            };
+                            if flags != 0 {
+                                out.push(HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                                    observed_mono_ms: now_ms,
+                                    global_real_time_ds: global_real_time_ds.unwrap_or(0),
+                                    ig_on_timer_s: 0,
+                                    flags,
+                                    power_mode_raw: pm,
+                                }));
+                            }
                         }
                         GccTelemetryFrame::RegenAmpRoof {
                             regen_type,
@@ -3097,8 +3202,11 @@ impl VipLinkState {
                 }
             }
             MSG_SCBS_CONTROL_STATUS => {
-                if let Some(safety) = decode_scbs_control_status(p) {
-                    out.push(HwBusEvent::SafetyAdasUpdate(safety));
+                if let Some(frame) = decode_scbs_control_frame(p) {
+                    out.push(HwBusEvent::ScbsControlUpdate {
+                        safety: frame.safety,
+                        cam_overtemp_raw: frame.cam_overtemp_raw,
+                    });
                 }
             }
             MSG_RCM_AIRBAG_SEATBELT_STATUS => {
@@ -5134,13 +5242,24 @@ mod tests {
             mzd_protocol::HalEvent::Powertrain(pt)
                 if pt.odometer_km == Some(123_456) && pt.ambient_temp_c == Some(1)
         )));
-        // Big-endian swapped [0xC0, 0x01] or other sub-opcodes (0xBF00) fail closed.
+        // Big-endian swapped [0xC0, 0x01] or unimplemented sub-opcodes (0xC002) fail closed;
+        // 0xBF00 decodes ig_OnTimer (`0x0075` = 117 s) and rejects 0xFFFF SNA.
         assert_eq!(
             GccTelemetryFrame::decode(&[0xc0, 0x01, 0x40, 0xe2, 0x01, 0x00, 0x29]),
             None
         );
         assert_eq!(
             GccTelemetryFrame::decode(&[0x00, 0xbf, 0x04, 0x3d, 0x75, 0x00, 0x85]),
+            Some(GccTelemetryFrame::DiagIgTimer {
+                ig_on_timer_s: 0x0075
+            })
+        );
+        assert_eq!(
+            GccTelemetryFrame::decode(&[0x00, 0xbf, 0x04, 0x3d, 0xff, 0xff, 0x85]),
+            None
+        );
+        assert_eq!(
+            GccTelemetryFrame::decode(&[0x02, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00]),
             None
         );
 
@@ -8449,8 +8568,33 @@ mod tests {
                 | SAFETY_VALID_CCM
         );
         assert_eq!(final_safety.scbs_status, 1);
-        assert_ne!(final_safety.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+        // Uncorroborated real-car 0x010C p[10]=1 (with HBC=1, LDW=0, no Gen-2 ICA_Types 4|5)
+        // MUST NOT set ADAS_FAULT_CAM_OVERTEMP!
+        assert_eq!(
+            final_safety.adas_fault_flags & mzd_protocol::ADAS_FAULT_CAM_OVERTEMP,
+            0
+        );
         assert_eq!(final_safety.adas_lamps_acc_ldw_hbc, [0, 0, 1]);
+
+        // Corroborating with 0x010E HBC_Status_Lamp == 3 sets ADAS_FAULT_CAM_OVERTEMP cleanly.
+        let f_010e_hbc_overtemp: [u8; 15] = [0x01, 0, 0, 3, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0];
+        let evs_corr = link.handle_rx(
+            VipMessage::new(MSG_SMART_BRAKE_SYSTEM_STATUS, &f_010e_hbc_overtemp),
+            350,
+        );
+        let out_corr = eng.on_bus_events(&evs_corr, 350);
+        let corr_safety = out_corr
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(v) => Some(*v),
+                _ => None,
+            })
+            .expect("corroborated HBC==3 + 0x010C p[10]=1 must emit ADAS_FAULT_CAM_OVERTEMP");
+        assert_ne!(
+            corr_safety.adas_fault_flags & mzd_protocol::ADAS_FAULT_CAM_OVERTEMP,
+            0
+        );
 
         let ccm_fault = decode_ccm_information(&[0x7f, 0, 1, 0, 0, 1, 0, 0, 0]).unwrap();
         assert_eq!(
@@ -8477,5 +8621,96 @@ mod tests {
         assert!(decode_smart_brake_system_status(&[0x01; 14]).is_none());
         assert!(decode_ccm_information(&[0x7f; 8]).is_none());
         assert!(decode_ccm_information(&[0x80; 9]).is_none());
+    }
+
+    #[test]
+    fn real_car_010c_5hz_chatter_emits_zero_spurious_events_and_0123_clock_end_to_end() {
+        use mzd_protocol::{HalEvent, GUEST_CAP_EXTENDED_TELEMETRY};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        let mut link = VipLinkState::default();
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+
+        // Real 2016 Mazda3 BM frames: 0x0118 (SCBS_OnOff=1), 0x0123 BF09 (ICA_Types=2),
+        // 0x010E (LDW=0, HBC=1), plus 50 frames of 5 Hz toggling 0x010C p[10] (0 <-> 1).
+        let f_0118: [u8; 11] = [
+            0x1f, 0x00, 0x01, 0x01, 0x64, 0x00, 0x01, 0x00, 0x00, 0x04, 0x00,
+        ];
+        let f_bf09_bm: [u8; 12] = [
+            0x09, 0xbf, 0x03, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let f_010e_norm: [u8; 15] = [0x01, 0, 0, 1, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0];
+        for (id, bytes, t) in [
+            (MSG_HEC_ILLUMINATION_STATUS, &f_0118[..], 100u64),
+            (MSG_GCC_TELEMETRY, &f_bf09_bm[..], 110),
+            (MSG_SMART_BRAKE_SYSTEM_STATUS, &f_010e_norm[..], 120),
+        ] {
+            let evs = link.handle_rx(VipMessage::new(id, bytes), t);
+            let _ = eng.on_bus_events(&evs, t);
+        }
+
+        let mut safety_emits = 0usize;
+        for i in 0u64..50 {
+            let t = 200 + i * 100;
+            let f_010c: [u8; 12] = [0x01, 0, 0, 0, 0, 1, 0x7f, 3, 0, 0, (i & 1) as u8, 1];
+            let evs = link.handle_rx(VipMessage::new(MSG_SCBS_CONTROL_STATUS, &f_010c), t);
+            let out = eng.on_bus_events(&evs, t);
+            for ev in &out.hal_events {
+                if let HalEvent::SafetyAndAdas(s) = ev {
+                    safety_emits += 1;
+                    assert_eq!(
+                        s.adas_fault_flags & mzd_protocol::ADAS_FAULT_CAM_OVERTEMP,
+                        0
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            safety_emits, 1,
+            "50 toggling 0x010C frames on ICA_Types=2 BM must emit strictly 1 initial snapshot"
+        );
+
+        // Real 0x0123 0xC000 + 0xBF00 end-to-end VIP -> EvtVehicleClock (0x0025) + rate limit.
+        let f_c000_a: [u8; 8] = [0x00, 0xc0, 0x3b, 0xbc, 0x60, 0xc0, 0x06, 0x38];
+        let f_bf00_a: [u8; 7] = [0x00, 0xbf, 0x04, 0x3d, 0x14, 0x00, 0x85];
+        let out_c0 = eng.on_bus_events(
+            &link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, &f_c000_a), 10_000),
+            10_000,
+        );
+        assert!(out_c0.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleClock(vc)
+                if vc.observed_mono_ms == 10_000
+                    && vc.global_real_time_ds() == Some(0xc060_bc3b)
+                    && vc.power_mode_raw() == Some(6)
+        )));
+        let out_bf = eng.on_bus_events(
+            &link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, &f_bf00_a), 10_300),
+            10_300,
+        );
+        assert!(out_bf.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleClock(vc)
+                if vc.observed_mono_ms == 10_000
+                    && vc.ig_on_timer_s() == Some(20)
+        )));
+
+        // Replayed cleanly on CmdGuestReady(GUEST_CAP_EXTENDED_TELEMETRY).
+        let (_, ready) = eng.handle_command(
+            mzd_protocol::HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            10_400,
+        );
+        assert!(ready.unicast_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleClock(vc)
+                if vc.global_real_time_ds() == Some(0xc060_bc3b)
+                    && vc.ig_on_timer_s() == Some(20)
+                    && vc.power_mode_raw() == Some(6)
+        )));
     }
 }

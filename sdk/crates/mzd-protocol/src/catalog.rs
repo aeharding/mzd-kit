@@ -894,7 +894,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::SimulatorOnly,
             notes: "Read front seatbelt buckles, airbag and crash fuel-cutoff state, blind-spot and rear cross-traffic alerts, indirect tire pressure warnings, stability control activity, and forward safety camera status. Gen-1 cars report tire warnings only, not per-wheel PSI.",
-            tech_note: "Opt-in `GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2`): `EvtSafetyAndAdas` (`0x001B`, 32 B) decodes car-observed VIP `0x010D` (seatbelts, airbag/RIL/OCS/PAD, crash fuel cutoff `0x0A`), `0x0110` (BSM/RCTA), `0x0120` (indirect ABS TPMS lamp/display/buzzer; zero per-wheel PSI), `0x0104` (ABS/DSC/TCS), `0x010C` (SCBS), `0x010E` (ACC/LDW/HBC/PCS), and `0x0151` (radar blocked, DRSS fail).",
+            tech_note: "Opt-in `GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2`): `EvtSafetyAndAdas` (`0x001B`, 32 B) decodes car-observed VIP `0x010D` (seatbelts, airbag/RIL/OCS/PAD, crash fuel cutoff `0x0A`), `0x0110` (BSM/RCTA), `0x0120` (indirect ABS TPMS lamp/display/buzzer; zero per-wheel PSI), `0x0104` (ABS/DSC/TCS), `0x010C` (SCBS, with Stock VWM corroboration gating `ADAS_FAULT_CAM_OVERTEMP` to suppress 5 Hz Gen-1 laser-SCBS `p[10]` chatter), `0x010E` (ACC/LDW/HBC/PCS), and `0x0151` (radar blocked, DRSS fail).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.13 (0x001B)",
                 protocol_anchor: "613-extended-keyless-body-lighting--safetyadas-telemetry-0x00190x001b",
@@ -925,9 +925,9 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::SimulatorOnly,
             notes: "Receive normalized GPS fixes, bounded NMEA sentences, and separate time readings from GPS, the hardware clock, and the car—and set the Linux system clock directly as root. Legacy Teseo II UART3 wiring is active; live sky-antenna fix, WCP u-blox strap support, and RTC retention await car confirmation.",
-            tech_note: "Normalized `EvtTimeObservation` (`0x0014`) + `EvtGnssFix` (`0x0017`, 48 B + opt `TLV_NMEA_SENTENCE` `0x0019`) from `/dev/ttymxc2` (`&uart3`, `115200 8N1`) + `CONFIG_RTC_DRV_SNVS=y` + `0x0123 0xC000` `GlobalRealTime` (`0.1 s/LSB` deciseconds; Gen-1 has no cluster wall-clock protocol). NOTE (`docs/BOARD_BUS_MAP.md` §2): WCP u-blox `NEO-M8L` boards (`gpio-115`/`135` straps) swap `gpio-83`/`gpio-161` vs ST Teseo II and attach DDC Port 0 to VIP I2C `0x42` (`0x005B`/`0x005A`).",
+            tech_note: "Normalized `EvtTimeObservation` (`0x0014`) + `EvtGnssFix` (`0x0017`, 48 B + opt `TLV_NMEA_SENTENCE` `0x0019`) from `/dev/ttymxc2` (`&uart3`, `115200 8N1`) + `CONFIG_RTC_DRV_SNVS=y` + opt-in `EvtVehicleClock` (`0x0025`, 16 B, `GUEST_CAP_EXTENDED_TELEMETRY`) exposing BCM `0x0123 0xC000` `GlobalRealTime` (`0.1 s/LSB` deciseconds) + `pwMdeExtern_D_Actl` and `0x0123 0xBF00` `ig_OnTimer` (`1 s/LSB`) with optional Guest-side `GlobalRealTimeAnchor` offline UTC reconstruction (Gen-1 has no cluster wall-clock protocol). NOTE (`docs/BOARD_BUS_MAP.md` §2): WCP u-blox `NEO-M8L` boards (`gpio-115`/`135` straps) swap `gpio-83`/`gpio-161` vs ST Teseo II and attach DDC Port 0 to VIP I2C `0x42` (`0x005B`/`0x005A`).",
             wire_ref: WireRef::Protocol {
-                label: "PROTOCOL_V1 §6.2 & §6.8 (0x0014/0x0017)",
+                label: "PROTOCOL_V1 §6.2 & §6.8 (0x0014/0x0017/0x0025)",
                 protocol_anchor: "68-time-sources--plain-linux-system-clock",
                 site_anchor: "hal-sock",
             },
@@ -1840,6 +1840,7 @@ pub const fn hal_event_opcode(ev: &HalEvent) -> HalOpcode {
         HalEvent::SafetyAndAdas(_) => HalOpcode::EvtSafetyAndAdas,
         HalEvent::EnergyEconomy(_) => HalOpcode::EvtEnergyEconomy,
         HalEvent::Maintenance(_) => HalOpcode::EvtMaintenance,
+        HalEvent::VehicleClock(_) => HalOpcode::EvtVehicleClock,
     }
 }
 
@@ -1937,6 +1938,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::EvtSafetyAndAdas,
     HalOpcode::EvtEnergyEconomy,
     HalOpcode::EvtMaintenance,
+    HalOpcode::EvtVehicleClock,
     HalOpcode::Ack,
     // Commands (Guest -> `mzdd`)
     HalOpcode::CmdSetVolume,
@@ -2239,6 +2241,15 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             site_brief: "opt-in oil life %, oil level, wrench & engine config",
             capability: CapabilityId::TelemetryCanMaintenanceReset,
         },
+        HalOpcode::EvtVehicleClock => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtVehicleClock",
+            is_command: false,
+            payload_spec: "`16 B`",
+            wire_details: "Opt-in (`GUEST_CAP_EXTENDED_TELEMETRY`): `observed_mono_ms:u64`, `global_real_time_ds:u32` (`0x0123 0xC000`, `0.1 s/LSB`, `u32::MAX` SNA), `ig_on_timer_s:u16` (`0x0123 0xBF00`, `1 s/LSB`, `u16::MAX` SNA), `flags:u8` (`MZD_VEHICLE_CLOCK_FLAG_*`), `power_mode_raw:u8` (`0x0123 0xC000 p[6]` `pwMdeExtern_D_Actl`); emitted immediately on first observation, power-mode change, or discontinuity, and rate-limited (`>= 10 s`) during steady monotonic ticking",
+            site_brief: "opt-in BCM GlobalRealTime clock, IG-on timer & power mode",
+            capability: CapabilityId::TelemetryWallClockAndGpsUtc,
+        },
         HalOpcode::Ack => HalOpcodeMeta {
             opcode: op,
             wire_name: "Ack",
@@ -2534,7 +2545,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "CmdGuestReady",
             is_command: true,
             payload_spec: "`4 B`: `[caps:u32]`",
-            wire_details: "`MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` zero-interference Reverse opt-out) | `MZD_GUEST_CAP_BOOT_UI` (`1 << 1` zero-interference USB prompt opt-out) | `MZD_GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2` opt-in for `0x0019`/`0x001A`/`0x001B`/`0x001E`/`0x0021`); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2`",
+            wire_details: "`MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` zero-interference Reverse opt-out) | `MZD_GUEST_CAP_BOOT_UI` (`1 << 1` zero-interference USB prompt opt-out) | `MZD_GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2` opt-in for `0x0019`/`0x001A`/`0x001B`/`0x001E`/`0x0021`/`0x0025`); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2`",
             site_brief: "declare Guest ready (caps); mzdd writes healthy",
             capability: CapabilityId::PowerWatchdogAndReadiness,
         },

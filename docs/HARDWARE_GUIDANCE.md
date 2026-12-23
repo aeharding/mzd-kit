@@ -51,7 +51,7 @@ Gen-1 Mazda CMUs frequently cold-boot to **`1970-01-01`** (`CLOCK_REALTIME`) whe
 
 ### Safe Patterns
 - **Use `CLOCK_MONOTONIC` for all runtime logic:** Every animation, debounce, timeout, and watchdog should run on monotonic clocks—never wall-clock time (100% of `mzd-kit` Layer-1 safety timers are strictly monotonic).
-- **Guard TLS handshakes:** Check clock plausibility (or sync from GPS, phone time, `/dev/rtc0`, or a saved-time floor) before initiating TLS connections, and surface a clear status rather than looping silently on cert errors.
+- **Guard TLS handshakes:** Check clock plausibility (or sync from GPS, phone time, `/dev/rtc0`, an offline `EvtVehicleClock` `GlobalRealTimeAnchor`, or a saved-time floor) before initiating TLS connections, and surface a clear status rather than looping silently on cert errors.
 
 ---
 

@@ -7,7 +7,7 @@
 //! may set the system clock directly via standard Linux `clock_settime(2)` / `/dev/rtc0`.
 //! Guests may use, customize, copy, or completely ignore this module.
 
-use crate::hal::{TimeObservation, TimeSource};
+use crate::hal::{TimeObservation, TimeSource, VehicleClockEvent, VEHICLE_CLOCK_GRT_SNA};
 use std::collections::BTreeMap;
 use std::io;
 
@@ -193,6 +193,103 @@ impl TimePolicyTracker {
     }
 }
 
+/// Maximum forward Mazda BCM `GlobalRealTime` delta accepted by [`GlobalRealTimeAnchor`]
+/// (`i32::MAX as u32` = `2,147,483,647` deciseconds ≈ `6.809` years).
+///
+/// `0x0123 0xC000` `GlobalRealTime` is an unsigned 32-bit counter in `0.1 s` deciseconds
+/// (`0xFFFF_FFFF` = SNA), giving a full wrap-around period of `2^32` deciseconds ≈ `13.619` years.
+/// Splitting the modular circle at half-range handles a single 32-bit counter wrap transparently
+/// while rejecting backward/stale counter readings or corrupted jumps fail-closed.
+pub const GRT_MAX_FORWARD_DELTA_DS: u32 = i32::MAX as u32;
+
+/// Optional Guest-side offline clock anchor pairing a trusted UTC timestamp (`anchor_utc_ms`,
+/// e.g. from GNSS or phone time) with the contemporaneous Mazda BCM `GlobalRealTime` counter
+/// (`anchor_grt_ds`, `0.1 s/LSB` from `EvtVehicleClock` `0x0025`).
+///
+/// Persisting this pair in Guest storage lets any Guest OS reconstruct `~0.1 s` UTC instantaneously
+/// on cold boot (for example underground before GNSS lock or CarPlay connects), because the BCM
+/// keeps `GlobalRealTime` ticking while the CMU is powered off.
+///
+/// Strictly optional and lives outside Layer 1: `mzdd` never runs anchor policy or touches
+/// `CLOCK_REALTIME`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalRealTimeAnchor {
+    pub anchor_utc_ms: i64,
+    pub anchor_grt_ds: u32,
+}
+
+impl GlobalRealTimeAnchor {
+    /// Construct a new anchor, returning `None` if `anchor_grt_ds` is the `0xFFFF_FFFF` SNA sentinel.
+    #[inline]
+    pub const fn new(anchor_utc_ms: i64, anchor_grt_ds: u32) -> Option<Self> {
+        if anchor_grt_ds == VEHICLE_CLOCK_GRT_SNA {
+            None
+        } else {
+            Some(Self {
+                anchor_utc_ms,
+                anchor_grt_ds,
+            })
+        }
+    }
+
+    /// Construct an anchor directly from an [`VehicleClockEvent`] and the UTC timestamp
+    /// corresponding to `clock.observed_mono_ms`.
+    #[inline]
+    pub const fn from_clock_event(anchor_utc_ms: i64, clock: &VehicleClockEvent) -> Option<Self> {
+        let Some(grt_ds) = clock.global_real_time_ds() else {
+            return None;
+        };
+        Self::new(anchor_utc_ms, grt_ds)
+    }
+
+    /// Reconstruct UTC epoch milliseconds from a live `GlobalRealTime` reading (`0.1 s/LSB`).
+    ///
+    /// Rejects `0xFFFF_FFFF` SNA in either anchor or current reading, handles a single 32-bit
+    /// unsigned wrap-around (13.619-year full period) for forward deltas up to
+    /// [`GRT_MAX_FORWARD_DELTA_DS`] (~6.809 years), rejects backward/implausible deltas, and guards
+    /// against `i64` arithmetic overflow.
+    #[inline]
+    pub const fn reconstruct_utc_ms(&self, current_grt_ds: u32) -> Option<i64> {
+        if self.anchor_grt_ds == VEHICLE_CLOCK_GRT_SNA || current_grt_ds == VEHICLE_CLOCK_GRT_SNA {
+            return None;
+        }
+        let delta_ds = current_grt_ds.wrapping_sub(self.anchor_grt_ds);
+        if delta_ds > GRT_MAX_FORWARD_DELTA_DS {
+            return None;
+        }
+        let Some(delta_ms) = (delta_ds as i64).checked_mul(100) else {
+            return None;
+        };
+        self.anchor_utc_ms.checked_add(delta_ms)
+    }
+
+    /// Reconstruct a [`TimeObservation`] (`TimeSource::VehicleBus`) from a live
+    /// [`VehicleClockEvent`], preserving `clock.observed_mono_ms` so [`TimePolicyTracker`]
+    /// projects UTC smoothly forward with zero skew.
+    #[inline]
+    pub const fn reconstruct_time_observation(
+        &self,
+        clock: &VehicleClockEvent,
+        uncertainty_ms: u32,
+    ) -> Option<TimeObservation> {
+        let Some(grt_ds) = clock.global_real_time_ds() else {
+            return None;
+        };
+        let Some(utc_ms) = self.reconstruct_utc_ms(grt_ds) else {
+            return None;
+        };
+        Some(TimeObservation {
+            source: TimeSource::VehicleBus,
+            valid: true,
+            observed_mono_ms: clock.observed_mono_ms,
+            utc_ms: Some(utc_ms),
+            utc_offset_min: None,
+            dst_offset_min: None,
+            uncertainty_ms: Some(uncertainty_ms),
+        })
+    }
+}
+
 /// Convert signed Unix epoch milliseconds to POSIX `(tv_sec, tv_nsec)` with `0 <= tv_nsec < 1e9`,
 /// handling pre-1970 negative timestamps cleanly without `EINVAL`.
 pub fn utc_ms_to_timespec_parts(utc_ms: i64) -> Result<(i64, i64), io::Error> {
@@ -305,5 +402,92 @@ mod tests {
         assert_eq!(utc_ms_to_timespec_parts(-500).unwrap(), (-1, 500_000_000));
         assert_eq!(utc_ms_to_timespec_parts(-1_000).unwrap(), (-1, 0));
         assert_eq!(utc_ms_to_timespec_parts(-1_001).unwrap(), (-2, 999_000_000));
+    }
+
+    #[test]
+    fn global_real_time_anchor_reconstructs_wraps_rejects_sna_backward_and_feeds_tracker() {
+        use crate::hal::{VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE};
+
+        assert!(GlobalRealTimeAnchor::new(1_775_835_045_000, VEHICLE_CLOCK_GRT_SNA).is_none());
+
+        // Real-car observed GlobalRealTime sample (`0xC060BC3B` = 3,227,565,115 ds).
+        let base_utc: i64 = 1_775_835_045_000;
+        let anchor_grt: u32 = 0xc060_bc3b;
+        let anchor = GlobalRealTimeAnchor::new(base_utc, anchor_grt).unwrap();
+
+        // Zero delta & forward 24h delta (+864,000 ds = +86,400,000 ms).
+        assert_eq!(anchor.reconstruct_utc_ms(anchor_grt), Some(base_utc));
+        assert_eq!(
+            anchor.reconstruct_utc_ms(anchor_grt + 864_000),
+            Some(base_utc + 86_400_000)
+        );
+
+        // SNA rejected in both anchor & current reading.
+        assert_eq!(anchor.reconstruct_utc_ms(VEHICLE_CLOCK_GRT_SNA), None);
+        let bad_anchor = GlobalRealTimeAnchor {
+            anchor_utc_ms: base_utc,
+            anchor_grt_ds: VEHICLE_CLOCK_GRT_SNA,
+        };
+        assert_eq!(bad_anchor.reconstruct_utc_ms(100), None);
+
+        // Backward delta rejected fail-closed.
+        assert_eq!(anchor.reconstruct_utc_ms(anchor_grt - 1), None);
+        assert_eq!(
+            anchor.reconstruct_utc_ms(anchor_grt.wrapping_add(GRT_MAX_FORWARD_DELTA_DS + 1)),
+            None
+        );
+
+        // Single 32-bit wraparound across 0xFFFF_FFFF -> 0x0000_0000 handled cleanly.
+        let wrap_anchor = GlobalRealTimeAnchor::new(base_utc, 0xffff_fff0).unwrap();
+        assert_eq!(
+            wrap_anchor.reconstruct_utc_ms(0x0000_0010),
+            Some(base_utc + 3_200)
+        );
+        // Just past half-range across wrap is rejected.
+        assert_eq!(
+            wrap_anchor.reconstruct_utc_ms(0xffff_fff0u32.wrapping_sub(1)),
+            None
+        );
+
+        // Overflow on i64::MAX rejected cleanly.
+        let max_anchor = GlobalRealTimeAnchor::new(i64::MAX, 100).unwrap();
+        assert_eq!(max_anchor.reconstruct_utc_ms(100), Some(i64::MAX));
+        assert_eq!(max_anchor.reconstruct_utc_ms(101), None);
+
+        // End-to-end VehicleClockEvent -> TimeObservation -> TimePolicyTracker projection.
+        let clk_no_grt = VehicleClockEvent {
+            observed_mono_ms: 400,
+            global_real_time_ds: anchor_grt + 10,
+            ig_on_timer_s: 20,
+            flags: VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+            power_mode_raw: 6,
+        };
+        assert!(GlobalRealTimeAnchor::from_clock_event(base_utc, &clk_no_grt).is_none());
+        assert!(anchor
+            .reconstruct_time_observation(&clk_no_grt, 500)
+            .is_none());
+
+        let clk = VehicleClockEvent {
+            observed_mono_ms: 1_200,
+            global_real_time_ds: anchor_grt + 50,
+            ig_on_timer_s: 25,
+            flags: VEHICLE_CLOCK_FLAG_HAS_GRT | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+            power_mode_raw: 7,
+        };
+        let obs = anchor
+            .reconstruct_time_observation(&clk, 250)
+            .expect("reconstructed VehicleBus observation");
+        assert_eq!(obs.source, TimeSource::VehicleBus);
+        assert!(obs.valid);
+        assert_eq!(obs.observed_mono_ms, 1_200);
+        assert_eq!(obs.utc_ms, Some(base_utc + 5_000));
+        assert_eq!(obs.uncertainty_ms, Some(250));
+
+        let mut tracker = TimePolicyTracker::default();
+        tracker.update(obs);
+        let best = tracker.select_best(2_700).expect("vehicle bus selected");
+        assert_eq!(best.source, ClockSourceId::VehicleBus);
+        assert_eq!(best.projected_utc_ms, base_utc + 6_500);
+        assert_eq!(best.age_ms, 1_500);
     }
 }

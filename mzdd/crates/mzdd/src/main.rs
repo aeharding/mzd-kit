@@ -863,6 +863,14 @@ fn main() {
     let mut engine = MzdCoreEngine::new(cfg, Arc::clone(&dual_rev));
     #[cfg(target_os = "linux")]
     if let Some(rtc_obs) = mzd_hal_mazda_gen1::linux_hw::read_rtc0_observation(0) {
+        engine.flight.record(
+            0,
+            "time",
+            &format!(
+                "rtc0_boot valid={} utc_ms={:?}",
+                rtc_obs.valid, rtc_obs.utc_ms
+            ),
+        );
         let _ = engine.time_sources.record(rtc_obs);
     }
     // Keep LVDS dark (0) at boot until DRM modeset completes (`CmdGuestReady` or `DRM_FAILOVER`).

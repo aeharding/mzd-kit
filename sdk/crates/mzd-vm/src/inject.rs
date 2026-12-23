@@ -24,8 +24,10 @@ use mzd_protocol::{
     OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, PowertrainTelemetry, RadioBand,
     ReverseSource, RotaryId, SAFETY_VALID_BSM, SAFETY_VALID_RCM, SAFETY_VALID_TPMS, STATE_SHM_FILE,
     SafetyAdasEvent, SimInject, StateShmReader, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT,
-    TURN_HAZARD_RIGHT, TimeObservation, TimeSource, UsbBundleInfo, VehicleGear, VideoStandard,
-    endpoint_path,
+    TURN_HAZARD_RIGHT, TimeObservation, TimeSource, UsbBundleInfo, VEHICLE_CLOCK_FLAG_HAS_GRT,
+    VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEHICLE_CLOCK_GRT_SNA,
+    VEHICLE_CLOCK_IG_TIMER_SNA, VEHICLE_CLOCK_POWER_MODE_SNA, VehicleClockEvent, VehicleGear,
+    VideoStandard, endpoint_path,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -123,6 +125,11 @@ pub const SCRIPT_COMMANDS: &[ScriptCommandDoc] = &[
         command: "time",
         syntax: "time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [utc_off_min] [dst_min] [unc_ms]",
         summary: "Inject a normalized EvtTimeObservation sample",
+    },
+    ScriptCommandDoc {
+        command: "vehicle-clock",
+        syntax: "vehicle-clock [--grt-ds N] [--ig-timer N] [--power-mode N] [--mono-ms N] [--reset]",
+        summary: "Merge (or --reset) BCM GlobalRealTime / IG-on timer EvtVehicleClock (0x0025) fields",
     },
     ScriptCommandDoc {
         command: "eco",
@@ -1470,6 +1477,83 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                 Ok(SimAction::Inject(SimInject::SafetyAndAdas(s)))
             }
         }
+        "vehicle-clock" | "vehicle_clock" => {
+            if tokens.len() < 2 {
+                return Err(
+                    "usage: vehicle-clock [--grt-ds N] [--ig-timer N] [--power-mode N] [--mono-ms N] [--reset]"
+                        .to_string(),
+                );
+            }
+            let mut vc = VehicleClockEvent::default();
+            let mut reset = false;
+            let mut i = 1usize;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--reset" => reset = true,
+                    "--grt-ds" => {
+                        i += 1;
+                        let raw = tokens
+                            .get(i)
+                            .ok_or_else(|| "--grt-ds requires u32".to_string())?
+                            .parse::<u32>()
+                            .map_err(|_| "invalid --grt-ds".to_string())?;
+                        if raw == VEHICLE_CLOCK_GRT_SNA {
+                            return Err("--grt-ds must be < 0xFFFFFFFF (SNA sentinel)".to_string());
+                        }
+                        vc.global_real_time_ds = raw;
+                        vc.flags |= VEHICLE_CLOCK_FLAG_HAS_GRT;
+                    }
+                    "--ig-timer" => {
+                        i += 1;
+                        let raw = tokens
+                            .get(i)
+                            .ok_or_else(|| "--ig-timer requires u16".to_string())?
+                            .parse::<u16>()
+                            .map_err(|_| "invalid --ig-timer".to_string())?;
+                        if raw == VEHICLE_CLOCK_IG_TIMER_SNA {
+                            return Err("--ig-timer must be < 0xFFFF (SNA sentinel)".to_string());
+                        }
+                        vc.ig_on_timer_s = raw;
+                        vc.flags |= VEHICLE_CLOCK_FLAG_HAS_IG_TIMER;
+                    }
+                    "--power-mode" => {
+                        i += 1;
+                        let raw = tokens
+                            .get(i)
+                            .ok_or_else(|| "--power-mode requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --power-mode".to_string())?;
+                        if raw == VEHICLE_CLOCK_POWER_MODE_SNA {
+                            return Err("--power-mode must be < 0xFF (SNA sentinel)".to_string());
+                        }
+                        vc.power_mode_raw = raw;
+                        vc.flags |= VEHICLE_CLOCK_FLAG_HAS_POWER_MODE;
+                    }
+                    "--mono-ms" => {
+                        i += 1;
+                        vc.observed_mono_ms = tokens
+                            .get(i)
+                            .ok_or_else(|| "--mono-ms requires u64".to_string())?
+                            .parse::<u64>()
+                            .map_err(|_| "invalid --mono-ms".to_string())?;
+                    }
+                    other => return Err(format!("unknown vehicle-clock option '{other}'")),
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::VehicleClock(
+                    VehicleClockEvent::default(),
+                )))
+            } else if vc.is_empty() {
+                Err(
+                    "vehicle-clock requires at least one flag (e.g. --grt-ds, --ig-timer, --power-mode, --reset)"
+                        .to_string(),
+                )
+            } else {
+                Ok(SimAction::Inject(SimInject::VehicleClock(vc)))
+            }
+        }
         "bt-ssp" | "bt_ssp" => {
             let Some(&first) = tokens.get(1) else {
                 return Err("usage: bt-ssp <clear | <address> <passkey> [name...]>".to_string());
@@ -2408,6 +2492,37 @@ mod tests {
             }
             other => panic!("unexpected sparse safety bsm action: {other:?}"),
         }
+
+        // Verify vehicle-clock command parsing, SNA rejection, and --reset.
+        match parse_command(&[
+            "vehicle-clock",
+            "--grt-ds",
+            "3227565115",
+            "--ig-timer",
+            "120",
+            "--power-mode",
+            "7",
+            "--mono-ms",
+            "5000",
+        ])
+        .expect("parse vehicle-clock")
+        {
+            SimAction::Inject(SimInject::VehicleClock(vc)) => {
+                assert_eq!(vc.global_real_time_ds(), Some(3_227_565_115));
+                assert_eq!(vc.ig_on_timer_s(), Some(120));
+                assert_eq!(vc.power_mode_raw(), Some(7));
+                assert_eq!(vc.observed_mono_ms, 5_000);
+            }
+            other => panic!("unexpected vehicle-clock action: {other:?}"),
+        }
+        assert_eq!(
+            parse_command(&["vehicle-clock", "--reset"]).unwrap(),
+            SimAction::Inject(SimInject::VehicleClock(VehicleClockEvent::default()))
+        );
+        assert!(parse_command(&["vehicle-clock", "--grt-ds", "4294967295"]).is_err());
+        assert!(parse_command(&["vehicle-clock", "--ig-timer", "65535"]).is_err());
+        assert!(parse_command(&["vehicle-clock", "--power-mode", "255"]).is_err());
+        assert!(parse_command(&["vehicle-clock", "--mono-ms", "1000"]).is_err());
 
         // Verify every command in SCRIPT_COMMANDS is recognized by parse_command (not unknown).
         for doc in SCRIPT_COMMANDS {

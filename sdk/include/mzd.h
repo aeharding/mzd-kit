@@ -303,6 +303,7 @@ struct mzd_input_event {
 #define MZD_OP_EVT_SAFETY_AND_ADAS      0x001Bu
 #define MZD_OP_EVT_ENERGY_ECONOMY       0x001Eu
 #define MZD_OP_EVT_MAINTENANCE          0x0021u
+#define MZD_OP_EVT_VEHICLE_CLOCK        0x0025u
 #define MZD_OP_ACK                    0x00FFu
 
 /* Commands (Guest -> mzdd) */
@@ -372,6 +373,7 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_KEYLESS_AND_DRIVER   19u
 #define MZD_SIM_INJECT_BODY_LIGHTING_WIPERS 20u
 #define MZD_SIM_INJECT_SAFETY_AND_ADAS      21u
+#define MZD_SIM_INJECT_VEHICLE_CLOCK        22u
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -511,7 +513,7 @@ struct mzd_input_event {
 /* GuestReady capability bitmask (fail-safe default: 0) */
 #define MZD_GUEST_CAP_REVERSE_RENDER     (1u << 0) /* Guest owns Reverse rendering (zero interference) */
 #define MZD_GUEST_CAP_BOOT_UI            (1u << 1) /* Guest owns USB OS bundle prompt (zero interference) */
-#define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtKeylessAndDriver (0x0019), EvtBodyLightingWipers (0x001A), EvtSafetyAndAdas (0x001B), EvtEnergyEconomy (0x001E), & EvtMaintenance (0x0021) */
+#define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtKeylessAndDriver (0x0019), EvtBodyLightingWipers (0x001A), EvtSafetyAndAdas (0x001B), EvtEnergyEconomy (0x001E), EvtMaintenance (0x0021), & EvtVehicleClock (0x0025) */
 
 /* EvtYieldDrmMaster reasons */
 #define MZD_DRM_YIELD_REVERSE     1u
@@ -543,6 +545,14 @@ struct mzd_input_event {
 #define MZD_TIME_FLAG_HAS_UTC_OFFSET  (1u << 1)
 #define MZD_TIME_FLAG_HAS_DST_OFFSET  (1u << 2)
 #define MZD_TIME_FLAG_HAS_UNCERTAINTY (1u << 3)
+
+/* EvtVehicleClock (0x0025) presence flags & SNA sentinels */
+#define MZD_VEHICLE_CLOCK_FLAG_HAS_GRT        (1u << 0) /* 0x0123 0xC000 p[2..=5] GlobalRealTime (0.1 s/LSB) */
+#define MZD_VEHICLE_CLOCK_FLAG_HAS_IG_TIMER   (1u << 1) /* 0x0123 0xBF00 p[4..=5] ig_OnTimer (1 s/LSB) */
+#define MZD_VEHICLE_CLOCK_FLAG_HAS_POWER_MODE (1u << 2) /* 0x0123 0xC000 p[6] pwMdeExtern_D_Actl */
+#define MZD_VEHICLE_CLOCK_GRT_SNA             0xFFFFFFFFu
+#define MZD_VEHICLE_CLOCK_IG_TIMER_SNA        0xFFFFu
+#define MZD_VEHICLE_CLOCK_POWER_MODE_SNA      0xFFu
 
 /* EvtPowertrain (0x0016) presence bitmask (`valid_mask`) */
 #define MZD_PT_VALID_RPM             (1u << 0)
@@ -641,7 +651,7 @@ struct mzd_input_event {
 
 #define MZD_ADAS_FAULT_SCBS_UNAVAIL      (1u << 0) /* 0x010C p[3] SCBSUnavailableFlg */
 #define MZD_ADAS_FAULT_SCBS_BLOCKED      (1u << 1) /* 0x010C p[2] SensorBlkgMsg */
-#define MZD_ADAS_FAULT_CAM_OVERTEMP      (1u << 2) /* 0x010C p[10] Camera_high_temperature */
+#define MZD_ADAS_FAULT_CAM_OVERTEMP      (1u << 2) /* 0x010C p[10] Camera_high_temperature (Stock VWM corroborated) */
 #define MZD_ADAS_FAULT_RADAR_BLOCKED     (1u << 3) /* 0x0151 p[5] Radar_Blocked */
 #define MZD_ADAS_FAULT_DRSS_FAIL         (1u << 4) /* 0x0151 p[2] DRSS_Failed */
 #define MZD_ADAS_FAULT_ACC_FAIL          (1u << 5) /* 0x010E p[13] ACC_Failed */
@@ -1044,6 +1054,14 @@ struct mzd_evt_maintenance {
     uint8_t  _reserved[11];               /* 13..24 zero-filled */
 };
 
+struct mzd_evt_vehicle_clock {
+    uint64_t observed_mono_ms;    /*  0..8  monotonic ms (state.shm.monotonic_ms domain) */
+    uint32_t global_real_time_ds; /*  8..12 0x0123 0xC000 GlobalRealTime (0.1 s/LSB; valid iff HAS_GRT) */
+    uint16_t ig_on_timer_s;       /* 12..14 0x0123 0xBF00 ig_OnTimer (1 s/LSB; valid iff HAS_IG_TIMER) */
+    uint8_t  flags;               /* 14     MZD_VEHICLE_CLOCK_FLAG_* */
+    uint8_t  power_mode_raw;      /* 15     0x0123 0xC000 p[6] pwMdeExtern_D_Actl (valid iff HAS_POWER_MODE) */
+};
+
 struct mzd_cmd_maintenance_action {
     uint8_t  action;       /* 0    MZD_MAINT_ACTION_* (0..=8) */
     uint8_t  value_u8;     /* 1    action-specific value byte */
@@ -1361,6 +1379,13 @@ MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_maintenance) == 4, "mzd_evt_mainten
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_maintenance, oil_deterioration_pct) == 4, "maint oil_deterioration_pct offset must be 4");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_maintenance, ols_variant) == 12, "maint ols_variant offset must be 12");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_maintenance, _reserved) == 13, "maint _reserved offset must be 13");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_vehicle_clock) == 16, "mzd_evt_vehicle_clock must be 16 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_vehicle_clock) == 8, "mzd_evt_vehicle_clock align must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_clock, observed_mono_ms) == 0, "vc observed_mono_ms offset must be 0");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_clock, global_real_time_ds) == 8, "vc global_real_time_ds offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_clock, ig_on_timer_s) == 12, "vc ig_on_timer_s offset must be 12");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_clock, flags) == 14, "vc flags offset must be 14");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_clock, power_mode_raw) == 15, "vc power_mode_raw offset must be 15");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_maintenance_action) == 8, "mzd_cmd_maintenance_action must be 8 bytes");
 MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_cmd_maintenance_action) == 4, "mzd_cmd_maintenance_action align must be 4");
 MZD_STATIC_ASSERT(offsetof(struct mzd_cmd_maintenance_action, distance_u32) == 4, "maint_action distance_u32 offset must be 4");

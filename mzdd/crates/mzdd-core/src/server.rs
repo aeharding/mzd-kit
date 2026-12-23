@@ -2049,12 +2049,13 @@ mod tests {
         srv.dispatch_outputs(&mut post_opt_out);
         assert_eq!(w28.try_recv().unwrap(), None);
 
-        // 5. Keyless (0x0019), Body (0x001A), and Safety (0x001B) obey the exact same
-        //    GUEST_CAP_EXTENDED_TELEMETRY unicast-replay & live-broadcast gating!
+        // 5. Keyless (0x0019), Body (0x001A), Safety (0x001B), and VehicleClock (0x0025) obey
+        //    the exact same GUEST_CAP_EXTENDED_TELEMETRY unicast-replay & live-broadcast gating!
         use mzd_protocol::{
-            BodyLightingWipersEvent, KeylessDriverEvent, SafetyAdasEvent, BODY_VALID_DOORS,
-            DOOR_AJAR_DRIVER, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN, OCCUPANT_BUCKLE_DRIVER,
-            SAFETY_VALID_RCM,
+            BodyLightingWipersEvent, KeylessDriverEvent, SafetyAdasEvent, VehicleClockEvent,
+            BODY_VALID_DOORS, DOOR_AJAR_DRIVER, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN,
+            OCCUPANT_BUCKLE_DRIVER, SAFETY_VALID_RCM, VEHICLE_CLOCK_FLAG_HAS_GRT,
+            VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
         };
         let mut seed_kbs = srv.engine.on_bus_events(
             &[
@@ -2073,15 +2074,24 @@ mod tests {
                     occupant_flags: OCCUPANT_BUCKLE_DRIVER,
                     ..SafetyAdasEvent::default()
                 }),
+                crate::bus::HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                    observed_mono_ms: 1_000,
+                    global_real_time_ds: 0xc060_bc3b,
+                    ig_on_timer_s: 42,
+                    flags: VEHICLE_CLOCK_FLAG_HAS_GRT
+                        | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                        | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                    power_mode_raw: 7,
+                }),
             ],
             1_000,
         );
         srv.dispatch_outputs(&mut seed_kbs);
-        // Neither w27 nor revoked w28 receives any of 0x0019..=0x001B.
+        // Neither w27 nor revoked w28 receives any of 0x0019..=0x001B or 0x0025.
         assert_eq!(w27.try_recv().unwrap(), None);
         assert_eq!(w28.try_recv().unwrap(), None);
 
-        // Re-enabling GUEST_CAP_EXTENDED_TELEMETRY replays all 3 latched snapshots before Ack::Ok.
+        // Re-enabling GUEST_CAP_EXTENDED_TELEMETRY replays all 4 latched snapshots before Ack::Ok.
         w28.send_cmd(
             4,
             true,
@@ -2091,7 +2101,8 @@ mod tests {
         )
         .unwrap();
         let _ = srv.poll_sockets();
-        let (mut saw_k, mut saw_b, mut saw_s, mut saw_ack4) = (false, false, false, false);
+        let (mut saw_k, mut saw_b, mut saw_s, mut saw_vc, mut saw_ack4) =
+            (false, false, false, false, false);
         while let Ok(Some(frame)) = w28.try_recv() {
             match frame {
                 HalFrame::Event(HalEvent::KeylessAndDriver(k)) => {
@@ -2109,6 +2120,13 @@ mod tests {
                     assert_eq!(s.driver_seatbelt_buckled(), Some(true));
                     saw_s = true;
                 }
+                HalFrame::Event(HalEvent::VehicleClock(vc)) => {
+                    assert!(!saw_ack4);
+                    assert_eq!(vc.global_real_time_ds(), Some(0xc060_bc3b));
+                    assert_eq!(vc.ig_on_timer_s(), Some(42));
+                    assert_eq!(vc.power_mode_raw(), Some(7));
+                    saw_vc = true;
+                }
                 HalFrame::Ack { id: 4, ack } => {
                     assert_eq!(ack.status, AckStatus::Ok);
                     saw_ack4 = true;
@@ -2117,8 +2135,8 @@ mod tests {
             }
         }
         assert!(
-            saw_k && saw_b && saw_s && saw_ack4,
-            "opt-in client must receive latched 0x0019/0x001A/0x001B before Ack::Ok"
+            saw_k && saw_b && saw_s && saw_vc && saw_ack4,
+            "opt-in client must receive latched 0x0019/0x001A/0x001B/0x0025 before Ack::Ok"
         );
 
         drop(w28);

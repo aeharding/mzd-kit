@@ -1504,15 +1504,26 @@ pub fn read_rtc_observation(path: &Path, observed_mono_ms: u64) -> Option<TimeOb
     {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(_) => return Some(TimeObservation::invalid(TimeSource::Rtc, observed_mono_ms)),
+        Err(e) => {
+            eprintln!(
+                "mzdd: RTC probe failed opening {}: {e} (reporting invalid RTC observation)",
+                path.display()
+            );
+            return Some(TimeObservation::invalid(TimeSource::Rtc, observed_mono_ms));
+        }
     };
     let mut rt = LinuxRtcTime::default();
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), RTC_RD_TIME, &mut rt) };
     if rc != 0 {
+        let err = io::Error::last_os_error();
+        eprintln!(
+            "mzdd: RTC_RD_TIME ioctl failed on {}: {err} (reporting invalid RTC observation)",
+            path.display()
+        );
         return Some(TimeObservation::invalid(TimeSource::Rtc, observed_mono_ms));
     }
     let year = 1900i32.checked_add(rt.tm_year);
-    let month = u32::try_from(rt.tm_mon + 1).ok();
+    let month = rt.tm_mon.checked_add(1).and_then(|m| u32::try_from(m).ok());
     let day = u32::try_from(rt.tm_mday).ok();
     let hour = u32::try_from(rt.tm_hour).ok();
     let min = u32::try_from(rt.tm_min).ok();
@@ -1533,7 +1544,19 @@ pub fn read_rtc_observation(path: &Path, observed_mono_ms: u64) -> Option<TimeOb
             dst_offset_min: None,
             uncertainty_ms: Some(1_000),
         }),
-        None => Some(TimeObservation::invalid(TimeSource::Rtc, observed_mono_ms)),
+        None => {
+            eprintln!(
+                "mzdd: RTC_RD_TIME on {} returned unrepresentable calendar date (tm_year={} tm_mon={} tm_mday={} {:02}:{:02}:{:02}); reporting invalid RTC observation",
+                path.display(),
+                rt.tm_year,
+                rt.tm_mon,
+                rt.tm_mday,
+                rt.tm_hour,
+                rt.tm_min,
+                rt.tm_sec
+            );
+            Some(TimeObservation::invalid(TimeSource::Rtc, observed_mono_ms))
+        }
     }
 }
 
@@ -2120,5 +2143,24 @@ Station 00:00:00:00:00:00 (on wlan0)
             compute_alsa_ops(bose_hot, Some(std_target)),
             (false, true, 127)
         );
+    }
+
+    #[test]
+    fn read_rtc_observation_handles_missing_node_and_non_rtc_ioctl_failure() {
+        let dir = std::env::temp_dir().join(format!("mzd-rtc-probe-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing path -> None (no hardware RTC present).
+        let missing = dir.join("missing-rtc0");
+        assert_eq!(read_rtc_observation(&missing, 42), None);
+
+        // Regular file exists -> ioctl(RTC_RD_TIME) returns ENOTTY -> fail-closed invalid observation.
+        let fake = dir.join("fake-rtc0");
+        fs::write(&fake, b"").unwrap();
+        let obs = read_rtc_observation(&fake, 42).expect("existing non-RTC yields invalid obs");
+        assert_eq!(obs, TimeObservation::invalid(TimeSource::Rtc, 42));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

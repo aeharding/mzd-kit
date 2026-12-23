@@ -121,6 +121,7 @@ pub const fn normalize_gps_week_rollover(mut utc_ms: i64, floor_utc_ms: i64) -> 
 #[derive(Debug, Clone)]
 pub struct NmeaTimeParser {
     buf: Vec<u8>,
+    oversized: bool,
     rollover_floor_ms: i64,
 }
 
@@ -134,6 +135,7 @@ impl NmeaTimeParser {
     pub fn new(rollover_floor_ms: i64) -> Self {
         Self {
             buf: Vec::with_capacity(128),
+            oversized: false,
             rollover_floor_ms,
         }
     }
@@ -143,7 +145,10 @@ impl NmeaTimeParser {
         let mut out = Vec::new();
         for &b in data {
             if b == b'\n' || b == b'\r' {
-                if !self.buf.is_empty() {
+                if self.oversized {
+                    self.oversized = false;
+                    self.buf.clear();
+                } else if !self.buf.is_empty() {
                     if let Ok(line) = std::str::from_utf8(&self.buf) {
                         if let Some(obs) = self.parse_sentence(line.trim(), now_mono_ms) {
                             out.push(obs);
@@ -151,11 +156,14 @@ impl NmeaTimeParser {
                     }
                     self.buf.clear();
                 }
+            } else if self.oversized {
+                // Continue discarding remainder of oversized garbage line until CR/LF.
             } else if self.buf.len() < 128 {
                 self.buf.push(b);
             } else {
-                // Bounded line buffer: discard oversized garbage line fail-closed.
+                // Bounded line buffer: discard entire oversized garbage line fail-closed until EOL.
                 self.buf.clear();
+                self.oversized = true;
             }
         }
         out
@@ -242,22 +250,7 @@ impl NmeaTimeParser {
         // whereas some receivers emit signed `local - UTC` or omit fields 5-6 entirely (`,,`).
         // Confirm the exact Mazda Gen-1 receiver sign convention on live silicon before enabling
         // the hardware GNSS UART (`#22`).
-        let utc_offset_min = if !tz_hr_str.is_empty() {
-            let hr: i16 = tz_hr_str.parse().ok()?;
-            let mn: i16 = if tz_min_str.is_empty() {
-                0
-            } else {
-                tz_min_str.parse().ok()?
-            };
-            if (-14..=14).contains(&hr) && (0..=59).contains(&mn) {
-                let sign = if hr < 0 { -1 } else { 1 };
-                Some(hr * 60 + sign * mn)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let utc_offset_min = parse_zda_tz(tz_hr_str, tz_min_str);
 
         Some(TimeObservation {
             source: TimeSource::Gnss,
@@ -269,6 +262,27 @@ impl NmeaTimeParser {
             uncertainty_ms: Some(if has_frac { 100 } else { 1_000 }),
         })
     }
+}
+
+fn parse_zda_tz(tz_hr_str: &str, tz_min_str: &str) -> Option<i16> {
+    if tz_hr_str.is_empty() {
+        return None;
+    }
+    let hr: i16 = tz_hr_str.parse().ok()?;
+    let mn: i16 = if tz_min_str.is_empty() {
+        0
+    } else {
+        tz_min_str.parse().ok()?
+    };
+    if !(-14..=14).contains(&hr) || !(0..=59).contains(&mn) {
+        return None;
+    }
+    let sign = if tz_hr_str.starts_with('-') || hr < 0 {
+        -1
+    } else {
+        1
+    };
+    Some(hr * 60 + sign * mn)
 }
 
 fn verify_nmea_checksum(sentence: &str) -> Option<&str> {
@@ -412,5 +426,29 @@ mod tests {
         assert_eq!(zobs.len(), 1);
         assert_eq!(zobs[0].utc_ms, civil_to_utc_ms(2026, 4, 10, 12, 0, 0, 0));
         assert_eq!(zobs[0].utc_offset_min, Some(-360));
+
+        // 5. $GNZDA negative-zero offset (-00:30 -> -30 min) and malformed optional TZ must not
+        //    drop a valid UTC timestamp.
+        let zda_neg_zero = nmea_with_checksum("GNZDA,120000.00,10,04,2026,-00,30");
+        let zobs_nz = parser.push_bytes(zda_neg_zero.as_bytes(), 7_100);
+        assert_eq!(zobs_nz.len(), 1);
+        assert_eq!(zobs_nz[0].utc_offset_min, Some(-30));
+
+        let zda_bad_tz = nmea_with_checksum("GNZDA,120000.00,10,04,2026,XX,YY");
+        let zobs_bad = parser.push_bytes(zda_bad_tz.as_bytes(), 7_200);
+        assert_eq!(zobs_bad.len(), 1);
+        assert_eq!(
+            zobs_bad[0].utc_ms,
+            civil_to_utc_ms(2026, 4, 10, 12, 0, 0, 0)
+        );
+        assert_eq!(zobs_bad[0].utc_offset_min, None);
+
+        // 6. Oversized >128 B garbage line discards ALL remaining bytes until CR/LF (never
+        //    re-buffering a trailing suffix as a new sentence), while the next line parses cleanly.
+        let mut oversized = vec![b'X'; 130];
+        oversized.extend_from_slice(zda.as_bytes());
+        assert!(parser.push_bytes(&oversized, 8_000).is_empty());
+        let after = parser.push_bytes(zda.as_bytes(), 8_100);
+        assert_eq!(after.len(), 1);
     }
 }

@@ -987,6 +987,17 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             s.adas_lamps_acc_ldw_hbc,
             s.adas_fault_flags,
         ),
+        HalEvent::VehicleClock(vc) => format!(
+            "[hal]   vehicle_clock mono={}ms flags=0x{:02x} grt_ds={} ig_timer={}s power_mode={}",
+            vc.observed_mono_ms,
+            vc.flags,
+            vc.global_real_time_ds()
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
+            vc.ig_on_timer_s()
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
+            vc.power_mode_raw()
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
+        ),
     }
 }
 
@@ -1421,6 +1432,17 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             s.adas_lamps_acc_ldw_hbc[1],
             s.adas_lamps_acc_ldw_hbc[2],
             s.adas_fault_flags,
+        ),
+        HalEvent::VehicleClock(vc) => format!(
+            "{{\"source\":\"hal\",\"type\":\"vehicle_clock\",\"observed_mono_ms\":{},\"flags\":{},\"global_real_time_ds\":{},\"ig_on_timer_s\":{},\"power_mode_raw\":{}}}",
+            vc.observed_mono_ms,
+            vc.flags,
+            vc.global_real_time_ds()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+            vc.ig_on_timer_s()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+            vc.power_mode_raw()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
         ),
     }
 }

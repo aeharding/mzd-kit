@@ -33,9 +33,10 @@ use mzd_protocol::{
     ReverseSource, SAFETY_VALID_BSM, SAFETY_VALID_CCM, SAFETY_VALID_DSC, SAFETY_VALID_RCM,
     SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS, STATE_SHM_FILE, STICKY_LATCH_MS,
     SafetyAdasEvent, ShutdownReason, SimInject, StateShmWriter, StateSnapshot, TimeObservation,
-    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
-    brightness_step_to_percent, endpoint_path,
+    TimeSource, UsbBundleInfo, UsbUpdateMode, VEHICLE_CLOCK_FLAG_HAS_GRT,
+    VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VehicleClockEvent,
+    VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
+    VideoStandard, VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent, endpoint_path,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -290,9 +291,23 @@ struct ApiMockState {
     keyless_driver: KeylessDriverEvent,
     body_lighting_wipers: BodyLightingWipersEvent,
     safety_adas: SafetyAdasEvent,
+    vehicle_clock: VehicleClockEvent,
     hud_owner: Option<HudGuidanceSource>,
     vehicle_settings: BTreeMap<VehicleSettingKey, VehicleSettingValue>,
     input_seq: u32,
+}
+
+fn default_sim_vehicle_clock() -> VehicleClockEvent {
+    // Realistic parked US 2016 Mazda3 baseline matching live 0x0123 0xC000 / 0xBF00 captures.
+    VehicleClockEvent {
+        observed_mono_ms: 0,
+        global_real_time_ds: 0xc060_bc3b,
+        ig_on_timer_s: 20,
+        flags: VEHICLE_CLOCK_FLAG_HAS_GRT
+            | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+            | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+        power_mode_raw: 6,
+    }
 }
 
 fn default_sim_energy_economy() -> EnergyEconomyEvent {
@@ -569,6 +584,7 @@ impl ApiMockState {
             keyless_driver: default_sim_keyless_driver(),
             body_lighting_wipers: default_sim_body_lighting_wipers(),
             safety_adas: default_sim_safety_adas(),
+            vehicle_clock: default_sim_vehicle_clock(),
             hud_owner: None,
             vehicle_settings: default_sim_vehicle_settings(),
             input_seq: 0,
@@ -1927,6 +1943,9 @@ impl ApiMockState {
                     if !self.safety_adas.is_empty() {
                         out.unicast.push(HalEvent::SafetyAndAdas(self.safety_adas));
                     }
+                    if !self.vehicle_clock.is_empty() {
+                        out.unicast.push(HalEvent::VehicleClock(self.vehicle_clock));
+                    }
                 }
                 self.evaluate_drm_failover(now_ms, &mut out);
                 ok_ack("normal mode signaled", false)
@@ -2344,6 +2363,21 @@ impl ApiMockState {
                     self.safety_adas.merge_from(&ev);
                     out.broadcast
                         .push(HalEvent::SafetyAndAdas(self.safety_adas));
+                }
+                ok_ack("sim injected", false)
+            }
+            SimInject::VehicleClock(mut ev) => {
+                if ev.is_empty() {
+                    self.vehicle_clock = VehicleClockEvent::default();
+                } else {
+                    if ev.observed_mono_ms == 0 {
+                        ev.observed_mono_ms = now_ms;
+                    }
+                    self.vehicle_clock.merge_from(&ev);
+                    if !self.vehicle_clock.is_empty() {
+                        out.broadcast
+                            .push(HalEvent::VehicleClock(self.vehicle_clock));
+                    }
                 }
                 ok_ack("sim injected", false)
             }
@@ -3645,7 +3679,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mzd-vm-kbs-sim-test-{}", std::process::id()));
         let mut st = ApiMockState::new(dir);
 
-        // 1. Legacy guest (caps=0x0003) receives ZERO 0x0019/0x001A/0x001B on CmdGuestReady.
+        // 1. Legacy guest (caps=0x0003) receives ZERO 0x0019/0x001A/0x001B/0x0025 on CmdGuestReady.
         let (ack_leg, step_leg) =
             st.handle_command(HalCommand::GuestReady { caps: 0x0003 }, 1, None, 10);
         assert_eq!(ack_leg.status, AckStatus::Ok);
@@ -3654,9 +3688,10 @@ mod tests {
             HalEvent::KeylessAndDriver(_)
                 | HalEvent::BodyLightingWipers(_)
                 | HalEvent::SafetyAndAdas(_)
+                | HalEvent::VehicleClock(_)
         )));
 
-        // 2. Opted-in guest receives default parked snapshots for all 3 groups.
+        // 2. Opted-in guest receives default parked snapshots for all 4 groups.
         let (ack_opt, step_opt) = st.handle_command(
             HalCommand::GuestReady {
                 caps: GUEST_CAP_EXTENDED_TELEMETRY,
@@ -3681,6 +3716,13 @@ mod tests {
         assert!(step_opt.unicast.iter().any(|e| matches!(
             e,
             HalEvent::SafetyAndAdas(s) if s.driver_seatbelt_buckled() == Some(false) && s.bsm_status == 1
+        )));
+        assert!(step_opt.unicast.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleClock(vc)
+                if vc.global_real_time_ds() == Some(0xc060_bc3b)
+                    && vc.ig_on_timer_s() == Some(20)
+                    && vc.power_mode_raw() == Some(6)
         )));
 
         // 3. Inject keyless --driver 3 then --key-green on -> both merge cleanly!
@@ -3735,11 +3777,35 @@ mod tests {
         assert_eq!(st.safety_adas.rcta_status, 1);
         assert!(st.safety_adas.is_tpms_warning());
 
+        // 5b. Inject vehicle-clock updates and verify merge + mono anchoring.
+        let vc_cmd = match crate::inject::parse_command(&[
+            "vehicle-clock",
+            "--grt-ds",
+            "3227565200",
+            "--power-mode",
+            "7",
+        ])
+        .unwrap()
+        {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let (_, step_vc) = st.handle_command(HalCommand::SimInject(vc_cmd), 2, None, 75);
+        assert!(step_vc.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleClock(vc)
+                if vc.observed_mono_ms == 75
+                    && vc.global_real_time_ds() == Some(3_227_565_200)
+                    && vc.ig_on_timer_s() == Some(20)
+                    && vc.power_mode_raw() == Some(7)
+        )));
+
         // 6. --reset clears cached snapshots so subsequent opt-in CmdGuestReady omits them.
         for argv in [
             &["keyless", "--reset"][..],
             &["body", "--reset"][..],
             &["safety", "--reset"][..],
+            &["vehicle-clock", "--reset"][..],
         ] {
             let inj = match crate::inject::parse_command(argv).unwrap() {
                 crate::inject::SimAction::Inject(inj) => inj,
@@ -3762,6 +3828,7 @@ mod tests {
             HalEvent::KeylessAndDriver(_)
                 | HalEvent::BodyLightingWipers(_)
                 | HalEvent::SafetyAndAdas(_)
+                | HalEvent::VehicleClock(_)
         )));
     }
 }

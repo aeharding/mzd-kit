@@ -12,7 +12,7 @@ Every API signature below the cookbook is **mechanically extracted from Rust sou
 
 - `MZD_OP_EVT_*` / `MZD_OP_CMD_*` → `HalEvent::*` / `HalCommand::*` (inside `HalFrame::Event` / `HalFrame::Command`)
 - `MZD_FLAG_*` → `MzdFlags::*` (plus typed helpers on `MzdStateShm`: `is_reverse()`, `is_drm_failover()`, `is_night_mode()`, `is_muted()`, `is_bose_amp()`, `is_acc_on()`, `is_guest_ready()`, etc.)
-- `MZD_EEM_VALID_*`, `MZD_DCDC_FLAG_*`, `MZD_ISTOP_FLAG_*`, `MZD_MAINT_VALID_*`, `MZD_MAINT_ACTION_*`, `MZD_PT_VALID_*`, `MZD_GNSS_VALID_*`, `MZD_GUEST_CAP_*` → identical names without the `MZD_` prefix, re-exported at the `mzd_protocol` crate root.
+- `MZD_EEM_VALID_*`, `MZD_DCDC_FLAG_*`, `MZD_ISTOP_FLAG_*`, `MZD_MAINT_VALID_*`, `MZD_MAINT_ACTION_*`, `MZD_PT_VALID_*`, `MZD_GNSS_VALID_*`, `MZD_VEHICLE_CLOCK_*`, `MZD_GUEST_CAP_*` → identical names without the `MZD_` prefix, re-exported at the `mzd_protocol` crate root.
 - `MZD_VEH_SETTING_*` → `VehicleSettingKey::*` (use `discrete_values()` & `step_value()` so rotary/button stepping always stays within Mazda's valid LUT/bounds).
 - **Important maintenance semantics:** `MaintenanceEvent::oil_deterioration_pct` reports **oil life remaining** (`100` = fresh oil after reset, `0` = oil change due, `0xFF` = SNA). Always prefer `oil_life_pct()`, `is_oil_warning_active()`, and `is_wrench_active()`.
 - Both `HalClient` and `InputClient` implement `std::os::unix::io::AsRawFd` and `.set_nonblocking(bool)` for unified `poll(2)` / `epoll(7)` event loops alongside `GlDisplay::drm_fd()`.
@@ -22,12 +22,19 @@ Every API signature below the cookbook is **mechanically extracted from Rust sou
 Never pass `std::time::Instant` deltas directly into `TimePolicyTracker::select_best(now_mono_ms)` — `EvtTimeObservation::observed_mono_ms` uses Layer 1's `CLOCK_MONOTONIC` milliseconds (identical to `MzdStateShm::mono_ms` on both real hardware and `mzd-vm`!):
 
 ```rust
-use mzd_protocol::time_helper::TimePolicyTracker;
+use mzd_protocol::time_helper::{GlobalRealTimeAnchor, TimePolicyTracker};
 use mzd_protocol::{HalEvent, MzdStateShm};
 
 let mut clock = TimePolicyTracker::default();
+let mut saved_anchor: Option<GlobalRealTimeAnchor> = None; // persisted in $MZD_GUEST_DIR
 // On HalEvent::TimeObservation(obs):
 clock.update(obs);
+// On HalEvent::VehicleClock(ev) (opt-in GUEST_CAP_EXTENDED_TELEMETRY):
+if let Some(anchor) = saved_anchor {
+    if let Some(obs) = anchor.reconstruct_time_observation(&ev, 500) {
+        clock.update(obs); // feeds TimeSource::VehicleBus offline across cold boots
+    }
+}
 // When rendering / syncing Linux CLOCK_REALTIME:
 if let Some(best) = clock.select_best(snap.mono_ms) {
     let local_ms = best.projected_utc_ms
@@ -604,6 +611,14 @@ pub const EXT_LAMP_FRONT_FOG: u8 = 1 << 2;
 pub const EXT_LAMP_REAR_FOG: u8 = 1 << 3;
 pub const EXT_LAMP_STOP: u8 = 1 << 4;
 pub const EXT_LAMP_HEADLIGHT_FAULT: u8 = 1 << 5;
+/// Presence flag bits for [`VehicleClockEvent::flags`] (`MZD_VEHICLE_CLOCK_FLAG_*` in `sdk/include/mzd.h`).
+pub const VEHICLE_CLOCK_FLAG_HAS_GRT: u8 = 1 << 0;
+pub const VEHICLE_CLOCK_FLAG_HAS_IG_TIMER: u8 = 1 << 1;
+pub const VEHICLE_CLOCK_FLAG_HAS_POWER_MODE: u8 = 1 << 2;
+/// Signal-Not-Available (SNA) wire sentinels for [`VehicleClockEvent`] fields.
+pub const VEHICLE_CLOCK_GRT_SNA: u32 = u32::MAX;
+pub const VEHICLE_CLOCK_IG_TIMER_SNA: u16 = u16::MAX;
+pub const VEHICLE_CLOCK_POWER_MODE_SNA: u8 = u8::MAX;
 /// Presence bitmask bits for [`SafetyAdasEvent`] (`MZD_SAFETY_VALID_*` in `sdk/include/mzd.h`).
 pub const SAFETY_VALID_RCM: u32 = 1 << 0;
 pub const SAFETY_VALID_BSM: u32 = 1 << 1;
@@ -736,6 +751,7 @@ pub enum HalOpcode {
     EvtSafetyAndAdas = 0x001B,
     EvtEnergyEconomy = 0x001E,
     EvtMaintenance = 0x0021,
+    EvtVehicleClock = 0x0025,
     Ack = 0x00FF,
     CmdSetVolume = 0x0100,
     CmdAdjustVolume = 0x0101,
@@ -1591,6 +1607,38 @@ impl BodyLightingWipersEvent {
 }
 ```
 
+#### `VehicleClockEvent` (struct)
+
+```rust
+/// Normalized Mazda BCM continuous clock and ignition-on runtime snapshot (`EvtVehicleClock`,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleClockEvent {
+    /// Monotonic milliseconds (`mzdd` / `state.shm.monotonic_ms` clock domain) when the anchored
+    pub observed_mono_ms: u64,
+    /// `0x0123 0xC000` BCM `GlobalRealTime` counter in `0.1 s` deciseconds (`u32`, ~13.619-year
+    pub global_real_time_ds: u32,
+    /// `0x0123 0xBF00` ignition-on runtime timer in `1 s` ticks (`u16`). Valid strictly when
+    pub ig_on_timer_s: u16,
+    /// Presence bitmask (`VEHICLE_CLOCK_FLAG_*`).
+    pub flags: u8,
+    /// `0x0123 0xC000 p[6]` `pwMdeExtern_D_Actl` raw BCM power mode (e.g. `6` = IG-ON/engine off,
+    pub power_mode_raw: u8,
+}
+
+impl VehicleClockEvent {
+    /// Returns `true` when no known presence flags are set.
+    pub const fn is_empty(&self) -> bool;
+    /// Validated `0x0123 0xC000` `GlobalRealTime` in `0.1 s` deciseconds (rejects `u32::MAX` SNA).
+    pub const fn global_real_time_ds(&self) -> Option<u32>;
+    /// Validated `0x0123 0xBF00` ignition-on timer in whole seconds (rejects `u16::MAX` SNA).
+    pub const fn ig_on_timer_s(&self) -> Option<u16>;
+    /// Validated `0x0123 0xC000 p[6]` `pwMdeExtern_D_Actl` power-mode byte (rejects `0xFF` SNA).
+    pub const fn power_mode_raw(&self) -> Option<u8>;
+    /// Merge a partial vehicle-clock delta (`0xC000` or `0xBF00`), rejecting SNA sentinels.
+    pub fn merge_from(&mut self, delta: &Self);
+}
+```
+
 #### `SafetyAdasEvent` (struct)
 
 ```rust
@@ -1779,6 +1827,7 @@ pub enum HalEvent {
     SafetyAndAdas(SafetyAdasEvent),
     EnergyEconomy(EnergyEconomyEvent),
     Maintenance(MaintenanceEvent),
+    VehicleClock(VehicleClockEvent),
 }
 
 impl HalEvent {
@@ -1814,6 +1863,7 @@ pub enum SimInject {
     KeylessAndDriver(KeylessDriverEvent),
     BodyLightingWipers(BodyLightingWipersEvent),
     SafetyAndAdas(SafetyAdasEvent),
+    VehicleClock(VehicleClockEvent),
 }
 ```
 
@@ -2264,6 +2314,8 @@ impl DisplayShmGuest {
 ```rust
 /// Default optional source priority for [`TimePolicyTracker`]:
 pub const DEFAULT_TIME_PRIORITY: &[ClockSourceId];
+/// Maximum forward Mazda BCM `GlobalRealTime` delta accepted by [`GlobalRealTimeAnchor`]
+pub const GRT_MAX_FORWARD_DELTA_DS: u32 = i32::MAX as u32;
 ```
 
 #### `ClockSourceId` (enum)
@@ -2339,6 +2391,28 @@ impl TimePolicyTracker {
     pub fn get(&self, source: ClockSourceId) -> Option<&ClockSample>;
     /// Select the highest-priority valid fresh time source at `now_mono_ms`, projecting its
     pub fn select_best(&self, now_mono_ms: u64) -> Option<BestTimeSelection>;
+}
+```
+
+#### `GlobalRealTimeAnchor` (struct)
+
+```rust
+/// Optional Guest-side offline clock anchor pairing a trusted UTC timestamp (`anchor_utc_ms`,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalRealTimeAnchor {
+    pub anchor_utc_ms: i64,
+    pub anchor_grt_ds: u32,
+}
+
+impl GlobalRealTimeAnchor {
+    /// Construct a new anchor, returning `None` if `anchor_grt_ds` is the `0xFFFF_FFFF` SNA sentinel.
+    pub const fn new(anchor_utc_ms: i64, anchor_grt_ds: u32) -> Option<Self>;
+    /// Construct an anchor directly from an [`VehicleClockEvent`] and the UTC timestamp
+    pub const fn from_clock_event(anchor_utc_ms: i64, clock: &VehicleClockEvent) -> Option<Self>;
+    /// Reconstruct UTC epoch milliseconds from a live `GlobalRealTime` reading (`0.1 s/LSB`).
+    pub const fn reconstruct_utc_ms(&self, current_grt_ds: u32) -> Option<i64>;
+    /// Reconstruct a [`TimeObservation`] (`TimeSource::VehicleBus`) from a live
+    pub const fn reconstruct_time_observation(&self, clock: &VehicleClockEvent, uncertainty_ms: u32) -> Option<TimeObservation>;
 }
 ```
 

@@ -859,7 +859,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "ScbsControlStatus",
-        summary: "12 B (mask=0x01, PID 0xDC20) SCBS service/blockage/unavail/EBA/camera-overtemp (p[10]) & status (p[11])",
+        summary: "12 B (mask=0x01, PID 0xDC20) SCBS service/blockage/unavail/EBA/camera-overtemp (p[10], ~5 Hz chatter on Gen-1 IR-laser trims; corroborated via LDW/HBC==3 or SCBS_OnOff + ICA_Types 4/5) & status (p[11])",
     },
     VipMsgEntry {
         msg_id: 0x010d,
@@ -979,7 +979,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecIlluminationStatus",
-        summary: "11 B HEC cluster: b1=raw CAN rev_lamp (un-debounced), b2=parking_brake, b4=dimmer_pct (28..=100), b5=dimmer_cancel, b9=ign_ctrl (0=Off,2=Acc,4/5=Run,6=Start)",
+        summary: "11 B HEC cluster: b1=raw CAN rev_lamp (un-debounced), b2=parking_brake, b4=dimmer_pct (28..=100), b5=dimmer_cancel, b6=scbs_enabled (LowSpeedCMbBOnOff), b9=ign_ctrl (0=Off,2=Acc,4/5=Run,6=Start)",
     },
     VipMsgEntry {
         msg_id: 0x0119,
@@ -1079,7 +1079,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "GccConfigAndTelemetry",
-        summary: "4-16 B LE u16 mode-data (19 sub-ops): 0xC000 globalRealTime (0.1 s/LSB deciseconds, 0xFFFFFFFF SNA) & voltage (b7*250 mV), 0xC001 odo/ambient, 0xBF00..=11 as-built (BF10 regen/amp/BISG), 0xC100..=04 VIN/spec/tire",
+        summary: "4-16 B LE u16 mode-data (19 sub-ops): 0xC000 globalRealTime (0.1 s/LSB, 0xFFFFFFFF SNA, EvtVehicleClock) & voltage (b7*250 mV), 0xBF00 ig_OnTimer (1 s/LSB, EvtVehicleClock), 0xC001 odo/ambient, 0xBF01..=11 as-built (BF09 ICA_Types, BF10 regen/amp/BISG), 0xC100..=04 VIN/spec/tire",
     },
     VipMsgEntry {
         msg_id: 0x0124,

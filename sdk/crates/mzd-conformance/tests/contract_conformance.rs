@@ -29,13 +29,14 @@ use mzd_protocol::{
     KeylessDriverEvent, MzdFlags, MzdHalHdr, MzdInputEvent, NightModePolicy, PowerPhase,
     PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, SafetyAdasEvent, ShutdownReason,
     SimInject, StateShmReader, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode,
-    VehicleGear, VehicleRegion, VolumeEventOrigin, VolumeUiEvent, AMP_MAX_VOLUME_BOSE,
-    AMP_MAX_VOLUME_STANDARD, BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
-    BOOT_PROMPT_YIELD_TIMEOUT_MS, DOOR_AJAR_PASSENGER, DRM_YIELD_TIMEOUT_MS, EXT_LAMP_HIGH_BEAM,
-    EXT_LAMP_STOP, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
-    GUEST_QUIESCE_BUDGET_MS, HAL_SOCK_FILE, HEALTHY_FILE, INPUT_SOCK_FILE, KEYLESS_VALID_START_KEY,
-    KEYLESS_VALID_STATUS, KEY_FLAG_GREEN, OCCUPANT_BUCKLE_DRIVER, SAFETY_VALID_BSM,
-    SAFETY_VALID_RCM, SAFETY_VALID_TPMS, STATE_SHM_FILE,
+    VehicleClockEvent, VehicleGear, VehicleRegion, VolumeEventOrigin, VolumeUiEvent,
+    AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS,
+    BODY_VALID_STOP_HAZARD, BOOT_PROMPT_YIELD_TIMEOUT_MS, DOOR_AJAR_PASSENGER,
+    DRM_YIELD_TIMEOUT_MS, EXT_LAMP_HIGH_BEAM, EXT_LAMP_STOP, GUEST_CAP_BOOT_UI,
+    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, HAL_SOCK_FILE,
+    HEALTHY_FILE, INPUT_SOCK_FILE, KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN,
+    OCCUPANT_BUCKLE_DRIVER, SAFETY_VALID_BSM, SAFETY_VALID_RCM, SAFETY_VALID_TPMS, STATE_SHM_FILE,
+    VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
 };
 use mzd_vm::sim_server::SimServerHandle;
 use mzdd_core::bus::HwBusEvent;
@@ -113,6 +114,11 @@ enum CarStimulus {
     },
     BodyPassengerDoorHighBeamStop,
     SafetyBuckledBsmLeftTpms,
+    VehicleClock {
+        global_real_time_ds: u32,
+        ig_on_timer_s: u16,
+        power_mode_raw: u8,
+    },
 }
 
 trait ConformanceBackend {
@@ -586,6 +592,38 @@ impl ConformanceBackend for RealMzddBackend {
                     VipMessage::new(MSG_TPMS_LAMP_CONTROL, &[0x01, 0, 1, 1, 0, 0, 1]).encode(),
                 ));
             }
+            CarStimulus::VehicleClock {
+                global_real_time_ds,
+                ig_on_timer_s,
+                power_mode_raw,
+            } => {
+                // Real 0x0123 0xC000 (GlobalRealTime + pwMdeExtern_D_Actl + 14.0 V) + 0xBF00 (ig_OnTimer).
+                let grt = global_real_time_ds.to_le_bytes();
+                let ig = ig_on_timer_s.to_le_bytes();
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(
+                        MSG_GCC_TELEMETRY,
+                        &[
+                            0x00,
+                            0xc0,
+                            grt[0],
+                            grt[1],
+                            grt[2],
+                            grt[3],
+                            power_mode_raw,
+                            0x38,
+                        ],
+                    )
+                    .encode(),
+                ));
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(
+                        MSG_GCC_TELEMETRY,
+                        &[0x00, 0xbf, 0x04, 0x3d, ig[0], ig[1], 0x85],
+                    )
+                    .encode(),
+                ));
+            }
         }
     }
 
@@ -861,6 +899,21 @@ impl ConformanceBackend for MzdVmBackend {
                     tpms_lamp: 1,
                     tpms_display: 1,
                     ..SafetyAdasEvent::default()
+                }));
+            }
+            CarStimulus::VehicleClock {
+                global_real_time_ds,
+                ig_on_timer_s,
+                power_mode_raw,
+            } => {
+                self.send_inject(SimInject::VehicleClock(VehicleClockEvent {
+                    observed_mono_ms: 0,
+                    global_real_time_ds,
+                    ig_on_timer_s,
+                    flags: VEHICLE_CLOCK_FLAG_HAS_GRT
+                        | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                        | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                    power_mode_raw,
                 }));
             }
         }
@@ -2649,8 +2702,9 @@ fn scenario_extended_keyless_body_safety_gating_and_latched_replay<B: Conformanc
             HalEvent::KeylessAndDriver(_)
                 | HalEvent::BodyLightingWipers(_)
                 | HalEvent::SafetyAndAdas(_)
+                | HalEvent::VehicleClock(_)
         )),
-        "[{ctx}] connect burst must never include 0x0019..=0x001B"
+        "[{ctx}] connect burst must never include 0x0019..=0x001B or 0x0025"
     );
     let (_ack_leg, leg_events) = send_cmd_expect(
         &mut legacy,
@@ -2667,8 +2721,9 @@ fn scenario_extended_keyless_body_safety_gating_and_latched_replay<B: Conformanc
             HalEvent::KeylessAndDriver(_)
                 | HalEvent::BodyLightingWipers(_)
                 | HalEvent::SafetyAndAdas(_)
+                | HalEvent::VehicleClock(_)
         )),
-        "[{ctx}] legacy CmdGuestReady must never receive 0x0019..=0x001B"
+        "[{ctx}] legacy CmdGuestReady must never receive 0x0019..=0x001B or 0x0025"
     );
 
     // 2. Opted-in client declares GUEST_CAP_EXTENDED_TELEMETRY.
@@ -2679,8 +2734,9 @@ fn scenario_extended_keyless_body_safety_gating_and_latched_replay<B: Conformanc
             HalEvent::KeylessAndDriver(_)
                 | HalEvent::BodyLightingWipers(_)
                 | HalEvent::SafetyAndAdas(_)
+                | HalEvent::VehicleClock(_)
         )),
-        "[{ctx}] pre-opt-in connect burst must never include 0x0019..=0x001B"
+        "[{ctx}] pre-opt-in connect burst must never include 0x0019..=0x001B or 0x0025"
     );
     let _ = send_cmd_expect(
         &mut opt_in,
@@ -2726,7 +2782,32 @@ fn scenario_extended_keyless_body_safety_gating_and_latched_replay<B: Conformanc
     });
     assert!(got_s.is_tpms_warning(), "[{ctx}]");
 
-    // Verify legacy client received ZERO extended telemetry events (0x0019..=0x001B)!
+    b.stimulate(CarStimulus::VehicleClock {
+        global_real_time_ds: 0xc060_bc9f,
+        ig_on_timer_s: 342,
+        power_mode_raw: 7,
+    });
+    let got_vc = recv_event_matching(&mut opt_in, Duration::from_secs(1), |ev| match ev {
+        HalEvent::VehicleClock(vc)
+            if vc.global_real_time_ds() == Some(0xc060_bc9f)
+                && vc.ig_on_timer_s() == Some(342)
+                && vc.power_mode_raw() == Some(7) =>
+        {
+            Some(*vc)
+        }
+        _ => None,
+    });
+    // Offline Guest-side GlobalRealTimeAnchor reconstruction works identically on both backends!
+    let anchor =
+        mzd_protocol::time_helper::GlobalRealTimeAnchor::new(1_775_835_045_000, 0xc060_bc3b)
+            .expect("valid anchor");
+    let obs = anchor
+        .reconstruct_time_observation(&got_vc, 250)
+        .expect("reconstruct VehicleBus UTC");
+    assert_eq!(obs.source, TimeSource::VehicleBus, "[{ctx}]");
+    assert_eq!(obs.utc_ms, Some(1_775_835_055_000), "[{ctx}]");
+
+    // Verify legacy client received ZERO extended telemetry events (0x0019..=0x001B, 0x0025)!
     thread::sleep(Duration::from_millis(30));
     while let Ok(Some(frame)) = legacy.try_recv() {
         assert!(
@@ -2736,13 +2817,14 @@ fn scenario_extended_keyless_body_safety_gating_and_latched_replay<B: Conformanc
                     HalEvent::KeylessAndDriver(_)
                         | HalEvent::BodyLightingWipers(_)
                         | HalEvent::SafetyAndAdas(_)
+                        | HalEvent::VehicleClock(_)
                 )
             ),
-            "[{ctx}] legacy client must NEVER receive 0x0019..=0x001B: {frame:?}"
+            "[{ctx}] legacy client must NEVER receive 0x0019..=0x001B or 0x0025: {frame:?}"
         );
     }
 
-    // 4. Late-connecting opted-in client receives all 3 latched snapshots on CmdGuestReady!
+    // 4. Late-connecting opted-in client receives all 4 latched snapshots on CmdGuestReady!
     let (mut late, _, _) = connect_hal(b.run_dir());
     late.send_cmd(
         103,
@@ -2753,8 +2835,9 @@ fn scenario_extended_keyless_body_safety_gating_and_latched_replay<B: Conformanc
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(1);
-    let (mut saw_k, mut saw_b, mut saw_s, mut saw_ack) = (false, false, false, false);
-    while Instant::now() < deadline && !(saw_k && saw_b && saw_s && saw_ack) {
+    let (mut saw_k, mut saw_b, mut saw_s, mut saw_vc, mut saw_ack) =
+        (false, false, false, false, false);
+    while Instant::now() < deadline && !(saw_k && saw_b && saw_s && saw_vc && saw_ack) {
         match late.try_recv() {
             Ok(Some(HalFrame::Event(HalEvent::KeylessAndDriver(k)))) => {
                 assert!(!saw_ack, "[{ctx}] Keyless replay must precede Ack::Ok");
@@ -2776,6 +2859,13 @@ fn scenario_extended_keyless_body_safety_gating_and_latched_replay<B: Conformanc
                 assert!(sv.is_tpms_warning(), "[{ctx}]");
                 saw_s = true;
             }
+            Ok(Some(HalFrame::Event(HalEvent::VehicleClock(vc)))) => {
+                assert!(!saw_ack, "[{ctx}] VehicleClock replay must precede Ack::Ok");
+                assert_eq!(vc.global_real_time_ds(), Some(0xc060_bc9f), "[{ctx}]");
+                assert_eq!(vc.ig_on_timer_s(), Some(342), "[{ctx}]");
+                assert_eq!(vc.power_mode_raw(), Some(7), "[{ctx}]");
+                saw_vc = true;
+            }
             Ok(Some(HalFrame::Ack { id: 103, ack })) => {
                 assert_eq!(ack.status, AckStatus::Ok, "[{ctx}]");
                 saw_ack = true;
@@ -2786,8 +2876,8 @@ fn scenario_extended_keyless_body_safety_gating_and_latched_replay<B: Conformanc
         }
     }
     assert!(
-        saw_k && saw_b && saw_s && saw_ack,
-        "[{ctx}] late opted-in client missing latched replay: k={saw_k} b={saw_b} s={saw_s} ack={saw_ack}"
+        saw_k && saw_b && saw_s && saw_vc && saw_ack,
+        "[{ctx}] late opted-in client missing latched replay: k={saw_k} b={saw_b} s={saw_s} vc={saw_vc} ack={saw_ack}"
     );
 }
 

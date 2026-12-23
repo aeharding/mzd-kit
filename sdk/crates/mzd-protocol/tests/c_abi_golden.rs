@@ -21,19 +21,19 @@ use mzd_protocol::{
     MaintenanceAction, MaintenanceEvent, MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm,
     NightModePolicy, PowerPhase, PowertrainTelemetry, RadioBand, ReverseSource, RotaryId,
     SafetyAdasEvent, ShutdownReason, SimInject, StateShmWriter, TimeObservation, TimeSource,
-    UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
-    ACC_OFF_POWER_CUT_MS, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL,
-    ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
-    ADAS_FAULT_SCBS_UNAVAIL, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ,
-    AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ,
-    AM_NA_MIN_KHZ, AM_NA_STEP_KHZ, BACKLIGHT_SCALE_MAX_RAMP_MS, BATTERY_FRESH_TTL_MS,
-    BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
-    BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, BSM_RCTA_BSM_BUZZER,
-    BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_OFF, BSM_RCTA_RIGHT,
-    BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE, BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG,
-    CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED,
-    CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
+    UsbBundleInfo, UsbUpdateMode, VehicleClockEvent, VehicleGear, VehicleRegion,
+    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
+    VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, ADAS_FAULT_ACC_FAIL,
+    ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED,
+    ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
+    AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ,
+    AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ, BACKLIGHT_SCALE_MAX_RAMP_MS,
+    BATTERY_FRESH_TTL_MS, BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS,
+    BODY_VALID_STOP_HAZARD, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
+    BSM_RCTA_BSM_BUZZER, BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_OFF,
+    BSM_RCTA_RIGHT, BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE, BT_FLAG_READY,
+    CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM,
+    CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
     CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, CRASH_LOOP_BANNER_THRESHOLD,
     CRITICAL_BATTERY_MV, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY,
     DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DISPLAY_PIXFMT_RGBA8888, DISPLAY_PIXFMT_XRGB8888,
@@ -81,7 +81,9 @@ use mzd_protocol::{
     STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY, TIME_FLAG_HAS_UTC_OFFSET,
     TIME_FLAG_VALID, TLV_HDR_LEN, TURN_HAZARD_ESS, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT,
     TURN_HAZARD_RIGHT, UNCALIBRATED_POWER_HOLD_MS, USB_BUNDLE_FLAG_CAN_INSTALL,
-    USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT, VIP_POWER_CUT_CEILING_MS,
+    USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT, VEHICLE_CLOCK_FLAG_HAS_GRT,
+    VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEHICLE_CLOCK_GRT_SNA,
+    VEHICLE_CLOCK_IG_TIMER_SNA, VEHICLE_CLOCK_POWER_MODE_SNA, VIP_POWER_CUT_CEILING_MS,
     WDI_PERIOD_MS,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -501,6 +503,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_SAFETY_AND_ADAS", MZD_OP_EVT_SAFETY_AND_ADAS);
     ADD_U64("MZD_OP_EVT_ENERGY_ECONOMY", MZD_OP_EVT_ENERGY_ECONOMY);
     ADD_U64("MZD_OP_EVT_MAINTENANCE", MZD_OP_EVT_MAINTENANCE);
+    ADD_U64("MZD_OP_EVT_VEHICLE_CLOCK", MZD_OP_EVT_VEHICLE_CLOCK);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
 
     /* All 39 Command opcodes */
@@ -679,6 +682,13 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_SIM_INJECT_KEYLESS_AND_DRIVER", MZD_SIM_INJECT_KEYLESS_AND_DRIVER);
     ADD_U64("MZD_SIM_INJECT_BODY_LIGHTING_WIPERS", MZD_SIM_INJECT_BODY_LIGHTING_WIPERS);
     ADD_U64("MZD_SIM_INJECT_SAFETY_AND_ADAS", MZD_SIM_INJECT_SAFETY_AND_ADAS);
+    ADD_U64("MZD_SIM_INJECT_VEHICLE_CLOCK", MZD_SIM_INJECT_VEHICLE_CLOCK);
+    ADD_U64("MZD_VEHICLE_CLOCK_FLAG_HAS_GRT", MZD_VEHICLE_CLOCK_FLAG_HAS_GRT);
+    ADD_U64("MZD_VEHICLE_CLOCK_FLAG_HAS_IG_TIMER", MZD_VEHICLE_CLOCK_FLAG_HAS_IG_TIMER);
+    ADD_U64("MZD_VEHICLE_CLOCK_FLAG_HAS_POWER_MODE", MZD_VEHICLE_CLOCK_FLAG_HAS_POWER_MODE);
+    ADD_U64("MZD_VEHICLE_CLOCK_GRT_SNA", MZD_VEHICLE_CLOCK_GRT_SNA);
+    ADD_U64("MZD_VEHICLE_CLOCK_IG_TIMER_SNA", MZD_VEHICLE_CLOCK_IG_TIMER_SNA);
+    ADD_U64("MZD_VEHICLE_CLOCK_POWER_MODE_SNA", MZD_VEHICLE_CLOCK_POWER_MODE_SNA);
     ADD_U64("MZD_EEM_VALID_PULSES", MZD_EEM_VALID_PULSES);
     ADD_U64("MZD_EEM_VALID_CLUSTER_AVG", MZD_EEM_VALID_CLUSTER_AVG);
     ADD_U64("MZD_EEM_VALID_IELOOP_BARS", MZD_EEM_VALID_IELOOP_BARS);
@@ -1531,6 +1541,19 @@ static void emit_hal_events(void) {
     emit_hal_frame("evt_maintenance", MZD_OP_EVT_MAINTENANCE, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&maint, sizeof(maint));
 
+    /* 0x0025 EvtVehicleClock (16 B fixed C-ABI) */
+    struct mzd_evt_vehicle_clock vc;
+    memset(&vc, 0, sizeof(vc));
+    vc.observed_mono_ms = 123456789ULL;
+    vc.global_real_time_ds = 0xC060BC3Bu;
+    vc.ig_on_timer_s = 342u;
+    vc.flags = (uint8_t)(MZD_VEHICLE_CLOCK_FLAG_HAS_GRT
+                         | MZD_VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                         | MZD_VEHICLE_CLOCK_FLAG_HAS_POWER_MODE);
+    vc.power_mode_raw = 7u;
+    emit_hal_frame("evt_vehicle_clock", MZD_OP_EVT_VEHICLE_CLOCK, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&vc, sizeof(vc));
+
     /* 0x00FF Ack (PERSISTED + DETAIL_TEXT TLV) */
     pos = 0u;
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DETAIL_TEXT, "reverse active");
@@ -1878,6 +1901,22 @@ static void emit_hal_commands(void) {
     buf_append(p, sizeof(p), &pos, &shsad, sizeof(shsad));
     buf_append(p, sizeof(p), &pos, &ssad, sizeof(ssad));
     emit_hal_frame("cmd_sim_inject_safety_adas", MZD_OP_CMD_SIM_INJECT, cack, 0u, 55u, p, pos);
+
+    /* 0x0F00 CmdSimInject (VehicleClock variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shvc = { MZD_SIM_INJECT_VEHICLE_CLOCK, { 0u, 0u, 0u } };
+    struct mzd_evt_vehicle_clock svc;
+    memset(&svc, 0, sizeof(svc));
+    svc.observed_mono_ms = 987654ULL;
+    svc.global_real_time_ds = 0xC060BC3Bu;
+    svc.ig_on_timer_s = 120u;
+    svc.flags = (uint8_t)(MZD_VEHICLE_CLOCK_FLAG_HAS_GRT
+                          | MZD_VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                          | MZD_VEHICLE_CLOCK_FLAG_HAS_POWER_MODE);
+    svc.power_mode_raw = 6u;
+    buf_append(p, sizeof(p), &pos, &shvc, sizeof(shvc));
+    buf_append(p, sizeof(p), &pos, &svc, sizeof(svc));
+    emit_hal_frame("cmd_sim_inject_vehicle_clock", MZD_OP_CMD_SIM_INJECT, cack, 0u, 56u, p, pos);
 }
 
 int main(int argc, char **argv) {
@@ -1911,6 +1950,7 @@ int main() {
     mzd_evt_safety_adas sad{};
     mzd_evt_energy_economy eem{};
     mzd_evt_maintenance maint{};
+    mzd_evt_vehicle_clock vc{};
     mzd_cmd_maintenance_action ma{};
     mzd_cmd_usb_update cu{MZD_USB_UPDATE_TRY};
     mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI | MZD_GUEST_CAP_EXTENDED_TELEMETRY};
@@ -1919,7 +1959,7 @@ int main() {
             sizeof(f) == 12 && sizeof(t) == 32 && sizeof(u) == 16 &&
             sizeof(pt) == 32 && sizeof(gf) == 48 && sizeof(kd) == 20 &&
             sizeof(blw) == 24 && sizeof(sad) == 32 && sizeof(eem) == 48 &&
-            sizeof(maint) == 24 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 7u) ? 0 : 1;
+            sizeof(maint) == 24 && sizeof(vc) == 16 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 7u) ? 0 : 1;
 }
 "#;
 
@@ -2415,6 +2455,10 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             HalOpcode::EvtEnergyEconomy as u64,
         ),
         ("MZD_OP_EVT_MAINTENANCE", HalOpcode::EvtMaintenance as u64),
+        (
+            "MZD_OP_EVT_VEHICLE_CLOCK",
+            HalOpcode::EvtVehicleClock as u64,
+        ),
         ("MZD_OP_ACK", HalOpcode::Ack as u64),
         ("MZD_OP_CMD_SET_VOLUME", HalOpcode::CmdSetVolume as u64),
         (
@@ -2834,6 +2878,31 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("MZD_SIM_INJECT_KEYLESS_AND_DRIVER", 19),
         ("MZD_SIM_INJECT_BODY_LIGHTING_WIPERS", 20),
         ("MZD_SIM_INJECT_SAFETY_AND_ADAS", 21),
+        ("MZD_SIM_INJECT_VEHICLE_CLOCK", 22),
+        (
+            "MZD_VEHICLE_CLOCK_FLAG_HAS_GRT",
+            u64::from(VEHICLE_CLOCK_FLAG_HAS_GRT),
+        ),
+        (
+            "MZD_VEHICLE_CLOCK_FLAG_HAS_IG_TIMER",
+            u64::from(VEHICLE_CLOCK_FLAG_HAS_IG_TIMER),
+        ),
+        (
+            "MZD_VEHICLE_CLOCK_FLAG_HAS_POWER_MODE",
+            u64::from(VEHICLE_CLOCK_FLAG_HAS_POWER_MODE),
+        ),
+        (
+            "MZD_VEHICLE_CLOCK_GRT_SNA",
+            u64::from(VEHICLE_CLOCK_GRT_SNA),
+        ),
+        (
+            "MZD_VEHICLE_CLOCK_IG_TIMER_SNA",
+            u64::from(VEHICLE_CLOCK_IG_TIMER_SNA),
+        ),
+        (
+            "MZD_VEHICLE_CLOCK_POWER_MODE_SNA",
+            u64::from(VEHICLE_CLOCK_POWER_MODE_SNA),
+        ),
         ("MZD_EEM_VALID_PULSES", u64::from(EEM_VALID_PULSES)),
         (
             "MZD_EEM_VALID_CLUSTER_AVG",
@@ -3993,6 +4062,19 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     );
     assert_frame_parity(
         &mut records,
+        "evt_vehicle_clock",
+        HalFrame::Event(HalEvent::VehicleClock(VehicleClockEvent {
+            observed_mono_ms: 123_456_789,
+            global_real_time_ds: 0xc060_bc3b,
+            ig_on_timer_s: 342,
+            flags: VEHICLE_CLOCK_FLAG_HAS_GRT
+                | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+            power_mode_raw: 7,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
         "evt_flight_recorder",
         HalFrame::Event(HalEvent::FlightRecorder {
             chunk_index: 0,
@@ -4473,6 +4555,20 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 bsm_warn_left: 1,
                 tpms_lamp: 1,
                 ..SafetyAdasEvent::default()
+            })),
+        ),
+        (
+            "cmd_sim_inject_vehicle_clock",
+            56,
+            true,
+            HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent {
+                observed_mono_ms: 987_654,
+                global_real_time_ds: 0xc060_bc3b,
+                ig_on_timer_s: 120,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT
+                    | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                    | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: 6,
             })),
         ),
     ];

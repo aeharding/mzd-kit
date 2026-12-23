@@ -24,13 +24,15 @@ use mzd_protocol::{
     GuestStorageInfo, HalAck, HalCommand, HalEvent, HalHello, IgnitionState, InputKind, InputPhase,
     InterlockBlock, KeylessDriverEvent, MaintenanceActionKind, MzdFlags, MzdInputEvent,
     PowertrainTelemetry, ReverseSource, RotaryId, SafetyAdasEvent, SimInject, StateSnapshot,
-    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion,
-    VideoStandard, VolumeEventOrigin, BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS,
-    BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS, BRIGHTNESS_STEP_MAX,
-    BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
+    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleClockEvent, VehicleGear,
+    VehicleRegion, VideoStandard, VolumeEventOrigin, ADAS_FAULT_CAM_OVERTEMP, BODY_VALID_DOORS,
+    BODY_VALID_LIGHTS_WIPERS, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
+    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
     DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, EXT_LAMP_REAR_FOG, GUEST_CAP_BOOT_UI,
     GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, INPUT_FLAG_REVERSE_ACTIVE,
-    INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, SAFETY_VALID_SCBS,
+    SAFETY_VALID_SMARTBRAKE, VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+    VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,6 +44,15 @@ pub const DRM_YIELD_TIMEOUT_MS: u64 = PROTO_DRM_YIELD_MS as u64;
 pub const BOOT_PROMPT_YIELD_TIMEOUT_MS: u64 = PROTO_BOOT_PROMPT_YIELD_MS as u64;
 /// Consecutive crashes without `CmdGuestReady` (outside Reverse) before showing recovery banner.
 pub const CRASH_LOOP_BANNER_THRESHOLD: u8 = PROTO_CRASH_THRESH;
+/// Steady monotonic emission cadence (`10 s`) for `EvtVehicleClock` (`0x0025`).
+///
+/// First observation, newly-valid flags, `power_mode_raw` transitions, and non-monotonic /
+/// discontinuous jumps bypass this throttle and emit immediately.
+pub const VEHICLE_CLOCK_STEADY_CADENCE_MS: u64 = 10_000;
+/// Maximum `GlobalRealTime` vs `CLOCK_MONOTONIC` drift (`2.0 s`) treated as steady monotonic ticking.
+pub const VEHICLE_CLOCK_GRT_JUMP_MS: u64 = 2_000;
+/// Maximum `ig_OnTimer` vs `CLOCK_MONOTONIC` drift (`3.0 s`) treated as steady monotonic ticking.
+pub const VEHICLE_CLOCK_IG_JUMP_MS: u64 = 3_000;
 /// Maximum wait (`3.0 s`) for BlueZ to confirm `Powered && Pairable && Discoverable` after
 /// `CmdBtStartPairing` before failing loud with an explicit Bluetooth fault instead of faking a
 /// 120 s countdown.
@@ -329,6 +340,15 @@ pub struct MzdCoreEngine {
     rear_fog_0101: bool,
     rear_fog_0122: bool,
     safety_adas: SafetyAdasEvent,
+    safety_cam_overtemp_raw: bool,
+    safety_scbs_on_off: Option<bool>,
+    safety_ica_type: Option<u8>,
+    safety_cam_overtemp_sim_override: Option<bool>,
+    vehicle_clock: VehicleClockEvent,
+    last_emitted_vehicle_clock: Option<VehicleClockEvent>,
+    last_vehicle_clock_emit_ms: Option<u64>,
+    last_vehicle_clock_grt: Option<(u32, u64)>,
+    last_vehicle_clock_ig: Option<(u16, u64)>,
     last_global_real_time_ds: Option<(u32, u64)>,
     last_gnss_fix: Option<GnssFixObservation>,
     cam_signal: CameraSignalState,
@@ -493,6 +513,15 @@ impl MzdCoreEngine {
             rear_fog_0101: false,
             rear_fog_0122: false,
             safety_adas: SafetyAdasEvent::default(),
+            safety_cam_overtemp_raw: false,
+            safety_scbs_on_off: None,
+            safety_ica_type: None,
+            safety_cam_overtemp_sim_override: None,
+            vehicle_clock: VehicleClockEvent::default(),
+            last_emitted_vehicle_clock: None,
+            last_vehicle_clock_emit_ms: None,
+            last_vehicle_clock_grt: None,
+            last_vehicle_clock_ig: None,
             last_global_real_time_ds: None,
             last_gnss_fix: None,
             cam_signal: CameraSignalState::Unknown,
@@ -599,6 +628,128 @@ impl MzdCoreEngine {
     /// Strictly passive telemetry ("signals, not decisions" — never mutates `CLOCK_REALTIME`).
     pub const fn last_global_real_time_ds(&self) -> Option<(u32, u64)> {
         self.last_global_real_time_ds
+    }
+
+    /// Latched `EvtVehicleClock` (`0x0025`) snapshot, if any valid `0xC000`/`0xBF00` field has arrived.
+    pub const fn vehicle_clock(&self) -> VehicleClockEvent {
+        self.vehicle_clock
+    }
+
+    /// Recompute `ADAS_FAULT_CAM_OVERTEMP` (`0x010C p[10]`) strictly under Stock VWM corroboration:
+    /// - `LDW_Status_Lamp == 3` (`0x010E p[2] == 3`), OR
+    /// - `HBC_Status_Lamp == 3` (`0x010E p[3] == 3`), OR
+    /// - `LowSpeedCMbBOnOff == 1` (`0x0118 p[6] != 0`) AND `ICA_Types in {4, 5}` (`0x0123 0xBF09 p[7]`,
+    ///   Gen-2 camera-based SCBS).
+    ///
+    /// Suppresses the continuous 5 Hz `0x010C p[10]` toggle observed on healthy 2014–2016 Gen-1
+    /// IR-laser SCBS vehicles (`ICA_Types == 2`) while preserving genuine corroborated overtemp alerts.
+    fn recompute_safety_cam_overtemp(&mut self) {
+        if (self.safety_adas.valid_mask & SAFETY_VALID_SCBS) == 0 {
+            return;
+        }
+        let active = if let Some(sim_val) = self.safety_cam_overtemp_sim_override {
+            sim_val
+        } else {
+            let ldw_overtemp = (self.safety_adas.valid_mask & SAFETY_VALID_SMARTBRAKE) != 0
+                && self.safety_adas.adas_lamps_acc_ldw_hbc[1] == 3;
+            let hbc_overtemp = (self.safety_adas.valid_mask & SAFETY_VALID_SMARTBRAKE) != 0
+                && self.safety_adas.adas_lamps_acc_ldw_hbc[2] == 3;
+            let scbs_cam_overtemp = self.safety_scbs_on_off == Some(true)
+                && matches!(self.safety_ica_type, Some(4 | 5));
+            self.safety_cam_overtemp_raw && (ldw_overtemp || hbc_overtemp || scbs_cam_overtemp)
+        };
+        if active {
+            self.safety_adas.adas_fault_flags |= ADAS_FAULT_CAM_OVERTEMP;
+        } else {
+            self.safety_adas.adas_fault_flags &= !ADAS_FAULT_CAM_OVERTEMP;
+        }
+    }
+
+    /// Merge a live `VehicleClockUpdate` (`0x0123 0xC000` / `0xBF00`) and emit `EvtVehicleClock`
+    /// (`0x0025`) immediately on first observation, newly-valid flags, `power_mode_raw` change, or
+    /// counter discontinuity, and rate-limited (`>= 10 s`) during steady monotonic ticking.
+    fn apply_vehicle_clock_update(
+        &mut self,
+        delta: &VehicleClockEvent,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        let mut normalized = *delta;
+        if normalized.observed_mono_ms == 0 {
+            normalized.observed_mono_ms = now_ms;
+        }
+        let new_grt = normalized.global_real_time_ds();
+        let new_ig = normalized.ig_on_timer_s();
+        let new_pm = normalized.power_mode_raw();
+        let mut valid_delta_flags = 0u8;
+        if new_grt.is_some() {
+            valid_delta_flags |= VEHICLE_CLOCK_FLAG_HAS_GRT;
+        }
+        if new_ig.is_some() {
+            valid_delta_flags |= VEHICLE_CLOCK_FLAG_HAS_IG_TIMER;
+        }
+        if new_pm.is_some() {
+            valid_delta_flags |= VEHICLE_CLOCK_FLAG_HAS_POWER_MODE;
+        }
+        if valid_delta_flags == 0 {
+            return;
+        }
+
+        let prev = self.vehicle_clock;
+        let mut immediate =
+            self.last_vehicle_clock_emit_ms.is_none() || (valid_delta_flags & !prev.flags) != 0;
+
+        if let Some(pm) = new_pm {
+            if prev.power_mode_raw() != Some(pm) {
+                immediate = true;
+            }
+        }
+        if let Some(grt_ds) = new_grt {
+            if self.last_global_real_time_ds.is_none() {
+                self.flight
+                    .record(now_ms, "time", &format!("grt_ds={grt_ds}"));
+            }
+            self.last_global_real_time_ds = Some((grt_ds, normalized.observed_mono_ms));
+            if let Some((old_ds, old_ms)) = self.last_vehicle_clock_grt {
+                if grt_ds < old_ds {
+                    immediate = true;
+                } else if grt_ds > old_ds {
+                    let actual_ms = u64::from(grt_ds - old_ds).saturating_mul(100);
+                    let expected_ms = normalized.observed_mono_ms.saturating_sub(old_ms);
+                    if actual_ms.abs_diff(expected_ms) > VEHICLE_CLOCK_GRT_JUMP_MS {
+                        immediate = true;
+                    }
+                }
+            }
+            self.last_vehicle_clock_grt = Some((grt_ds, normalized.observed_mono_ms));
+        }
+        if let Some(ig_s) = new_ig {
+            if let Some((old_s, old_ms)) = self.last_vehicle_clock_ig {
+                if ig_s < old_s {
+                    immediate = true;
+                } else if ig_s > old_s {
+                    let actual_ms = u64::from(ig_s - old_s).saturating_mul(1_000);
+                    let expected_ms = now_ms.saturating_sub(old_ms);
+                    if actual_ms.abs_diff(expected_ms) > VEHICLE_CLOCK_IG_JUMP_MS {
+                        immediate = true;
+                    }
+                }
+            }
+            self.last_vehicle_clock_ig = Some((ig_s, now_ms));
+        }
+
+        self.vehicle_clock.merge_from(&normalized);
+        let cadence_due = match self.last_vehicle_clock_emit_ms {
+            None => true,
+            Some(t) => now_ms.saturating_sub(t) >= VEHICLE_CLOCK_STEADY_CADENCE_MS,
+        };
+        let changed_since_emit = self.last_emitted_vehicle_clock != Some(self.vehicle_clock);
+        if immediate || (cadence_due && changed_since_emit) {
+            self.last_vehicle_clock_emit_ms = Some(now_ms);
+            self.last_emitted_vehicle_clock = Some(self.vehicle_clock);
+            out.hal_events
+                .push(HalEvent::VehicleClock(self.vehicle_clock));
+        }
     }
 
     /// True once a real OEM backup camera (`CameraSignalState::Locked`) has ever been observed
@@ -2552,12 +2703,59 @@ impl MzdCoreEngine {
                 HwBusEvent::SafetyAdasUpdate(delta) => {
                     if !delta.is_empty() {
                         let prev = self.safety_adas;
+                        if (delta.valid_mask & SAFETY_VALID_SCBS) != 0 {
+                            self.safety_cam_overtemp_sim_override = None;
+                            self.safety_cam_overtemp_raw =
+                                (delta.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP) != 0;
+                        }
                         self.safety_adas.merge_from(delta);
+                        self.recompute_safety_cam_overtemp();
                         if self.safety_adas != prev {
                             out.hal_events
                                 .push(HalEvent::SafetyAndAdas(self.safety_adas));
                         }
                     }
+                }
+                HwBusEvent::ScbsControlUpdate {
+                    safety,
+                    cam_overtemp_raw,
+                } => {
+                    if !safety.is_empty() {
+                        let prev = self.safety_adas;
+                        self.safety_cam_overtemp_sim_override = None;
+                        self.safety_cam_overtemp_raw = *cam_overtemp_raw;
+                        self.safety_adas.merge_from(safety);
+                        self.recompute_safety_cam_overtemp();
+                        if self.safety_adas != prev {
+                            out.hal_events
+                                .push(HalEvent::SafetyAndAdas(self.safety_adas));
+                        }
+                    }
+                }
+                HwBusEvent::ScbsOnOff(on) => {
+                    if self.safety_scbs_on_off != Some(*on) {
+                        self.safety_scbs_on_off = Some(*on);
+                        let prev = self.safety_adas;
+                        self.recompute_safety_cam_overtemp();
+                        if self.safety_adas != prev {
+                            out.hal_events
+                                .push(HalEvent::SafetyAndAdas(self.safety_adas));
+                        }
+                    }
+                }
+                HwBusEvent::IcaType(ica) => {
+                    if self.safety_ica_type != Some(*ica) {
+                        self.safety_ica_type = Some(*ica);
+                        let prev = self.safety_adas;
+                        self.recompute_safety_cam_overtemp();
+                        if self.safety_adas != prev {
+                            out.hal_events
+                                .push(HalEvent::SafetyAndAdas(self.safety_adas));
+                        }
+                    }
+                }
+                HwBusEvent::VehicleClockUpdate(delta) => {
+                    self.apply_vehicle_clock_update(delta, now_ms, &mut out);
                 }
                 HwBusEvent::VehicleSettingsRx(delta) => {
                     let policy_changed = self
@@ -4012,6 +4210,10 @@ impl MzdCoreEngine {
                         out.unicast_events
                             .push(HalEvent::SafetyAndAdas(self.safety_adas));
                     }
+                    if !self.vehicle_clock.is_empty() {
+                        out.unicast_events
+                            .push(HalEvent::VehicleClock(self.vehicle_clock));
+                    }
                 }
                 // If HW Reverse is already active, immediately enforce Fork C policy!
                 self.evaluate_drm_failover(now_ms, &mut out);
@@ -4430,10 +4632,49 @@ impl MzdCoreEngine {
             SimInject::SafetyAndAdas(ev) => {
                 if ev.is_empty() {
                     self.safety_adas = SafetyAdasEvent::default();
+                    self.safety_cam_overtemp_raw = false;
+                    self.safety_scbs_on_off = None;
+                    self.safety_ica_type = None;
+                    self.safety_cam_overtemp_sim_override = None;
                 } else {
+                    if (ev.valid_mask & SAFETY_VALID_SCBS) != 0 {
+                        self.safety_cam_overtemp_sim_override =
+                            Some((ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP) != 0);
+                    }
                     self.safety_adas.merge_from(&ev);
+                    self.recompute_safety_cam_overtemp();
                     out.hal_events
                         .push(HalEvent::SafetyAndAdas(self.safety_adas));
+                }
+            }
+            SimInject::VehicleClock(mut ev) => {
+                if ev.is_empty() {
+                    self.vehicle_clock = VehicleClockEvent::default();
+                    self.last_emitted_vehicle_clock = None;
+                    self.last_vehicle_clock_emit_ms = None;
+                    self.last_vehicle_clock_grt = None;
+                    self.last_vehicle_clock_ig = None;
+                    self.last_global_real_time_ds = None;
+                } else {
+                    if ev.observed_mono_ms == 0 {
+                        ev.observed_mono_ms = now_ms;
+                    }
+                    self.vehicle_clock.merge_from(&ev);
+                    if !self.vehicle_clock.is_empty() {
+                        if let Some(grt) = self.vehicle_clock.global_real_time_ds() {
+                            self.last_global_real_time_ds =
+                                Some((grt, self.vehicle_clock.observed_mono_ms));
+                            self.last_vehicle_clock_grt =
+                                Some((grt, self.vehicle_clock.observed_mono_ms));
+                        }
+                        if let Some(ig_s) = self.vehicle_clock.ig_on_timer_s() {
+                            self.last_vehicle_clock_ig = Some((ig_s, now_ms));
+                        }
+                        self.last_vehicle_clock_emit_ms = Some(now_ms);
+                        self.last_emitted_vehicle_clock = Some(self.vehicle_clock);
+                        out.hal_events
+                            .push(HalEvent::VehicleClock(self.vehicle_clock));
+                    }
                 }
             }
             SimInject::BtSsp {
@@ -8904,7 +9145,25 @@ mod tests {
             ..SafetyAdasEvent::default()
         };
         let _ = eng.on_bus_events(&[HwBusEvent::SafetyAdasUpdate(s_rcm)], 330);
-        let out_hot = eng.on_bus_events(&[HwBusEvent::SafetyAdasUpdate(s_scbs_hot)], 340);
+        // Uncorroborated 0x010C p[10] toggle (no LDW==3, no HBC==3, no Gen-2 ICA_Types 4|5)
+        // MUST NOT emit ADAS_FAULT_CAM_OVERTEMP or spurious EvtSafetyAndAdas wakes!
+        let out_uncorr = eng.on_bus_events(&[HwBusEvent::SafetyAdasUpdate(s_scbs_hot)], 335);
+        assert!(
+            !out_uncorr
+                .hal_events
+                .iter()
+                .any(|e| matches!(e, HalEvent::SafetyAndAdas(_))),
+            "uncorroborated 0x010C p[10]=1 must emit ZERO spurious EvtSafetyAndAdas"
+        );
+        // Once corroborated by 0x010E LDW_Status_Lamp == 3, ADAS_FAULT_CAM_OVERTEMP latches immediately!
+        let out_hot = eng.on_bus_events(
+            &[HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_SMARTBRAKE,
+                adas_lamps_acc_ldw_hbc: [0, 3, 0],
+                ..SafetyAdasEvent::default()
+            })],
+            340,
+        );
         let hot = out_hot
             .hal_events
             .iter()
@@ -9119,5 +9378,455 @@ mod tests {
             })
             .unwrap();
         assert_eq!(b_doff.exterior_lamp_mask & EXT_LAMP_REAR_FOG, 0);
+    }
+
+    #[test]
+    fn scbs_010c_chatter_suppressed_while_stock_vwm_corroborated_cam_overtemp_emits() {
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // 1. Healthy 2016 Mazda3 BM state: 0x0118 LowSpeedCMbBOnOff=true, 0x0123 BF09 ICA_Types=2
+        //    (Gen-1 IR-laser SCBS), 0x010E LDW=0/HBC=1, and 0x010C p[10] toggling at 5 Hz (100 ms).
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::ScbsOnOff(true),
+                HwBusEvent::IcaType(2),
+                HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                    valid_mask: SAFETY_VALID_SMARTBRAKE,
+                    adas_lamps_acc_ldw_hbc: [0, 0, 1],
+                    ..SafetyAdasEvent::default()
+                }),
+            ],
+            100,
+        );
+        let mut scbs_emits = 0usize;
+        for step in 0u64..100 {
+            let t = 200 + step * 100;
+            let raw = (step & 1) == 1;
+            let out = eng.on_bus_events(
+                &[HwBusEvent::ScbsControlUpdate {
+                    safety: SafetyAdasEvent {
+                        valid_mask: SAFETY_VALID_SCBS,
+                        scbs_status: 1,
+                        ..SafetyAdasEvent::default()
+                    },
+                    cam_overtemp_raw: raw,
+                }],
+                t,
+            );
+            for ev in &out.hal_events {
+                if let HalEvent::SafetyAndAdas(s) = ev {
+                    scbs_emits += 1;
+                    assert_eq!(
+                        s.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP,
+                        0,
+                        "uncorroborated 5 Hz 0x010C p[10] toggle must never set ADAS_FAULT_CAM_OVERTEMP"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            scbs_emits, 1,
+            "100 frames of 5 Hz 0x010C p[10] chatter must emit strictly 1 initial EvtSafetyAndAdas"
+        );
+
+        // 2. Corroboration Path A: 0x010E LDW_Status_Lamp == 3 sets ADAS_FAULT_CAM_OVERTEMP
+        //    when cam_overtemp_raw == true, and clearing p[10] -> false clears it immediately.
+        let out_ldw = eng.on_bus_events(
+            &[HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_SMARTBRAKE,
+                adas_lamps_acc_ldw_hbc: [0, 3, 0],
+                ..SafetyAdasEvent::default()
+            })],
+            11_000,
+        );
+        let ldw_ev = out_ldw
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(s) => Some(*s),
+                _ => None,
+            })
+            .expect("LDW==3 with cam_overtemp_raw=true must emit");
+        assert_ne!(ldw_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+
+        let out_clr = eng.on_bus_events(
+            &[HwBusEvent::ScbsControlUpdate {
+                safety: SafetyAdasEvent {
+                    valid_mask: SAFETY_VALID_SCBS,
+                    scbs_status: 1,
+                    ..SafetyAdasEvent::default()
+                },
+                cam_overtemp_raw: false,
+            }],
+            11_100,
+        );
+        let clr_ev = out_clr
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(s) => Some(*s),
+                _ => None,
+            })
+            .expect("clearing cam_overtemp_raw must clear ADAS_FAULT_CAM_OVERTEMP");
+        assert_eq!(clr_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+
+        // 3. Corroboration Path B: 0x010E HBC_Status_Lamp == 3.
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_SMARTBRAKE,
+                adas_lamps_acc_ldw_hbc: [0, 0, 3],
+                ..SafetyAdasEvent::default()
+            })],
+            11_200,
+        );
+        let out_hbc = eng.on_bus_events(
+            &[HwBusEvent::ScbsControlUpdate {
+                safety: SafetyAdasEvent {
+                    valid_mask: SAFETY_VALID_SCBS,
+                    scbs_status: 1,
+                    ..SafetyAdasEvent::default()
+                },
+                cam_overtemp_raw: true,
+            }],
+            11_300,
+        );
+        let hbc_ev = out_hbc
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(s) => Some(*s),
+                _ => None,
+            })
+            .expect("HBC==3 + cam_overtemp_raw=true must emit");
+        assert_ne!(hbc_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+
+        // Clear HBC lamp -> ADAS_FAULT_CAM_OVERTEMP clears while cam_overtemp_raw stays true.
+        let out_hbc_clr = eng.on_bus_events(
+            &[HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_SMARTBRAKE,
+                adas_lamps_acc_ldw_hbc: [0, 0, 0],
+                ..SafetyAdasEvent::default()
+            })],
+            11_400,
+        );
+        let hbc_clr = out_hbc_clr
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(s) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(hbc_clr.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+
+        // 4. Corroboration Path C (W=96 Gen-2 camera SCBS): ICA_Types == 4|5 AND SCBS_OnOff == true.
+        let out_ica4 = eng.on_bus_events(&[HwBusEvent::IcaType(4)], 11_500);
+        let ica4_ev = out_ica4
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(s) => Some(*s),
+                _ => None,
+            })
+            .expect("ICA_Types=4 + SCBS_OnOff=true + cam_overtemp_raw=true must emit");
+        assert_ne!(ica4_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+
+        // Turning SCBS off clears W=96 corroboration immediately.
+        let out_scbs_off = eng.on_bus_events(&[HwBusEvent::ScbsOnOff(false)], 11_600);
+        let scbs_off_ev = out_scbs_off
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(s) => Some(*s),
+                _ => None,
+            })
+            .expect("SCBS_OnOff=false must clear Gen-2 camera overtemp");
+        assert_eq!(scbs_off_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+
+        // 5. SimInject::SafetyAndAdas still lets simulator/tests inject ADAS_FAULT_CAM_OVERTEMP
+        //    directly, and --reset clears all latches cleanly.
+        let (_, sim_out) = eng.handle_command(
+            HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_SCBS,
+                scbs_status: 1,
+                adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP,
+                ..SafetyAdasEvent::default()
+            })),
+            12_000,
+        );
+        let sim_ev = sim_out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(s) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(sim_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+    }
+
+    #[test]
+    fn vehicle_clock_rate_discipline_discontinuity_bypass_and_latched_replay() {
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // 1. First 0xC000 observation emits immediately.
+        let base_grt: u32 = 0xc060_bc3b;
+        let out1 = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 1_000,
+                global_real_time_ds: base_grt,
+                ig_on_timer_s: 0,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: 6,
+            })],
+            1_000,
+        );
+        let vc1 = out1
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VehicleClock(v) => Some(*v),
+                _ => None,
+            })
+            .expect("first 0xC000 must emit immediately");
+        assert_eq!(vc1.observed_mono_ms, 1_000);
+        assert_eq!(vc1.global_real_time_ds(), Some(base_grt));
+        assert_eq!(vc1.power_mode_raw(), Some(6));
+        assert_eq!(vc1.ig_on_timer_s(), None);
+
+        // 2. First 0xBF00 emits immediately (newly-valid HAS_IG_TIMER) while preserving GRT mono anchor.
+        let out2 = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 1_400,
+                global_real_time_ds: 0,
+                ig_on_timer_s: 20,
+                flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+                power_mode_raw: 0,
+            })],
+            1_400,
+        );
+        let vc2 = out2
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VehicleClock(v) => Some(*v),
+                _ => None,
+            })
+            .expect("first 0xBF00 must emit immediately");
+        assert_eq!(vc2.observed_mono_ms, 1_000);
+        assert_eq!(vc2.ig_on_timer_s(), Some(20));
+
+        // 3. Steady 1 Hz ticking for 9 seconds produces ZERO IPC emissions (rate-limited >= 10 s).
+        for sec in 1u64..=9 {
+            let t_c000 = 1_000 + sec * 1_000;
+            let t_bf00 = 1_400 + sec * 1_000;
+            let out_a = eng.on_bus_events(
+                &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                    observed_mono_ms: t_c000,
+                    global_real_time_ds: base_grt + (sec as u32) * 10,
+                    ig_on_timer_s: 0,
+                    flags: VEHICLE_CLOCK_FLAG_HAS_GRT | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                    power_mode_raw: 6,
+                })],
+                t_c000,
+            );
+            assert!(
+                !out_a
+                    .hal_events
+                    .iter()
+                    .any(|e| matches!(e, HalEvent::VehicleClock(_))),
+                "steady 1 Hz GRT tick at {t_c000} ms must be rate-limited"
+            );
+            let out_b = eng.on_bus_events(
+                &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                    observed_mono_ms: t_bf00,
+                    global_real_time_ds: 0,
+                    ig_on_timer_s: 20 + sec as u16,
+                    flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+                    power_mode_raw: 0,
+                })],
+                t_bf00,
+            );
+            assert!(
+                !out_b
+                    .hal_events
+                    .iter()
+                    .any(|e| matches!(e, HalEvent::VehicleClock(_))),
+                "steady 1 Hz IG timer tick at {t_bf00} ms must be rate-limited"
+            );
+        }
+
+        // 4. At t = 11_400 ms (>= 10_000 ms since last emit at 1_400 ms), steady refresh emits!
+        let out_steady = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 11_400,
+                global_real_time_ds: base_grt + 104,
+                ig_on_timer_s: 0,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: 6,
+            })],
+            11_400,
+        );
+        let vc_steady = out_steady
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VehicleClock(v) => Some(*v),
+                _ => None,
+            })
+            .expect("steady cadence >= 10 s must emit");
+        assert_eq!(vc_steady.observed_mono_ms, 11_400);
+        assert_eq!(vc_steady.global_real_time_ds(), Some(base_grt + 104));
+
+        // 5. Power mode transition (6 -> 7) emits IMMEDIATELY inside 10 s window!
+        let out_pm = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 12_400,
+                global_real_time_ds: base_grt + 114,
+                ig_on_timer_s: 0,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: 7,
+            })],
+            12_400,
+        );
+        let vc_pm = out_pm
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VehicleClock(v) => Some(*v),
+                _ => None,
+            })
+            .expect("power_mode_raw transition 6 -> 7 must emit immediately");
+        assert_eq!(vc_pm.power_mode_raw(), Some(7));
+
+        // 6. Discontinuous GRT jump (+50 s in 1 s) and backward step both emit IMMEDIATELY!
+        let out_jump = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 13_400,
+                global_real_time_ds: base_grt + 614,
+                ig_on_timer_s: 0,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: 7,
+            })],
+            13_400,
+        );
+        assert!(out_jump
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VehicleClock(_))));
+
+        let out_back = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 14_400,
+                global_real_time_ds: base_grt,
+                ig_on_timer_s: 0,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: 7,
+            })],
+            14_400,
+        );
+        assert!(out_back
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VehicleClock(_))));
+
+        // 6b. Throttled GRT advance buffered before 10 s cadence is still flushed when an unchanged
+        //     0xBF00 arrives after >= 10 s, and a subsequent identical 0xBF00 emits nothing.
+        let out_buf = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 15_400,
+                global_real_time_ds: base_grt + 10,
+                ig_on_timer_s: 0,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: 7,
+            })],
+            15_400,
+        );
+        assert!(out_buf.hal_events.is_empty());
+        let out_flush = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 25_000,
+                global_real_time_ds: 0,
+                ig_on_timer_s: 29,
+                flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+                power_mode_raw: 0,
+            })],
+            25_000,
+        );
+        let flushed = out_flush
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VehicleClock(v) => Some(*v),
+                _ => None,
+            })
+            .expect("buffered GRT advance must flush once cadence elapses");
+        assert_eq!(flushed.global_real_time_ds(), Some(base_grt + 10));
+        assert_eq!(flushed.observed_mono_ms, 15_400);
+        let out_dup = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 36_000,
+                global_real_time_ds: 0,
+                ig_on_timer_s: 29,
+                flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+                power_mode_raw: 0,
+            })],
+            36_000,
+        );
+        assert!(out_dup.hal_events.is_empty());
+
+        // 7. CmdGuestReady gating: legacy client gets 0; GUEST_CAP_EXTENDED_TELEMETRY gets latched snapshot!
+        let (_, leg_out) = eng.handle_command(HalCommand::GuestReady { caps: 0x0003 }, 36_100);
+        assert!(!leg_out
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VehicleClock(_))));
+        let (_, ext_out) = eng.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            36_200,
+        );
+        let replayed = ext_out
+            .unicast_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VehicleClock(v) => Some(*v),
+                _ => None,
+            })
+            .expect("opt-in client must receive latched EvtVehicleClock");
+        assert_eq!(replayed.global_real_time_ds(), Some(base_grt + 10));
+        assert_eq!(replayed.ig_on_timer_s(), Some(29));
+        assert_eq!(replayed.power_mode_raw(), Some(7));
+
+        // 8. SimInject::VehicleClock reset clears latch cleanly.
+        let (_, reset_out) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent::default())),
+            36_300,
+        );
+        assert!(reset_out.hal_events.is_empty());
+        assert!(eng.vehicle_clock().is_empty());
+        let (_, ext_after_reset) = eng.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            36_400,
+        );
+        assert!(!ext_after_reset
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VehicleClock(_))));
     }
 }
