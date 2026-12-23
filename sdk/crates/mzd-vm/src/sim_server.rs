@@ -2695,10 +2695,11 @@ impl ApiMockState {
                     self.hud_owner = None;
                     self.hud_nav_owner_client_id = None;
                     self.has_hud = true;
-                    let (settings_changed, _) = self.sync_sim_hud_settings(true, false);
+                    let (settings_changed, added_events) = self.sync_sim_hud_settings(true, false);
                     if self.has_hud != prev_has_hud || settings_changed {
                         out.broadcast_hello = true;
                     }
+                    out.broadcast.extend(added_events);
                 } else {
                     let mut probe = HudStatusEvent::default();
                     probe.merge_from(&ev);
@@ -4569,6 +4570,42 @@ mod tests {
             st.vehicle_settings
                 .contains_key(&VehicleSettingKey::HudHeight)
         );
+        // --equipped off -> --reset restores has_hud=true, broadcasts Hello, and emits all 5
+        // re-inserted Hud* HalEvent::VehicleSetting hydration events (parity with mzdd-core)
+        // while never emitting EvtHudStatus!
+        let _ = st.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_EQUIPPED,
+                equipped: 0,
+                ..HudStatusEvent::default()
+            })),
+            2,
+            None,
+            79,
+        );
+        assert!(!st.build_hello().has_hud);
+        let (_, hud_off_rst) = st.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent::default())),
+            2,
+            None,
+            79,
+        );
+        assert!(hud_off_rst.broadcast_hello && st.build_hello().has_hud);
+        assert!(
+            !hud_off_rst
+                .broadcast
+                .iter()
+                .any(|e| matches!(e, HalEvent::HudStatus(_)))
+        );
+        for (key, _) in SIM_HUD_BASE_SETTINGS {
+            assert!(
+                hud_off_rst.broadcast.iter().any(|e| matches!(
+                    e,
+                    HalEvent::VehicleSetting { key_id, .. } if *key_id == key
+                )),
+                "--equipped off -> --reset must hydrate {key:?} via HalEvent::VehicleSetting"
+            );
+        }
 
         // 6. --reset clears cached snapshots so subsequent opt-in CmdGuestReady omits them.
         for argv in [
