@@ -22,17 +22,19 @@ use mzd_protocol::{
     EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP,
     EEM_VALID_UNITS, EnergyEconomyEvent, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY,
     GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GnssFixObservation, GuestStorageBacking,
-    GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame,
-    HalHello, HalServer, HudGuidanceSource, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
-    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, ISTOP_FLAG_HEC_AVG_RESET,
-    IgnitionState, InputKind, InputPhase, InputServer, InterlockBlock, KEYLESS_START_KEY_UNSEEN,
-    KEYLESS_VALID_STATUS, KeylessDriverEvent, MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH,
-    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO,
-    MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OLS_VARIANT, MAX_PLAUSIBLE_BATTERY_MV,
-    MIN_SAFE_BATTERY_MV, MaintenanceActionKind, MaintenanceEvent, MzdFlags, MzdInputEvent,
-    NightModePolicy, PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, PROMPT_MIN_VOLUME,
-    ParkingSensorsEvent, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand, ReverseSource,
-    SAFETY_VALID_BSM, SAFETY_VALID_CCM, SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS,
+    GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HUD_OWNER_NONE, HUD_TYPE_MONO_COMBINER,
+    HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TYPE, HalAck, HalCommand,
+    HalConn, HalEvent, HalFrame, HalHello, HalServer, HudGuidanceSource, HudStatusEvent,
+    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    INPUT_SOCK_FILE, ISTOP_FLAG_HEC_AVG_RESET, IgnitionState, InputKind, InputPhase, InputServer,
+    InterlockBlock, KEYLESS_START_KEY_UNSEEN, KEYLESS_VALID_STATUS, KeylessDriverEvent,
+    MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
+    MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN,
+    MAINT_VALID_OLS_VARIANT, MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MaintenanceActionKind,
+    MaintenanceEvent, MzdFlags, MzdInputEvent, NightModePolicy, PARKING_VALID_SONAR_0114,
+    PARKING_VALID_VIEW_0102, PROMPT_MIN_VOLUME, ParkingSensorsEvent, PowerPhase,
+    PowertrainTelemetry, ProtocolError, RadioBand, ReverseSource, SAFETY_VALID_BSM,
+    SAFETY_VALID_CCM, SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS,
     SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS, STATE_SHM_FILE, STICKY_LATCH_MS, SafetyAdasEvent,
     ShutdownReason, SimInject, StateShmWriter, StateSnapshot, TimeObservation, TimeSource,
     UsbBundleInfo, UsbUpdateMode, VEH_CAP_BLK_BF05, VEH_CAP_BLK_BF07, VEH_CAP_BLK_BF10,
@@ -41,7 +43,8 @@ use mzd_protocol::{
     VEH_CAP_FEAT_IELOOP, VEH_CAP_FEAT_LHD, VEH_CAP_FEAT_MRCC_PCS, VEHICLE_CLOCK_FLAG_HAS_GRT,
     VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VehicleCapabilitiesEvent,
     VehicleClockEvent, VehicleDynamicsEvent, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    VehicleSettingKey, VehicleSettingValue, VehicleWarningsEvent, VideoStandard, VolumeEventOrigin,
+    VolumeUiEvent, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157, WARN_SRC_0158,
     brightness_step_to_percent, endpoint_path,
 };
 use std::collections::BTreeMap;
@@ -300,6 +303,8 @@ struct ApiMockState {
     vehicle_capabilities: VehicleCapabilitiesEvent,
     parking_sensors: ParkingSensorsEvent,
     vehicle_dynamics: VehicleDynamicsEvent,
+    hud_status: HudStatusEvent,
+    vehicle_warnings: VehicleWarningsEvent,
     vehicle_clock: VehicleClockEvent,
     hud_owner: Option<HudGuidanceSource>,
     vehicle_settings: BTreeMap<VehicleSettingKey, VehicleSettingValue>,
@@ -380,6 +385,25 @@ fn default_sim_vehicle_dynamics() -> VehicleDynamicsEvent {
         long_accel_qf: 3,
         brake_pressure_qf: 3,
         lat_accel_qf: 3,
+    }
+}
+
+fn default_sim_hud_status() -> HudStatusEvent {
+    HudStatusEvent {
+        valid_mask: HUD_VALID_EQUIPPED | HUD_VALID_ACTIVE | HUD_VALID_TYPE | HUD_VALID_OWNER,
+        equipped: 1,
+        active: 1,
+        hud_type: HUD_TYPE_MONO_COMBINER,
+        owner: HUD_OWNER_NONE,
+        tsr_status: 0,
+        tsr_mode: 0,
+    }
+}
+
+fn default_sim_vehicle_warnings() -> VehicleWarningsEvent {
+    VehicleWarningsEvent {
+        valid_mask: WARN_SRC_0157 | WARN_SRC_0106 | WARN_SRC_0143 | WARN_SRC_0102 | WARN_SRC_0158,
+        ..VehicleWarningsEvent::default()
     }
 }
 
@@ -660,6 +684,8 @@ impl ApiMockState {
             vehicle_capabilities: default_sim_vehicle_capabilities(opts.bose_amp),
             parking_sensors: default_sim_parking_sensors(),
             vehicle_dynamics: default_sim_vehicle_dynamics(),
+            hud_status: default_sim_hud_status(),
+            vehicle_warnings: default_sim_vehicle_warnings(),
             vehicle_clock: default_sim_vehicle_clock(),
             hud_owner: None,
             vehicle_settings: default_sim_vehicle_settings(),
@@ -1713,6 +1739,12 @@ impl ApiMockState {
                     )
                 } else {
                     self.hud_owner = Some(source);
+                    let prev = self.hud_status;
+                    self.hud_status.valid_mask |= HUD_VALID_OWNER;
+                    self.hud_status.owner = source as u8;
+                    if self.hud_status != prev {
+                        out.broadcast.push(HalEvent::HudStatus(self.hud_status));
+                    }
                     ok_ack("hud guidance updated", false)
                 }
             }
@@ -1749,6 +1781,12 @@ impl ApiMockState {
             HalCommand::ClearHud { source } => {
                 if self.hud_owner == Some(source) {
                     self.hud_owner = None;
+                    let prev = self.hud_status;
+                    self.hud_status.valid_mask |= HUD_VALID_OWNER;
+                    self.hud_status.owner = HUD_OWNER_NONE;
+                    if self.hud_status != prev {
+                        out.broadcast.push(HalEvent::HudStatus(self.hud_status));
+                    }
                 }
                 ok_ack("hud cleared", false)
             }
@@ -2030,6 +2068,13 @@ impl ApiMockState {
                     if !self.vehicle_dynamics.is_empty() {
                         out.unicast
                             .push(HalEvent::VehicleDynamics(self.vehicle_dynamics));
+                    }
+                    if !self.hud_status.is_empty() {
+                        out.unicast.push(HalEvent::HudStatus(self.hud_status));
+                    }
+                    if !self.vehicle_warnings.is_empty() {
+                        out.unicast
+                            .push(HalEvent::VehicleWarnings(self.vehicle_warnings));
                     }
                     if !self.vehicle_clock.is_empty() {
                         out.unicast.push(HalEvent::VehicleClock(self.vehicle_clock));
@@ -2516,6 +2561,37 @@ impl ApiMockState {
                     self.vehicle_dynamics.merge_from(&ev);
                     out.broadcast
                         .push(HalEvent::VehicleDynamics(self.vehicle_dynamics));
+                }
+                ok_ack("sim injected", false)
+            }
+            SimInject::HudStatus(ev) => {
+                if ev.valid_mask == 0 {
+                    self.hud_status = HudStatusEvent::default();
+                    self.hud_owner = None;
+                } else {
+                    let mut probe = HudStatusEvent::default();
+                    probe.merge_from(&ev);
+                    if !probe.is_empty() {
+                        self.hud_status.merge_from(&ev);
+                        if (probe.valid_mask & HUD_VALID_OWNER) != 0 {
+                            self.hud_owner = self.hud_status.guidance_owner();
+                        }
+                        out.broadcast.push(HalEvent::HudStatus(self.hud_status));
+                    }
+                }
+                ok_ack("sim injected", false)
+            }
+            SimInject::VehicleWarnings(ev) => {
+                if ev.valid_mask == 0 {
+                    self.vehicle_warnings = VehicleWarningsEvent::default();
+                } else {
+                    let mut probe = VehicleWarningsEvent::default();
+                    probe.merge_from(&ev);
+                    if !probe.is_empty() {
+                        self.vehicle_warnings.merge_from(&ev);
+                        out.broadcast
+                            .push(HalEvent::VehicleWarnings(self.vehicle_warnings));
+                    }
                 }
                 ok_ack("sim injected", false)
             }
@@ -3829,10 +3905,12 @@ mod tests {
                 | HalEvent::SafetyAndAdas(_)
                 | HalEvent::ParkingSensors(_)
                 | HalEvent::VehicleDynamics(_)
+                | HalEvent::HudStatus(_)
+                | HalEvent::VehicleWarnings(_)
                 | HalEvent::VehicleClock(_)
         )));
 
-        // 2. Opted-in guest receives default parked snapshots for all 7 extended groups.
+        // 2. Opted-in guest receives default parked snapshots for all 9 extended groups.
         let (ack_opt, step_opt) = st.handle_command(
             HalCommand::GuestReady {
                 caps: GUEST_CAP_EXTENDED_TELEMETRY,
@@ -3856,6 +3934,17 @@ mod tests {
             e,
             HalEvent::VehicleDynamics(d)
                 if d.yaw_rate_deg_s_x10() == Some(0) && d.brake_pressure_kpa() == Some(-19)
+        )));
+        assert!(step_opt.unicast.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h)
+                if h.is_equipped() == Some(true)
+                    && h.hud_type() == Some(HUD_TYPE_MONO_COMBINER)
+                    && h.owner == HUD_OWNER_NONE
+        )));
+        assert!(step_opt.unicast.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleWarnings(w) if !w.is_empty() && !w.any_warning_active()
         )));
         assert!(
             step_opt
@@ -4071,6 +4160,42 @@ mod tests {
         assert_eq!(st.vehicle_capabilities.amp_type, 2);
         assert_eq!(st.vehicle_capabilities.has_bose_amp(), Some(true));
 
+        // 5f. hud-status and warnings injection, invalid no-ops, and owner sync.
+        let hud_inj = match crate::inject::parse_command(&[
+            "hud-status",
+            "--type",
+            "color",
+            "--tsr-mode",
+            "2",
+            "--tsr-status",
+            "1",
+        ])
+        .unwrap()
+        {
+            crate::inject::SimAction::Inject(inj) => inj,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let (_, step_hud) = st.handle_command(HalCommand::SimInject(hud_inj), 2, None, 79);
+        assert!(step_hud.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h)
+                if h.hud_type() == Some(mzd_protocol::HUD_TYPE_COLOR_COMBINER)
+                    && h.tsr() == Some((2, 1))
+        )));
+        let warn_inj =
+            match crate::inject::parse_command(&["warnings", "--mil", "on", "--coolant-raw", "3"])
+                .unwrap()
+            {
+                crate::inject::SimAction::Inject(inj) => inj,
+                other => panic!("unexpected: {other:?}"),
+            };
+        let (_, step_warn) = st.handle_command(HalCommand::SimInject(warn_inj), 2, None, 79);
+        assert!(step_warn.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleWarnings(w)
+                if w.has_warning(mzd_protocol::WARN_MIL) && w.is_coolant_cold() && !w.is_coolant_overheat()
+        )));
+
         // 6. --reset clears cached snapshots so subsequent opt-in CmdGuestReady omits them.
         for argv in [
             &["capabilities", "--reset"][..],
@@ -4079,6 +4204,8 @@ mod tests {
             &["safety", "--reset"][..],
             &["parking", "--reset"][..],
             &["dynamics", "--reset"][..],
+            &["hud-status", "--reset"][..],
+            &["warnings", "--reset"][..],
             &["vehicle-clock", "--reset"][..],
         ] {
             let inj = match crate::inject::parse_command(argv).unwrap() {
@@ -4105,6 +4232,8 @@ mod tests {
                 | HalEvent::SafetyAndAdas(_)
                 | HalEvent::ParkingSensors(_)
                 | HalEvent::VehicleDynamics(_)
+                | HalEvent::HudStatus(_)
+                | HalEvent::VehicleWarnings(_)
                 | HalEvent::VehicleClock(_)
         )));
     }

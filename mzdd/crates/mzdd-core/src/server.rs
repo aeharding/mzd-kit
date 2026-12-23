@@ -2050,15 +2050,18 @@ mod tests {
         assert_eq!(w28.try_recv().unwrap(), None);
 
         // 5. VehicleCapabilities (0x0018), Keyless (0x0019), Body (0x001A), Safety (0x001B),
-        //    ParkingSensors (0x001C), VehicleDynamics (0x001D), and VehicleClock (0x0025) obey
-        //    the exact same GUEST_CAP_EXTENDED_TELEMETRY unicast-replay & live-broadcast gating!
+        //    ParkingSensors (0x001C), VehicleDynamics (0x001D), HudStatus (0x0020),
+        //    VehicleWarnings (0x0022), and VehicleClock (0x0025) obey the exact same
+        //    GUEST_CAP_EXTENDED_TELEMETRY unicast-replay & live-broadcast gating!
         use mzd_protocol::{
             BodyLightingWipersEvent, KeylessDriverEvent, ParkingSensorsEvent, SafetyAdasEvent,
-            VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent, BODY_VALID_DOORS,
-            DOOR_AJAR_DRIVER, DYNAMICS_VALID_YAW, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN,
-            OCCUPANT_BUCKLE_DRIVER, PARKING_STATUS_ACTIVE, PARKING_VALID_SONAR_0114,
-            SAFETY_VALID_RCM, VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
-            VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF10, VEH_CAP_FEAT_BOSE,
+            VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent,
+            VehicleWarningsEvent, BODY_VALID_DOORS, DOOR_AJAR_DRIVER, DYNAMICS_VALID_YAW,
+            HUD_TYPE_COLOR_COMBINER, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN, OCCUPANT_BUCKLE_DRIVER,
+            PARKING_STATUS_ACTIVE, PARKING_VALID_SONAR_0114, SAFETY_VALID_RCM,
+            VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+            VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF10, VEH_CAP_FEAT_BOSE, WARN_MIL,
+            WARN_SRC_0157,
         };
         let mut seed_kbs = srv.engine.on_bus_events(
             &[
@@ -2099,6 +2102,22 @@ mod tests {
                     },
                     source_mask: DYNAMICS_VALID_YAW,
                 },
+                crate::bus::HwBusEvent::HudEquipment {
+                    equipped: Some(true),
+                    active: Some(true),
+                    hud_type: Some(1),
+                    version_status: Some(1),
+                    dist_unit_cfg: Some(2),
+                },
+                crate::bus::HwBusEvent::TsrStatus {
+                    tsr_mode: 1,
+                    tsr_status: 2,
+                },
+                crate::bus::HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0157,
+                    warning_bits_lo: WARN_MIL,
+                    ..VehicleWarningsEvent::default()
+                }),
                 crate::bus::HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
                     observed_mono_ms: 1_000,
                     global_real_time_ds: 0xc060_bc3b,
@@ -2112,11 +2131,20 @@ mod tests {
             1_000,
         );
         srv.dispatch_outputs(&mut seed_kbs);
-        // Neither w27 nor revoked w28 receives any of 0x0018..=0x001D or 0x0025.
-        assert_eq!(w27.try_recv().unwrap(), None);
-        assert_eq!(w28.try_recv().unwrap(), None);
+        // Drain non-extended VehicleSetting/Hello frames on w27/w28 caused by HudEquipment while
+        // proving ZERO extended telemetry frames (0x0018..=0x0025) leaked before opt-in.
+        for cli in [&mut w27, &mut w28] {
+            while let Ok(Some(frame)) = cli.try_recv() {
+                if let HalFrame::Event(ref ev) = frame {
+                    assert!(
+                        !ev.requires_extended_telemetry(),
+                        "unopted client must NEVER receive extended telemetry: {ev:?}"
+                    );
+                }
+            }
+        }
 
-        // Re-enabling GUEST_CAP_EXTENDED_TELEMETRY replays all 7 latched snapshots before Ack::Ok.
+        // Re-enabling GUEST_CAP_EXTENDED_TELEMETRY replays all 9 latched snapshots before Ack::Ok.
         w28.send_cmd(
             4,
             true,
@@ -2126,8 +2154,19 @@ mod tests {
         )
         .unwrap();
         let _ = srv.poll_sockets();
-        let (mut saw_cap, mut saw_k, mut saw_b, mut saw_s, mut saw_p, mut saw_d, mut saw_vc) =
-            (false, false, false, false, false, false, false);
+        let (
+            mut saw_cap,
+            mut saw_k,
+            mut saw_b,
+            mut saw_s,
+            mut saw_p,
+            mut saw_d,
+            mut saw_hud,
+            mut saw_warn,
+            mut saw_vc,
+        ) = (
+            false, false, false, false, false, false, false, false, false,
+        );
         let mut saw_ack4 = false;
         while let Ok(Some(frame)) = w28.try_recv() {
             match frame {
@@ -2161,6 +2200,18 @@ mod tests {
                     assert_eq!(d.yaw_rate_deg_s_x10(), Some(20));
                     saw_d = true;
                 }
+                HalFrame::Event(HalEvent::HudStatus(h)) => {
+                    assert!(!saw_ack4);
+                    assert_eq!(h.is_equipped(), Some(true));
+                    assert_eq!(h.hud_type, HUD_TYPE_COLOR_COMBINER);
+                    assert_eq!(h.tsr(), Some((1, 2)));
+                    saw_hud = true;
+                }
+                HalFrame::Event(HalEvent::VehicleWarnings(w)) => {
+                    assert!(!saw_ack4);
+                    assert!(w.has_warning(WARN_MIL));
+                    saw_warn = true;
+                }
                 HalFrame::Event(HalEvent::VehicleClock(vc)) => {
                     assert!(!saw_ack4);
                     assert_eq!(vc.global_real_time_ds(), Some(0xc060_bc3b));
@@ -2176,8 +2227,17 @@ mod tests {
             }
         }
         assert!(
-            saw_cap && saw_k && saw_b && saw_s && saw_p && saw_d && saw_vc && saw_ack4,
-            "opt-in client must receive latched 0x0018..=0x001D/0x0025 before Ack::Ok"
+            saw_cap
+                && saw_k
+                && saw_b
+                && saw_s
+                && saw_p
+                && saw_d
+                && saw_hud
+                && saw_warn
+                && saw_vc
+                && saw_ack4,
+            "opt-in client must receive latched 0x0018..=0x001D/0x0020/0x0022/0x0025 before Ack::Ok"
         );
 
         drop(w28);

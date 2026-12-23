@@ -8,13 +8,13 @@ use mzd_protocol::{
     AudioEqParam, AudioStream, BodyLightingWipersEvent, CarKey, IgnitionState, KeylessDriverEvent,
     MaintenanceActionKind, MzdInputEvent, ParkingSensorsEvent, PowertrainTelemetry, RadioBand,
     RotaryId, SafetyAdasEvent, VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent,
-    VehicleGear, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL,
-    ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_DOORS,
-    BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD, BSM_RCTA_BSM_BUZZER,
-    BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_OFF, BSM_RCTA_RIGHT,
-    DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT,
-    DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ, DSC_ACTIVE_DSC,
-    DSC_ACTIVE_TCS, DYNAMICS_VALID_BRAKE_PRESSURE, DYNAMICS_VALID_LAT_ACCEL,
+    VehicleGear, VehicleWarningsEvent, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_DRSS_FAIL,
+    ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
+    ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS,
+    BODY_VALID_STOP_HAZARD, BSM_RCTA_BSM_BUZZER, BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT,
+    BSM_RCTA_OFF, BSM_RCTA_RIGHT, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT,
+    DOOR_AJAR_REAR_RIGHT, DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ,
+    DSC_ACTIVE_DSC, DSC_ACTIVE_TCS, DYNAMICS_VALID_BRAKE_PRESSURE, DYNAMICS_VALID_LAT_ACCEL,
     DYNAMICS_VALID_LONG_ACCEL, DYNAMICS_VALID_YAW, EXT_LAMP_FRONT_FOG, EXT_LAMP_HEADLIGHT_FAULT,
     EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP, KEYLESS_START_KEY_UNSEEN,
     KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KEY_FLAG_BATTERY_LOW, KEY_FLAG_BUZZER,
@@ -34,7 +34,14 @@ use mzd_protocol::{
     VEH_CAP_FEAT_AUTO_LIGHT_OFF, VEH_CAP_FEAT_BISG, VEH_CAP_FEAT_BOSE, VEH_CAP_FEAT_BSM,
     VEH_CAP_FEAT_CARPLAY_OEM, VEH_CAP_FEAT_DRIVER_ID_UI, VEH_CAP_FEAT_FSC_LKA,
     VEH_CAP_FEAT_HUD_ACTIVE, VEH_CAP_FEAT_IELOOP, VEH_CAP_FEAT_LHD, VEH_CAP_FEAT_MRCC_PCS,
-    VEH_CAP_FEAT_PSM, VEH_CAP_FEAT_REAR_WIDE_VIEW, VEH_CAP_FEAT_TOP_VIEW,
+    VEH_CAP_FEAT_PSM, VEH_CAP_FEAT_REAR_WIDE_VIEW, VEH_CAP_FEAT_TOP_VIEW, WARN_ACTIVE_BONNET,
+    WARN_AFTER_RUN_COOL, WARN_AWD_4X4, WARN_BATTERY_CHARGING, WARN_BMS, WARN_BRAKE_SW_FAIL,
+    WARN_COOLANT_TEMP_HIGH, WARN_DPF, WARN_EPB_MALFUNCTION, WARN_EPB_RED, WARN_ETC,
+    WARN_EVP_MALFUNCTION, WARN_FREEZE_ICE, WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER, WARN_GLOBAL_CONFIG,
+    WARN_GLOWPLUG, WARN_LOW_FUEL, WARN_MIL, WARN_OIL_DETERIORATE, WARN_OIL_LEVEL,
+    WARN_OIL_LEVEL_PT, WARN_OIL_PRESSURE, WARN_OIL_PSOL, WARN_OVER_REV, WARN_REGEN_BRK_FAIL,
+    WARN_RUNFLAT, WARN_SEDIMENT, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157,
+    WARN_SRC_0158, WARN_TPMS,
 };
 use mzdd_core::audio::AMP_MAX_VOLUME;
 use mzdd_core::bus::{
@@ -94,6 +101,7 @@ pub const MSG_WIPER_LIGHTS_TURN_STATUS: u16 = 0x0101;
 pub const MSG_PARKING_ASSISTANCE: u16 = 0x0102;
 pub const MSG_DSC_CONTROL_STATUS: u16 = 0x0104;
 pub const MSG_KEYLESS_CONTROL_STATUS: u16 = 0x0105;
+pub const MSG_PCM_WARNING_STATUS_1: u16 = 0x0106;
 pub const MSG_POWERTRAIN_DATA: u16 = 0x0107;
 pub const MSG_EATC_SIS_GROUP: u16 = 0x0108;
 pub const MSG_SCBS_CONTROL_STATUS: u16 = 0x010c;
@@ -131,10 +139,12 @@ pub const MSG_VBS_READY: u16 = 0x0144;
 pub const MSG_HUD_NAV_DISPLAY: u16 = 0x0145;
 pub const MSG_IELOOP_BARS: u16 = 0x0147;
 pub const MSG_IELOOP_TOTALS: u16 = 0x0149;
+pub const MSG_TSR_CONTROL: u16 = 0x014f;
 pub const MSG_CCM_INFORMATION: u16 = 0x0151;
 pub const MSG_DCDC_CONTROL: u16 = 0x0153;
 pub const MSG_HUD_LANE_TSR: u16 = 0x0156;
 pub const MSG_PCM_WARNING_STATUS_2: u16 = 0x0157;
+pub const MSG_POWERTRAIN_WARNINGS: u16 = 0x0158;
 pub const MSG_SISS_GROUP: u16 = 0x0159;
 pub const MSG_ENGINE_VEHICLE_THROTTLE: u16 = 0x015b;
 pub const MSG_SPI_COMM_READY: u16 = 0x0160;
@@ -2922,6 +2932,239 @@ impl ClusterWarningsFrame {
     }
 }
 
+/// Decode Mazda Gen-1 Public CAN `0x014F` (`MSG_TSR_CONTROL`, `3 B`, `p[0] == 0x01`).
+///
+/// Extracts `(tsr_mode, tsr_status)` from `(p[1], p[2])`, failing closed on wrong mask,
+/// truncated length, or SNA (`0xFF`) in either byte.
+pub fn decode_tsr_control(payload: &[u8]) -> Option<(u8, u8)> {
+    if payload.len() < 3 || payload[0] != 0x01 || payload[1] == 0xff || payload[2] == 0xff {
+        return None;
+    }
+    Some((payload[1], payload[2]))
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0157` (`MSG_PCM_WARNING_STATUS_2`, `16 B`, `p[0] == 0x01`)
+/// powertrain telltales into a `WARN_SRC_0157` delta for `EvtVehicleWarnings` (`0x0022`).
+///
+/// Fails closed if any decoded telltale byte is SNA (`0xFF`). Intentionally omits `p[15]`
+/// (platform-specific cold-start lamp that toggles continuously on healthy vehicles).
+pub fn decode_pcm_warning_status_2_warnings(payload: &[u8]) -> Option<VehicleWarningsEvent> {
+    if payload.len() < 16 || payload[0] != 0x01 {
+        return None;
+    }
+    const DECODED_IDXS: [usize; 12] = [1, 2, 3, 4, 5, 6, 7, 9, 10, 12, 13, 14];
+    if DECODED_IDXS.iter().any(|&i| payload[i] == 0xff) {
+        return None;
+    }
+    let mut bits = 0u64;
+    if payload[1] == 1 || payload[1] == 2 {
+        bits |= WARN_MIL;
+    }
+    if payload[2] == 1 {
+        bits |= WARN_GLOWPLUG;
+    }
+    if payload[3] == 1 {
+        bits |= WARN_BATTERY_CHARGING;
+    }
+    if payload[4] == 1 {
+        bits |= WARN_FUEL_CAP_OFF;
+    }
+    if payload[5] == 1 {
+        bits |= WARN_OIL_PRESSURE;
+    }
+    if payload[6] == 1 {
+        bits |= WARN_FUEL_FILTER;
+    }
+    if payload[7] == 1 {
+        bits |= WARN_OIL_DETERIORATE;
+    }
+    if payload[9] == 1 {
+        bits |= WARN_DPF;
+    }
+    if payload[10] == 1 {
+        bits |= WARN_SEDIMENT;
+    }
+    if payload[12] == 1 || payload[12] == 2 {
+        bits |= WARN_OIL_LEVEL;
+    }
+    if payload[13] == 1 || payload[13] == 2 {
+        bits |= WARN_ETC;
+    }
+    if payload[14] == 1 {
+        bits |= WARN_AFTER_RUN_COOL;
+    }
+    Some(VehicleWarningsEvent {
+        valid_mask: WARN_SRC_0157,
+        warning_bits_lo: bits,
+        ..VehicleWarningsEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0106` (`MSG_PCM_WARNING_STATUS_1`, `14 B`, `p[0] == 0x01`)
+/// powertrain warnings into a `WARN_SRC_0106` delta for `EvtVehicleWarnings` (`0x0022`).
+///
+/// Strictly decodes only the 5 verified warning bytes (`p[4]`, `p[5]`, `p[8]`, `p[10]`, `p[11]`),
+/// ignoring non-warning status bytes (`p[1]`, `p[7]`, `p[12]`), and fails closed on SNA (`0xFF`).
+pub fn decode_pcm_warning_status_1_warnings(payload: &[u8]) -> Option<VehicleWarningsEvent> {
+    if payload.len() < 14 || payload[0] != 0x01 {
+        return None;
+    }
+    const DECODED_IDXS: [usize; 5] = [4, 5, 8, 10, 11];
+    if DECODED_IDXS.iter().any(|&i| payload[i] == 0xff) {
+        return None;
+    }
+    let mut bits = 0u64;
+    if payload[4] == 1 {
+        bits |= WARN_GLOBAL_CONFIG;
+    }
+    if payload[5] == 1 {
+        bits |= WARN_OIL_PSOL;
+    }
+    if payload[8] == 1 {
+        bits |= WARN_BRAKE_SW_FAIL;
+    }
+    if payload[10] == 1 {
+        bits |= WARN_BMS;
+    }
+    if payload[11] == 1 {
+        bits |= WARN_REGEN_BRK_FAIL;
+    }
+    Some(VehicleWarningsEvent {
+        valid_mask: WARN_SRC_0106,
+        warning_bits_lo: bits,
+        ..VehicleWarningsEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0143` (`MSG_CLUSTER_WARNINGS`, `ff 0f` 13 B or `0x0001` 12 B)
+/// cluster telltales into a `WARN_SRC_0143` delta for `EvtVehicleWarnings` (`0x0022`).
+///
+/// Requires all 5 decoded warning slots (bits 2, 3, 4, 6, 8) to be present and non-SNA (`!= 0xFF`)
+/// so partial frames never clear unrelated warnings. `WARN_COOLANT_TEMP_HIGH` asserts strictly on
+/// red overheat (`1` solid or `2` flash), never on blue cold-coolant (`3`, exposed via
+/// `coolant_warn_raw`).
+pub fn decode_cluster_warnings_telltales(payload: &[u8]) -> Option<VehicleWarningsEvent> {
+    const REQUIRED_BITS: u16 = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 8);
+    let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+    if mask == 0 {
+        return None;
+    }
+    let (coolant, freeze, low_fuel, tpms, awd) = if mask == 0x0001 {
+        if payload.len() < idx + 11 {
+            return None;
+        }
+        (
+            payload[idx + 2],
+            payload[idx + 3],
+            payload[idx + 4],
+            payload[idx + 6],
+            payload[idx + 8],
+        )
+    } else {
+        if (mask & REQUIRED_BITS) != REQUIRED_BITS {
+            return None;
+        }
+        if payload.len() < idx + (mask.count_ones() as usize) {
+            return None;
+        }
+        let mut slots = [0xffu8; 11];
+        for (bit, slot) in slots.iter_mut().enumerate() {
+            if (mask & (1u16 << bit)) != 0 {
+                *slot = *payload.get(idx)?;
+                idx += 1;
+            }
+        }
+        (slots[2], slots[3], slots[4], slots[6], slots[8])
+    };
+    if [coolant, freeze, low_fuel, tpms, awd].contains(&0xff) {
+        return None;
+    }
+    let mut bits = 0u64;
+    if coolant == 1 || coolant == 2 {
+        bits |= WARN_COOLANT_TEMP_HIGH;
+    }
+    if freeze == 1 {
+        bits |= WARN_FREEZE_ICE;
+    }
+    if low_fuel == 1 {
+        bits |= WARN_LOW_FUEL;
+    }
+    if (1..=5).contains(&tpms) {
+        bits |= WARN_TPMS;
+    }
+    if awd != 0 {
+        bits |= WARN_AWD_4X4;
+    }
+    Some(VehicleWarningsEvent {
+        valid_mask: WARN_SRC_0143,
+        warning_bits_lo: bits,
+        coolant_warn_raw: coolant,
+        tpms_state_raw: tpms,
+        ..VehicleWarningsEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0102` (`MSG_PARKING_ASSISTANCE`, `10 B`, `p[0] == 0x01`)
+/// EPB/bonnet/EVP/run-flat telltales into a `WARN_SRC_0102` delta for `EvtVehicleWarnings`.
+///
+/// Fails closed if any of `p[1..=6]` is SNA (`0xFF`).
+pub fn decode_parking_assistance_warnings(payload: &[u8]) -> Option<VehicleWarningsEvent> {
+    if payload.len() < 10 || payload[0] != 0x01 {
+        return None;
+    }
+    if payload[1..=6].contains(&0xff) {
+        return None;
+    }
+    let mut bits = 0u64;
+    if payload[1] == 2 {
+        bits |= WARN_EPB_RED;
+    }
+    if payload[2] == 1 {
+        bits |= WARN_EPB_MALFUNCTION;
+    }
+    if payload[3] == 3 {
+        bits |= WARN_ACTIVE_BONNET;
+    }
+    if payload[4] == 1 || payload[5] == 1 {
+        bits |= WARN_EVP_MALFUNCTION;
+    }
+    if payload[6] == 1 {
+        bits |= WARN_RUNFLAT;
+    }
+    Some(VehicleWarningsEvent {
+        valid_mask: WARN_SRC_0102,
+        warning_bits_lo: bits,
+        epb_disp_raw: payload[2],
+        ..VehicleWarningsEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0158` (`MSG_POWERTRAIN_WARNINGS`, `8 B`, `p[0] == 0x1F`)
+/// powertrain group telltales (`p[1]` oil-level, `p[3]` over-rev) into a `WARN_SRC_0158` delta.
+///
+/// Strictly ignores `p[4]` (coolant quality factor, `0x03` on healthy vehicles) and fails closed
+/// on wrong mask, truncated length, or SNA (`0xFF`) in `p[1]` / `p[3]`.
+pub fn decode_powertrain_group_warnings(payload: &[u8]) -> Option<VehicleWarningsEvent> {
+    if payload.len() < 8 || payload[0] != 0x1f {
+        return None;
+    }
+    if payload[1] == 0xff || payload[3] == 0xff {
+        return None;
+    }
+    let mut bits = 0u64;
+    if payload[1] == 1 {
+        bits |= WARN_OIL_LEVEL_PT;
+    }
+    if payload[3] == 1 {
+        bits |= WARN_OVER_REV;
+    }
+    Some(VehicleWarningsEvent {
+        valid_mask: WARN_SRC_0158,
+        warning_bits_lo: bits,
+        ..VehicleWarningsEvent::default()
+    })
+}
+
 /// Decoded Mazda Gen-1 Public CAN `0x011B` (`MSG_HEC_MULTI_SWITCH_FUEL`, `mask == 0x04`, 2 bytes).
 ///
 /// Verified across `898` live car fuel frames (`mask = 0x04`, `len = 2`, PID `0xD912`). Strictly
@@ -3736,6 +3979,9 @@ impl VipLinkState {
                         ..MaintBusDelta::default()
                     }));
                 }
+                if let Some(warn) = decode_cluster_warnings_telltales(p) {
+                    out.push(HwBusEvent::VehicleWarningsUpdate(warn));
+                }
             }
             MSG_WIPER_LIGHTS_TURN_STATUS => {
                 if let Some(body) = decode_wiper_lights_turn_status(p) {
@@ -3758,6 +4004,27 @@ impl VipLinkState {
             MSG_PARKING_ASSISTANCE => {
                 if let Some(parking) = decode_parking_assistance(p) {
                     out.push(HwBusEvent::ParkingSensorsUpdate(parking));
+                }
+                if let Some(warn) = decode_parking_assistance_warnings(p) {
+                    out.push(HwBusEvent::VehicleWarningsUpdate(warn));
+                }
+            }
+            MSG_PCM_WARNING_STATUS_1 => {
+                if let Some(warn) = decode_pcm_warning_status_1_warnings(p) {
+                    out.push(HwBusEvent::VehicleWarningsUpdate(warn));
+                }
+            }
+            MSG_TSR_CONTROL => {
+                if let Some((tsr_mode, tsr_status)) = decode_tsr_control(p) {
+                    out.push(HwBusEvent::TsrStatus {
+                        tsr_mode,
+                        tsr_status,
+                    });
+                }
+            }
+            MSG_POWERTRAIN_WARNINGS => {
+                if let Some(warn) = decode_powertrain_group_warnings(p) {
+                    out.push(HwBusEvent::VehicleWarningsUpdate(warn));
                 }
             }
             MSG_PARKING_SENSOR_INFO => {
@@ -3879,6 +4146,9 @@ impl VipLinkState {
                         oil_deterioration_active: w2.oil_deterioration_active,
                         ..MaintBusDelta::default()
                     }));
+                }
+                if let Some(warn) = decode_pcm_warning_status_2_warnings(p) {
+                    out.push(HwBusEvent::VehicleWarningsUpdate(warn));
                 }
             }
             MSG_SISS_GROUP => {
@@ -9659,5 +9929,235 @@ mod tests {
             .unicast_events
             .iter()
             .any(|e| matches!(e, HalEvent::VehicleDynamics(d) if d == &dyn_ev)));
+    }
+
+    #[test]
+    fn hud_status_tsr_and_vehicle_warnings_decoders_and_engine_e2e() {
+        use mzd_protocol::{
+            HalEvent, GUEST_CAP_EXTENDED_TELEMETRY, HUD_OWNER_NONE, HUD_TYPE_MONO_COMBINER,
+            HUD_TYPE_NONE, HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR,
+            HUD_VALID_TYPE, WARN_ACTIVE_BONNET, WARN_AFTER_RUN_COOL, WARN_AWD_4X4,
+            WARN_BATTERY_CHARGING, WARN_BMS, WARN_BRAKE_SW_FAIL, WARN_COOLANT_TEMP_HIGH, WARN_DPF,
+            WARN_EPB_MALFUNCTION, WARN_EPB_RED, WARN_ETC, WARN_EVP_MALFUNCTION, WARN_FREEZE_ICE,
+            WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER, WARN_GLOBAL_CONFIG, WARN_GLOWPLUG, WARN_LOW_FUEL,
+            WARN_MIL, WARN_OIL_DETERIORATE, WARN_OIL_LEVEL, WARN_OIL_LEVEL_PT, WARN_OIL_PRESSURE,
+            WARN_OIL_PSOL, WARN_OVER_REV, WARN_REGEN_BRK_FAIL, WARN_RUNFLAT, WARN_SEDIMENT,
+            WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157, WARN_SRC_0158, WARN_TPMS,
+        };
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        // 1. 0x0157: all 12 bits + platform-specific p[15] suppression + partial SNA fail-closed.
+        let mut p_0157_healthy = [0u8; 16];
+        p_0157_healthy[0] = 0x01;
+        p_0157_healthy[15] = 0x01; // healthy vehicles toggle p[15] continuously — MUST NOT trigger!
+        let w_0157_h = decode_pcm_warning_status_2_warnings(&p_0157_healthy).unwrap();
+        assert_eq!(w_0157_h.valid_mask, WARN_SRC_0157);
+        assert_eq!(w_0157_h.warning_bits_lo, 0);
+
+        let p_0157_all = [0x01, 2, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0, 2, 2, 1, 1];
+        let w_0157_all = decode_pcm_warning_status_2_warnings(&p_0157_all).unwrap();
+        assert_eq!(
+            w_0157_all.warning_bits_lo,
+            WARN_MIL
+                | WARN_GLOWPLUG
+                | WARN_BATTERY_CHARGING
+                | WARN_FUEL_CAP_OFF
+                | WARN_OIL_PRESSURE
+                | WARN_FUEL_FILTER
+                | WARN_OIL_DETERIORATE
+                | WARN_DPF
+                | WARN_SEDIMENT
+                | WARN_OIL_LEVEL
+                | WARN_ETC
+                | WARN_AFTER_RUN_COOL
+        );
+        // Any SNA in the 12 decoded bytes fails closed; SNA in unused p[8]/p[11]/p[15] does not.
+        for &idx in &[1usize, 2, 3, 4, 5, 6, 7, 9, 10, 12, 13, 14] {
+            let mut bad = p_0157_healthy;
+            bad[idx] = 0xff;
+            assert!(
+                decode_pcm_warning_status_2_warnings(&bad).is_none(),
+                "0x0157 p[{idx}]=0xFF must fail closed"
+            );
+        }
+        assert!(decode_pcm_warning_status_2_warnings(&[0x01; 15]).is_none());
+        assert!(decode_pcm_warning_status_2_warnings(&[0x02; 16]).is_none());
+
+        // 2. 0x0106: 5 warning bytes + non-warning bytes (p[1], p[7], p[12]) ignored + SNA fail-closed.
+        let p_0106_healthy = [0x01, 0x05, 0, 0, 0, 0, 0, 0x03, 0, 0, 0, 0, 0x09, 0];
+        let w_0106_h = decode_pcm_warning_status_1_warnings(&p_0106_healthy).unwrap();
+        assert_eq!(w_0106_h.valid_mask, WARN_SRC_0106);
+        assert_eq!(w_0106_h.warning_bits_lo, 0);
+
+        let p_0106_all = [0x01, 0x05, 0, 0, 1, 1, 0, 0x03, 1, 0, 1, 1, 0x09, 0];
+        let w_0106_all = decode_pcm_warning_status_1_warnings(&p_0106_all).unwrap();
+        assert_eq!(
+            w_0106_all.warning_bits_lo,
+            WARN_GLOBAL_CONFIG
+                | WARN_OIL_PSOL
+                | WARN_BRAKE_SW_FAIL
+                | WARN_BMS
+                | WARN_REGEN_BRK_FAIL
+        );
+        for &idx in &[4usize, 5, 8, 10, 11] {
+            let mut bad = p_0106_healthy;
+            bad[idx] = 0xff;
+            assert!(decode_pcm_warning_status_1_warnings(&bad).is_none());
+        }
+        assert!(decode_pcm_warning_status_1_warnings(&[0x01; 13]).is_none());
+
+        // 3. 0x0143: cold-start blue (p[4]=3) MUST NOT assert WARN_COOLANT_TEMP_HIGH!
+        let p_0143_cold = [0xff, 0x0f, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0];
+        let w_0143_cold = decode_cluster_warnings_telltales(&p_0143_cold).unwrap();
+        assert_eq!(w_0143_cold.valid_mask, WARN_SRC_0143);
+        assert_eq!(w_0143_cold.warning_bits_lo, 0);
+        assert!(w_0143_cold.is_coolant_cold());
+        assert!(!w_0143_cold.is_coolant_overheat());
+
+        let p_0143_all = [0xff, 0x0f, 0, 1, 2, 1, 1, 0, 4, 0, 1, 0, 0];
+        let w_0143_all = decode_cluster_warnings_telltales(&p_0143_all).unwrap();
+        assert_eq!(
+            w_0143_all.warning_bits_lo,
+            WARN_COOLANT_TEMP_HIGH | WARN_FREEZE_ICE | WARN_LOW_FUEL | WARN_TPMS | WARN_AWD_4X4
+        );
+        assert!(w_0143_all.is_coolant_overheat());
+        assert_eq!(w_0143_all.tpms_state_raw, 4);
+        // 0x0001 contiguous 12 B variant also decodes identically.
+        let p_0143_bulk = [0x01, 0, 1, 1, 1, 1, 0, 2, 0, 1, 0, 0];
+        let w_0143_bulk = decode_cluster_warnings_telltales(&p_0143_bulk).unwrap();
+        assert_eq!(w_0143_bulk.warning_bits_lo, w_0143_all.warning_bits_lo);
+        assert_eq!(w_0143_bulk.coolant_warn_raw, 1);
+        // Sparse mask missing required bits or partial SNA fails closed.
+        assert!(decode_cluster_warnings_telltales(&[0x04, 1]).is_none());
+        let mut p_0143_sna = p_0143_cold;
+        p_0143_sna[8] = 0xff;
+        assert!(decode_cluster_warnings_telltales(&p_0143_sna).is_none());
+
+        // 4. 0x0102: EPB/bonnet/EVP/run-flat + SNA fail-closed.
+        let p_0102_all = [0x01, 2, 1, 3, 0, 1, 1, 0x02, 0x00, 0x01];
+        let w_0102_all = decode_parking_assistance_warnings(&p_0102_all).unwrap();
+        assert_eq!(w_0102_all.valid_mask, WARN_SRC_0102);
+        assert_eq!(
+            w_0102_all.warning_bits_lo,
+            WARN_EPB_RED
+                | WARN_EPB_MALFUNCTION
+                | WARN_ACTIVE_BONNET
+                | WARN_EVP_MALFUNCTION
+                | WARN_RUNFLAT
+        );
+        assert_eq!(w_0102_all.epb_disp_raw, 1);
+        for idx in 1..=6 {
+            let mut bad = [0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            bad[idx] = 0xff;
+            assert!(decode_parking_assistance_warnings(&bad).is_none());
+        }
+
+        // 5. 0x0158: healthy p[4]=0x03 (coolant QF) MUST NOT trigger; p[1]/p[3] decode cleanly.
+        let p_0158_healthy = [0x1f, 0, 0, 0, 0x03, 0, 0x10, 0x02];
+        let w_0158_h = decode_powertrain_group_warnings(&p_0158_healthy).unwrap();
+        assert_eq!(w_0158_h.valid_mask, WARN_SRC_0158);
+        assert_eq!(w_0158_h.warning_bits_lo, 0);
+        let p_0158_all = [0x1f, 1, 0, 1, 0x03, 0, 0x10, 0x02];
+        let w_0158_all = decode_powertrain_group_warnings(&p_0158_all).unwrap();
+        assert_eq!(
+            w_0158_all.warning_bits_lo,
+            WARN_OIL_LEVEL_PT | WARN_OVER_REV
+        );
+        assert!(decode_powertrain_group_warnings(&[0x1f, 0xff, 0, 0, 3, 0, 0, 0]).is_none());
+        assert!(decode_powertrain_group_warnings(&[0x1f, 0, 0, 0xff, 3, 0, 0, 0]).is_none());
+        assert!(decode_powertrain_group_warnings(&[0x01, 1, 0, 1, 3, 0, 0, 0]).is_none());
+
+        // 6. 0x014F TSR decode + SNA fail-closed.
+        assert_eq!(decode_tsr_control(&[0x01, 2, 1]), Some((2, 1)));
+        assert!(decode_tsr_control(&[0x01, 0xff, 1]).is_none());
+        assert!(decode_tsr_control(&[0x01, 2, 0xff]).is_none());
+        assert!(decode_tsr_control(&[0x02, 2, 1]).is_none());
+        assert!(decode_tsr_control(&[0x01, 2]).is_none());
+
+        // 7. End-to-end VipLinkState -> MzdCoreEngine (0x0124 + 0x0134 + 0x014F + 5 warning IDs).
+        let mut link = VipLinkState::new();
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let p_0124_eq = [
+            0xff, 0x3f, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x0d, 0x01, 0x00, 0x19, 0x03, 0x00,
+            0x01, 0x00,
+        ];
+        let p_0134_mono = [
+            0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01,
+        ];
+        for (id, bytes) in [
+            (MSG_HEC_DISP_CONFIG, p_0124_eq.as_slice()),
+            (MSG_HEC_DISP_STATUS, p_0134_mono.as_slice()),
+            (MSG_TSR_CONTROL, &[0x01, 0x01, 0x02]),
+            (MSG_PCM_WARNING_STATUS_2, &p_0157_healthy),
+            (MSG_PCM_WARNING_STATUS_1, &p_0106_healthy),
+            (MSG_CLUSTER_WARNINGS, &p_0143_cold),
+            (MSG_PARKING_ASSISTANCE, &p_0102_all),
+            (MSG_POWERTRAIN_WARNINGS, &p_0158_healthy),
+        ] {
+            let evs = link.handle_rx(VipMessage::new(id, bytes), 100);
+            let _ = eng.on_bus_events(&evs, 100);
+        }
+        let hs = eng.hud_status();
+        assert_eq!(
+            hs.valid_mask,
+            HUD_VALID_EQUIPPED
+                | HUD_VALID_ACTIVE
+                | HUD_VALID_TYPE
+                | HUD_VALID_TSR
+                | HUD_VALID_OWNER
+        );
+        assert_eq!(hs.is_equipped(), Some(true));
+        assert_eq!(hs.is_active(), Some(true));
+        assert_eq!(hs.hud_type(), Some(HUD_TYPE_MONO_COMBINER));
+        assert_eq!(hs.tsr(), Some((1, 2)));
+        assert_eq!(hs.owner, HUD_OWNER_NONE);
+
+        let vw = eng.vehicle_warnings();
+        assert_eq!(
+            vw.valid_mask,
+            WARN_SRC_0157 | WARN_SRC_0106 | WARN_SRC_0143 | WARN_SRC_0102 | WARN_SRC_0158
+        );
+        assert_eq!(vw.active_warning_bits(), w_0102_all.warning_bits_lo);
+        assert!(vw.is_coolant_cold());
+
+        // Latched unicast replay on opt-in CmdGuestReady(GUEST_CAP_EXTENDED_TELEMETRY).
+        let (_, ready) = eng.handle_command(
+            mzd_protocol::HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            200,
+        );
+        assert!(ready
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::HudStatus(h) if h == &hs)));
+        assert!(ready
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VehicleWarnings(w) if w == &vw)));
+
+        // Non-HUD car: 0x0124 p[9]=0 + 0x0134 p[10]=0, p[11]=0 -> hud_type == HUD_TYPE_NONE!
+        let mut eng_no_hud =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let mut p_0124_no = p_0124_eq;
+        p_0124_no[9] = 0x00;
+        let mut p_0134_no = p_0134_mono;
+        p_0134_no[10] = 0x00;
+        p_0134_no[11] = 0x00;
+        let _ = eng_no_hud.on_bus_events(
+            &link.handle_rx(VipMessage::new(MSG_HEC_DISP_CONFIG, &p_0124_no), 300),
+            300,
+        );
+        let _ = eng_no_hud.on_bus_events(
+            &link.handle_rx(VipMessage::new(MSG_HEC_DISP_STATUS, &p_0134_no), 310),
+            310,
+        );
+        assert_eq!(eng_no_hud.hud_status().is_equipped(), Some(false));
+        assert_eq!(eng_no_hud.hud_status().is_active(), Some(false));
+        assert_eq!(eng_no_hud.hud_status().hud_type, HUD_TYPE_NONE);
+        assert_eq!(eng_no_hud.hud_status().hud_type(), Some(HUD_TYPE_NONE));
     }
 }

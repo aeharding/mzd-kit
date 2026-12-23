@@ -17,15 +17,15 @@ use mzd_protocol::{
     DisplayShmHost, DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, DmabufStop,
     DrmYieldReason, EnergyEconomyEvent, GnssFixObservation, GnssFixQuality, GuestStorageBacking,
     GuestStorageInfo, HalAck, HalCommand, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode,
-    HudGuidanceSource, IgnitionState, InputKind, InputPhase, InterlockBlock, KeylessDriverEvent,
-    MaintenanceAction, MaintenanceEvent, MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm,
-    NightModePolicy, ParkingSensorsEvent, PowerPhase, PowertrainTelemetry, RadioBand,
+    HudGuidanceSource, HudStatusEvent, IgnitionState, InputKind, InputPhase, InterlockBlock,
+    KeylessDriverEvent, MaintenanceAction, MaintenanceEvent, MzdFlags, MzdHalHdr, MzdInputEvent,
+    MzdStateShm, NightModePolicy, ParkingSensorsEvent, PowerPhase, PowertrainTelemetry, RadioBand,
     ReverseSource, RotaryId, SafetyAdasEvent, ShutdownReason, SimInject, StateShmWriter,
     TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleCapabilitiesEvent,
     VehicleClockEvent, VehicleDynamicsEvent, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
-    ACC_OFF_POWER_CUT_MS, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL,
-    ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
+    VehicleSettingKey, VehicleSettingValue, VehicleWarningsEvent, VideoStandard, VolumeEventOrigin,
+    VolumeUiEvent, ACC_OFF_POWER_CUT_MS, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP,
+    ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
     ADAS_FAULT_SCBS_UNAVAIL, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ,
     AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ,
     AM_NA_MIN_KHZ, AM_NA_STEP_KHZ, BACKLIGHT_SCALE_MAX_RAMP_MS, BATTERY_FRESH_TTL_MS,
@@ -54,7 +54,9 @@ use mzd_protocol::{
     FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12,
     GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP, GNSS_VALID_HEADING, GNSS_VALID_POS,
     GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY,
-    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT,
+    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, HUD_OWNER_NONE, HUD_TYPE_COLOR_COMBINER,
+    HUD_TYPE_J78_WINDSHIELD, HUD_TYPE_MONO_COMBINER, HUD_TYPE_NONE, HUD_VALID_ACTIVE,
+    HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE, INPUT_FLAG_REPEAT,
     INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
     ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_BRAKE, ISTOP_FLAG_DENY_DPF,
     ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE, ISTOP_FLAG_DENY_STEER,
@@ -95,7 +97,13 @@ use mzd_protocol::{
     VEH_CAP_FEAT_BSM, VEH_CAP_FEAT_CARPLAY_OEM, VEH_CAP_FEAT_DRIVER_ID_UI, VEH_CAP_FEAT_FSC_LKA,
     VEH_CAP_FEAT_HUD_ACTIVE, VEH_CAP_FEAT_IELOOP, VEH_CAP_FEAT_LHD, VEH_CAP_FEAT_MRCC_PCS,
     VEH_CAP_FEAT_PSM, VEH_CAP_FEAT_REAR_WIDE_VIEW, VEH_CAP_FEAT_TOP_VIEW, VIP_POWER_CUT_CEILING_MS,
-    WDI_PERIOD_MS,
+    WARN_ACTIVE_BONNET, WARN_AFTER_RUN_COOL, WARN_AWD_4X4, WARN_BATTERY_CHARGING, WARN_BMS,
+    WARN_BRAKE_SW_FAIL, WARN_COOLANT_TEMP_HIGH, WARN_DPF, WARN_EPB_MALFUNCTION, WARN_EPB_RED,
+    WARN_ETC, WARN_EVP_MALFUNCTION, WARN_FREEZE_ICE, WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER,
+    WARN_GLOBAL_CONFIG, WARN_GLOWPLUG, WARN_LOW_FUEL, WARN_MIL, WARN_OIL_DETERIORATE,
+    WARN_OIL_LEVEL, WARN_OIL_LEVEL_PT, WARN_OIL_PRESSURE, WARN_OIL_PSOL, WARN_OVER_REV,
+    WARN_REGEN_BRK_FAIL, WARN_RUNFLAT, WARN_SEDIMENT, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143,
+    WARN_SRC_0157, WARN_SRC_0158, WARN_TPMS, WDI_PERIOD_MS,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -328,7 +336,7 @@ static void emit_hal_frame(const char *name, uint16_t op, uint16_t flags, uint16
 }
 
 static void emit_constants_and_layouts(void) {
-    char text[32768];
+    char text[65536];
     size_t pos = 0u;
 
 #define ADD_U64(k, v) do { \
@@ -516,7 +524,9 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_PARKING_SENSORS", MZD_OP_EVT_PARKING_SENSORS);
     ADD_U64("MZD_OP_EVT_VEHICLE_DYNAMICS", MZD_OP_EVT_VEHICLE_DYNAMICS);
     ADD_U64("MZD_OP_EVT_ENERGY_ECONOMY", MZD_OP_EVT_ENERGY_ECONOMY);
+    ADD_U64("MZD_OP_EVT_HUD_STATUS", MZD_OP_EVT_HUD_STATUS);
     ADD_U64("MZD_OP_EVT_MAINTENANCE", MZD_OP_EVT_MAINTENANCE);
+    ADD_U64("MZD_OP_EVT_VEHICLE_WARNINGS", MZD_OP_EVT_VEHICLE_WARNINGS);
     ADD_U64("MZD_OP_EVT_VEHICLE_CLOCK", MZD_OP_EVT_VEHICLE_CLOCK);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
 
@@ -700,6 +710,52 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_SIM_INJECT_VEHICLE_CAPABILITIES", MZD_SIM_INJECT_VEHICLE_CAPABILITIES);
     ADD_U64("MZD_SIM_INJECT_PARKING_SENSORS", MZD_SIM_INJECT_PARKING_SENSORS);
     ADD_U64("MZD_SIM_INJECT_VEHICLE_DYNAMICS", MZD_SIM_INJECT_VEHICLE_DYNAMICS);
+    ADD_U64("MZD_SIM_INJECT_HUD_STATUS", MZD_SIM_INJECT_HUD_STATUS);
+    ADD_U64("MZD_SIM_INJECT_VEHICLE_WARNINGS", MZD_SIM_INJECT_VEHICLE_WARNINGS);
+    ADD_U64("MZD_HUD_VALID_EQUIPPED", MZD_HUD_VALID_EQUIPPED);
+    ADD_U64("MZD_HUD_VALID_ACTIVE", MZD_HUD_VALID_ACTIVE);
+    ADD_U64("MZD_HUD_VALID_TYPE", MZD_HUD_VALID_TYPE);
+    ADD_U64("MZD_HUD_VALID_TSR", MZD_HUD_VALID_TSR);
+    ADD_U64("MZD_HUD_VALID_OWNER", MZD_HUD_VALID_OWNER);
+    ADD_U64("MZD_HUD_TYPE_NONE", MZD_HUD_TYPE_NONE);
+    ADD_U64("MZD_HUD_TYPE_MONO_COMBINER", MZD_HUD_TYPE_MONO_COMBINER);
+    ADD_U64("MZD_HUD_TYPE_COLOR_COMBINER", MZD_HUD_TYPE_COLOR_COMBINER);
+    ADD_U64("MZD_HUD_TYPE_J78_WINDSHIELD", MZD_HUD_TYPE_J78_WINDSHIELD);
+    ADD_U64("MZD_HUD_OWNER_NONE", MZD_HUD_OWNER_NONE);
+    ADD_U64("MZD_WARN_SRC_0157", MZD_WARN_SRC_0157);
+    ADD_U64("MZD_WARN_SRC_0106", MZD_WARN_SRC_0106);
+    ADD_U64("MZD_WARN_SRC_0143", MZD_WARN_SRC_0143);
+    ADD_U64("MZD_WARN_SRC_0102", MZD_WARN_SRC_0102);
+    ADD_U64("MZD_WARN_SRC_0158", MZD_WARN_SRC_0158);
+    ADD_U64("MZD_WARN_MIL", MZD_WARN_MIL);
+    ADD_U64("MZD_WARN_GLOWPLUG", MZD_WARN_GLOWPLUG);
+    ADD_U64("MZD_WARN_BATTERY_CHARGING", MZD_WARN_BATTERY_CHARGING);
+    ADD_U64("MZD_WARN_FUEL_CAP_OFF", MZD_WARN_FUEL_CAP_OFF);
+    ADD_U64("MZD_WARN_OIL_PRESSURE", MZD_WARN_OIL_PRESSURE);
+    ADD_U64("MZD_WARN_FUEL_FILTER", MZD_WARN_FUEL_FILTER);
+    ADD_U64("MZD_WARN_OIL_DETERIORATE", MZD_WARN_OIL_DETERIORATE);
+    ADD_U64("MZD_WARN_DPF", MZD_WARN_DPF);
+    ADD_U64("MZD_WARN_SEDIMENT", MZD_WARN_SEDIMENT);
+    ADD_U64("MZD_WARN_OIL_LEVEL", MZD_WARN_OIL_LEVEL);
+    ADD_U64("MZD_WARN_ETC", MZD_WARN_ETC);
+    ADD_U64("MZD_WARN_AFTER_RUN_COOL", MZD_WARN_AFTER_RUN_COOL);
+    ADD_U64("MZD_WARN_GLOBAL_CONFIG", MZD_WARN_GLOBAL_CONFIG);
+    ADD_U64("MZD_WARN_OIL_PSOL", MZD_WARN_OIL_PSOL);
+    ADD_U64("MZD_WARN_BRAKE_SW_FAIL", MZD_WARN_BRAKE_SW_FAIL);
+    ADD_U64("MZD_WARN_BMS", MZD_WARN_BMS);
+    ADD_U64("MZD_WARN_REGEN_BRK_FAIL", MZD_WARN_REGEN_BRK_FAIL);
+    ADD_U64("MZD_WARN_COOLANT_TEMP_HIGH", MZD_WARN_COOLANT_TEMP_HIGH);
+    ADD_U64("MZD_WARN_FREEZE_ICE", MZD_WARN_FREEZE_ICE);
+    ADD_U64("MZD_WARN_LOW_FUEL", MZD_WARN_LOW_FUEL);
+    ADD_U64("MZD_WARN_TPMS", MZD_WARN_TPMS);
+    ADD_U64("MZD_WARN_AWD_4X4", MZD_WARN_AWD_4X4);
+    ADD_U64("MZD_WARN_EPB_RED", MZD_WARN_EPB_RED);
+    ADD_U64("MZD_WARN_EPB_MALFUNCTION", MZD_WARN_EPB_MALFUNCTION);
+    ADD_U64("MZD_WARN_ACTIVE_BONNET", MZD_WARN_ACTIVE_BONNET);
+    ADD_U64("MZD_WARN_EVP_MALFUNCTION", MZD_WARN_EVP_MALFUNCTION);
+    ADD_U64("MZD_WARN_RUNFLAT", MZD_WARN_RUNFLAT);
+    ADD_U64("MZD_WARN_OIL_LEVEL_PT", MZD_WARN_OIL_LEVEL_PT);
+    ADD_U64("MZD_WARN_OVER_REV", MZD_WARN_OVER_REV);
     ADD_U64("MZD_VEH_CAP_BLK_BF01", MZD_VEH_CAP_BLK_BF01);
     ADD_U64("MZD_VEH_CAP_BLK_BF02", MZD_VEH_CAP_BLK_BF02);
     ADD_U64("MZD_VEH_CAP_BLK_BF03", MZD_VEH_CAP_BLK_BF03);
@@ -964,8 +1020,17 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("off_eem_dcdc_soc_chrg_over_u_rq", offsetof(struct mzd_evt_energy_economy, dcdc_soc_chrg_over_u_rq));
     ADD_U64("off_eem_regen_ctl_stat", offsetof(struct mzd_evt_energy_economy, regen_ctl_stat));
     ADD_U64("off_eem_reserved", offsetof(struct mzd_evt_energy_economy, _reserved));
+    ADD_U64("sizeof_evt_hud_status", sizeof(struct mzd_evt_hud_status));
+    ADD_U64("alignof_evt_hud_status", MZD_ALIGNOF(struct mzd_evt_hud_status));
+    ADD_U64("off_hud_owner", offsetof(struct mzd_evt_hud_status, owner));
+    ADD_U64("off_hud_tsr_mode", offsetof(struct mzd_evt_hud_status, tsr_mode));
     ADD_U64("sizeof_evt_maintenance", sizeof(struct mzd_evt_maintenance));
     ADD_U64("off_maint_ols_variant", offsetof(struct mzd_evt_maintenance, ols_variant));
+    ADD_U64("sizeof_evt_vehicle_warnings", sizeof(struct mzd_evt_vehicle_warnings));
+    ADD_U64("alignof_evt_vehicle_warnings", MZD_ALIGNOF(struct mzd_evt_vehicle_warnings));
+    ADD_U64("off_warn_valid_mask", offsetof(struct mzd_evt_vehicle_warnings, valid_mask));
+    ADD_U64("off_warn_coolant_raw", offsetof(struct mzd_evt_vehicle_warnings, coolant_warn_raw));
+    ADD_U64("off_warn_epb_raw", offsetof(struct mzd_evt_vehicle_warnings, epb_disp_raw));
     ADD_U64("sizeof_cmd_maintenance_action", sizeof(struct mzd_cmd_maintenance_action));
     ADD_U64("off_cmd_maint_distance", offsetof(struct mzd_cmd_maintenance_action, distance_u32));
     ADD_U64("sizeof_cmd_usb_update", sizeof(struct mzd_cmd_usb_update));
@@ -1654,6 +1719,20 @@ static void emit_hal_events(void) {
     emit_hal_frame("evt_vehicle_dynamics", MZD_OP_EVT_VEHICLE_DYNAMICS, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&vd, sizeof(vd));
 
+    /* 0x0020 EvtHudStatus (12 B fixed C-ABI) */
+    struct mzd_evt_hud_status hs;
+    memset(&hs, 0, sizeof(hs));
+    hs.valid_mask = MZD_HUD_VALID_EQUIPPED | MZD_HUD_VALID_ACTIVE | MZD_HUD_VALID_TYPE
+                  | MZD_HUD_VALID_TSR | MZD_HUD_VALID_OWNER;
+    hs.equipped = 1u;
+    hs.active = 1u;
+    hs.hud_type = MZD_HUD_TYPE_MONO_COMBINER;
+    hs.owner = MZD_HUD_SRC_GUEST;
+    hs.tsr_status = 2u;
+    hs.tsr_mode = 1u;
+    emit_hal_frame("evt_hud_status", MZD_OP_EVT_HUD_STATUS, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&hs, sizeof(hs));
+
     /* 0x0021 EvtMaintenance (24 B fixed C-ABI) */
     struct mzd_evt_maintenance maint;
     memset(&maint, 0, sizeof(maint));
@@ -1673,6 +1752,19 @@ static void emit_hal_events(void) {
     maint.ols_variant = 2u;
     emit_hal_frame("evt_maintenance", MZD_OP_EVT_MAINTENANCE, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&maint, sizeof(maint));
+
+    /* 0x0022 EvtVehicleWarnings (24 B fixed C-ABI) */
+    struct mzd_evt_vehicle_warnings vw;
+    memset(&vw, 0, sizeof(vw));
+    vw.warning_bits_lo = MZD_WARN_MIL | MZD_WARN_LOW_FUEL | MZD_WARN_TPMS
+                       | MZD_WARN_EPB_MALFUNCTION | MZD_WARN_OVER_REV;
+    vw.valid_mask = MZD_WARN_SRC_0157 | MZD_WARN_SRC_0106 | MZD_WARN_SRC_0143
+                  | MZD_WARN_SRC_0102 | MZD_WARN_SRC_0158;
+    vw.tpms_state_raw = 1u;
+    vw.coolant_warn_raw = 3u;
+    vw.epb_disp_raw = 1u;
+    emit_hal_frame("evt_vehicle_warnings", MZD_OP_EVT_VEHICLE_WARNINGS, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&vw, sizeof(vw));
 
     /* 0x0025 EvtVehicleClock (16 B fixed C-ABI) */
     struct mzd_evt_vehicle_clock vc;
@@ -2099,6 +2191,37 @@ static void emit_hal_commands(void) {
     buf_append(p, sizeof(p), &pos, &shvd, sizeof(shvd));
     buf_append(p, sizeof(p), &pos, &svd, sizeof(svd));
     emit_hal_frame("cmd_sim_inject_vehicle_dynamics", MZD_OP_CMD_SIM_INJECT, cack, 0u, 59u, p, pos);
+
+    /* 0x0F00 CmdSimInject (HudStatus variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shhs = { MZD_SIM_INJECT_HUD_STATUS, { 0u, 0u, 0u } };
+    struct mzd_evt_hud_status shs;
+    memset(&shs, 0, sizeof(shs));
+    shs.valid_mask = MZD_HUD_VALID_EQUIPPED | MZD_HUD_VALID_ACTIVE | MZD_HUD_VALID_TYPE
+                   | MZD_HUD_VALID_TSR | MZD_HUD_VALID_OWNER;
+    shs.equipped = 1u;
+    shs.active = 1u;
+    shs.hud_type = MZD_HUD_TYPE_COLOR_COMBINER;
+    shs.owner = MZD_HUD_SRC_CARPLAY;
+    shs.tsr_status = 1u;
+    shs.tsr_mode = 2u;
+    buf_append(p, sizeof(p), &pos, &shhs, sizeof(shhs));
+    buf_append(p, sizeof(p), &pos, &shs, sizeof(shs));
+    emit_hal_frame("cmd_sim_inject_hud_status", MZD_OP_CMD_SIM_INJECT, cack, 0u, 60u, p, pos);
+
+    /* 0x0F00 CmdSimInject (VehicleWarnings variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shvw = { MZD_SIM_INJECT_VEHICLE_WARNINGS, { 0u, 0u, 0u } };
+    struct mzd_evt_vehicle_warnings svw;
+    memset(&svw, 0, sizeof(svw));
+    svw.warning_bits_lo = MZD_WARN_OIL_PRESSURE | MZD_WARN_COOLANT_TEMP_HIGH;
+    svw.valid_mask = MZD_WARN_SRC_0157 | MZD_WARN_SRC_0143;
+    svw.tpms_state_raw = 0u;
+    svw.coolant_warn_raw = 2u;
+    svw.epb_disp_raw = 0u;
+    buf_append(p, sizeof(p), &pos, &shvw, sizeof(shvw));
+    buf_append(p, sizeof(p), &pos, &svw, sizeof(svw));
+    emit_hal_frame("cmd_sim_inject_vehicle_warnings", MZD_OP_CMD_SIM_INJECT, cack, 0u, 61u, p, pos);
 }
 
 int main(int argc, char **argv) {
@@ -2134,7 +2257,9 @@ int main() {
     mzd_evt_parking_sensors ps{};
     mzd_evt_vehicle_dynamics vd{};
     mzd_evt_energy_economy eem{};
+    mzd_evt_hud_status hs{};
     mzd_evt_maintenance maint{};
+    mzd_evt_vehicle_warnings vw{};
     mzd_evt_vehicle_clock vc{};
     mzd_cmd_maintenance_action ma{};
     mzd_cmd_usb_update cu{MZD_USB_UPDATE_TRY};
@@ -2145,7 +2270,8 @@ int main() {
             sizeof(pt) == 32 && sizeof(gf) == 48 && sizeof(vcap) == 32 &&
             sizeof(kd) == 20 && sizeof(blw) == 24 && sizeof(sad) == 32 &&
             sizeof(ps) == 16 && sizeof(vd) == 24 && sizeof(eem) == 48 &&
-            sizeof(maint) == 24 && sizeof(vc) == 16 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 7u) ? 0 : 1;
+            sizeof(hs) == 12 && sizeof(maint) == 24 && sizeof(vw) == 24 &&
+            sizeof(vc) == 16 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 7u) ? 0 : 1;
 }
 "#;
 
@@ -2652,7 +2778,12 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_OP_EVT_ENERGY_ECONOMY",
             HalOpcode::EvtEnergyEconomy as u64,
         ),
+        ("MZD_OP_EVT_HUD_STATUS", HalOpcode::EvtHudStatus as u64),
         ("MZD_OP_EVT_MAINTENANCE", HalOpcode::EvtMaintenance as u64),
+        (
+            "MZD_OP_EVT_VEHICLE_WARNINGS",
+            HalOpcode::EvtVehicleWarnings as u64,
+        ),
         (
             "MZD_OP_EVT_VEHICLE_CLOCK",
             HalOpcode::EvtVehicleClock as u64,
@@ -3080,6 +3211,61 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("MZD_SIM_INJECT_VEHICLE_CAPABILITIES", 23),
         ("MZD_SIM_INJECT_PARKING_SENSORS", 24),
         ("MZD_SIM_INJECT_VEHICLE_DYNAMICS", 25),
+        ("MZD_SIM_INJECT_HUD_STATUS", 26),
+        ("MZD_SIM_INJECT_VEHICLE_WARNINGS", 27),
+        ("MZD_HUD_VALID_EQUIPPED", u64::from(HUD_VALID_EQUIPPED)),
+        ("MZD_HUD_VALID_ACTIVE", u64::from(HUD_VALID_ACTIVE)),
+        ("MZD_HUD_VALID_TYPE", u64::from(HUD_VALID_TYPE)),
+        ("MZD_HUD_VALID_TSR", u64::from(HUD_VALID_TSR)),
+        ("MZD_HUD_VALID_OWNER", u64::from(HUD_VALID_OWNER)),
+        ("MZD_HUD_TYPE_NONE", u64::from(HUD_TYPE_NONE)),
+        (
+            "MZD_HUD_TYPE_MONO_COMBINER",
+            u64::from(HUD_TYPE_MONO_COMBINER),
+        ),
+        (
+            "MZD_HUD_TYPE_COLOR_COMBINER",
+            u64::from(HUD_TYPE_COLOR_COMBINER),
+        ),
+        (
+            "MZD_HUD_TYPE_J78_WINDSHIELD",
+            u64::from(HUD_TYPE_J78_WINDSHIELD),
+        ),
+        ("MZD_HUD_OWNER_NONE", u64::from(HUD_OWNER_NONE)),
+        ("MZD_WARN_SRC_0157", u64::from(WARN_SRC_0157)),
+        ("MZD_WARN_SRC_0106", u64::from(WARN_SRC_0106)),
+        ("MZD_WARN_SRC_0143", u64::from(WARN_SRC_0143)),
+        ("MZD_WARN_SRC_0102", u64::from(WARN_SRC_0102)),
+        ("MZD_WARN_SRC_0158", u64::from(WARN_SRC_0158)),
+        ("MZD_WARN_MIL", WARN_MIL),
+        ("MZD_WARN_GLOWPLUG", WARN_GLOWPLUG),
+        ("MZD_WARN_BATTERY_CHARGING", WARN_BATTERY_CHARGING),
+        ("MZD_WARN_FUEL_CAP_OFF", WARN_FUEL_CAP_OFF),
+        ("MZD_WARN_OIL_PRESSURE", WARN_OIL_PRESSURE),
+        ("MZD_WARN_FUEL_FILTER", WARN_FUEL_FILTER),
+        ("MZD_WARN_OIL_DETERIORATE", WARN_OIL_DETERIORATE),
+        ("MZD_WARN_DPF", WARN_DPF),
+        ("MZD_WARN_SEDIMENT", WARN_SEDIMENT),
+        ("MZD_WARN_OIL_LEVEL", WARN_OIL_LEVEL),
+        ("MZD_WARN_ETC", WARN_ETC),
+        ("MZD_WARN_AFTER_RUN_COOL", WARN_AFTER_RUN_COOL),
+        ("MZD_WARN_GLOBAL_CONFIG", WARN_GLOBAL_CONFIG),
+        ("MZD_WARN_OIL_PSOL", WARN_OIL_PSOL),
+        ("MZD_WARN_BRAKE_SW_FAIL", WARN_BRAKE_SW_FAIL),
+        ("MZD_WARN_BMS", WARN_BMS),
+        ("MZD_WARN_REGEN_BRK_FAIL", WARN_REGEN_BRK_FAIL),
+        ("MZD_WARN_COOLANT_TEMP_HIGH", WARN_COOLANT_TEMP_HIGH),
+        ("MZD_WARN_FREEZE_ICE", WARN_FREEZE_ICE),
+        ("MZD_WARN_LOW_FUEL", WARN_LOW_FUEL),
+        ("MZD_WARN_TPMS", WARN_TPMS),
+        ("MZD_WARN_AWD_4X4", WARN_AWD_4X4),
+        ("MZD_WARN_EPB_RED", WARN_EPB_RED),
+        ("MZD_WARN_EPB_MALFUNCTION", WARN_EPB_MALFUNCTION),
+        ("MZD_WARN_ACTIVE_BONNET", WARN_ACTIVE_BONNET),
+        ("MZD_WARN_EVP_MALFUNCTION", WARN_EVP_MALFUNCTION),
+        ("MZD_WARN_RUNFLAT", WARN_RUNFLAT),
+        ("MZD_WARN_OIL_LEVEL_PT", WARN_OIL_LEVEL_PT),
+        ("MZD_WARN_OVER_REV", WARN_OVER_REV),
         ("MZD_VEH_CAP_BLK_BF01", u64::from(VEH_CAP_BLK_BF01)),
         ("MZD_VEH_CAP_BLK_BF02", u64::from(VEH_CAP_BLK_BF02)),
         ("MZD_VEH_CAP_BLK_BF03", u64::from(VEH_CAP_BLK_BF03)),
@@ -3636,8 +3822,17 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("off_eem_dcdc_soc_chrg_over_u_rq", 42),
         ("off_eem_regen_ctl_stat", 43),
         ("off_eem_reserved", 44),
+        ("sizeof_evt_hud_status", 12),
+        ("alignof_evt_hud_status", 4),
+        ("off_hud_owner", 7),
+        ("off_hud_tsr_mode", 9),
         ("sizeof_evt_maintenance", 24),
         ("off_maint_ols_variant", 12),
+        ("sizeof_evt_vehicle_warnings", 24),
+        ("alignof_evt_vehicle_warnings", 8),
+        ("off_warn_valid_mask", 8),
+        ("off_warn_coolant_raw", 13),
+        ("off_warn_epb_raw", 14),
         ("sizeof_cmd_maintenance_action", 8),
         ("off_cmd_maint_distance", 4),
         ("sizeof_cmd_usb_update", 1),
@@ -4409,6 +4604,23 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     );
     assert_frame_parity(
         &mut records,
+        "evt_hud_status",
+        HalFrame::Event(HalEvent::HudStatus(HudStatusEvent {
+            valid_mask: HUD_VALID_EQUIPPED
+                | HUD_VALID_ACTIVE
+                | HUD_VALID_TYPE
+                | HUD_VALID_TSR
+                | HUD_VALID_OWNER,
+            equipped: 1,
+            active: 1,
+            hud_type: HUD_TYPE_MONO_COMBINER,
+            owner: HudGuidanceSource::Guest as u8,
+            tsr_status: 2,
+            tsr_mode: 1,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
         "evt_maintenance",
         HalFrame::Event(HalEvent::Maintenance(MaintenanceEvent {
             valid_mask: MAINT_VALID_OIL_DTR_PCT
@@ -4429,6 +4641,25 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             maint_wrench_active: 1,
             fuel_type: 1,
             ols_variant: 2,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
+        "evt_vehicle_warnings",
+        HalFrame::Event(HalEvent::VehicleWarnings(VehicleWarningsEvent {
+            warning_bits_lo: WARN_MIL
+                | WARN_LOW_FUEL
+                | WARN_TPMS
+                | WARN_EPB_MALFUNCTION
+                | WARN_OVER_REV,
+            valid_mask: WARN_SRC_0157
+                | WARN_SRC_0106
+                | WARN_SRC_0143
+                | WARN_SRC_0102
+                | WARN_SRC_0158,
+            tpms_state_raw: 1,
+            coolant_warn_raw: 3,
+            epb_disp_raw: 1,
         })),
     );
     assert_frame_parity(
@@ -4983,6 +5214,36 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 yaw_sample_count: 5,
                 lat_accel_qf: 3,
                 ..VehicleDynamicsEvent::default()
+            })),
+        ),
+        (
+            "cmd_sim_inject_hud_status",
+            60,
+            true,
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_EQUIPPED
+                    | HUD_VALID_ACTIVE
+                    | HUD_VALID_TYPE
+                    | HUD_VALID_TSR
+                    | HUD_VALID_OWNER,
+                equipped: 1,
+                active: 1,
+                hud_type: HUD_TYPE_COLOR_COMBINER,
+                owner: HudGuidanceSource::Carplay as u8,
+                tsr_status: 1,
+                tsr_mode: 2,
+            })),
+        ),
+        (
+            "cmd_sim_inject_vehicle_warnings",
+            61,
+            true,
+            HalCommand::SimInject(SimInject::VehicleWarnings(VehicleWarningsEvent {
+                warning_bits_lo: WARN_OIL_PRESSURE | WARN_COOLANT_TEMP_HIGH,
+                valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+                tpms_state_raw: 0,
+                coolant_warn_raw: 2,
+                epb_disp_raw: 0,
             })),
         ),
     ];

@@ -16,13 +16,16 @@ use mzd_protocol::{
     EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS,
     EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS,
     EXT_LAMP_FRONT_FOG, EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP,
-    EnergyEconomyEvent, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient, HalCommand, HalFrame,
-    IgnitionState, InputPhase, KEY_FLAG_BATTERY_LOW, KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND,
-    KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KeylessDriverEvent, MAINT_VALID_FUEL_TYPE,
-    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
-    MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
-    MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT, MaintenanceEvent, MzdInputEvent,
-    OCCUPANT_AIRBAG_WARN, OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, PARKING_STATUS_ACTIVE,
+    EnergyEconomyEvent, HAL_SOCK_FILE, HEALTHY_FILE, HUD_OWNER_NONE, HUD_TYPE_COLOR_COMBINER,
+    HUD_TYPE_J78_WINDSHIELD, HUD_TYPE_MONO_COMBINER, HUD_TYPE_NONE, HUD_VALID_ACTIVE,
+    HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE, HalAck, HalClient,
+    HalCommand, HalFrame, HudGuidanceSource, HudStatusEvent, IgnitionState, InputPhase,
+    KEY_FLAG_BATTERY_LOW, KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEYLESS_VALID_START_KEY,
+    KEYLESS_VALID_STATUS, KeylessDriverEvent, MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH,
+    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO,
+    MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN,
+    MAINT_VALID_OLS_VARIANT, MaintenanceEvent, MzdInputEvent, OCCUPANT_AIRBAG_WARN,
+    OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, PARKING_STATUS_ACTIVE,
     PARKING_STATUS_DISP_REQ, PARKING_STATUS_ERROR, PARKING_VALID_SONAR_0114,
     PARKING_VALID_VIEW_0102, ParkingSensorsEvent, PowertrainTelemetry, RadioBand, ReverseSource,
     RotaryId, SAFETY_VALID_BSM, SAFETY_VALID_RCM, SAFETY_VALID_TPMS, STATE_SHM_FILE,
@@ -37,7 +40,14 @@ use mzd_protocol::{
     VEH_CAP_FEAT_TOP_VIEW, VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
     VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEHICLE_CLOCK_GRT_SNA, VEHICLE_CLOCK_IG_TIMER_SNA,
     VEHICLE_CLOCK_POWER_MODE_SNA, VehicleCapabilitiesEvent, VehicleClockEvent,
-    VehicleDynamicsEvent, VehicleGear, VideoStandard, endpoint_path,
+    VehicleDynamicsEvent, VehicleGear, VehicleWarningsEvent, VideoStandard, WARN_ACTIVE_BONNET,
+    WARN_AFTER_RUN_COOL, WARN_AWD_4X4, WARN_BATTERY_CHARGING, WARN_BMS, WARN_BRAKE_SW_FAIL,
+    WARN_COOLANT_TEMP_HIGH, WARN_DPF, WARN_EPB_MALFUNCTION, WARN_EPB_RED, WARN_ETC,
+    WARN_EVP_MALFUNCTION, WARN_FREEZE_ICE, WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER, WARN_GLOBAL_CONFIG,
+    WARN_GLOWPLUG, WARN_LOW_FUEL, WARN_MIL, WARN_OIL_DETERIORATE, WARN_OIL_LEVEL,
+    WARN_OIL_LEVEL_PT, WARN_OIL_PRESSURE, WARN_OIL_PSOL, WARN_OVER_REV, WARN_REGEN_BRK_FAIL,
+    WARN_RUNFLAT, WARN_SEDIMENT, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157,
+    WARN_SRC_0158, WARN_TPMS, endpoint_path,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -180,6 +190,16 @@ pub const SCRIPT_COMMANDS: &[ScriptCommandDoc] = &[
         command: "dynamics",
         syntax: "dynamics [--yaw DEG_S] [--long-accel M_S2] [--lat-accel M_S2] [--brake-kpa KPA] [--reset]",
         summary: "Merge calibrated IMU/brake EvtVehicleDynamics (0x001D) sensors (or --reset)",
+    },
+    ScriptCommandDoc {
+        command: "hud-status",
+        syntax: "hud-status [--equipped on|off] [--active on|off] [--type none|mono|color|j78|0..3] [--owner none|native|carplay|guest|0..2] [--tsr-mode N] [--tsr-status N] [--reset]",
+        summary: "Merge (or --reset) Active Driving Display & TSR EvtHudStatus (0x0020) fields",
+    },
+    ScriptCommandDoc {
+        command: "warnings",
+        syntax: "warnings [--mil|--glowplug|--battery|--fuel-cap|--oil-pressure|--fuel-filter|--oil-dtr|--dpf|--sediment|--oil-level|--etc|--after-run-cool|--global-config|--oil-psol|--brake-sw|--bms|--regen-brk|--coolant-high|--freeze|--low-fuel|--tpms|--awd|--epb-red|--epb-fault|--bonnet|--evp|--runflat|--oil-level-pt|--over-rev on|off] [--coolant-raw N] [--tpms-raw N] [--epb-raw N] [--clear] [--reset]",
+        summary: "Merge per VIP source (0x0157 / 0x0106 / 0x0143 / 0x0102 / 0x0158; or --clear / --reset) EvtVehicleWarnings (0x0022) telltales",
     },
     ScriptCommandDoc {
         command: "bt-ssp",
@@ -2040,6 +2060,251 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                 Ok(SimAction::Inject(SimInject::VehicleDynamics(d)))
             }
         }
+        "hud-status" | "hud_status" | "hud" => {
+            let mut h = HudStatusEvent::default();
+            let mut reset = false;
+            let mut i = 1usize;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--reset" => reset = true,
+                    "--equipped" => {
+                        i += 1;
+                        let v = parse_on_off(tokens.get(i).copied(), "--equipped")?;
+                        h.equipped = u8::from(v);
+                        h.valid_mask |= HUD_VALID_EQUIPPED;
+                    }
+                    "--active" => {
+                        i += 1;
+                        let v = parse_on_off(tokens.get(i).copied(), "--active")?;
+                        h.active = u8::from(v);
+                        h.valid_mask |= HUD_VALID_ACTIVE;
+                    }
+                    "--type" => {
+                        i += 1;
+                        let raw = *tokens.get(i).ok_or_else(|| {
+                            "--type requires none|mono|color|j78|0..3".to_string()
+                        })?;
+                        h.hud_type = match raw.to_ascii_lowercase().as_str() {
+                            "none" | "0" => HUD_TYPE_NONE,
+                            "mono" | "mono-combiner" | "1" => HUD_TYPE_MONO_COMBINER,
+                            "color" | "color-combiner" | "2" => HUD_TYPE_COLOR_COMBINER,
+                            "j78" | "windshield" | "3" => HUD_TYPE_J78_WINDSHIELD,
+                            other => {
+                                return Err(format!(
+                                    "invalid --type '{other}' (expected none|mono|color|j78|0..3)"
+                                ));
+                            }
+                        };
+                        h.valid_mask |= HUD_VALID_TYPE;
+                    }
+                    "--owner" => {
+                        i += 1;
+                        let raw = *tokens.get(i).ok_or_else(|| {
+                            "--owner requires none|native|carplay|guest|0..2".to_string()
+                        })?;
+                        h.owner = match raw.to_ascii_lowercase().as_str() {
+                            "none" | "off" | "255" => HUD_OWNER_NONE,
+                            "native" | "native-maps" | "0" => HudGuidanceSource::NativeMaps as u8,
+                            "carplay" | "1" => HudGuidanceSource::Carplay as u8,
+                            "guest" | "2" => HudGuidanceSource::Guest as u8,
+                            other => {
+                                return Err(format!(
+                                    "invalid --owner '{other}' (expected none|native|carplay|guest|0..2)"
+                                ));
+                            }
+                        };
+                        h.valid_mask |= HUD_VALID_OWNER;
+                    }
+                    "--tsr-mode" => {
+                        i += 1;
+                        let v: u8 = tokens
+                            .get(i)
+                            .ok_or_else(|| "--tsr-mode requires 0..254".to_string())?
+                            .parse()
+                            .map_err(|_| "invalid --tsr-mode".to_string())?;
+                        if v == 0xff {
+                            return Err("--tsr-mode 255 is SNA; expected 0..=254".to_string());
+                        }
+                        h.tsr_mode = v;
+                        h.valid_mask |= HUD_VALID_TSR;
+                    }
+                    "--tsr-status" => {
+                        i += 1;
+                        let v: u8 = tokens
+                            .get(i)
+                            .ok_or_else(|| "--tsr-status requires 0..254".to_string())?
+                            .parse()
+                            .map_err(|_| "invalid --tsr-status".to_string())?;
+                        if v == 0xff {
+                            return Err("--tsr-status 255 is SNA; expected 0..=254".to_string());
+                        }
+                        h.tsr_status = v;
+                        h.valid_mask |= HUD_VALID_TSR;
+                    }
+                    other => return Err(format!("unknown hud-status option '{other}'")),
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::HudStatus(
+                    HudStatusEvent::default(),
+                )))
+            } else if h.is_empty() {
+                Err(
+                    "hud-status requires at least one flag (e.g. --equipped, --active, --type, --owner, --tsr-mode, --tsr-status, --reset)"
+                        .to_string(),
+                )
+            } else {
+                Ok(SimAction::Inject(SimInject::HudStatus(h)))
+            }
+        }
+        "warnings" | "warn" => {
+            const ALL_WARN_SRCS: u32 =
+                WARN_SRC_0157 | WARN_SRC_0106 | WARN_SRC_0143 | WARN_SRC_0102 | WARN_SRC_0158;
+            let mut w = VehicleWarningsEvent::default();
+            let mut reset = false;
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let flag = tokens[i];
+                match flag {
+                    "--reset" => reset = true,
+                    "--clear" => {
+                        w.valid_mask |= ALL_WARN_SRCS;
+                        w.warning_bits_lo = 0;
+                        w.coolant_warn_raw = 0;
+                        w.tpms_state_raw = 0;
+                        w.epb_disp_raw = 0;
+                    }
+                    "--coolant-raw" => {
+                        i += 1;
+                        let v: u8 = tokens
+                            .get(i)
+                            .ok_or_else(|| "--coolant-raw requires 0..254".to_string())?
+                            .parse()
+                            .map_err(|_| "invalid --coolant-raw".to_string())?;
+                        if v == 0xff {
+                            return Err("--coolant-raw 255 is SNA; expected 0..=254".to_string());
+                        }
+                        w.valid_mask |= WARN_SRC_0143;
+                        w.coolant_warn_raw = v;
+                        if v == 1 || v == 2 {
+                            w.warning_bits_lo |= WARN_COOLANT_TEMP_HIGH;
+                        } else {
+                            w.warning_bits_lo &= !WARN_COOLANT_TEMP_HIGH;
+                        }
+                    }
+                    "--tpms-raw" => {
+                        i += 1;
+                        let v: u8 = tokens
+                            .get(i)
+                            .ok_or_else(|| "--tpms-raw requires 0..254".to_string())?
+                            .parse()
+                            .map_err(|_| "invalid --tpms-raw".to_string())?;
+                        if v == 0xff {
+                            return Err("--tpms-raw 255 is SNA; expected 0..=254".to_string());
+                        }
+                        w.valid_mask |= WARN_SRC_0143;
+                        w.tpms_state_raw = v;
+                        if (1..=5).contains(&v) {
+                            w.warning_bits_lo |= WARN_TPMS;
+                        } else {
+                            w.warning_bits_lo &= !WARN_TPMS;
+                        }
+                    }
+                    "--epb-raw" => {
+                        i += 1;
+                        let v: u8 = tokens
+                            .get(i)
+                            .ok_or_else(|| "--epb-raw requires 0..254".to_string())?
+                            .parse()
+                            .map_err(|_| "invalid --epb-raw".to_string())?;
+                        if v == 0xff {
+                            return Err("--epb-raw 255 is SNA; expected 0..=254".to_string());
+                        }
+                        w.valid_mask |= WARN_SRC_0102;
+                        w.epb_disp_raw = v;
+                        if v == 1 {
+                            w.warning_bits_lo |= WARN_EPB_MALFUNCTION;
+                        } else {
+                            w.warning_bits_lo &= !WARN_EPB_MALFUNCTION;
+                        }
+                    }
+                    _ => {
+                        let Some((src, bit)) = (match flag {
+                            "--mil" => Some((WARN_SRC_0157, WARN_MIL)),
+                            "--glowplug" => Some((WARN_SRC_0157, WARN_GLOWPLUG)),
+                            "--battery" => Some((WARN_SRC_0157, WARN_BATTERY_CHARGING)),
+                            "--fuel-cap" => Some((WARN_SRC_0157, WARN_FUEL_CAP_OFF)),
+                            "--oil-pressure" => Some((WARN_SRC_0157, WARN_OIL_PRESSURE)),
+                            "--fuel-filter" => Some((WARN_SRC_0157, WARN_FUEL_FILTER)),
+                            "--oil-dtr" => Some((WARN_SRC_0157, WARN_OIL_DETERIORATE)),
+                            "--dpf" => Some((WARN_SRC_0157, WARN_DPF)),
+                            "--sediment" => Some((WARN_SRC_0157, WARN_SEDIMENT)),
+                            "--oil-level" => Some((WARN_SRC_0157, WARN_OIL_LEVEL)),
+                            "--etc" => Some((WARN_SRC_0157, WARN_ETC)),
+                            "--after-run-cool" => Some((WARN_SRC_0157, WARN_AFTER_RUN_COOL)),
+                            "--global-config" => Some((WARN_SRC_0106, WARN_GLOBAL_CONFIG)),
+                            "--oil-psol" => Some((WARN_SRC_0106, WARN_OIL_PSOL)),
+                            "--brake-sw" => Some((WARN_SRC_0106, WARN_BRAKE_SW_FAIL)),
+                            "--bms" => Some((WARN_SRC_0106, WARN_BMS)),
+                            "--regen-brk" => Some((WARN_SRC_0106, WARN_REGEN_BRK_FAIL)),
+                            "--coolant-high" => Some((WARN_SRC_0143, WARN_COOLANT_TEMP_HIGH)),
+                            "--freeze" => Some((WARN_SRC_0143, WARN_FREEZE_ICE)),
+                            "--low-fuel" => Some((WARN_SRC_0143, WARN_LOW_FUEL)),
+                            "--tpms" => Some((WARN_SRC_0143, WARN_TPMS)),
+                            "--awd" => Some((WARN_SRC_0143, WARN_AWD_4X4)),
+                            "--epb-red" => Some((WARN_SRC_0102, WARN_EPB_RED)),
+                            "--epb-fault" => Some((WARN_SRC_0102, WARN_EPB_MALFUNCTION)),
+                            "--bonnet" => Some((WARN_SRC_0102, WARN_ACTIVE_BONNET)),
+                            "--evp" => Some((WARN_SRC_0102, WARN_EVP_MALFUNCTION)),
+                            "--runflat" => Some((WARN_SRC_0102, WARN_RUNFLAT)),
+                            "--oil-level-pt" => Some((WARN_SRC_0158, WARN_OIL_LEVEL_PT)),
+                            "--over-rev" => Some((WARN_SRC_0158, WARN_OVER_REV)),
+                            _ => None,
+                        }) else {
+                            return Err(format!("unknown warnings option '{flag}'"));
+                        };
+                        i += 1;
+                        let on = parse_on_off(tokens.get(i).copied(), flag)?;
+                        w.valid_mask |= src;
+                        if on {
+                            w.warning_bits_lo |= bit;
+                            if bit == WARN_COOLANT_TEMP_HIGH && w.coolant_warn_raw == 0 {
+                                w.coolant_warn_raw = 1;
+                            } else if bit == WARN_TPMS && w.tpms_state_raw == 0 {
+                                w.tpms_state_raw = 1;
+                            } else if bit == WARN_EPB_MALFUNCTION && w.epb_disp_raw == 0 {
+                                w.epb_disp_raw = 1;
+                            }
+                        } else {
+                            w.warning_bits_lo &= !bit;
+                            if bit == WARN_COOLANT_TEMP_HIGH
+                                && (w.coolant_warn_raw == 1 || w.coolant_warn_raw == 2)
+                            {
+                                w.coolant_warn_raw = 0;
+                            } else if bit == WARN_TPMS && (1..=5).contains(&w.tpms_state_raw) {
+                                w.tpms_state_raw = 0;
+                            } else if bit == WARN_EPB_MALFUNCTION && w.epb_disp_raw == 1 {
+                                w.epb_disp_raw = 0;
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::VehicleWarnings(
+                    VehicleWarningsEvent::default(),
+                )))
+            } else if w.is_empty() {
+                Err(
+                    "warnings requires at least one flag (e.g. --mil on, --coolant-raw 3, --clear, --reset)"
+                        .to_string(),
+                )
+            } else {
+                Ok(SimAction::Inject(SimInject::VehicleWarnings(w)))
+            }
+        }
         "bt-ssp" | "bt_ssp" => {
             let Some(&first) = tokens.get(1) else {
                 return Err("usage: bt-ssp <clear | <address> <passkey> [name...]>".to_string());
@@ -3120,6 +3385,77 @@ mod tests {
         assert_eq!(
             parse_command(&["dynamics", "--reset"]).unwrap(),
             SimAction::Inject(SimInject::VehicleDynamics(VehicleDynamicsEvent::default()))
+        );
+
+        // Verify hud-status and warnings DSL commands & validation.
+        match parse_command(&[
+            "hud-status",
+            "--equipped",
+            "on",
+            "--active",
+            "on",
+            "--type",
+            "color",
+            "--owner",
+            "carplay",
+            "--tsr-mode",
+            "2",
+            "--tsr-status",
+            "1",
+        ])
+        .expect("parse hud-status")
+        {
+            SimAction::Inject(SimInject::HudStatus(h)) => {
+                assert_eq!(h.is_equipped(), Some(true));
+                assert_eq!(h.is_active(), Some(true));
+                assert_eq!(h.hud_type(), Some(HUD_TYPE_COLOR_COMBINER));
+                assert_eq!(h.guidance_owner(), Some(HudGuidanceSource::Carplay));
+                assert_eq!(h.tsr(), Some((2, 1)));
+            }
+            other => panic!("unexpected hud-status action: {other:?}"),
+        }
+        assert!(parse_command(&["hud-status", "--type", "invalid"]).is_err());
+        assert!(parse_command(&["hud-status", "--owner", "invalid"]).is_err());
+        assert!(parse_command(&["hud-status", "--tsr-mode", "255"]).is_err());
+        assert_eq!(
+            parse_command(&["hud-status", "--reset"]).unwrap(),
+            SimAction::Inject(SimInject::HudStatus(HudStatusEvent::default()))
+        );
+
+        match parse_command(&[
+            "warnings",
+            "--mil",
+            "on",
+            "--bms",
+            "on",
+            "--coolant-raw",
+            "3",
+            "--epb-fault",
+            "on",
+            "--over-rev",
+            "on",
+        ])
+        .expect("parse warnings")
+        {
+            SimAction::Inject(SimInject::VehicleWarnings(w)) => {
+                assert!(w.has_warning(WARN_MIL | WARN_BMS | WARN_EPB_MALFUNCTION | WARN_OVER_REV));
+                assert!(w.is_coolant_cold());
+                assert!(!w.is_coolant_overheat());
+                assert_eq!(w.epb_disp_raw, 1);
+            }
+            other => panic!("unexpected warnings action: {other:?}"),
+        }
+        match parse_command(&["warnings", "--clear"]).expect("parse warnings --clear") {
+            SimAction::Inject(SimInject::VehicleWarnings(w)) => {
+                assert!(!w.is_empty());
+                assert!(!w.any_warning_active());
+            }
+            other => panic!("unexpected warnings --clear action: {other:?}"),
+        }
+        assert!(parse_command(&["warnings", "--coolant-raw", "255"]).is_err());
+        assert_eq!(
+            parse_command(&["warnings", "--reset"]).unwrap(),
+            SimAction::Inject(SimInject::VehicleWarnings(VehicleWarningsEvent::default()))
         );
 
         // Verify every command in SCRIPT_COMMANDS is recognized by parse_command (not unknown).

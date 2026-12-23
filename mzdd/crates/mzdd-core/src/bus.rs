@@ -6,7 +6,7 @@ use mzd_protocol::{
     AudioEqParam, BodyLightingWipersEvent, CarKey, IgnitionState, KeylessDriverEvent,
     MaintenanceAction, MzdInputEvent, ParkingSensorsEvent, PowertrainTelemetry, RadioBand,
     SafetyAdasEvent, TimeObservation, VehicleCapabilitiesEvent, VehicleClockEvent,
-    VehicleDynamicsEvent, VehicleGear,
+    VehicleDynamicsEvent, VehicleGear, VehicleWarningsEvent,
 };
 
 /// Decoded external-amp status frame (`0x019b` `AMP_Status_2` on Mazda Gen-1 Bose).
@@ -545,6 +545,15 @@ pub enum HwBusEvent {
         delta: VehicleDynamicsEvent,
         source_mask: u32,
     },
+    /// Traffic Sign Recognition status (`0x014F` `MSG_TSR_CONTROL`: `p[1]` mode, `p[2]` status)
+    /// feeding `EvtHudStatus` (`0x0020`).
+    TsrStatus {
+        tsr_mode: u8,
+        tsr_status: u8,
+    },
+    /// Normalized per-source vehicle warning delta for `EvtVehicleWarnings` (`0x0022`:
+    /// `0x0157` / `0x0106` / `0x0143` / `0x0102` / `0x0158`).
+    VehicleWarningsUpdate(VehicleWarningsEvent),
     /// Vehicle customization / cluster-unit / HUD setting status observed from RBCM/SSU/HEC/FSC2/HUD.
     VehicleSettingsRx(VehicleSettingsBusDelta),
 }

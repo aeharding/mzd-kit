@@ -21,19 +21,22 @@ use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
 use mzd_protocol::{
     AckStatus, AudioStream, BluetoothDevice, BodyLightingWipersEvent, CameraSignalState,
     CapabilitySupport, CarKey, DrmYieldReason, GnssFixObservation, GuestStorageBacking,
-    GuestStorageInfo, HalAck, HalCommand, HalEvent, HalHello, IgnitionState, InputKind, InputPhase,
-    InterlockBlock, KeylessDriverEvent, MaintenanceActionKind, MzdFlags, MzdInputEvent,
-    ParkingSensorsEvent, PowertrainTelemetry, ReverseSource, RotaryId, SafetyAdasEvent, SimInject,
-    StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode,
-    VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent, VehicleGear, VehicleRegion,
-    VideoStandard, VolumeEventOrigin, ADAS_FAULT_CAM_OVERTEMP, BODY_VALID_DOORS,
-    BODY_VALID_LIGHTS_WIPERS, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
-    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
+    GuestStorageInfo, HalAck, HalCommand, HalEvent, HalHello, HudStatusEvent, IgnitionState,
+    InputKind, InputPhase, InterlockBlock, KeylessDriverEvent, MaintenanceActionKind, MzdFlags,
+    MzdInputEvent, ParkingSensorsEvent, PowertrainTelemetry, ReverseSource, RotaryId,
+    SafetyAdasEvent, SimInject, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo,
+    UsbUpdateMode, VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent, VehicleGear,
+    VehicleRegion, VehicleWarningsEvent, VideoStandard, VolumeEventOrigin, ADAS_FAULT_CAM_OVERTEMP,
+    BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS,
+    BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS, BRIGHTNESS_STEP_MAX,
+    BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
     DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, EXT_LAMP_REAR_FOG, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, INPUT_FLAG_REVERSE_ACTIVE,
-    INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, SAFETY_VALID_SCBS,
-    SAFETY_VALID_SMARTBRAKE, VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
-    VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF10, VEH_CAP_FEAT_BOSE,
+    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HUD_OWNER_NONE, HUD_TYPE_NONE,
+    HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE,
+    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, VEHICLE_CLOCK_FLAG_HAS_GRT,
+    VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF10,
+    VEH_CAP_FEAT_BOSE,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -362,6 +365,10 @@ pub struct MzdCoreEngine {
     last_emitted_vehicle_dynamics: Option<VehicleDynamicsEvent>,
     last_vehicle_dynamics_emit_ms: Option<u64>,
     vehicle_dynamics_ever_valid_mask: u32,
+    hud_status: HudStatusEvent,
+    hud_tsr_mode: Option<u8>,
+    hud_tsr_status: Option<u8>,
+    vehicle_warnings: VehicleWarningsEvent,
     last_global_real_time_ds: Option<(u32, u64)>,
     last_gnss_fix: Option<GnssFixObservation>,
     cam_signal: CameraSignalState,
@@ -499,6 +506,16 @@ impl MzdCoreEngine {
                 trimmed.to_string()
             }
         };
+        let mut hud_status = HudStatusEvent::default();
+        if let Some(eq) = hud_equipped {
+            hud_status.valid_mask |= HUD_VALID_EQUIPPED | HUD_VALID_OWNER;
+            hud_status.equipped = u8::from(eq);
+            hud_status.owner = HUD_OWNER_NONE;
+            if !eq {
+                hud_status.valid_mask |= HUD_VALID_TYPE;
+                hud_status.hud_type = HUD_TYPE_NONE;
+            }
+        }
         let bt_bluez_ready = cfg.allow_sim_inject;
         Self {
             cfg,
@@ -541,6 +558,10 @@ impl MzdCoreEngine {
             last_emitted_vehicle_dynamics: None,
             last_vehicle_dynamics_emit_ms: None,
             vehicle_dynamics_ever_valid_mask: 0,
+            hud_status,
+            hud_tsr_mode: None,
+            hud_tsr_status: None,
+            vehicle_warnings: VehicleWarningsEvent::default(),
             last_global_real_time_ds: None,
             last_gnss_fix: None,
             cam_signal: CameraSignalState::Unknown,
@@ -667,6 +688,83 @@ impl MzdCoreEngine {
     /// Latched `EvtVehicleDynamics` (`0x001D`) snapshot accumulated from `0x0116`/`0x0169`.
     pub const fn vehicle_dynamics(&self) -> VehicleDynamicsEvent {
         self.vehicle_dynamics
+    }
+
+    /// Latched `EvtHudStatus` (`0x0020`) snapshot accumulated from `0x0124`/`0x0134`/`0x014F` and
+    /// Layer 1 HUD guidance ownership state.
+    pub const fn hud_status(&self) -> HudStatusEvent {
+        self.hud_status
+    }
+
+    /// Latched `EvtVehicleWarnings` (`0x0022`) snapshot accumulated from
+    /// `0x0157`/`0x0106`/`0x0143`/`0x0102`/`0x0158`.
+    pub const fn vehicle_warnings(&self) -> VehicleWarningsEvent {
+        self.vehicle_warnings
+    }
+
+    fn build_hw_hud_status(&self) -> HudStatusEvent {
+        let mut ev = HudStatusEvent::default();
+        let mut has_any = false;
+        if let Some(eq) = self.hud_equipped {
+            ev.valid_mask |= HUD_VALID_EQUIPPED;
+            ev.equipped = u8::from(eq);
+            has_any = true;
+        }
+        if let Some(act) = self.hud_active {
+            ev.valid_mask |= HUD_VALID_ACTIVE;
+            ev.active = u8::from(act);
+            has_any = true;
+        }
+        if self.hud_equipped == Some(false) && self.hud_active != Some(true) {
+            ev.valid_mask |= HUD_VALID_TYPE;
+            ev.hud_type = HUD_TYPE_NONE;
+            has_any = true;
+        } else if let Some(raw_type) = self.hud_type {
+            // Wire raw `0` is ambiguous between unequipped (`0`) and Gen-1 Mono Combiner (`0`)
+            // until `0x0124` (`hud_equipped`) or `0x0134` (`hud_active == true`) confirms
+            // equipment; non-zero types (`1` Color Combiner, `2` Windshield Projection) are
+            // unambiguously equipped HUD hardware.
+            if raw_type > 0 || self.hud_equipped == Some(true) {
+                if let Some(mapped) = HudStatusEvent::map_wire_hud_type(raw_type) {
+                    ev.valid_mask |= HUD_VALID_TYPE;
+                    ev.hud_type = mapped;
+                    has_any = true;
+                }
+            }
+        }
+        if let (Some(mode), Some(status)) = (self.hud_tsr_mode, self.hud_tsr_status) {
+            ev.valid_mask |= HUD_VALID_TSR;
+            ev.tsr_mode = mode;
+            ev.tsr_status = status;
+            has_any = true;
+        }
+        if has_any || self.oem.hud_owner().is_some() {
+            ev.valid_mask |= HUD_VALID_OWNER;
+            ev.owner = self.oem.hud_owner().map_or(HUD_OWNER_NONE, |src| src as u8);
+        }
+        ev
+    }
+
+    fn sync_hud_status_from_hw(&mut self, out: &mut EngineStepOutput) {
+        let next = self.build_hw_hud_status();
+        if !next.is_empty() && next != self.hud_status {
+            self.hud_status = next;
+            out.hal_events.push(HalEvent::HudStatus(self.hud_status));
+        }
+    }
+
+    fn sync_hud_owner_in_status(&mut self, out: &mut EngineStepOutput) {
+        let owner_opt = self.oem.hud_owner();
+        if self.hud_status.is_empty() && owner_opt.is_none() {
+            return;
+        }
+        let mut next = self.hud_status;
+        next.valid_mask |= HUD_VALID_OWNER;
+        next.owner = owner_opt.map_or(HUD_OWNER_NONE, |src| src as u8);
+        if next != self.hud_status {
+            self.hud_status = next;
+            out.hal_events.push(HalEvent::HudStatus(self.hud_status));
+        }
     }
 
     fn vehicle_dynamics_flush_deadline_ms(&self) -> Option<u64> {
@@ -953,6 +1051,7 @@ impl MzdCoreEngine {
     fn clear_hud_for_safety(&mut self, reason: &str, now_ms: u64, out: &mut EngineStepOutput) {
         self.oem.release_hud_owner();
         self.hud_nav_owner_client_id = None;
+        self.sync_hud_owner_in_status(out);
         if !self.oem.policy.hud_live_tx {
             let _ = self.hud_tx.clear();
             return;
@@ -2739,6 +2838,7 @@ impl MzdCoreEngine {
                             ),
                         );
                     }
+                    self.sync_hud_status_from_hw(&mut out);
                 }
                 HwBusEvent::TimeObservation(obs) => {
                     let mut normalized = *obs;
@@ -2879,6 +2979,24 @@ impl MzdCoreEngine {
                 }
                 HwBusEvent::VehicleDynamicsUpdate { delta, source_mask } => {
                     self.apply_vehicle_dynamics_update(delta, *source_mask, now_ms, &mut out);
+                }
+                HwBusEvent::TsrStatus {
+                    tsr_mode,
+                    tsr_status,
+                } => {
+                    self.hud_tsr_mode = Some(*tsr_mode);
+                    self.hud_tsr_status = Some(*tsr_status);
+                    self.sync_hud_status_from_hw(&mut out);
+                }
+                HwBusEvent::VehicleWarningsUpdate(delta) => {
+                    if !delta.is_empty() {
+                        let prev = self.vehicle_warnings;
+                        self.vehicle_warnings.merge_from(delta);
+                        if self.vehicle_warnings != prev {
+                            out.hal_events
+                                .push(HalEvent::VehicleWarnings(self.vehicle_warnings));
+                        }
+                    }
                 }
                 HwBusEvent::VehicleSettingsRx(delta) => {
                     let policy_changed = self
@@ -3916,6 +4034,7 @@ impl MzdCoreEngine {
                                 }
                             }
                         }
+                        self.sync_hud_owner_in_status(&mut out);
                         ok_ack("hud guidance updated", false)
                     }
                     Err(status) => err_ack(status, "hud guidance rejected"),
@@ -3981,6 +4100,7 @@ impl MzdCoreEngine {
                             }
                         }
                     }
+                    self.sync_hud_owner_in_status(&mut out);
                     ok_ack("hud cleared", false)
                 }
                 Err(status) => err_ack(status, "hud clear rejected"),
@@ -4345,6 +4465,14 @@ impl MzdCoreEngine {
                     if !self.vehicle_dynamics.is_empty() {
                         out.unicast_events
                             .push(HalEvent::VehicleDynamics(self.vehicle_dynamics));
+                    }
+                    if !self.hud_status.is_empty() {
+                        out.unicast_events
+                            .push(HalEvent::HudStatus(self.hud_status));
+                    }
+                    if !self.vehicle_warnings.is_empty() {
+                        out.unicast_events
+                            .push(HalEvent::VehicleWarnings(self.vehicle_warnings));
                     }
                     if !self.vehicle_clock.is_empty() {
                         out.unicast_events
@@ -4863,6 +4991,37 @@ impl MzdCoreEngine {
                     self.last_vehicle_dynamics_emit_ms = Some(now_ms);
                     out.hal_events
                         .push(HalEvent::VehicleDynamics(self.vehicle_dynamics));
+                }
+            }
+            SimInject::HudStatus(ev) => {
+                if ev.valid_mask == 0 {
+                    self.hud_status = HudStatusEvent::default();
+                    self.hud_tsr_mode = None;
+                    self.hud_tsr_status = None;
+                } else {
+                    let mut probe = HudStatusEvent::default();
+                    probe.merge_from(&ev);
+                    if !probe.is_empty() {
+                        self.hud_status.merge_from(&ev);
+                        if (probe.valid_mask & HUD_VALID_TSR) != 0 {
+                            self.hud_tsr_mode = Some(probe.tsr_mode);
+                            self.hud_tsr_status = Some(probe.tsr_status);
+                        }
+                        out.hal_events.push(HalEvent::HudStatus(self.hud_status));
+                    }
+                }
+            }
+            SimInject::VehicleWarnings(ev) => {
+                if ev.valid_mask == 0 {
+                    self.vehicle_warnings = VehicleWarningsEvent::default();
+                } else {
+                    let mut probe = VehicleWarningsEvent::default();
+                    probe.merge_from(&ev);
+                    if !probe.is_empty() {
+                        self.vehicle_warnings.merge_from(&ev);
+                        out.hal_events
+                            .push(HalEvent::VehicleWarnings(self.vehicle_warnings));
+                    }
                 }
             }
             SimInject::BtSsp {
@@ -10431,5 +10590,224 @@ mod tests {
         assert!(r1.hal_events.is_empty() && eng.vehicle_capabilities().is_empty());
         assert!(r2.hal_events.is_empty() && eng.parking_sensors().is_empty());
         assert!(r3.hal_events.is_empty() && eng.vehicle_dynamics().is_empty());
+    }
+
+    #[test]
+    fn hud_status_and_vehicle_warnings_engine_lifecycle_owner_replay_and_sim_inject() {
+        use mzd_protocol::{
+            HudGuidanceSource, HUD_OWNER_NONE, HUD_TYPE_COLOR_COMBINER, HUD_TYPE_MONO_COMBINER,
+            HUD_TYPE_NONE, WARN_COOLANT_TEMP_HIGH, WARN_MIL, WARN_OVER_REV, WARN_SRC_0143,
+            WARN_SRC_0157, WARN_SRC_0158,
+        };
+
+        let cfg = EngineConfig {
+            allow_sim_inject: true,
+            ..EngineConfig::default()
+        };
+        let mut eng = MzdCoreEngine::new(cfg, Arc::new(DualSourceReverse::new()));
+        assert!(eng.hud_status().is_empty());
+        assert!(eng.vehicle_warnings().is_empty());
+
+        // 1. Ambiguous 0x0134 (active=false, raw_type=0) before 0x0124 does not assert HUD_VALID_TYPE.
+        let s1 = eng.on_bus_events(
+            &[HwBusEvent::HudEquipment {
+                equipped: None,
+                active: Some(false),
+                hud_type: Some(0),
+                version_status: None,
+                dist_unit_cfg: None,
+            }],
+            100,
+        );
+        assert!(s1.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h)
+                if h.is_active() == Some(false) && h.hud_type().is_none()
+        )));
+
+        // 0x0124 confirms unequipped -> hud_type transitions cleanly to HUD_TYPE_NONE.
+        let s2 = eng.on_bus_events(
+            &[HwBusEvent::HudEquipment {
+                equipped: Some(false),
+                active: None,
+                hud_type: None,
+                version_status: None,
+                dist_unit_cfg: None,
+            }],
+            120,
+        );
+        assert!(s2.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h)
+                if h.is_equipped() == Some(false) && h.hud_type() == Some(HUD_TYPE_NONE)
+        )));
+
+        // Equipped car + TSR + SetHudNav + ClearHud tracks owner transitions cleanly.
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::HudEquipment {
+                    equipped: Some(true),
+                    active: Some(true),
+                    hud_type: Some(0),
+                    version_status: Some(1),
+                    dist_unit_cfg: Some(2),
+                },
+                HwBusEvent::TsrStatus {
+                    tsr_mode: 2,
+                    tsr_status: 1,
+                },
+            ],
+            150,
+        );
+        assert_eq!(eng.hud_status().hud_type, HUD_TYPE_MONO_COMBINER);
+        assert_eq!(eng.hud_status().tsr(), Some((2, 1)));
+        assert_eq!(eng.hud_status().owner, HUD_OWNER_NONE);
+
+        let (ack_nav, out_nav) = eng.handle_command(
+            HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "Left".into(),
+                distance_m: 120,
+                road: Some("Main St".into()),
+                speed_limit_kph: None,
+            },
+            200,
+        );
+        assert_eq!(ack_nav.status, AckStatus::Ok);
+        assert!(out_nav.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h)
+                if h.owner == HudGuidanceSource::Carplay as u8
+                    && h.guidance_owner() == Some(HudGuidanceSource::Carplay)
+        )));
+
+        let (ack_clr, out_clr) = eng.handle_command(
+            HalCommand::ClearHud {
+                source: HudGuidanceSource::Carplay,
+            },
+            220,
+        );
+        assert_eq!(ack_clr.status, AckStatus::Ok);
+        assert!(out_clr.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h) if h.owner == HUD_OWNER_NONE && h.guidance_owner().is_none()
+        )));
+
+        // 2. VehicleWarnings per-source merge, change-only dedup, and selective source clearing.
+        let w1 = eng.on_bus_events(
+            &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_MIL,
+                ..VehicleWarningsEvent::default()
+            })],
+            300,
+        );
+        assert_eq!(w1.hal_events.len(), 1);
+        // Identical repeat emits zero chatter.
+        let w1_dup = eng.on_bus_events(
+            &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_MIL,
+                ..VehicleWarningsEvent::default()
+            })],
+            310,
+        );
+        assert!(w1_dup.hal_events.is_empty());
+        // Adding 0x0143 + 0x0158 preserves 0x0157 MIL; clearing 0x0157 keeps 0x0143/0x0158!
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0143,
+                    warning_bits_lo: WARN_COOLANT_TEMP_HIGH,
+                    coolant_warn_raw: 1,
+                    ..VehicleWarningsEvent::default()
+                }),
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0158,
+                    warning_bits_lo: WARN_OVER_REV,
+                    ..VehicleWarningsEvent::default()
+                }),
+            ],
+            320,
+        );
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits(),
+            WARN_MIL | WARN_COOLANT_TEMP_HIGH | WARN_OVER_REV
+        );
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: 0,
+                ..VehicleWarningsEvent::default()
+            })],
+            330,
+        );
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits(),
+            WARN_COOLANT_TEMP_HIGH | WARN_OVER_REV
+        );
+
+        // 3. Invalid SimInject payloads are silent no-ops; valid SimInject + zero-mask reset work.
+        let (_, hud_bad) = eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_TYPE,
+                hud_type: 99,
+                ..HudStatusEvent::default()
+            })),
+            400,
+        );
+        assert!(hud_bad.hal_events.is_empty());
+
+        let (_, hud_ok) = eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_TYPE,
+                hud_type: HUD_TYPE_COLOR_COMBINER,
+                ..HudStatusEvent::default()
+            })),
+            410,
+        );
+        assert!(hud_ok.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h) if h.hud_type == HUD_TYPE_COLOR_COMBINER
+        )));
+
+        let (_, warn_bad) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleWarnings(VehicleWarningsEvent {
+                valid_mask: 1u32 << 20,
+                warning_bits_lo: WARN_MIL,
+                ..VehicleWarningsEvent::default()
+            })),
+            420,
+        );
+        assert!(warn_bad.hal_events.is_empty());
+
+        let (_, hud_rst) = eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent::default())),
+            430,
+        );
+        let (_, warn_rst) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleWarnings(VehicleWarningsEvent::default())),
+            440,
+        );
+        assert!(hud_rst.hal_events.is_empty() && eng.hud_status().is_empty());
+        assert!(warn_rst.hal_events.is_empty() && eng.vehicle_warnings().is_empty());
+
+        // 4. Persisted hw-prefs hud_equipped=Some(false) hydrates initial hud_status cleanly.
+        let tmp =
+            std::env::temp_dir().join(format!("mzd-engine-hud-prefs-{}.json", std::process::id()));
+        let p_cfg = EngineConfig {
+            hw_prefs_path: Some(tmp.clone()),
+            ..EngineConfig::default()
+        };
+        let prefs = HwPrefs {
+            hud_equipped: Some(false),
+            ..HwPrefs::default()
+        };
+        prefs.save_file_atomic(&tmp).unwrap();
+        let hydrated = MzdCoreEngine::new(p_cfg, Arc::new(DualSourceReverse::new()));
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(hydrated.hud_status().is_equipped(), Some(false));
+        assert_eq!(hydrated.hud_status().hud_type, HUD_TYPE_NONE);
+        assert_eq!(hydrated.hud_status().owner, HUD_OWNER_NONE);
     }
 }

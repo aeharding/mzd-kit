@@ -12,4 +12,4 @@ keywords = ["mazda", "automotive", "kexec", "fdt", "embedded"]
 categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]
-mzd-boot-layout = { path = "../mzd-boot-layout", version = "0.4.1" }
+mzd-boot-layout = { path = "../mzd-boot-layout", version = "0.4.2" }

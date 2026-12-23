@@ -2550,7 +2550,7 @@ cargo run --release --bin mzd-pack -- pack \
         <a class="cap-nav-link active" href="#cap-screen-and-camera" data-cap-nav="screen-and-camera"><span class="cap-nav-num">01</span><span class="cap-nav-text">Screen &amp; Camera</span><span class="cap-nav-count" data-cap-nav-count="screen-and-camera">7</span></a>
         <a class="cap-nav-link" href="#cap-controls-and-touch" data-cap-nav="controls-and-touch"><span class="cap-nav-num">02</span><span class="cap-nav-text">Controls &amp; Touch</span><span class="cap-nav-count" data-cap-nav-count="controls-and-touch">4</span></a>
         <a class="cap-nav-link" href="#cap-audio-and-radio" data-cap-nav="audio-and-radio"><span class="cap-nav-num">03</span><span class="cap-nav-text">Audio &amp; Radio</span><span class="cap-nav-count" data-cap-nav-count="audio-and-radio">5</span></a>
-        <a class="cap-nav-link" href="#cap-car-data-and-settings" data-cap-nav="car-data-and-settings"><span class="cap-nav-num">04</span><span class="cap-nav-text">Car Data &amp; Settings</span><span class="cap-nav-count" data-cap-nav-count="car-data-and-settings">15</span></a>
+        <a class="cap-nav-link" href="#cap-car-data-and-settings" data-cap-nav="car-data-and-settings"><span class="cap-nav-num">04</span><span class="cap-nav-text">Car Data &amp; Settings</span><span class="cap-nav-count" data-cap-nav-count="car-data-and-settings">16</span></a>
         <a class="cap-nav-link" href="#cap-power-and-storage" data-cap-nav="power-and-storage"><span class="cap-nav-num">05</span><span class="cap-nav-text">Power &amp; Storage</span><span class="cap-nav-count" data-cap-nav-count="power-and-storage">9</span></a>
         <a class="cap-nav-link" href="#cap-wireless-and-carplay" data-cap-nav="wireless-and-carplay"><span class="cap-nav-num">06</span><span class="cap-nav-text">Wireless &amp; CarPlay</span><span class="cap-nav-count" data-cap-nav-count="wireless-and-carplay">4</span></a>
         <a class="cap-nav-link" href="#cap-still-decoding-and-limits" data-cap-nav="still-decoding-and-limits"><span class="cap-nav-num">07</span><span class="cap-nav-text">Still Decoding &amp; Limits</span><span class="cap-nav-count" data-cap-nav-count="still-decoding-and-limits">3</span></a>
@@ -2580,10 +2580,10 @@ cargo run --release --bin mzd-pack -- pack \
 
       <div class="cap-toolbar" role="region" aria-label="Filter capabilities">
         <div class="cap-filters" role="group" aria-label="Filter by verification status">
-          <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">47</span></button>
+          <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">48</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="car" aria-pressed="false"><span class="cap-dot dot-car" aria-hidden="true"></span>Verified on car <span class="cap-count">22</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false"><span class="cap-dot dot-bench" aria-hidden="true"></span>Verified on bench <span class="cap-count">6</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">16</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">17</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false"><span class="cap-dot dot-gap" aria-hidden="true"></span>Still decoding <span class="cap-count">1</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="not-possible" aria-pressed="false"><span class="cap-dot dot-no" aria-hidden="true"></span>Gen-1 limit <span class="cap-count">2</span></button>
         </div>
@@ -2878,7 +2878,7 @@ cargo run --release --bin mzd-pack -- pack \
           <span class="cap-chapter-num">Chapter 04</span>
           <div class="cap-chapter-title-row">
             <h2>Car Data &amp; Settings</h2>
-            <span class="cap-domain-count">15</span>
+            <span class="cap-domain-count">16</span>
           </div>
           <p>Live vehicle telemetry, headlights, customizable car preferences, and the windshield head-up display.</p>
         </header>
@@ -3048,6 +3048,21 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.14 (0x001D) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings dashboard warning telltales simulator only simulator only read live engine, oil pressure, battery charging, coolant overheat and cold-engine indicators, low fuel, tpms, electric parking brake, and powertrain fault telltales directly from the vehicle bus. opt-in `guest_cap_extended_telemetry` (`1 &lt;&lt; 2`): `evtvehiclewarnings` (`0x0022`, 24 b) aggregates 29 pairwise-disjoint warning bits across car-observed vip `0x0157` (`warn_src_0157`), `0x0106` (`warn_src_0106`), `0x0143` (`warn_src_0143`, incl. `coolant_warn_raw` separating red overheat `1`/`2` from cold blue lamp `3`, and `tpms_state_raw`), `0x0102` (`warn_src_0102`, incl. `epb_disp_raw`), and `0x0158` (`warn_src_0158`). car → os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
+                <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
+              </div>
+              <h3 class="cap-card-title">Dashboard warning telltales</h3>
+              <p class="cap-card-desc">Read live engine, oil pressure, battery charging, coolant overheat and cold-engine indicators, low fuel, TPMS, electric parking brake, and powertrain fault telltales directly from the vehicle bus.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body">Opt-in <code>GUEST_CAP_EXTENDED_TELEMETRY</code> (<code>1 &lt;&lt; 2</code>): <code>EvtVehicleWarnings</code> (<code>0x0022</code>, 24 B) aggregates 29 pairwise-disjoint warning bits across car-observed VIP <code>0x0157</code> (<code>WARN_SRC_0157</code>), <code>0x0106</code> (<code>WARN_SRC_0106</code>), <code>0x0143</code> (<code>WARN_SRC_0143</code>, incl. <code>coolant_warn_raw</code> separating red overheat <code>1</code>/<code>2</code> from cold blue lamp <code>3</code>, and <code>tpms_state_raw</code>), <code>0x0102</code> (<code>WARN_SRC_0102</code>, incl. <code>epb_disp_raw</code>), and <code>0x0158</code> (<code>WARN_SRC_0158</code>).</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.15 (0x0022) in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
             <article class="cap-card" data-status="sim" data-search="car data &amp; settings clock, gps time &amp; gnss fix simulator only simulator only receive normalized gps fixes, bounded nmea sentences, and separate time readings from gps, the hardware clock, and the car—and set the linux system clock directly as root. legacy teseo ii uart3 wiring is active; live sky-antenna fix, wcp u-blox strap support, and rtc retention await car confirmation. normalized `evttimeobservation` (`0x0014`) + `evtgnssfix` (`0x0017`, 48 b + opt `tlv_nmea_sentence` `0x0019`) from `/dev/ttymxc2` (`&amp;uart3`, `115200 8n1`) + `config_rtc_drv_snvs=y` + opt-in `evtvehicleclock` (`0x0025`, 16 b, `guest_cap_extended_telemetry`) exposing bcm `0x0123 0xc000` `globalrealtime` (`0.1 s/lsb` deciseconds) + `pwmdeextern_d_actl` and `0x0123 0xbf00` `ig_ontimer` (`1 s/lsb`) with optional guest-side `globalrealtimeanchor` offline utc reconstruction (gen-1 has no cluster wall-clock protocol). note (`docs/board_bus_map.md` §2): wcp u-blox `neo-m8l` boards (`gpio-115`/`135` straps) swap `gpio-83`/`gpio-161` vs st teseo ii and attach ddc port 0 to vip i2c `0x42` (`0x005b`/`0x005a`). car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
@@ -3093,19 +3108,19 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.7 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="sim" data-search="car data &amp; settings windshield hud (add) simulator only simulator only send turn-by-turn navigation arrows, distance, speed limits, and live height, brightness, calibration, and on/off adjustments to mazda's pop-up windshield display on equipped trims. auto-detected via `0x0124` (`b7`) &amp; `0x0134` (`b8`/`b9`); `cmdsethudnav`, `cmdsethudbrightness` (`0x0133 [dd 60]`), `cmdclearhud` (`0x0130..0x0132`), and `hud*` vehicle settings (`0x0133`) fail closed (`unsupported`) when add hud is absent (`hudtilt` strictly gated on whud `hud_type == 2`). car ↔ os">
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings windshield hud (add) simulator only simulator only read live windshield hud equipment, active state, hardware type, traffic-sign recognition status, and guidance ownership—and send turn-by-turn navigation arrows, speed limits, and height or brightness adjustments on equipped trims. opt-in `guest_cap_extended_telemetry` (`1 &lt;&lt; 2`): `evthudstatus` (`0x0020`, 12 b) publishes `0x0124 p[9]` (`equipped`), `0x0134 p[10..=11]` (`active` &amp; `hud_type`), `0x014f p[1..=2]` (`tsr_mode`/`tsr_status`), and live guidance `owner`. `cmdsethudnav`, `cmdsethudbrightness` (`0x0133 [dd 60]`), `cmdclearhud` (`0x0130..0x0132`), and `hud*` vehicle settings (`0x0133`) fail closed (`unsupported`) when add hud is absent (`hudtilt` strictly gated on whud `hud_type == 2`). car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
               </div>
               <h3 class="cap-card-title">Windshield HUD (ADD)</h3>
-              <p class="cap-card-desc">Send turn-by-turn navigation arrows, distance, speed limits, and live height, brightness, calibration, and on/off adjustments to Mazda's pop-up windshield display on equipped trims.</p>
+              <p class="cap-card-desc">Read live windshield HUD equipment, active state, hardware type, traffic-sign recognition status, and guidance ownership—and send turn-by-turn navigation arrows, speed limits, and height or brightness adjustments on equipped trims.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Auto-detected via <code>0x0124</code> (<code>b7</code>) &amp; <code>0x0134</code> (<code>b8</code>/<code>b9</code>); <code>CmdSetHudNav</code>, <code>CmdSetHudBrightness</code> (<code>0x0133 [DD 60]</code>), <code>CmdClearHud</code> (<code>0x0130..0x0132</code>), and <code>Hud*</code> vehicle settings (<code>0x0133</code>) fail closed (<code>Unsupported</code>) when ADD HUD is absent (<code>HudTilt</code> strictly gated on WHUD <code>hud_type == 2</code>).</p>
+                  <p class="cap-tech-body">Opt-in <code>GUEST_CAP_EXTENDED_TELEMETRY</code> (<code>1 &lt;&lt; 2</code>): <code>EvtHudStatus</code> (<code>0x0020</code>, 12 B) publishes <code>0x0124 p[9]</code> (<code>equipped</code>), <code>0x0134 p[10..=11]</code> (<code>active</code> &amp; <code>hud_type</code>), <code>0x014F p[1..=2]</code> (<code>tsr_mode</code>/<code>tsr_status</code>), and live guidance <code>owner</code>. <code>CmdSetHudNav</code>, <code>CmdSetHudBrightness</code> (<code>0x0133 [DD 60]</code>), <code>CmdClearHud</code> (<code>0x0130..0x0132</code>), and <code>Hud*</code> vehicle settings (<code>0x0133</code>) fail closed (<code>Unsupported</code>) when ADD HUD is absent (<code>HudTilt</code> strictly gated on WHUD <code>hud_type == 2</code>).</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.3 (0x0130..0x0132) in API Reference">Wire spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.15 (0x0020) &amp; §6.3 (0x0130..0x0132) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
         </div>
@@ -3344,7 +3359,7 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="cap-subgroup" data-cap-subgroup="stock-gap">
           <h3 class="cap-subhead">Known in Mazda&rsquo;s factory software &mdash; still decoding</h3>
           <div class="cap-grid">
-            <article class="cap-card" data-status="stock-gap" data-search="still decoding &amp; limits forward laser range &amp; niche frames known in stock, not yet decoded still decoding short-range forward city-safety laser target distance and closing rate, plus niche diagnostic and regional bus frames, are wire-documented in the atlas and queued for future ipc promotion. vehicle capabilities (`0x0018`), keyless (`0x0019`), body/lighting/wipers (`0x001a`), safety/bsm/tpms (`0x001b`), 6-zone parking sonar (`0x001c`), and calibrated imu/brake dynamics (`0x001d`) are promoted in `protocol_v1 §6.13–§6.14`. remaining car-mapped atlas entries in `vip_catalog.rs` (`310` entries, `0` unknown ids) — such as scbs nir laser target range (`0x010b`) and traffic sign recognition (`0x014f`) — remain queued (`#8`). car → os">
+            <article class="cap-card" data-status="stock-gap" data-search="still decoding &amp; limits forward laser range &amp; niche frames known in stock, not yet decoded still decoding short-range forward city-safety laser target distance and closing rate, plus niche diagnostic and regional bus frames, are wire-documented in the atlas and queued for future ipc promotion. vehicle capabilities (`0x0018`), keyless (`0x0019`), body/lighting/wipers (`0x001a`), safety/bsm/tpms (`0x001b`), 6-zone parking sonar (`0x001c`), calibrated imu/brake dynamics (`0x001d`), hud/tsr status (`0x0020`), and warning telltales (`0x0022`) are promoted in `protocol_v1 §6.13–§6.15`. remaining car-mapped atlas entries in `vip_catalog.rs` (`310` entries, `0` unknown ids) — such as scbs nir laser target range (`0x010b`) — remain queued (`#8`). car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-gap" title="Known in stock, not yet decoded"><span class="cap-dot" aria-hidden="true"></span>Still decoding</span>
                 <span class="cap-dir-chip" title="Read live from the car">Car → OS</span>
@@ -3354,7 +3369,7 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Vehicle capabilities (<code>0x0018</code>), keyless (<code>0x0019</code>), body/lighting/wipers (<code>0x001A</code>), safety/BSM/TPMS (<code>0x001B</code>), 6-zone parking sonar (<code>0x001C</code>), and calibrated IMU/brake dynamics (<code>0x001D</code>) are promoted in <code>PROTOCOL_V1 §6.13–§6.14</code>. Remaining car-mapped atlas entries in <code>vip_catalog.rs</code> (<code>310</code> entries, <code>0</code> unknown IDs) — such as SCBS NIR laser target range (<code>0x010B</code>) and Traffic Sign Recognition (<code>0x014F</code>) — remain queued (<code>#8</code>).</p>
+                  <p class="cap-tech-body">Vehicle capabilities (<code>0x0018</code>), keyless (<code>0x0019</code>), body/lighting/wipers (<code>0x001A</code>), safety/BSM/TPMS (<code>0x001B</code>), 6-zone parking sonar (<code>0x001C</code>), calibrated IMU/brake dynamics (<code>0x001D</code>), HUD/TSR status (<code>0x0020</code>), and warning telltales (<code>0x0022</code>) are promoted in <code>PROTOCOL_V1 §6.13–§6.15</code>. Remaining car-mapped atlas entries in <code>vip_catalog.rs</code> (<code>310</code> entries, <code>0</code> unknown IDs) — such as SCBS NIR laser target range (<code>0x010B</code>) — remain queued (<code>#8</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="https://github.com/aeharding/mzd-kit/issues/8" target="_blank" rel="noopener" title="Issue #8">Track #8 &rarr;</a>
               </div>
@@ -4289,7 +4304,9 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x001C</td><td><code>EvtParkingSensors</code> (<code>16 B</code>) &mdash; opt-in 6-zone parking sonar &amp; camera view status</td></tr>
                 <tr><td class="num">0x001D</td><td><code>EvtVehicleDynamics</code> (<code>24 B</code>) &mdash; opt-in &lt;= 20 Hz calibrated yaw rate, G-forces &amp; brake pressure</td></tr>
                 <tr><td class="num">0x001E</td><td><code>EvtEnergyEconomy</code> (<code>48 B</code>) &mdash; opt-in i-ELOOP, fuel economy, i-stop &amp; cylinder telemetry</td></tr>
+                <tr><td class="num">0x0020</td><td><code>EvtHudStatus</code> (<code>12 B</code>) &mdash; opt-in ADD HUD equipment, type, active, owner &amp; TSR status</td></tr>
                 <tr><td class="num">0x0021</td><td><code>EvtMaintenance</code> (<code>24 B</code>) &mdash; opt-in oil life %, oil level, wrench &amp; engine config</td></tr>
+                <tr><td class="num">0x0022</td><td><code>EvtVehicleWarnings</code> (<code>24 B</code>) &mdash; opt-in read-only vehicle warning telltales across 5 VIP sources</td></tr>
                 <tr><td class="num">0x0025</td><td><code>EvtVehicleClock</code> (<code>16 B</code>) &mdash; opt-in BCM GlobalRealTime clock, IG-on timer &amp; power mode</td></tr>
                 <tr><td class="num">0x00FF</td><td><code>Ack</code> (<code>0 B</code>) &mdash; status, correlation id, PERSISTED &amp; opt DETAIL_TEXT</td></tr>
                 <!-- generated:site-hal-events:end -->
@@ -4483,7 +4500,7 @@ mzd-check live --run-dir /tmp/mzd-sim --test-sim-interlocks --require-healthy
 mzd-vm run -- mzd-check live --test-sim-interlocks
 
 <span class="c-com"># Pin mzd-kit-base &amp; pack a ~239 ms FAT32 Live-USB overlay (zero kernel compile)</span>
-mzd-pack lock --base mzd-kit-base.tar.zst --kit-version <span class="c-num">0.4.1</span> --out mzd-kit.lock
+mzd-pack lock --base mzd-kit-base.tar.zst --kit-version <span class="c-num">0.4.2</span> --out mzd-kit.lock
 mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb
 mzd-pack verify --dir dist/live-usb</pre>
           </div>

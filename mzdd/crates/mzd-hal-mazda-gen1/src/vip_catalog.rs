@@ -759,7 +759,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "ParkingAssistAndMaintSwitch",
-        summary: "10 B (mask=0x01, PID 0xFE01): EPB red telltale/disp, active bonnet, EVP, run-flat, & 360 camera view status p[7]/p[9] (EvtParkingSensors; cluster maint wrench is 0x0143)",
+        summary: "10 B (mask=0x01, PID 0xFE01): EPB red/malfunction, active bonnet, EVP, run-flat (EvtVehicleWarnings 0x0022), & 360 camera view status p[7]/p[9] (EvtParkingSensors 0x001C; cluster maint wrench is 0x0143)",
     },
     VipMsgEntry {
         msg_id: 0x0103,
@@ -799,7 +799,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "PcmWarningStatus1",
-        summary: "14 B (mask=0x01, PID 0xD916) PCM warning status 1: GlobalConfg (p[4]), OilPSol (p[5]), BrakeSwFail (p[8]), BmsWarn (p[10]), RegenBrkFail (p[11])",
+        summary: "14 B (mask=0x01, PID 0xD916) PCM warning status 1 (EvtVehicleWarnings 0x0022): GlobalConfg (p[4]), OilPSol (p[5]), BrakeSwFail (p[8]), BmsWarn (p[10]), RegenBrkFail (p[11])",
     },
     VipMsgEntry {
         msg_id: 0x0107,
@@ -1089,7 +1089,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecDispControlGroup1",
-        summary: "16 B (2B cont mask ff 3f) HEC display config: p[3..=6]=dist/temp units+actl, p[7]=avg_fuel_rst, p[8]=HUD_Height, p[9]=HUD_Equip, p[11..=12]=CmltAvlFuelE (0.01 L/100km), p[14]=HUD_VERSION, p[15]=HUD_Rotation",
+        summary: "16 B (2B cont mask ff 3f) HEC display config: p[3..=6]=dist/temp units+actl, p[7]=avg_fuel_rst, p[8]=HUD_Height, p[9]=HUD_Equip (EvtHudStatus 0x0020), p[11..=12]=CmltAvlFuelE (0.01 L/100km), p[14]=HUD_VERSION, p[15]=HUD_Rotation",
     },
     VipMsgEntry {
         msg_id: 0x0125,
@@ -1249,7 +1249,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecDispControlGroup2",
-        summary: "14 B (2B cont mask ff 1f, 12 slots) HEC display status: p[2..=9]=LDW/MRCC/FOW/DRS flags, p[10]=HUD_ACTIVE_B & p[11]=HUD_TYPE (0=mono,1=color,2=WHUD; EvtVehicleCapabilities), p[12]=IELOOPCHARGEWG, p[13]=AVGFUELUNITCNFG",
+        summary: "14 B (2B cont mask ff 1f, 12 slots) HEC display status: p[2..=9]=LDW/MRCC/FOW/DRS flags, p[10]=HUD_ACTIVE_B & p[11]=HUD_TYPE (0=mono,1=color,2=WHUD; EvtVehicleCapabilities & EvtHudStatus 0x0020), p[12]=IELOOPCHARGEWG, p[13]=AVGFUELUNITCNFG",
     },
     VipMsgEntry {
         msg_id: 0x0135,
@@ -1399,7 +1399,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "ParkingAssistAndMaintGroup2",
-        summary: "13 B (2B cont mask ff 0f, PID 0xFE57) p[3]=MntSwtch_B_Actl wrench, p[4..=10]=coolant/ice/fuel/TPMS/AWD warns, p[11]=i-DM avg score (0.1/LSB)",
+        summary: "13 B (2B cont mask ff 0f, PID 0xFE57) p[3]=MntSwtch_B_Actl wrench (EvtMaintenance), p[4..=10]=coolant/ice/fuel/TPMS/AWD warns (EvtVehicleWarnings 0x0022), p[11]=i-DM avg score (0.1/LSB)",
     },
     VipMsgEntry {
         msg_id: 0x0144,
@@ -1519,7 +1519,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "TsrTrafficSignControl",
-        summary: "3 B (CAN 0x35F, PID 0xDF1A) Traffic Sign Recognition: p[1]=TSR_Feature_Mode, p[2]=TSR_Feature_Status",
+        summary: "3 B (CAN 0x35F, PID 0xDF1A) Traffic Sign Recognition (EvtHudStatus 0x0020): p[1]=TSR_Feature_Mode, p[2]=TSR_Feature_Status",
     },
     VipMsgEntry {
         msg_id: 0x0150,
@@ -1569,7 +1569,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "PcmWarningStatus2",
-        summary: "16 B (mask=0x01) PCM warning status 2: p[7]=oil_dtr_warn, p[8]=oil_dtr_reset_echo, p[11]=oil_dtr_active",
+        summary: "16 B (mask=0x01) PCM warning status 2 (EvtVehicleWarnings 0x0022 + EvtMaintenance): 12 powertrain telltales (p[15] omitted), p[7]=oil_dtr_warn, p[8]=oil_dtr_reset_echo, p[11]=oil_dtr_active",
     },
     VipMsgEntry {
         msg_id: 0x0158,
@@ -1579,7 +1579,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "PowerTrainGroup2",
-        summary: "8 B (CAN 0x420[6..=7], mask=0x1F) powertrain warnings + hidden unmasked u16 LE p[6..=7]=10-bit AIR_AMB_ACTL (raw uncalibrated; VIP mask omits bit 5)",
+        summary: "8 B (CAN 0x420[6..=7], mask=0x1F) powertrain warnings p[1]=oil_level & p[3]=over_rev (EvtVehicleWarnings 0x0022; p[4]=coolant QF 0x03) + hidden u16 LE p[6..=7]=10-bit AIR_AMB_ACTL (raw uncalibrated; mask omits bit 5)",
     },
     VipMsgEntry {
         msg_id: 0x0159,

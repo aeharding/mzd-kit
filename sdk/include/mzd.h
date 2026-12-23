@@ -305,7 +305,9 @@ struct mzd_input_event {
 #define MZD_OP_EVT_PARKING_SENSORS      0x001Cu
 #define MZD_OP_EVT_VEHICLE_DYNAMICS     0x001Du
 #define MZD_OP_EVT_ENERGY_ECONOMY       0x001Eu
+#define MZD_OP_EVT_HUD_STATUS           0x0020u
 #define MZD_OP_EVT_MAINTENANCE          0x0021u
+#define MZD_OP_EVT_VEHICLE_WARNINGS     0x0022u
 #define MZD_OP_EVT_VEHICLE_CLOCK        0x0025u
 #define MZD_OP_ACK                    0x00FFu
 
@@ -380,6 +382,8 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_VEHICLE_CAPABILITIES 23u
 #define MZD_SIM_INJECT_PARKING_SENSORS      24u
 #define MZD_SIM_INJECT_VEHICLE_DYNAMICS     25u
+#define MZD_SIM_INJECT_HUD_STATUS           26u
+#define MZD_SIM_INJECT_VEHICLE_WARNINGS     27u
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -519,7 +523,7 @@ struct mzd_input_event {
 /* GuestReady capability bitmask (fail-safe default: 0) */
 #define MZD_GUEST_CAP_REVERSE_RENDER     (1u << 0) /* Guest owns Reverse rendering (zero interference) */
 #define MZD_GUEST_CAP_BOOT_UI            (1u << 1) /* Guest owns USB OS bundle prompt (zero interference) */
-#define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtKeylessAndDriver (0x0019), EvtBodyLightingWipers (0x001A), EvtSafetyAndAdas (0x001B), EvtEnergyEconomy (0x001E), EvtMaintenance (0x0021), & EvtVehicleClock (0x0025) */
+#define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtVehicleCapabilities (0x0018), EvtKeylessAndDriver (0x0019), EvtBodyLightingWipers (0x001A), EvtSafetyAndAdas (0x001B), EvtParkingSensors (0x001C), EvtVehicleDynamics (0x001D), EvtEnergyEconomy (0x001E), EvtHudStatus (0x0020), EvtMaintenance (0x0021), EvtVehicleWarnings (0x0022), & EvtVehicleClock (0x0025) */
 
 /* EvtYieldDrmMaster reasons */
 #define MZD_DRM_YIELD_REVERSE     1u
@@ -749,6 +753,56 @@ struct mzd_input_event {
 #define MZD_ISTOP_FLAG_LAMP_GREEN     (1u << 9)  /* 0x0108 (mask=0x01) payload[3] SISS_WarningLamp_G */
 #define MZD_ISTOP_FLAG_LAMP_AMBER     (1u << 10) /* 0x0108 (mask=0x01) payload[4] SISS_WarningLamp_R */
 #define MZD_ISTOP_FLAG_HEC_AVG_RESET  (1u << 11) /* 0x0124 payload[7] AvgFuelEco_Rst_HEC edge */
+
+/* EvtHudStatus (0x0020) presence bitmask, hardware type & owner sentinel */
+#define MZD_HUD_VALID_EQUIPPED        (1u << 0) /* 0x0124 p[9] HUD_Equip_B_Status */
+#define MZD_HUD_VALID_ACTIVE          (1u << 1) /* 0x0134 p[10] HUD_ACTIVE_B */
+#define MZD_HUD_VALID_TYPE            (1u << 2) /* 0x0134 p[11] MULTIDISPLD_HUD_TYPE (+ equipped) */
+#define MZD_HUD_VALID_TSR             (1u << 3) /* 0x014F p[1..=2] TSR_Feature_Mode / Status */
+#define MZD_HUD_VALID_OWNER           (1u << 4) /* mzdd-core arbitrated guidance owner */
+
+#define MZD_HUD_TYPE_NONE             0u        /* unequipped */
+#define MZD_HUD_TYPE_MONO_COMBINER    1u        /* 0x0134 p[11] == 0 (monochrome pop-up combiner) */
+#define MZD_HUD_TYPE_COLOR_COMBINER   2u        /* 0x0134 p[11] == 1 (color pop-up combiner) */
+#define MZD_HUD_TYPE_J78_WINDSHIELD   3u        /* 0x0134 p[11] == 2 (windshield WHUD) */
+#define MZD_HUD_OWNER_NONE            0xFFu     /* no active guidance owner */
+
+/* EvtVehicleWarnings (0x0022) source freshness bitmask & disjoint telltale bits */
+#define MZD_WARN_SRC_0157             (1u << 0) /* 0x0157 PCM warning status 2 (bits 0..=11) */
+#define MZD_WARN_SRC_0106             (1u << 1) /* 0x0106 PCM warning status 1 (bits 12..=16) */
+#define MZD_WARN_SRC_0143             (1u << 2) /* 0x0143 cluster warnings (bits 17..=21, coolant/TPMS raw) */
+#define MZD_WARN_SRC_0102             (1u << 3) /* 0x0102 EPB/bonnet/runflat (bits 22..=26, epb_disp_raw) */
+#define MZD_WARN_SRC_0158             (1u << 4) /* 0x0158 powertrain warnings (bits 27..=28) */
+
+#define MZD_WARN_MIL                  ((uint64_t)1u << 0)  /* 0x0157 p[1] == 1 || 2 */
+#define MZD_WARN_GLOWPLUG             ((uint64_t)1u << 1)  /* 0x0157 p[2] == 1 */
+#define MZD_WARN_BATTERY_CHARGING     ((uint64_t)1u << 2)  /* 0x0157 p[3] == 1 */
+#define MZD_WARN_FUEL_CAP_OFF         ((uint64_t)1u << 3)  /* 0x0157 p[4] == 1 */
+#define MZD_WARN_OIL_PRESSURE         ((uint64_t)1u << 4)  /* 0x0157 p[5] == 1 */
+#define MZD_WARN_FUEL_FILTER          ((uint64_t)1u << 5)  /* 0x0157 p[6] == 1 */
+#define MZD_WARN_OIL_DETERIORATE      ((uint64_t)1u << 6)  /* 0x0157 p[7] == 1 */
+#define MZD_WARN_DPF                  ((uint64_t)1u << 7)  /* 0x0157 p[9] == 1 */
+#define MZD_WARN_SEDIMENT             ((uint64_t)1u << 8)  /* 0x0157 p[10] == 1 */
+#define MZD_WARN_OIL_LEVEL            ((uint64_t)1u << 9)  /* 0x0157 p[12] == 1 || 2 */
+#define MZD_WARN_ETC                  ((uint64_t)1u << 10) /* 0x0157 p[13] == 1 || 2 */
+#define MZD_WARN_AFTER_RUN_COOL       ((uint64_t)1u << 11) /* 0x0157 p[14] == 1 */
+#define MZD_WARN_GLOBAL_CONFIG        ((uint64_t)1u << 12) /* 0x0106 p[4] == 1 */
+#define MZD_WARN_OIL_PSOL             ((uint64_t)1u << 13) /* 0x0106 p[5] == 1 */
+#define MZD_WARN_BRAKE_SW_FAIL        ((uint64_t)1u << 14) /* 0x0106 p[8] == 1 */
+#define MZD_WARN_BMS                  ((uint64_t)1u << 15) /* 0x0106 p[10] == 1 */
+#define MZD_WARN_REGEN_BRK_FAIL       ((uint64_t)1u << 16) /* 0x0106 p[11] == 1 */
+#define MZD_WARN_COOLANT_TEMP_HIGH    ((uint64_t)1u << 17) /* 0x0143 p[4] == 1 || 2 (3=cold blue lamp) */
+#define MZD_WARN_FREEZE_ICE           ((uint64_t)1u << 18) /* 0x0143 p[5] == 1 */
+#define MZD_WARN_LOW_FUEL             ((uint64_t)1u << 19) /* 0x0143 p[6] == 1 */
+#define MZD_WARN_TPMS                 ((uint64_t)1u << 20) /* 0x0143 p[8] in 1..=5 */
+#define MZD_WARN_AWD_4X4              ((uint64_t)1u << 21) /* 0x0143 p[10] != 0 && != 0xFF */
+#define MZD_WARN_EPB_RED              ((uint64_t)1u << 22) /* 0x0102 p[1] == 2 */
+#define MZD_WARN_EPB_MALFUNCTION      ((uint64_t)1u << 23) /* 0x0102 p[2] == 1 */
+#define MZD_WARN_ACTIVE_BONNET        ((uint64_t)1u << 24) /* 0x0102 p[3] == 3 */
+#define MZD_WARN_EVP_MALFUNCTION      ((uint64_t)1u << 25) /* 0x0102 p[4] == 1 || p[5] == 1 */
+#define MZD_WARN_RUNFLAT              ((uint64_t)1u << 26) /* 0x0102 p[6] == 1 */
+#define MZD_WARN_OIL_LEVEL_PT         ((uint64_t)1u << 27) /* 0x0158 p[1] == 1 */
+#define MZD_WARN_OVER_REV             ((uint64_t)1u << 28) /* 0x0158 p[3] == 1 */
 
 /* EvtMaintenance (0x0021) presence bitmask (`valid_mask`) */
 #define MZD_MAINT_VALID_OIL_DTR_PCT         (1u << 0)
@@ -1141,6 +1195,17 @@ struct mzd_evt_vehicle_dynamics {
     uint8_t  lat_accel_qf;       /* 23     0x0169 p[1] QF (3=valid) */
 };
 
+struct mzd_evt_hud_status {
+    uint32_t valid_mask;   /*  0..4  MZD_HUD_VALID_* */
+    uint8_t  equipped;     /*  4     0 or 1 (0x0124 p[9] HUD_Equip_B_Status) */
+    uint8_t  active;       /*  5     0 or 1 (0x0134 p[10] HUD_ACTIVE_B) */
+    uint8_t  hud_type;     /*  6     MZD_HUD_TYPE_* (0=None, 1=Mono, 2=Color, 3=J78) */
+    uint8_t  owner;        /*  7     MZD_HUD_SRC_* (0..=2) or MZD_HUD_OWNER_NONE (0xFF) */
+    uint8_t  tsr_status;   /*  8     0x014F p[2] TSR_Feature_Status */
+    uint8_t  tsr_mode;     /*  9     0x014F p[1] TSR_Feature_Mode */
+    uint8_t  _reserved[2]; /* 10..12 zero-filled */
+};
+
 struct mzd_evt_maintenance {
     uint32_t valid_mask;                  /*  0..4  MZD_MAINT_VALID_* */
     uint8_t  oil_deterioration_pct;       /*  4     oil life remaining 0..=100 (100=fresh, 0=due; 10*(raw-1) for raw 1..=11), 0xFF SNA */
@@ -1153,6 +1218,15 @@ struct mzd_evt_maintenance {
     uint8_t  fuel_type;                   /* 11     0x0121 b0 FuelType_Delivery */
     uint8_t  ols_variant;                 /* 12     0x0121 b1 OLS_Monitor_Variants */
     uint8_t  _reserved[11];               /* 13..24 zero-filled */
+};
+
+struct mzd_evt_vehicle_warnings {
+    uint64_t warning_bits_lo;  /*  0..8  MZD_WARN_* bitmask (disjoint per MZD_WARN_SRC_*) */
+    uint32_t valid_mask;       /*  8..12 MZD_WARN_SRC_* source frame freshness bitmask */
+    uint8_t  tpms_state_raw;   /* 12     0x0143 p[8] TPMS_State (valid iff WARN_SRC_0143) */
+    uint8_t  coolant_warn_raw; /* 13     0x0143 p[4] EngCInt_Wrn_D_Rq (1=red, 2=flash, 3=cold blue) */
+    uint8_t  epb_disp_raw;     /* 14     0x0102 p[2] EPB_Disp_Sts (valid iff WARN_SRC_0102) */
+    uint8_t  _reserved[9];     /* 15..24 zero-filled */
 };
 
 struct mzd_evt_vehicle_clock {
@@ -1502,11 +1576,28 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, dcdc_out_u_rq) == 41, 
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, dcdc_soc_chrg_over_u_rq) == 42, "eem dcdc_soc_chrg_over_u_rq offset must be 42");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, regen_ctl_stat) == 43, "eem regen_ctl_stat offset must be 43");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, _reserved) == 44, "eem _reserved offset must be 44");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_hud_status) == 12, "mzd_evt_hud_status must be 12 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_hud_status) == 4, "mzd_evt_hud_status align must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hud_status, equipped) == 4, "hud equipped offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hud_status, active) == 5, "hud active offset must be 5");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hud_status, hud_type) == 6, "hud hud_type offset must be 6");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hud_status, owner) == 7, "hud owner offset must be 7");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hud_status, tsr_status) == 8, "hud tsr_status offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hud_status, tsr_mode) == 9, "hud tsr_mode offset must be 9");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hud_status, _reserved) == 10, "hud _reserved offset must be 10");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_maintenance) == 24, "mzd_evt_maintenance must be 24 bytes");
 MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_maintenance) == 4, "mzd_evt_maintenance align must be 4");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_maintenance, oil_deterioration_pct) == 4, "maint oil_deterioration_pct offset must be 4");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_maintenance, ols_variant) == 12, "maint ols_variant offset must be 12");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_maintenance, _reserved) == 13, "maint _reserved offset must be 13");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_vehicle_warnings) == 24, "mzd_evt_vehicle_warnings must be 24 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_vehicle_warnings) == 8, "mzd_evt_vehicle_warnings align must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_warnings, warning_bits_lo) == 0, "warn warning_bits_lo offset must be 0");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_warnings, valid_mask) == 8, "warn valid_mask offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_warnings, tpms_state_raw) == 12, "warn tpms_state_raw offset must be 12");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_warnings, coolant_warn_raw) == 13, "warn coolant_warn_raw offset must be 13");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_warnings, epb_disp_raw) == 14, "warn epb_disp_raw offset must be 14");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_warnings, _reserved) == 15, "warn _reserved offset must be 15");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_vehicle_clock) == 16, "mzd_evt_vehicle_clock must be 16 bytes");
 MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_vehicle_clock) == 8, "mzd_evt_vehicle_clock align must be 8");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_clock, observed_mono_ms) == 0, "vc observed_mono_ms offset must be 0");

@@ -12,7 +12,7 @@ Every API signature below the cookbook is **mechanically extracted from Rust sou
 
 - `MZD_OP_EVT_*` / `MZD_OP_CMD_*` → `HalEvent::*` / `HalCommand::*` (inside `HalFrame::Event` / `HalFrame::Command`)
 - `MZD_FLAG_*` → `MzdFlags::*` (plus typed helpers on `MzdStateShm`: `is_reverse()`, `is_drm_failover()`, `is_night_mode()`, `is_muted()`, `is_bose_amp()`, `is_acc_on()`, `is_guest_ready()`, etc.)
-- `MZD_EEM_VALID_*`, `MZD_DCDC_FLAG_*`, `MZD_ISTOP_FLAG_*`, `MZD_MAINT_VALID_*`, `MZD_MAINT_ACTION_*`, `MZD_PT_VALID_*`, `MZD_GNSS_VALID_*`, `MZD_VEH_CAP_*`, `MZD_KEYLESS_*`, `MZD_KEY_FLAG_*`, `MZD_BODY_VALID_*`, `MZD_DOOR_AJAR_*`, `MZD_SAFETY_VALID_*`, `MZD_PARKING_*`, `MZD_DYNAMICS_*`, `MZD_VEHICLE_CLOCK_*`, `MZD_GUEST_CAP_*` → identical names without the `MZD_` prefix, re-exported at the `mzd_protocol` crate root.
+- `MZD_EEM_VALID_*`, `MZD_DCDC_FLAG_*`, `MZD_ISTOP_FLAG_*`, `MZD_MAINT_VALID_*`, `MZD_MAINT_ACTION_*`, `MZD_PT_VALID_*`, `MZD_GNSS_VALID_*`, `MZD_VEH_CAP_*`, `MZD_KEYLESS_*`, `MZD_KEY_FLAG_*`, `MZD_BODY_VALID_*`, `MZD_DOOR_AJAR_*`, `MZD_SAFETY_VALID_*`, `MZD_PARKING_*`, `MZD_DYNAMICS_*`, `MZD_HUD_*`, `MZD_WARN_*`, `MZD_VEHICLE_CLOCK_*`, `MZD_GUEST_CAP_*` → identical names without the `MZD_` prefix, re-exported at the `mzd_protocol` crate root.
 - `MZD_VEH_SETTING_*` → `VehicleSettingKey::*` (use `discrete_values()` & `step_value()` so rotary/button stepping always stays within Mazda's valid LUT/bounds).
 - **Important maintenance semantics:** `MaintenanceEvent::oil_deterioration_pct` reports **oil life remaining** (`100` = fresh oil after reset, `0` = oil change due, `0xFF` = SNA). Always prefer `oil_life_pct()`, `is_oil_warning_active()`, and `is_wrench_active()`.
 - Both `HalClient` and `InputClient` implement `std::os::unix::io::AsRawFd` and `.set_nonblocking(bool)` for unified `poll(2)` / `epoll(7)` event loops alongside `GlDisplay::drm_fd()`.
@@ -702,6 +702,61 @@ pub const DYNAMICS_VALID_BRAKE_PRESSURE: u32 = 1 << 2;
 pub const DYNAMICS_VALID_LAT_ACCEL: u32 = 1 << 3;
 /// Sentinel value (`i16::MIN == -32768`) used in calibrated [`VehicleDynamicsEvent`] fields
 pub const DYNAMICS_INVALID_I16: i16 = i16::MIN;
+/// Presence bitmask bits for [`HudStatusEvent::valid_mask`] (`MZD_HUD_VALID_*` in `sdk/include/mzd.h`).
+pub const HUD_VALID_EQUIPPED: u32 = 1 << 0;
+pub const HUD_VALID_ACTIVE: u32 = 1 << 1;
+pub const HUD_VALID_TYPE: u32 = 1 << 2;
+pub const HUD_VALID_TSR: u32 = 1 << 3;
+pub const HUD_VALID_OWNER: u32 = 1 << 4;
+/// Normalized Active Driving Display (HUD) hardware type values for [`HudStatusEvent::hud_type`]
+pub const HUD_TYPE_NONE: u8 = 0;
+pub const HUD_TYPE_MONO_COMBINER: u8 = 1;
+pub const HUD_TYPE_COLOR_COMBINER: u8 = 2;
+pub const HUD_TYPE_J78_WINDSHIELD: u8 = 3;
+/// Sentinel value for [`HudStatusEvent::owner`] when no guidance source holds HUD ownership.
+pub const HUD_OWNER_NONE: u8 = 0xFF;
+/// Source frame freshness bits for [`VehicleWarningsEvent::valid_mask`] (`MZD_WARN_SRC_*`).
+pub const WARN_SRC_0157: u32 = 1 << 0;
+pub const WARN_SRC_0106: u32 = 1 << 1;
+pub const WARN_SRC_0143: u32 = 1 << 2;
+pub const WARN_SRC_0102: u32 = 1 << 3;
+pub const WARN_SRC_0158: u32 = 1 << 4;
+/// Verified read-only telltale bits for [`VehicleWarningsEvent::warning_bits_lo`] (`MZD_WARN_*`).
+pub const WARN_MIL: u64 = 1 << 0;
+pub const WARN_GLOWPLUG: u64 = 1 << 1;
+pub const WARN_BATTERY_CHARGING: u64 = 1 << 2;
+pub const WARN_FUEL_CAP_OFF: u64 = 1 << 3;
+pub const WARN_OIL_PRESSURE: u64 = 1 << 4;
+pub const WARN_FUEL_FILTER: u64 = 1 << 5;
+pub const WARN_OIL_DETERIORATE: u64 = 1 << 6;
+pub const WARN_DPF: u64 = 1 << 7;
+pub const WARN_SEDIMENT: u64 = 1 << 8;
+pub const WARN_OIL_LEVEL: u64 = 1 << 9;
+pub const WARN_ETC: u64 = 1 << 10;
+pub const WARN_AFTER_RUN_COOL: u64 = 1 << 11;
+pub const WARN_GLOBAL_CONFIG: u64 = 1 << 12;
+pub const WARN_OIL_PSOL: u64 = 1 << 13;
+pub const WARN_BRAKE_SW_FAIL: u64 = 1 << 14;
+pub const WARN_BMS: u64 = 1 << 15;
+pub const WARN_REGEN_BRK_FAIL: u64 = 1 << 16;
+pub const WARN_COOLANT_TEMP_HIGH: u64 = 1 << 17;
+pub const WARN_FREEZE_ICE: u64 = 1 << 18;
+pub const WARN_LOW_FUEL: u64 = 1 << 19;
+pub const WARN_TPMS: u64 = 1 << 20;
+pub const WARN_AWD_4X4: u64 = 1 << 21;
+pub const WARN_EPB_RED: u64 = 1 << 22;
+pub const WARN_EPB_MALFUNCTION: u64 = 1 << 23;
+pub const WARN_ACTIVE_BONNET: u64 = 1 << 24;
+pub const WARN_EVP_MALFUNCTION: u64 = 1 << 25;
+pub const WARN_RUNFLAT: u64 = 1 << 26;
+pub const WARN_OIL_LEVEL_PT: u64 = 1 << 27;
+pub const WARN_OVER_REV: u64 = 1 << 28;
+/// Pairwise-disjoint warning bit masks owned by each VIP source frame (`WARN_SRC_*`).
+pub const WARN_BITS_MASK_0157: u64;
+pub const WARN_BITS_MASK_0106: u64;
+pub const WARN_BITS_MASK_0143: u64;
+pub const WARN_BITS_MASK_0102: u64;
+pub const WARN_BITS_MASK_0158: u64 = WARN_OIL_LEVEL_PT | WARN_OVER_REV;
 /// Presence bitmask bits for [`MaintenanceEvent`] (`MZD_MAINT_VALID_*` in `sdk/include/mzd.h`).
 pub const MAINT_VALID_OIL_DTR_PCT: u32 = 1 << 0;
 pub const MAINT_VALID_OIL_DTR_WARN: u32 = 1 << 1;
@@ -800,7 +855,9 @@ pub enum HalOpcode {
     EvtParkingSensors = 0x001C,
     EvtVehicleDynamics = 0x001D,
     EvtEnergyEconomy = 0x001E,
+    EvtHudStatus = 0x0020,
     EvtMaintenance = 0x0021,
+    EvtVehicleWarnings = 0x0022,
     EvtVehicleClock = 0x0025,
     Ack = 0x00FF,
     CmdSetVolume = 0x0100,
@@ -1848,6 +1905,73 @@ impl VehicleDynamicsEvent {
 }
 ```
 
+#### `HudStatusEvent` (struct)
+
+```rust
+/// Normalized Active Driving Display (ADD HUD) equipment, hardware type, Traffic Sign Recognition
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudStatusEvent {
+    pub valid_mask: u32,
+    pub equipped: u8,
+    pub active: u8,
+    pub hud_type: u8,
+    pub owner: u8,
+    pub tsr_status: u8,
+    pub tsr_mode: u8,
+}
+// impl Default for HudStatusEvent
+
+impl HudStatusEvent {
+    pub const fn is_empty(&self) -> bool;
+    pub const fn has_valid(&self, bit: u32) -> bool;
+    /// Map a raw `0x0134 p[11]` `MULTIDISPLD_HUD_TYPE` wire byte (`0..=2`) to [`HUD_TYPE_MONO_COMBINER`]..=[`HUD_TYPE_J78_WINDSHIELD`], failing closed on SNA or unknown values.
+    pub const fn map_wire_hud_type(raw: u8) -> Option<u8>;
+    pub const fn is_equipped(&self) -> Option<bool>;
+    pub const fn is_active(&self) -> Option<bool>;
+    /// Validated normalized HUD hardware type (`HUD_TYPE_NONE..=HUD_TYPE_J78_WINDSHIELD`).
+    pub const fn hud_type(&self) -> Option<u8>;
+    /// Current Layer-1 arbitrated guidance owner (`None` when unowned or unobserved).
+    pub fn guidance_owner(&self) -> Option<HudGuidanceSource>;
+    /// Validated Traffic Sign Recognition `(tsr_mode, tsr_status)` pair from `0x014F`, rejecting `0xFF` SNA.
+    pub const fn tsr(&self) -> Option<(u8, u8)>;
+    /// Merge all fields covered by `delta.valid_mask` into `self` without clobbering unrelated
+    pub fn merge_from(&mut self, delta: &Self);
+}
+```
+
+#### `VehicleWarningsEvent` (struct)
+
+```rust
+/// Normalized read-only vehicle telltale and warning aggregation snapshot
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleWarningsEvent {
+    pub warning_bits_lo: u64,
+    pub valid_mask: u32,
+    pub tpms_state_raw: u8,
+    pub coolant_warn_raw: u8,
+    pub epb_disp_raw: u8,
+}
+
+impl VehicleWarningsEvent {
+    pub const fn is_empty(&self) -> bool;
+    pub const fn has_source(&self, src_bit: u32) -> bool;
+    /// Mask of currently active warning bits gated strictly to observed sources in `valid_mask`.
+    pub const fn active_warning_bits(&self) -> u64;
+    /// True when every bit in `warn_bits` (non-zero) is active and its owning VIP source is valid.
+    pub const fn has_warning(&self, warn_bits: u64) -> bool;
+    /// True when at least one validated warning telltale is currently active.
+    pub const fn any_warning_active(&self) -> bool;
+    /// Count of currently active validated warning telltales.
+    pub const fn active_warning_count(&self) -> u32;
+    /// True when `0x0143 p[4]` (`EngCInt_Wrn_D_Rq`) reports the blue cold-coolant indicator (`3`).
+    pub const fn is_coolant_cold(&self) -> bool;
+    /// True when `0x0143 p[4]` reports red solid (`1`) or red flashing (`2`) coolant overheat.
+    pub const fn is_coolant_overheat(&self) -> bool;
+    /// Merge all source groups covered by `delta.valid_mask` into `self` without clobbering
+    pub fn merge_from(&mut self, delta: &Self);
+}
+```
+
 #### `MaintenanceEvent` (struct)
 
 ```rust
@@ -1995,7 +2119,9 @@ pub enum HalEvent {
     ParkingSensors(ParkingSensorsEvent),
     VehicleDynamics(VehicleDynamicsEvent),
     EnergyEconomy(EnergyEconomyEvent),
+    HudStatus(HudStatusEvent),
     Maintenance(MaintenanceEvent),
+    VehicleWarnings(VehicleWarningsEvent),
     VehicleClock(VehicleClockEvent),
 }
 
@@ -2036,6 +2162,8 @@ pub enum SimInject {
     VehicleCapabilities(VehicleCapabilitiesEvent),
     ParkingSensors(ParkingSensorsEvent),
     VehicleDynamics(VehicleDynamicsEvent),
+    HudStatus(HudStatusEvent),
+    VehicleWarnings(VehicleWarningsEvent),
 }
 ```
 
@@ -2809,6 +2937,7 @@ pub enum CapabilityId {
     TelemetrySafetyAndAdas,
     TelemetryParkingSensors,
     TelemetryVehicleDynamics,
+    TelemetryVehicleWarnings,
     TelemetryUnmappedVipFrames,
     TelemetryWallClockAndGpsUtc,
     TelemetryCanMaintenanceReset,

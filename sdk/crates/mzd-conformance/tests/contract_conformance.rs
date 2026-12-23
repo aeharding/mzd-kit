@@ -14,37 +14,43 @@
 
 use mzd_hal_mazda_gen1::vip::{
     encode_can_day_mode, VipFrame, VipLinkState, VipMessage, MSG_ALL_BUTTONS_RELEASED,
-    MSG_AMP_STATUS_1, MSG_BSM_BLIND_SPOT_STATUS, MSG_CAN_DAY_MODE, MSG_COMMANDER_ROTARY_CCW,
-    MSG_COMMANDER_ROTARY_CW, MSG_ENGINE_VEHICLE_THROTTLE, MSG_EPAS_CONTROL,
-    MSG_GATEWAY_INFORMATION_1, MSG_GCC_TELEMETRY, MSG_HEC_DISP_STATUS, MSG_HEC_MULTI_SWITCH_FUEL,
-    MSG_KEYLESS_CONTROL_STATUS, MSG_PARKING_ASSISTANCE, MSG_PARKING_SENSOR_INFO,
-    MSG_POWERTRAIN_DATA, MSG_POWER_MODE, MSG_PT_BMS_INFO, MSG_RCM_AIRBAG_SEATBELT_STATUS,
-    MSG_SMART_KEYLESS_KEY_ID, MSG_SYS_HELLO, MSG_SYS_POWER_STATE, MSG_TPMS_LAMP_CONTROL,
-    MSG_VOLUME_ROTARY_CCW, MSG_VOLUME_ROTARY_CW, MSG_WIPER_LIGHTS_TURN_STATUS,
-    MSG_YAW_RATE_BRAKE_CONTROL, STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
+    MSG_AMP_STATUS_1, MSG_BSM_BLIND_SPOT_STATUS, MSG_CAN_DAY_MODE, MSG_CLUSTER_WARNINGS,
+    MSG_COMMANDER_ROTARY_CCW, MSG_COMMANDER_ROTARY_CW, MSG_ENGINE_VEHICLE_THROTTLE,
+    MSG_EPAS_CONTROL, MSG_GATEWAY_INFORMATION_1, MSG_GCC_TELEMETRY, MSG_HEC_DISP_CONFIG,
+    MSG_HEC_DISP_STATUS, MSG_HEC_MULTI_SWITCH_FUEL, MSG_KEYLESS_CONTROL_STATUS,
+    MSG_PARKING_ASSISTANCE, MSG_PARKING_SENSOR_INFO, MSG_PCM_WARNING_STATUS_1,
+    MSG_PCM_WARNING_STATUS_2, MSG_POWERTRAIN_DATA, MSG_POWERTRAIN_WARNINGS, MSG_POWER_MODE,
+    MSG_PT_BMS_INFO, MSG_RCM_AIRBAG_SEATBELT_STATUS, MSG_SMART_KEYLESS_KEY_ID, MSG_SYS_HELLO,
+    MSG_SYS_POWER_STATE, MSG_TPMS_LAMP_CONTROL, MSG_TSR_CONTROL, MSG_VOLUME_ROTARY_CCW,
+    MSG_VOLUME_ROTARY_CW, MSG_WIPER_LIGHTS_TURN_STATUS, MSG_YAW_RATE_BRAKE_CONTROL,
+    STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
 };
 use mzd_protocol::{
     endpoint_path, AckStatus, AudioEqParam, AudioStream, BodyLightingWipersEvent, CarKey,
     DrmYieldReason, GnssFixObservation, GnssFixQuality, HalAck, HalClient, HalCommand, HalEvent,
-    HalFlags, HalFrame, HalHello, HalOpcode, IgnitionState, InputClient, InputKind, InputPhase,
-    KeylessDriverEvent, MzdFlags, MzdHalHdr, MzdInputEvent, NightModePolicy, ParkingSensorsEvent,
-    PowerPhase, PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, SafetyAdasEvent,
-    ShutdownReason, SimInject, StateShmReader, TimeObservation, TimeSource, UsbBundleInfo,
-    UsbUpdateMode, VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent, VehicleGear,
-    VehicleRegion, VolumeEventOrigin, VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
+    HalFlags, HalFrame, HalHello, HalOpcode, HudGuidanceSource, HudStatusEvent, IgnitionState,
+    InputClient, InputKind, InputPhase, KeylessDriverEvent, MzdFlags, MzdHalHdr, MzdInputEvent,
+    NightModePolicy, ParkingSensorsEvent, PowerPhase, PowertrainTelemetry, RadioBand,
+    ReverseSource, RotaryId, SafetyAdasEvent, ShutdownReason, SimInject, StateShmReader,
+    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleCapabilitiesEvent,
+    VehicleClockEvent, VehicleDynamicsEvent, VehicleGear, VehicleRegion, VehicleWarningsEvent,
+    VolumeEventOrigin, VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
     BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
     BOOT_PROMPT_YIELD_TIMEOUT_MS, DOOR_AJAR_PASSENGER, DRM_YIELD_TIMEOUT_MS,
     DYNAMICS_VALID_BRAKE_PRESSURE, DYNAMICS_VALID_LAT_ACCEL, DYNAMICS_VALID_LONG_ACCEL,
     DYNAMICS_VALID_YAW, EXT_LAMP_HIGH_BEAM, EXT_LAMP_STOP, GUEST_CAP_BOOT_UI,
     GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, HAL_SOCK_FILE,
-    HEALTHY_FILE, INPUT_SOCK_FILE, KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN,
-    OCCUPANT_BUCKLE_DRIVER, PARKING_STATUS_ACTIVE, PARKING_STATUS_DISP_REQ,
-    PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, SAFETY_VALID_BSM, SAFETY_VALID_RCM,
-    SAFETY_VALID_TPMS, STATE_SHM_FILE, VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
-    VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF07, VEH_CAP_BLK_BF10, VEH_CAP_BLK_C103,
-    VEH_CAP_BLK_C104, VEH_CAP_BLK_HEC_0134, VEH_CAP_BLK_WIPER_0101, VEH_CAP_FEAT_AUTO_LIGHT_OFF,
-    VEH_CAP_FEAT_BOSE, VEH_CAP_FEAT_BSM, VEH_CAP_FEAT_HUD_ACTIVE, VEH_CAP_FEAT_IELOOP,
-    VEH_CAP_FEAT_LHD,
+    HEALTHY_FILE, HUD_OWNER_NONE, HUD_TYPE_COLOR_COMBINER, HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED,
+    HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE, INPUT_SOCK_FILE, KEYLESS_VALID_START_KEY,
+    KEYLESS_VALID_STATUS, KEY_FLAG_GREEN, OCCUPANT_BUCKLE_DRIVER, PARKING_STATUS_ACTIVE,
+    PARKING_STATUS_DISP_REQ, PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, SAFETY_VALID_BSM,
+    SAFETY_VALID_RCM, SAFETY_VALID_TPMS, STATE_SHM_FILE, VEHICLE_CLOCK_FLAG_HAS_GRT,
+    VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF07,
+    VEH_CAP_BLK_BF10, VEH_CAP_BLK_C103, VEH_CAP_BLK_C104, VEH_CAP_BLK_HEC_0134,
+    VEH_CAP_BLK_WIPER_0101, VEH_CAP_FEAT_AUTO_LIGHT_OFF, VEH_CAP_FEAT_BOSE, VEH_CAP_FEAT_BSM,
+    VEH_CAP_FEAT_HUD_ACTIVE, VEH_CAP_FEAT_IELOOP, VEH_CAP_FEAT_LHD, WARN_BMS, WARN_EPB_MALFUNCTION,
+    WARN_LOW_FUEL, WARN_MIL, WARN_OVER_REV, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143,
+    WARN_SRC_0157, WARN_SRC_0158, WARN_TPMS,
 };
 use mzd_vm::sim_server::SimServerHandle;
 use mzdd_core::bus::HwBusEvent;
@@ -130,6 +136,8 @@ enum CarStimulus {
     VehicleCapabilitiesTrim,
     ParkingSensorsZoneAlert,
     VehicleDynamicsTurnAndBrake,
+    HudStatusAndTsr,
+    VehicleWarningsMultiSource,
 }
 
 trait ConformanceBackend {
@@ -692,6 +700,62 @@ impl ConformanceBackend for RealMzddBackend {
                     VipMessage::new(MSG_PT_BMS_INFO, &[0x02, 0x03, 0x4e, 0x0f]).encode(),
                 ));
             }
+            CarStimulus::HudStatusAndTsr => {
+                // Real 0x0124 (hud_equipped=1) + 0x0134 (hud_active=1, raw type=1 -> ColorCombiner)
+                // + 0x014F (tsr_mode=2, tsr_status=1).
+                for (msg_id, payload) in [
+                    (
+                        MSG_HEC_DISP_CONFIG,
+                        &[
+                            0xff, 0x3f, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x0d, 0x01, 0x00, 0x19,
+                            0x03, 0x00, 0x01, 0x00,
+                        ][..],
+                    ),
+                    (
+                        MSG_HEC_DISP_STATUS,
+                        &[
+                            0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+                            0x00, 0x01,
+                        ][..],
+                    ),
+                    (MSG_TSR_CONTROL, &[0x01, 0x02, 0x01][..]),
+                ] {
+                    self.push_stim(TraceHwStim::VipWire(
+                        VipMessage::new(msg_id, payload).encode(),
+                    ));
+                }
+            }
+            CarStimulus::VehicleWarningsMultiSource => {
+                // All 5 VIP warning sources: 0x0157 (MIL + p[15]=1 suppressed), 0x0106 (BMS),
+                // 0x0143 (blue cold coolant p[4]=3 + low fuel + TPMS=2), 0x0102 (EPB fault),
+                // 0x0158 (over-rev + healthy p[4]=0x03 ignored).
+                for (msg_id, payload) in [
+                    (
+                        MSG_PCM_WARNING_STATUS_2,
+                        &[0x01, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][..],
+                    ),
+                    (
+                        MSG_PCM_WARNING_STATUS_1,
+                        &[0x01, 0x05, 0, 0, 0, 0, 0, 0x03, 0, 0, 1, 0, 0x09, 0][..],
+                    ),
+                    (
+                        MSG_CLUSTER_WARNINGS,
+                        &[0xff, 0x0f, 0, 0, 3, 0, 1, 0, 2, 0, 0, 0, 0][..],
+                    ),
+                    (
+                        MSG_PARKING_ASSISTANCE,
+                        &[0x01, 0, 1, 0, 0, 0, 0, 0, 0, 0][..],
+                    ),
+                    (
+                        MSG_POWERTRAIN_WARNINGS,
+                        &[0x1f, 0, 0, 1, 0x03, 0, 0x10, 0x02][..],
+                    ),
+                ] {
+                    self.push_stim(TraceHwStim::VipWire(
+                        VipMessage::new(msg_id, payload).encode(),
+                    ));
+                }
+            }
         }
     }
 
@@ -1038,6 +1102,39 @@ impl ConformanceBackend for MzdVmBackend {
                     long_accel_qf: 3,
                     brake_pressure_qf: 3,
                     lat_accel_qf: 3,
+                }));
+            }
+            CarStimulus::HudStatusAndTsr => {
+                self.send_inject(SimInject::HudStatus(HudStatusEvent {
+                    valid_mask: HUD_VALID_EQUIPPED
+                        | HUD_VALID_ACTIVE
+                        | HUD_VALID_TYPE
+                        | HUD_VALID_TSR
+                        | HUD_VALID_OWNER,
+                    equipped: 1,
+                    active: 1,
+                    hud_type: HUD_TYPE_COLOR_COMBINER,
+                    owner: HUD_OWNER_NONE,
+                    tsr_mode: 2,
+                    tsr_status: 1,
+                }));
+            }
+            CarStimulus::VehicleWarningsMultiSource => {
+                self.send_inject(SimInject::VehicleWarnings(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0157
+                        | WARN_SRC_0106
+                        | WARN_SRC_0143
+                        | WARN_SRC_0102
+                        | WARN_SRC_0158,
+                    warning_bits_lo: WARN_MIL
+                        | WARN_BMS
+                        | WARN_LOW_FUEL
+                        | WARN_TPMS
+                        | WARN_EPB_MALFUNCTION
+                        | WARN_OVER_REV,
+                    coolant_warn_raw: 3,
+                    tpms_state_raw: 2,
+                    epb_disp_raw: 1,
                 }));
             }
         }
@@ -3192,6 +3289,184 @@ fn scenario_extended_capabilities_parking_dynamics_gating_and_replay<B: Conforma
 conformance_test!(
     extended_capabilities_parking_dynamics_gating_and_replay,
     scenario_extended_capabilities_parking_dynamics_gating_and_replay
+);
+
+/// Scenario 16: Additive read-only `EvtHudStatus` (`0x0020`) and `EvtVehicleWarnings` (`0x0022`)
+/// strictly gated on `GUEST_CAP_EXTENDED_TELEMETRY`: legacy clients never receive them; opted-in
+/// clients receive live HUD type/TSR/owner transitions + 5-source warning aggregation (with cold
+/// blue coolant distinct from overheat) AND latched pre-`Ack::Ok` replay on `CmdGuestReady`.
+fn scenario_extended_hud_status_and_vehicle_warnings_gating_and_replay<B: ConformanceBackend>(
+    b: &mut B,
+) {
+    let ctx = b.name();
+
+    // 1. Legacy client (no GUEST_CAP_EXTENDED_TELEMETRY) must never receive 0x0020 or 0x0022.
+    let (mut legacy, _, legacy_init) = connect_hal(b.run_dir());
+    assert!(
+        !legacy_init
+            .iter()
+            .any(|e| matches!(e, HalEvent::HudStatus(_) | HalEvent::VehicleWarnings(_))),
+        "[{ctx}] connect burst must never include 0x0020 / 0x0022"
+    );
+    let (_ack_leg, leg_events) = send_cmd_expect(
+        &mut legacy,
+        211,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(
+        !leg_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::HudStatus(_) | HalEvent::VehicleWarnings(_))),
+        "[{ctx}] legacy CmdGuestReady must never receive 0x0020 / 0x0022"
+    );
+
+    // 2. Opted-in client declares GUEST_CAP_EXTENDED_TELEMETRY.
+    let (mut opt_in, _, _) = connect_hal(b.run_dir());
+    let _ = send_cmd_expect(
+        &mut opt_in,
+        212,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    while matches!(opt_in.try_recv(), Ok(Some(_))) {}
+    while matches!(legacy.try_recv(), Ok(Some(_))) {}
+
+    // 3. Stimulate EvtHudStatus (0x0124 + 0x0134 + 0x014F) + HUD owner lifecycle!
+    b.stimulate(CarStimulus::HudStatusAndTsr);
+    let got_hud = recv_event_matching(&mut opt_in, Duration::from_secs(1), |ev| match ev {
+        HalEvent::HudStatus(h)
+            if h.is_equipped() == Some(true)
+                && h.is_active() == Some(true)
+                && h.hud_type() == Some(HUD_TYPE_COLOR_COMBINER)
+                && h.tsr() == Some((2, 1))
+                && h.owner == HUD_OWNER_NONE =>
+        {
+            Some(*h)
+        }
+        _ => None,
+    });
+    assert_eq!(got_hud.guidance_owner(), None, "[{ctx}]");
+
+    let _ = send_cmd_expect(
+        &mut opt_in,
+        213,
+        HalCommand::SetHudNav {
+            source: HudGuidanceSource::Carplay,
+            maneuver: "Left".into(),
+            distance_m: 150,
+            road: Some("Main St".into()),
+            speed_limit_kph: None,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    let _ = recv_event_matching(&mut opt_in, Duration::from_secs(1), |ev| match ev {
+        HalEvent::HudStatus(h) if h.guidance_owner() == Some(HudGuidanceSource::Carplay) => {
+            Some(*h)
+        }
+        _ => None,
+    });
+    let _ = send_cmd_expect(
+        &mut opt_in,
+        214,
+        HalCommand::ClearHud {
+            source: HudGuidanceSource::Carplay,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    let _ = recv_event_matching(&mut opt_in, Duration::from_secs(1), |ev| match ev {
+        HalEvent::HudStatus(h) if h.owner == HUD_OWNER_NONE => Some(*h),
+        _ => None,
+    });
+
+    // 4. Stimulate EvtVehicleWarnings across all 5 VIP sources!
+    let expected_bits =
+        WARN_MIL | WARN_BMS | WARN_LOW_FUEL | WARN_TPMS | WARN_EPB_MALFUNCTION | WARN_OVER_REV;
+    let all_srcs = WARN_SRC_0157 | WARN_SRC_0106 | WARN_SRC_0143 | WARN_SRC_0102 | WARN_SRC_0158;
+    b.stimulate(CarStimulus::VehicleWarningsMultiSource);
+    let got_warn = recv_event_matching(&mut opt_in, Duration::from_secs(1), |ev| match ev {
+        HalEvent::VehicleWarnings(w)
+            if w.valid_mask == all_srcs
+                && w.active_warning_bits() == expected_bits
+                && w.is_coolant_cold()
+                && !w.is_coolant_overheat()
+                && w.tpms_state_raw == 2
+                && w.epb_disp_raw == 1 =>
+        {
+            Some(*w)
+        }
+        _ => None,
+    });
+    assert_eq!(got_warn.active_warning_count(), 6, "[{ctx}]");
+
+    // Verify legacy client received ZERO 0x0020 or 0x0022 events!
+    thread::sleep(Duration::from_millis(30));
+    while let Ok(Some(frame)) = legacy.try_recv() {
+        assert!(
+            !matches!(
+                frame,
+                HalFrame::Event(HalEvent::HudStatus(_) | HalEvent::VehicleWarnings(_))
+            ),
+            "[{ctx}] legacy client must NEVER receive 0x0020 / 0x0022: {frame:?}"
+        );
+    }
+
+    // 5. Late-connecting opted-in client receives BOTH latched snapshots strictly BEFORE Ack::Ok!
+    let (mut late, _, _) = connect_hal(b.run_dir());
+    late.send_cmd(
+        215,
+        true,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_EXTENDED_TELEMETRY,
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let (mut saw_hud, mut saw_warn, mut saw_ack) = (false, false, false);
+    while Instant::now() < deadline && !(saw_hud && saw_warn && saw_ack) {
+        match late.try_recv() {
+            Ok(Some(HalFrame::Event(HalEvent::HudStatus(h)))) => {
+                assert!(!saw_ack, "[{ctx}] HudStatus replay must precede Ack::Ok");
+                assert_eq!(h.hud_type(), Some(HUD_TYPE_COLOR_COMBINER), "[{ctx}]");
+                assert_eq!(h.tsr(), Some((2, 1)), "[{ctx}]");
+                assert_eq!(h.owner, HUD_OWNER_NONE, "[{ctx}]");
+                saw_hud = true;
+            }
+            Ok(Some(HalFrame::Event(HalEvent::VehicleWarnings(w)))) => {
+                assert!(
+                    !saw_ack,
+                    "[{ctx}] VehicleWarnings replay must precede Ack::Ok"
+                );
+                assert_eq!(w.active_warning_bits(), expected_bits, "[{ctx}]");
+                assert!(w.is_coolant_cold(), "[{ctx}]");
+                saw_warn = true;
+            }
+            Ok(Some(HalFrame::Ack { id: 215, ack })) => {
+                assert_eq!(ack.status, AckStatus::Ok, "[{ctx}]");
+                saw_ack = true;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("[{ctx}] late opt-in recv failed: {e}"),
+        }
+    }
+    assert!(
+        saw_hud && saw_warn && saw_ack,
+        "[{ctx}] late opted-in client missing latched replay: hud={saw_hud} warn={saw_warn} ack={saw_ack}"
+    );
+}
+
+conformance_test!(
+    extended_hud_status_and_vehicle_warnings_gating_and_replay,
+    scenario_extended_hud_status_and_vehicle_warnings_gating_and_replay
 );
 
 /// Scenario 12: Additive `CmdEnterBootMenu` (`0x0169`) fails closed when moving or in Reverse and

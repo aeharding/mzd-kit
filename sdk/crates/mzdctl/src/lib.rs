@@ -1625,5 +1625,54 @@ mod tests {
                 && dyn_json.contains("\"lat_accel_cm_s2\":null")
                 && dyn_json.contains("\"brake_pressure_kpa\":-19")
         );
+
+        let hud = HalFrame::Event(HalEvent::HudStatus(mzd_protocol::HudStatusEvent {
+            valid_mask: mzd_protocol::HUD_VALID_EQUIPPED
+                | mzd_protocol::HUD_VALID_ACTIVE
+                | mzd_protocol::HUD_VALID_TYPE
+                | mzd_protocol::HUD_VALID_TSR
+                | mzd_protocol::HUD_VALID_OWNER,
+            equipped: 1,
+            active: 1,
+            hud_type: mzd_protocol::HUD_TYPE_COLOR_COMBINER,
+            owner: mzd_protocol::HudGuidanceSource::Carplay as u8,
+            tsr_mode: 2,
+            tsr_status: 1,
+        }));
+        let hud_txt = format_hal_frame_text(&hud);
+        let hud_json = format_hal_frame_json(&hud);
+        assert!(
+            hud_txt.contains("hud_status")
+                && hud_txt.contains("owner=carplay")
+                && hud_txt.contains("tsr=2/1")
+        );
+        assert!(
+            hud_json.contains("\"type\":\"hud_status\"")
+                && hud_json.contains("\"hud_type\":2")
+                && hud_json.contains("\"tsr_mode\":2")
+                && hud_json.contains("\"tsr_status\":1")
+        );
+
+        let warn = HalFrame::Event(HalEvent::VehicleWarnings(
+            mzd_protocol::VehicleWarningsEvent {
+                valid_mask: mzd_protocol::WARN_SRC_0157 | mzd_protocol::WARN_SRC_0143,
+                warning_bits_lo: mzd_protocol::WARN_MIL,
+                coolant_warn_raw: 3,
+                tpms_state_raw: 0,
+                epb_disp_raw: 0,
+            },
+        ));
+        let warn_txt = format_hal_frame_text(&warn);
+        let warn_json = format_hal_frame_json(&warn);
+        assert!(
+            warn_txt.contains("vehicle_warnings")
+                && warn_txt.contains("count=1")
+                && warn_txt.contains("coolant_raw=3")
+        );
+        assert!(
+            warn_json.contains("\"type\":\"vehicle_warnings\"")
+                && warn_json.contains("\"active_warning_count\":1")
+                && warn_json.contains("\"coolant_warn_raw\":3")
+        );
     }
 }

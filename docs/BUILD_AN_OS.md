@@ -168,6 +168,8 @@ Blank lines and `#` comments are ignored. Every command below is generated direc
 | `capabilities` | `capabilities [--bose\|--bsm\|--ieloop\|--bisg\|--hud-active\|--psm\|--mrcc\|--fsc-lka\|--auto-light-off\|--carplay-oem\|--aa-oem\|--top-view\|--rear-wide\|--driver-id-ui\|--lhd on\|off] [--hud-type N] [--tire-mm N] [--brand N] [--vehicle-type N] [--body-style N] [--fuel-cap N] [--gearbox N] [--dest N] [--drive N] [--reset]` | Merge per GCC/HEC block (0x0123 / 0x0134 / 0x0101; or --reset) EvtVehicleCapabilities (0x0018) fields |
 | `parking` | `parking [--active\|--error\|--disp-req on\|off] [--sys-var N] [--zones FL,FC,FR,RL,RC,RR] [--cam-view N] [--view-sys N] [--reset]` | Merge per source group (0x0114 sonar / 0x0102 view; or --reset) EvtParkingSensors (0x001C) fields |
 | `dynamics` | `dynamics [--yaw DEG_S] [--long-accel M_S2] [--lat-accel M_S2] [--brake-kpa KPA] [--reset]` | Merge calibrated IMU/brake EvtVehicleDynamics (0x001D) sensors (or --reset) |
+| `hud-status` | `hud-status [--equipped on\|off] [--active on\|off] [--type none\|mono\|color\|j78\|0..3] [--owner none\|native\|carplay\|guest\|0..2] [--tsr-mode N] [--tsr-status N] [--reset]` | Merge (or --reset) Active Driving Display & TSR EvtHudStatus (0x0020) fields |
+| `warnings` | `warnings [--mil\|--glowplug\|--battery\|--fuel-cap\|--oil-pressure\|--fuel-filter\|--oil-dtr\|--dpf\|--sediment\|--oil-level\|--etc\|--after-run-cool\|--global-config\|--oil-psol\|--brake-sw\|--bms\|--regen-brk\|--coolant-high\|--freeze\|--low-fuel\|--tpms\|--awd\|--epb-red\|--epb-fault\|--bonnet\|--evp\|--runflat\|--oil-level-pt\|--over-rev on\|off] [--coolant-raw N] [--tpms-raw N] [--epb-raw N] [--clear] [--reset]` | Merge per VIP source (0x0157 / 0x0106 / 0x0143 / 0x0102 / 0x0158; or --clear / --reset) EvtVehicleWarnings (0x0022) telltales |
 | `bt-ssp` | `bt-ssp <clear \| <address> <passkey> [name...]>` | Emit EvtBtSspRequest pairing prompt or clear with EvtBtSspCleared |
 | `bt-device` | `bt-device <clear \| <address> <name...> [connected\|connecting\|paired]>` | Replace simulated Bluetooth paired-device list (supports multi-word/quoted names) and emit EvtBluetooth |
 | `usb-bundle` | `usb-bundle <insert [name] [--version V] [--dir PATH] [--sha256 HEX] [--no-install] \| remove>` | Simulate inserting or removing a verified USB OS bundle |
@@ -216,7 +218,7 @@ If the binary is missing, both tools fail closed, list every exact path tried, a
 
 Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/aeharding/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`aeharding/cprxd` Releases](https://github.com/aeharding/cprxd/releases/latest)) and pack in under a second.
 
-> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` always tracks the **`mzd-kit-base` GitHub Release** (currently `0.4.1`), independently of the crates.io `mzd-protocol` crate version (`0.4.x`). `mzd-kit-base-0.4.1.tar.zst` bundles Two-Stage Stage 1 (`mzd-stage1.bin`), `stage2-overlay`, and `slot-initramfs` so a single `mzd-pack pack --format live-usb` bundle automatically carries both USB **Try** and on-car **Two-Stage Install** without manual `--stage1-bin` / `--stage2-overlay` / `--slot-initramfs` overrides. Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
+> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` always tracks the **`mzd-kit-base` GitHub Release** (currently `0.4.2`), independently of the crates.io `mzd-protocol` crate version (`0.4.x`). `mzd-kit-base-0.4.2.tar.zst` bundles Two-Stage Stage 1 (`mzd-stage1.bin`), `stage2-overlay`, and `slot-initramfs` so a single `mzd-pack pack --format live-usb` bundle automatically carries both USB **Try** and on-car **Two-Stage Install** without manual `--stage1-bin` / `--stage2-overlay` / `--slot-initramfs` overrides. Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
 
 ```bash
 # 1. (First time or when updating base/sidecars) Pin mzd-kit-base & optional layers in mzd-kit.lock
@@ -224,17 +226,17 @@ Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-ba
 #    or --profile sd-only (for custom SD-only base builds).
 #    If mzd-guest.toml declares `[[layers]]` (e.g. `cprxd`), pass `--layer <id>=<PATH>` to BOTH `lock` and `pack`!
 mzd-pack lock \
-  --base mzd-kit-base-0.4.1.tar.zst --kit-version 0.4.1 --profile fastboot-emmc-boot1 \
+  --base mzd-kit-base-0.4.2.tar.zst --kit-version 0.4.2 --profile fastboot-emmc-boot1 \
   --out mzd-kit.lock
 # Example with Wireless CarPlay sidecar layer (cprxd v0.4.1+):
-# mzd-pack lock --base mzd-kit-base-0.4.1.tar.zst --kit-version 0.4.1 \
+# mzd-pack lock --base mzd-kit-base-0.4.2.tar.zst --kit-version 0.4.2 \
 #   --layer cprxd=cprxd-layer-0.4.1.tar.zst --out mzd-kit.lock
 
 # 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB / Two-Stage Install folder (< 1 s; requires host `zstd`)
 #    Omit --binary if `[guest] binary = "..."` is already set in mzd-guest.toml.
 #    Add `--layer cprxd=cprxd-layer-0.4.1.tar.zst` when `mzd-guest.toml` declares `[[layers]] id = "cprxd"`.
 mzd-pack pack \
-  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.4.1.tar.zst \
+  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.4.2.tar.zst \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --format live-usb --out dist/live-usb
 

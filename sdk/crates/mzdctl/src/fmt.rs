@@ -1044,6 +1044,37 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             d.brake_pressure_kpa()
                 .map_or_else(|| "SNA".to_string(), |v| format!("{v}kPa")),
         ),
+        HalEvent::HudStatus(h) => format!(
+            "[hal]   hud_status mask=0x{:02x} equipped={} active={} type={} owner={} tsr={}",
+            h.valid_mask,
+            h.is_equipped()
+                .map_or_else(|| "-".to_string(), |v| if v { "1" } else { "0" }.to_string()),
+            h.is_active()
+                .map_or_else(|| "-".to_string(), |v| if v { "1" } else { "0" }.to_string()),
+            h.hud_type()
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
+            if h.has_valid(mzd_protocol::HUD_VALID_OWNER) {
+                match h.guidance_owner() {
+                    Some(mzd_protocol::HudGuidanceSource::NativeMaps) => "native".to_string(),
+                    Some(mzd_protocol::HudGuidanceSource::Carplay) => "carplay".to_string(),
+                    Some(mzd_protocol::HudGuidanceSource::Guest) => "guest".to_string(),
+                    None => "none".to_string(),
+                }
+            } else {
+                "-".to_string()
+            },
+            h.tsr()
+                .map_or_else(|| "-".to_string(), |(m, s)| format!("{m}/{s}")),
+        ),
+        HalEvent::VehicleWarnings(w) => format!(
+            "[hal]   vehicle_warnings src=0x{:02x} bits=0x{:08x} count={} coolant_raw={} tpms_raw={} epb_raw={}",
+            w.valid_mask,
+            w.active_warning_bits(),
+            w.active_warning_count(),
+            w.coolant_warn_raw,
+            w.tpms_state_raw,
+            w.epb_disp_raw,
+        ),
     }
 }
 
@@ -1543,6 +1574,35 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             d.lat_accel_qf,
             d.lat_accel_cm_s2()
                 .map_or_else(|| "null".to_string(), |v| v.to_string()),
+        ),
+        HalEvent::HudStatus(h) => format!(
+            "{{\"source\":\"hal\",\"type\":\"hud_status\",\"valid_mask\":{},\"equipped\":{},\"active\":{},\"hud_type\":{},\"owner\":{},\"tsr_mode\":{},\"tsr_status\":{}}}",
+            h.valid_mask,
+            h.is_equipped()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+            h.is_active()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+            h.hud_type()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+            if h.has_valid(mzd_protocol::HUD_VALID_OWNER) {
+                h.owner.to_string()
+            } else {
+                "null".to_string()
+            },
+            h.tsr()
+                .map_or_else(|| "null".to_string(), |(m, _)| m.to_string()),
+            h.tsr()
+                .map_or_else(|| "null".to_string(), |(_, s)| s.to_string()),
+        ),
+        HalEvent::VehicleWarnings(w) => format!(
+            "{{\"source\":\"hal\",\"type\":\"vehicle_warnings\",\"valid_mask\":{},\"warning_bits_lo\":{},\"active_warning_bits\":{},\"active_warning_count\":{},\"coolant_warn_raw\":{},\"tpms_state_raw\":{},\"epb_disp_raw\":{}}}",
+            w.valid_mask,
+            w.warning_bits_lo,
+            w.active_warning_bits(),
+            w.active_warning_count(),
+            w.coolant_warn_raw,
+            w.tpms_state_raw,
+            w.epb_disp_raw,
         ),
     }
 }

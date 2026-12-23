@@ -45,12 +45,13 @@ pub const GUEST_CAP_REVERSE_RENDER: u32 = 1 << 0;
 pub const GUEST_CAP_BOOT_UI: u32 = 1 << 1;
 
 /// Guest capability flag (`CmdGuestReady::caps`): Guest explicitly opts in to receiving additive
-/// extended telemetry events (`EvtKeylessAndDriver` `0x0019`, `EvtBodyLightingWipers` `0x001A`,
-/// `EvtSafetyAndAdas` `0x001B`, `EvtEnergyEconomy` `0x001E`, `EvtMaintenance` `0x0021`,
-/// `EvtVehicleClock` `0x0025`).
+/// extended telemetry events (`EvtVehicleCapabilities` `0x0018`, `EvtKeylessAndDriver` `0x0019`,
+/// `EvtBodyLightingWipers` `0x001A`, `EvtSafetyAndAdas` `0x001B`, `EvtParkingSensors` `0x001C`,
+/// `EvtVehicleDynamics` `0x001D`, `EvtEnergyEconomy` `0x001E`, `EvtHudStatus` `0x0020`,
+/// `EvtMaintenance` `0x0021`, `EvtVehicleWarnings` `0x0022`, `EvtVehicleClock` `0x0025`).
 ///
 /// Backward-compatibility invariant: `mzdd` and `mzd-vm` MUST NEVER deliver extended telemetry
-/// opcodes (`0x0019`, `0x001A`, `0x001B`, `0x001E`, `0x0021`, `0x0025`) to clients that have not
+/// opcodes (`0x0018..=0x001E`, `0x0020`, `0x0021`, `0x0022`, `0x0025`) to clients that have not
 /// declared `GUEST_CAP_EXTENDED_TELEMETRY`, guaranteeing zero unknown opcodes on older Guests.
 pub const GUEST_CAP_EXTENDED_TELEMETRY: u32 = 1 << 2;
 
@@ -189,7 +190,9 @@ pub enum HalOpcode {
     EvtParkingSensors = 0x001C,
     EvtVehicleDynamics = 0x001D,
     EvtEnergyEconomy = 0x001E,
+    EvtHudStatus = 0x0020,
     EvtMaintenance = 0x0021,
+    EvtVehicleWarnings = 0x0022,
     EvtVehicleClock = 0x0025,
     Ack = 0x00FF,
 
@@ -275,7 +278,9 @@ impl TryFrom<u16> for HalOpcode {
             0x001C => Ok(Self::EvtParkingSensors),
             0x001D => Ok(Self::EvtVehicleDynamics),
             0x001E => Ok(Self::EvtEnergyEconomy),
+            0x0020 => Ok(Self::EvtHudStatus),
             0x0021 => Ok(Self::EvtMaintenance),
+            0x0022 => Ok(Self::EvtVehicleWarnings),
             0x0025 => Ok(Self::EvtVehicleClock),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
@@ -3625,6 +3630,371 @@ impl VehicleDynamicsEvent {
     }
 }
 
+/// Presence bitmask bits for [`HudStatusEvent::valid_mask`] (`MZD_HUD_VALID_*` in `sdk/include/mzd.h`).
+pub const HUD_VALID_EQUIPPED: u32 = 1 << 0;
+pub const HUD_VALID_ACTIVE: u32 = 1 << 1;
+pub const HUD_VALID_TYPE: u32 = 1 << 2;
+pub const HUD_VALID_TSR: u32 = 1 << 3;
+pub const HUD_VALID_OWNER: u32 = 1 << 4;
+
+const HUD_VALID_KNOWN: u32 =
+    HUD_VALID_EQUIPPED | HUD_VALID_ACTIVE | HUD_VALID_TYPE | HUD_VALID_TSR | HUD_VALID_OWNER;
+
+/// Normalized Active Driving Display (HUD) hardware type values for [`HudStatusEvent::hud_type`]
+/// (`MZD_HUD_TYPE_*` in `sdk/include/mzd.h`).
+pub const HUD_TYPE_NONE: u8 = 0;
+pub const HUD_TYPE_MONO_COMBINER: u8 = 1;
+pub const HUD_TYPE_COLOR_COMBINER: u8 = 2;
+pub const HUD_TYPE_J78_WINDSHIELD: u8 = 3;
+
+/// Sentinel value for [`HudStatusEvent::owner`] when no guidance source holds HUD ownership.
+pub const HUD_OWNER_NONE: u8 = 0xFF;
+
+/// Normalized Active Driving Display (ADD HUD) equipment, hardware type, Traffic Sign Recognition
+/// (TSR), and Layer-1 guidance owner snapshot (`EvtHudStatus`, `0x0020`, fixed 12 B C-ABI
+/// `struct mzd_evt_hud_status`).
+///
+/// Delivered strictly to clients that opt in via `CmdGuestReady { caps }` with
+/// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+///
+/// - `HUD_VALID_EQUIPPED`: `0x0124 p[9]` (`HUD_Equip_B_Status`, `0`/`1`).
+/// - `HUD_VALID_ACTIVE`: `0x0134 p[10]` (`HUD_ACTIVE_B`, `0`/`1`).
+/// - `HUD_VALID_TYPE`: mapped cleanly from `0x0134 p[11]` (`MULTIDISPLD_HUD_TYPE`: `0` ->
+///   [`HUD_TYPE_MONO_COMBINER`], `1` -> [`HUD_TYPE_COLOR_COMBINER`], `2` ->
+///   [`HUD_TYPE_J78_WINDSHIELD`]) or [`HUD_TYPE_NONE`] when unequipped.
+/// - `HUD_VALID_TSR`: `0x014F p[1]` (`TSR_Feature_Mode`) & `p[2]` (`TSR_Feature_Status`).
+/// - `HUD_VALID_OWNER`: current Layer-1 guidance owner ([`HudGuidanceSource`] `0..=2` or
+///   [`HUD_OWNER_NONE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudStatusEvent {
+    pub valid_mask: u32,
+    pub equipped: u8,
+    pub active: u8,
+    pub hud_type: u8,
+    pub owner: u8,
+    pub tsr_status: u8,
+    pub tsr_mode: u8,
+}
+
+impl Default for HudStatusEvent {
+    fn default() -> Self {
+        Self {
+            valid_mask: 0,
+            equipped: 0,
+            active: 0,
+            hud_type: HUD_TYPE_NONE,
+            owner: HUD_OWNER_NONE,
+            tsr_status: 0,
+            tsr_mode: 0,
+        }
+    }
+}
+
+impl HudStatusEvent {
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        (self.valid_mask & HUD_VALID_KNOWN) == 0
+    }
+
+    #[inline]
+    pub const fn has_valid(&self, bit: u32) -> bool {
+        (self.valid_mask & bit) != 0
+    }
+
+    /// Map a raw `0x0134 p[11]` `MULTIDISPLD_HUD_TYPE` wire byte (`0..=2`) to [`HUD_TYPE_MONO_COMBINER`]..=[`HUD_TYPE_J78_WINDSHIELD`], failing closed on SNA or unknown values.
+    #[inline]
+    pub const fn map_wire_hud_type(raw: u8) -> Option<u8> {
+        match raw {
+            0 => Some(HUD_TYPE_MONO_COMBINER),
+            1 => Some(HUD_TYPE_COLOR_COMBINER),
+            2 => Some(HUD_TYPE_J78_WINDSHIELD),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_equipped(&self) -> Option<bool> {
+        if self.has_valid(HUD_VALID_EQUIPPED) {
+            Some(self.equipped != 0)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn is_active(&self) -> Option<bool> {
+        if self.has_valid(HUD_VALID_ACTIVE) {
+            Some(self.active != 0)
+        } else {
+            None
+        }
+    }
+
+    /// Validated normalized HUD hardware type (`HUD_TYPE_NONE..=HUD_TYPE_J78_WINDSHIELD`).
+    #[inline]
+    pub const fn hud_type(&self) -> Option<u8> {
+        if self.has_valid(HUD_VALID_TYPE) && self.hud_type <= HUD_TYPE_J78_WINDSHIELD {
+            Some(self.hud_type)
+        } else {
+            None
+        }
+    }
+
+    /// Current Layer-1 arbitrated guidance owner (`None` when unowned or unobserved).
+    #[inline]
+    pub fn guidance_owner(&self) -> Option<HudGuidanceSource> {
+        if self.has_valid(HUD_VALID_OWNER) {
+            HudGuidanceSource::try_from(self.owner).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Validated Traffic Sign Recognition `(tsr_mode, tsr_status)` pair from `0x014F`, rejecting `0xFF` SNA.
+    #[inline]
+    pub const fn tsr(&self) -> Option<(u8, u8)> {
+        if self.has_valid(HUD_VALID_TSR) && self.tsr_mode != 0xFF && self.tsr_status != 0xFF {
+            Some((self.tsr_mode, self.tsr_status))
+        } else {
+            None
+        }
+    }
+
+    /// Merge all fields covered by `delta.valid_mask` into `self` without clobbering unrelated
+    /// fields, rejecting unknown upper mask bits and out-of-range/SNA field values fail-closed.
+    pub fn merge_from(&mut self, delta: &Self) {
+        let m = delta.valid_mask & HUD_VALID_KNOWN;
+        if m == 0 {
+            return;
+        }
+        let mut accepted = 0u32;
+        if (m & HUD_VALID_EQUIPPED) != 0 {
+            self.equipped = u8::from(delta.equipped != 0);
+            accepted |= HUD_VALID_EQUIPPED;
+        }
+        if (m & HUD_VALID_ACTIVE) != 0 {
+            self.active = u8::from(delta.active != 0);
+            accepted |= HUD_VALID_ACTIVE;
+        }
+        if (m & HUD_VALID_TYPE) != 0 && delta.hud_type <= HUD_TYPE_J78_WINDSHIELD {
+            self.hud_type = delta.hud_type;
+            accepted |= HUD_VALID_TYPE;
+        }
+        if (m & HUD_VALID_TSR) != 0 && delta.tsr_mode != 0xFF && delta.tsr_status != 0xFF {
+            self.tsr_mode = delta.tsr_mode;
+            self.tsr_status = delta.tsr_status;
+            accepted |= HUD_VALID_TSR;
+        }
+        if (m & HUD_VALID_OWNER) != 0
+            && (delta.owner == HUD_OWNER_NONE || HudGuidanceSource::try_from(delta.owner).is_ok())
+        {
+            self.owner = delta.owner;
+            accepted |= HUD_VALID_OWNER;
+        }
+        self.valid_mask |= accepted;
+    }
+}
+
+/// Source frame freshness bits for [`VehicleWarningsEvent::valid_mask`] (`MZD_WARN_SRC_*`).
+pub const WARN_SRC_0157: u32 = 1 << 0;
+pub const WARN_SRC_0106: u32 = 1 << 1;
+pub const WARN_SRC_0143: u32 = 1 << 2;
+pub const WARN_SRC_0102: u32 = 1 << 3;
+pub const WARN_SRC_0158: u32 = 1 << 4;
+
+const WARN_SRC_KNOWN: u32 =
+    WARN_SRC_0157 | WARN_SRC_0106 | WARN_SRC_0143 | WARN_SRC_0102 | WARN_SRC_0158;
+
+/// Verified read-only telltale bits for [`VehicleWarningsEvent::warning_bits_lo`] (`MZD_WARN_*`).
+pub const WARN_MIL: u64 = 1 << 0;
+pub const WARN_GLOWPLUG: u64 = 1 << 1;
+pub const WARN_BATTERY_CHARGING: u64 = 1 << 2;
+pub const WARN_FUEL_CAP_OFF: u64 = 1 << 3;
+pub const WARN_OIL_PRESSURE: u64 = 1 << 4;
+pub const WARN_FUEL_FILTER: u64 = 1 << 5;
+pub const WARN_OIL_DETERIORATE: u64 = 1 << 6;
+pub const WARN_DPF: u64 = 1 << 7;
+pub const WARN_SEDIMENT: u64 = 1 << 8;
+pub const WARN_OIL_LEVEL: u64 = 1 << 9;
+pub const WARN_ETC: u64 = 1 << 10;
+pub const WARN_AFTER_RUN_COOL: u64 = 1 << 11;
+pub const WARN_GLOBAL_CONFIG: u64 = 1 << 12;
+pub const WARN_OIL_PSOL: u64 = 1 << 13;
+pub const WARN_BRAKE_SW_FAIL: u64 = 1 << 14;
+pub const WARN_BMS: u64 = 1 << 15;
+pub const WARN_REGEN_BRK_FAIL: u64 = 1 << 16;
+pub const WARN_COOLANT_TEMP_HIGH: u64 = 1 << 17;
+pub const WARN_FREEZE_ICE: u64 = 1 << 18;
+pub const WARN_LOW_FUEL: u64 = 1 << 19;
+pub const WARN_TPMS: u64 = 1 << 20;
+pub const WARN_AWD_4X4: u64 = 1 << 21;
+pub const WARN_EPB_RED: u64 = 1 << 22;
+pub const WARN_EPB_MALFUNCTION: u64 = 1 << 23;
+pub const WARN_ACTIVE_BONNET: u64 = 1 << 24;
+pub const WARN_EVP_MALFUNCTION: u64 = 1 << 25;
+pub const WARN_RUNFLAT: u64 = 1 << 26;
+pub const WARN_OIL_LEVEL_PT: u64 = 1 << 27;
+pub const WARN_OVER_REV: u64 = 1 << 28;
+
+/// Pairwise-disjoint warning bit masks owned by each VIP source frame (`WARN_SRC_*`).
+pub const WARN_BITS_MASK_0157: u64 = WARN_MIL
+    | WARN_GLOWPLUG
+    | WARN_BATTERY_CHARGING
+    | WARN_FUEL_CAP_OFF
+    | WARN_OIL_PRESSURE
+    | WARN_FUEL_FILTER
+    | WARN_OIL_DETERIORATE
+    | WARN_DPF
+    | WARN_SEDIMENT
+    | WARN_OIL_LEVEL
+    | WARN_ETC
+    | WARN_AFTER_RUN_COOL;
+pub const WARN_BITS_MASK_0106: u64 =
+    WARN_GLOBAL_CONFIG | WARN_OIL_PSOL | WARN_BRAKE_SW_FAIL | WARN_BMS | WARN_REGEN_BRK_FAIL;
+pub const WARN_BITS_MASK_0143: u64 =
+    WARN_COOLANT_TEMP_HIGH | WARN_FREEZE_ICE | WARN_LOW_FUEL | WARN_TPMS | WARN_AWD_4X4;
+pub const WARN_BITS_MASK_0102: u64 =
+    WARN_EPB_RED | WARN_EPB_MALFUNCTION | WARN_ACTIVE_BONNET | WARN_EVP_MALFUNCTION | WARN_RUNFLAT;
+pub const WARN_BITS_MASK_0158: u64 = WARN_OIL_LEVEL_PT | WARN_OVER_REV;
+
+const _: () = {
+    assert!((WARN_BITS_MASK_0157 & WARN_BITS_MASK_0106) == 0);
+    assert!((WARN_BITS_MASK_0157 & WARN_BITS_MASK_0143) == 0);
+    assert!((WARN_BITS_MASK_0157 & WARN_BITS_MASK_0102) == 0);
+    assert!((WARN_BITS_MASK_0157 & WARN_BITS_MASK_0158) == 0);
+    assert!((WARN_BITS_MASK_0106 & WARN_BITS_MASK_0143) == 0);
+    assert!((WARN_BITS_MASK_0106 & WARN_BITS_MASK_0102) == 0);
+    assert!((WARN_BITS_MASK_0106 & WARN_BITS_MASK_0158) == 0);
+    assert!((WARN_BITS_MASK_0143 & WARN_BITS_MASK_0102) == 0);
+    assert!((WARN_BITS_MASK_0143 & WARN_BITS_MASK_0158) == 0);
+    assert!((WARN_BITS_MASK_0102 & WARN_BITS_MASK_0158) == 0);
+    assert!(
+        (WARN_BITS_MASK_0157
+            | WARN_BITS_MASK_0106
+            | WARN_BITS_MASK_0143
+            | WARN_BITS_MASK_0102
+            | WARN_BITS_MASK_0158)
+            == ((1u64 << 29) - 1)
+    );
+};
+
+/// Normalized read-only vehicle telltale and warning aggregation snapshot
+/// (`EvtVehicleWarnings`, `0x0022`, fixed 24 B C-ABI `struct mzd_evt_vehicle_warnings`).
+///
+/// Delivered strictly to clients that opt in via `CmdGuestReady { caps }` with
+/// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+///
+/// Aggregates five live vehicle VIP RX sources (`0x0157`, `0x0106`, `0x0143`, `0x0102`, `0x0158`),
+/// each owning a strictly disjoint bitmask in [`Self::warning_bits_lo`] tracked by
+/// [`Self::valid_mask`] (`WARN_SRC_*`). Updating one source cleanly sets or clears its owned
+/// warnings without clobbering sibling sources.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleWarningsEvent {
+    pub warning_bits_lo: u64,
+    pub valid_mask: u32,
+    pub tpms_state_raw: u8,
+    pub coolant_warn_raw: u8,
+    pub epb_disp_raw: u8,
+}
+
+impl VehicleWarningsEvent {
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        (self.valid_mask & WARN_SRC_KNOWN) == 0
+    }
+
+    #[inline]
+    pub const fn has_source(&self, src_bit: u32) -> bool {
+        (self.valid_mask & src_bit) != 0
+    }
+
+    /// Mask of currently active warning bits gated strictly to observed sources in `valid_mask`.
+    #[inline]
+    pub const fn active_warning_bits(&self) -> u64 {
+        let mut allowed = 0u64;
+        if (self.valid_mask & WARN_SRC_0157) != 0 {
+            allowed |= WARN_BITS_MASK_0157;
+        }
+        if (self.valid_mask & WARN_SRC_0106) != 0 {
+            allowed |= WARN_BITS_MASK_0106;
+        }
+        if (self.valid_mask & WARN_SRC_0143) != 0 {
+            allowed |= WARN_BITS_MASK_0143;
+        }
+        if (self.valid_mask & WARN_SRC_0102) != 0 {
+            allowed |= WARN_BITS_MASK_0102;
+        }
+        if (self.valid_mask & WARN_SRC_0158) != 0 {
+            allowed |= WARN_BITS_MASK_0158;
+        }
+        self.warning_bits_lo & allowed
+    }
+
+    /// True when every bit in `warn_bits` (non-zero) is active and its owning VIP source is valid.
+    #[inline]
+    pub const fn has_warning(&self, warn_bits: u64) -> bool {
+        warn_bits != 0 && (self.active_warning_bits() & warn_bits) == warn_bits
+    }
+
+    /// True when at least one validated warning telltale is currently active.
+    #[inline]
+    pub const fn any_warning_active(&self) -> bool {
+        self.active_warning_bits() != 0
+    }
+
+    /// Count of currently active validated warning telltales.
+    #[inline]
+    pub const fn active_warning_count(&self) -> u32 {
+        self.active_warning_bits().count_ones()
+    }
+
+    /// True when `0x0143 p[4]` (`EngCInt_Wrn_D_Rq`) reports the blue cold-coolant indicator (`3`).
+    #[inline]
+    pub const fn is_coolant_cold(&self) -> bool {
+        self.has_source(WARN_SRC_0143) && self.coolant_warn_raw == 3
+    }
+
+    /// True when `0x0143 p[4]` reports red solid (`1`) or red flashing (`2`) coolant overheat.
+    #[inline]
+    pub const fn is_coolant_overheat(&self) -> bool {
+        self.has_warning(WARN_COOLANT_TEMP_HIGH)
+    }
+
+    /// Merge all source groups covered by `delta.valid_mask` into `self` without clobbering
+    /// unrelated source groups, while cleanly clearing warnings that transitioned off inside an
+    /// updated source group.
+    pub fn merge_from(&mut self, delta: &Self) {
+        let m = delta.valid_mask & WARN_SRC_KNOWN;
+        if m == 0 {
+            return;
+        }
+        if (m & WARN_SRC_0157) != 0 {
+            self.warning_bits_lo = (self.warning_bits_lo & !WARN_BITS_MASK_0157)
+                | (delta.warning_bits_lo & WARN_BITS_MASK_0157);
+        }
+        if (m & WARN_SRC_0106) != 0 {
+            self.warning_bits_lo = (self.warning_bits_lo & !WARN_BITS_MASK_0106)
+                | (delta.warning_bits_lo & WARN_BITS_MASK_0106);
+        }
+        if (m & WARN_SRC_0143) != 0 {
+            self.warning_bits_lo = (self.warning_bits_lo & !WARN_BITS_MASK_0143)
+                | (delta.warning_bits_lo & WARN_BITS_MASK_0143);
+            self.tpms_state_raw = delta.tpms_state_raw;
+            self.coolant_warn_raw = delta.coolant_warn_raw;
+        }
+        if (m & WARN_SRC_0102) != 0 {
+            self.warning_bits_lo = (self.warning_bits_lo & !WARN_BITS_MASK_0102)
+                | (delta.warning_bits_lo & WARN_BITS_MASK_0102);
+            self.epb_disp_raw = delta.epb_disp_raw;
+        }
+        if (m & WARN_SRC_0158) != 0 {
+            self.warning_bits_lo = (self.warning_bits_lo & !WARN_BITS_MASK_0158)
+                | (delta.warning_bits_lo & WARN_BITS_MASK_0158);
+        }
+        self.valid_mask |= m;
+    }
+}
+
 /// Presence bitmask bits for [`MaintenanceEvent`] (`MZD_MAINT_VALID_*` in `sdk/include/mzd.h`).
 pub const MAINT_VALID_OIL_DTR_PCT: u32 = 1 << 0;
 pub const MAINT_VALID_OIL_DTR_WARN: u32 = 1 << 1;
@@ -4139,7 +4509,9 @@ pub enum HalEvent {
     ParkingSensors(ParkingSensorsEvent),
     VehicleDynamics(VehicleDynamicsEvent),
     EnergyEconomy(EnergyEconomyEvent),
+    HudStatus(HudStatusEvent),
     Maintenance(MaintenanceEvent),
+    VehicleWarnings(VehicleWarningsEvent),
     VehicleClock(VehicleClockEvent),
 }
 
@@ -4147,9 +4519,9 @@ impl HalEvent {
     /// Returns `true` for additive extended telemetry events (`EvtVehicleCapabilities` `0x0018`,
     /// `EvtKeylessAndDriver` `0x0019`, `EvtBodyLightingWipers` `0x001A`, `EvtSafetyAndAdas`
     /// `0x001B`, `EvtParkingSensors` `0x001C`, `EvtVehicleDynamics` `0x001D`, `EvtEnergyEconomy`
-    /// `0x001E`, `EvtMaintenance` `0x0021`, `EvtVehicleClock` `0x0025`) that MUST ONLY be
-    /// delivered to clients that opted in via `CmdGuestReady { caps }` with
-    /// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+    /// `0x001E`, `EvtHudStatus` `0x0020`, `EvtMaintenance` `0x0021`, `EvtVehicleWarnings`
+    /// `0x0022`, `EvtVehicleClock` `0x0025`) that MUST ONLY be delivered to clients that opted in
+    /// via `CmdGuestReady { caps }` with [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
     #[inline]
     pub const fn requires_extended_telemetry(&self) -> bool {
         matches!(
@@ -4161,7 +4533,9 @@ impl HalEvent {
                 | Self::ParkingSensors(_)
                 | Self::VehicleDynamics(_)
                 | Self::EnergyEconomy(_)
+                | Self::HudStatus(_)
                 | Self::Maintenance(_)
+                | Self::VehicleWarnings(_)
                 | Self::VehicleClock(_)
         )
     }
@@ -4230,6 +4604,8 @@ pub enum SimInject {
     VehicleCapabilities(VehicleCapabilitiesEvent),
     ParkingSensors(ParkingSensorsEvent),
     VehicleDynamics(VehicleDynamicsEvent),
+    HudStatus(HudStatusEvent),
+    VehicleWarnings(VehicleWarningsEvent),
 }
 
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
@@ -4995,6 +5371,56 @@ fn decode_vehicle_clock_event(payload: &[u8]) -> Result<VehicleClockEvent, Proto
     })
 }
 
+fn encode_hud_status_event(h: &HudStatusEvent) -> [u8; 12] {
+    let mut p = [0u8; 12];
+    p[0..4].copy_from_slice(&h.valid_mask.to_le_bytes());
+    p[4] = h.equipped;
+    p[5] = h.active;
+    p[6] = h.hud_type;
+    p[7] = h.owner;
+    p[8] = h.tsr_status;
+    p[9] = h.tsr_mode;
+    p
+}
+
+fn decode_hud_status_event(payload: &[u8]) -> Result<HudStatusEvent, ProtocolError> {
+    if payload.len() < 12 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(HudStatusEvent {
+        valid_mask: read_u32_le(payload, 0)?,
+        equipped: payload[4],
+        active: payload[5],
+        hud_type: payload[6],
+        owner: payload[7],
+        tsr_status: payload[8],
+        tsr_mode: payload[9],
+    })
+}
+
+fn encode_vehicle_warnings_event(w: &VehicleWarningsEvent) -> [u8; 24] {
+    let mut p = [0u8; 24];
+    p[0..8].copy_from_slice(&w.warning_bits_lo.to_le_bytes());
+    p[8..12].copy_from_slice(&w.valid_mask.to_le_bytes());
+    p[12] = w.tpms_state_raw;
+    p[13] = w.coolant_warn_raw;
+    p[14] = w.epb_disp_raw;
+    p
+}
+
+fn decode_vehicle_warnings_event(payload: &[u8]) -> Result<VehicleWarningsEvent, ProtocolError> {
+    if payload.len() < 24 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(VehicleWarningsEvent {
+        warning_bits_lo: read_u64_le(payload, 0)?,
+        valid_mask: read_u32_le(payload, 8)?,
+        tpms_state_raw: payload[12],
+        coolant_warn_raw: payload[13],
+        epb_disp_raw: payload[14],
+    })
+}
+
 fn encode_maintenance_event(m: &MaintenanceEvent) -> [u8; 24] {
     let mut p = [0u8; 24];
     p[0..4].copy_from_slice(&m.valid_mask.to_le_bytes());
@@ -5358,7 +5784,9 @@ impl HalFrame {
             | HalOpcode::EvtParkingSensors
             | HalOpcode::EvtVehicleDynamics
             | HalOpcode::EvtEnergyEconomy
+            | HalOpcode::EvtHudStatus
             | HalOpcode::EvtMaintenance
+            | HalOpcode::EvtVehicleWarnings
             | HalOpcode::EvtVehicleClock => Ok(Self::Event(decode_event(op, payload)?)),
             _ => Ok(Self::Command {
                 id: hdr.id,
@@ -5931,9 +6359,17 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             let p = encode_energy_economy(eem);
             finish_frame(HalOpcode::EvtEnergyEconomy, HalFlags::EVENT, 0, 0, &p)
         }
+        HalEvent::HudStatus(hud) => {
+            let p = encode_hud_status_event(hud);
+            finish_frame(HalOpcode::EvtHudStatus, HalFlags::EVENT, 0, 0, &p)
+        }
         HalEvent::Maintenance(maint) => {
             let p = encode_maintenance_event(maint);
             finish_frame(HalOpcode::EvtMaintenance, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::VehicleWarnings(warn) => {
+            let p = encode_vehicle_warnings_event(warn);
+            finish_frame(HalOpcode::EvtVehicleWarnings, HalFlags::EVENT, 0, 0, &p)
         }
         HalEvent::VehicleClock(vc) => {
             let p = encode_vehicle_clock_event(vc);
@@ -6267,7 +6703,11 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
             decode_vehicle_dynamics_event(payload)?,
         )),
         HalOpcode::EvtEnergyEconomy => Ok(HalEvent::EnergyEconomy(decode_energy_economy(payload)?)),
+        HalOpcode::EvtHudStatus => Ok(HalEvent::HudStatus(decode_hud_status_event(payload)?)),
         HalOpcode::EvtMaintenance => Ok(HalEvent::Maintenance(decode_maintenance_event(payload)?)),
+        HalOpcode::EvtVehicleWarnings => Ok(HalEvent::VehicleWarnings(
+            decode_vehicle_warnings_event(payload)?,
+        )),
         HalOpcode::EvtVehicleClock => {
             Ok(HalEvent::VehicleClock(decode_vehicle_clock_event(payload)?))
         }
@@ -6657,6 +7097,14 @@ fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
             p.extend_from_slice(&[25, 0, 0, 0]);
             p.extend_from_slice(&encode_vehicle_dynamics_event(dyn_ev));
         }
+        SimInject::HudStatus(hud) => {
+            p.extend_from_slice(&[26, 0, 0, 0]);
+            p.extend_from_slice(&encode_hud_status_event(hud));
+        }
+        SimInject::VehicleWarnings(warn) => {
+            p.extend_from_slice(&[27, 0, 0, 0]);
+            p.extend_from_slice(&encode_vehicle_warnings_event(warn));
+        }
     }
     Ok(p)
 }
@@ -6832,6 +7280,10 @@ fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolError> {
             body,
         )?)),
         25 => Ok(SimInject::VehicleDynamics(decode_vehicle_dynamics_event(
+            body,
+        )?)),
+        26 => Ok(SimInject::HudStatus(decode_hud_status_event(body)?)),
+        27 => Ok(SimInject::VehicleWarnings(decode_vehicle_warnings_event(
             body,
         )?)),
         _ => Err(ProtocolError::InvalidField("sim.kind")),
@@ -10512,6 +10964,195 @@ mod tests {
             id: 102,
             want_ack: true,
             cmd: HalCommand::SimInject(SimInject::VehicleDynamics(d)),
+        };
+        let sim_wire = sim.encode().unwrap();
+        assert_eq!(sim_wire.len(), MZD_HAL_HDR_SIZE + 4 + 24);
+        assert_eq!(HalFrame::decode(&sim_wire).unwrap(), sim);
+    }
+
+    #[test]
+    fn hud_status_merge_fail_closed_roundtrip_and_truncation() {
+        let mut h = HudStatusEvent::default();
+        assert!(h.is_empty());
+        assert_eq!(h.owner, HUD_OWNER_NONE);
+        assert_eq!(h.is_equipped(), None);
+        assert_eq!(h.is_active(), None);
+        assert_eq!(h.hud_type(), None);
+        assert_eq!(h.guidance_owner(), None);
+        assert_eq!(h.tsr(), None);
+        assert_eq!(
+            HudStatusEvent::map_wire_hud_type(0),
+            Some(HUD_TYPE_MONO_COMBINER)
+        );
+        assert_eq!(
+            HudStatusEvent::map_wire_hud_type(1),
+            Some(HUD_TYPE_COLOR_COMBINER)
+        );
+        assert_eq!(
+            HudStatusEvent::map_wire_hud_type(2),
+            Some(HUD_TYPE_J78_WINDSHIELD)
+        );
+        assert_eq!(HudStatusEvent::map_wire_hud_type(3), None);
+        assert_eq!(HudStatusEvent::map_wire_hud_type(0xFF), None);
+
+        // Partial merge: equipped + active + type without clobbering owner or TSR.
+        h.merge_from(&HudStatusEvent {
+            valid_mask: HUD_VALID_EQUIPPED | HUD_VALID_ACTIVE | HUD_VALID_TYPE,
+            equipped: 1,
+            active: 1,
+            hud_type: HUD_TYPE_MONO_COMBINER,
+            owner: HudGuidanceSource::Carplay as u8,
+            tsr_status: 9,
+            tsr_mode: 9,
+        });
+        assert_eq!(h.is_equipped(), Some(true));
+        assert_eq!(h.is_active(), Some(true));
+        assert_eq!(h.hud_type(), Some(HUD_TYPE_MONO_COMBINER));
+        assert_eq!(h.owner, HUD_OWNER_NONE);
+        assert_eq!(h.tsr(), None);
+
+        // Out-of-range type / SNA TSR / invalid owner / unknown mask bits fail closed.
+        h.merge_from(&HudStatusEvent {
+            valid_mask: HUD_VALID_TYPE | HUD_VALID_TSR | HUD_VALID_OWNER | (1 << 30),
+            equipped: 0,
+            active: 0,
+            hud_type: 99,
+            owner: 42,
+            tsr_status: 0xFF,
+            tsr_mode: 1,
+        });
+        assert_eq!(h.hud_type(), Some(HUD_TYPE_MONO_COMBINER));
+        assert_eq!(h.tsr(), None);
+        assert!(!h.has_valid(HUD_VALID_OWNER));
+        assert_eq!(h.valid_mask & (1 << 30), 0);
+
+        // Valid TSR and owner updates merge cleanly without wiping equipped/active/type.
+        h.merge_from(&HudStatusEvent {
+            valid_mask: HUD_VALID_TSR | HUD_VALID_OWNER,
+            owner: HudGuidanceSource::Guest as u8,
+            tsr_status: 2,
+            tsr_mode: 1,
+            ..HudStatusEvent::default()
+        });
+        assert_eq!(h.is_equipped(), Some(true));
+        assert_eq!(h.is_active(), Some(true));
+        assert_eq!(h.hud_type(), Some(HUD_TYPE_MONO_COMBINER));
+        assert_eq!(h.guidance_owner(), Some(HudGuidanceSource::Guest));
+        assert_eq!(h.tsr(), Some((1, 2)));
+
+        // Wire roundtrip + truncation + SimInject.
+        let ev = HalEvent::HudStatus(h);
+        assert!(ev.requires_extended_telemetry());
+        let wire = HalFrame::Event(ev.clone()).encode().unwrap();
+        assert_eq!(wire.len(), MZD_HAL_HDR_SIZE + 12);
+        assert_eq!(HalFrame::decode(&wire).unwrap(), HalFrame::Event(ev));
+
+        let trunc_hdr = MzdHalHdr::new(HalOpcode::EvtHudStatus as u16, HalFlags::EVENT, 0, 0, 11);
+        assert!(matches!(
+            HalFrame::decode_parts(trunc_hdr, &[0u8; 11]),
+            Err(ProtocolError::Truncated)
+        ));
+
+        let sim = HalFrame::Command {
+            id: 103,
+            want_ack: true,
+            cmd: HalCommand::SimInject(SimInject::HudStatus(h)),
+        };
+        let sim_wire = sim.encode().unwrap();
+        assert_eq!(sim_wire.len(), MZD_HAL_HDR_SIZE + 4 + 12);
+        assert_eq!(HalFrame::decode(&sim_wire).unwrap(), sim);
+    }
+
+    #[test]
+    fn vehicle_warnings_disjoint_merge_clear_roundtrip_and_truncation() {
+        let mut w = VehicleWarningsEvent::default();
+        assert!(w.is_empty());
+        assert!(!w.any_warning_active());
+        assert_eq!(w.active_warning_count(), 0);
+        assert!(!w.is_coolant_cold());
+        assert!(!w.is_coolant_overheat());
+
+        // 0x0157 sets MIL + BATTERY_CHARGING; bits outside 0x0157 mask in delta are ignored.
+        w.merge_from(&VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | (1 << 29),
+            warning_bits_lo: WARN_MIL | WARN_BATTERY_CHARGING | WARN_LOW_FUEL,
+            tpms_state_raw: 2,
+            coolant_warn_raw: 1,
+            epb_disp_raw: 1,
+        });
+        assert_eq!(w.valid_mask, WARN_SRC_0157);
+        assert!(w.has_warning(WARN_MIL));
+        assert!(w.has_warning(WARN_BATTERY_CHARGING));
+        assert!(!w.has_warning(WARN_LOW_FUEL));
+        assert_eq!(w.active_warning_count(), 2);
+        assert_eq!(w.tpms_state_raw, 0);
+        assert_eq!(w.coolant_warn_raw, 0);
+        assert_eq!(w.epb_disp_raw, 0);
+
+        // 0x0143 sets cold blue lamp (coolant_warn_raw=3 -> NOT overheat!) + LOW_FUEL + TPMS.
+        w.merge_from(&VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0143,
+            warning_bits_lo: WARN_LOW_FUEL | WARN_TPMS,
+            tpms_state_raw: 1,
+            coolant_warn_raw: 3,
+            epb_disp_raw: 0,
+        });
+        assert!(w.has_warning(WARN_MIL));
+        assert!(w.has_warning(WARN_BATTERY_CHARGING));
+        assert!(w.has_warning(WARN_LOW_FUEL));
+        assert!(w.has_warning(WARN_TPMS));
+        assert!(w.is_coolant_cold());
+        assert!(!w.is_coolant_overheat());
+        assert_eq!(w.active_warning_count(), 4);
+
+        // 0x0157 clears to 0 -> clears MIL & BATTERY_CHARGING while preserving 0x0143 warnings!
+        w.merge_from(&VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157,
+            warning_bits_lo: 0,
+            ..VehicleWarningsEvent::default()
+        });
+        assert!(!w.has_warning(WARN_MIL));
+        assert!(!w.has_warning(WARN_BATTERY_CHARGING));
+        assert!(w.has_warning(WARN_LOW_FUEL));
+        assert!(w.has_warning(WARN_TPMS));
+        assert_eq!(w.active_warning_count(), 2);
+
+        // 0x0106 + 0x0102 + 0x0158 merge cleanly.
+        w.merge_from(&VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0106 | WARN_SRC_0102 | WARN_SRC_0158,
+            warning_bits_lo: WARN_BMS | WARN_EPB_MALFUNCTION | WARN_OVER_REV,
+            epb_disp_raw: 1,
+            ..VehicleWarningsEvent::default()
+        });
+        assert!(w.has_warning(WARN_BMS));
+        assert!(w.has_warning(WARN_EPB_MALFUNCTION));
+        assert!(w.has_warning(WARN_OVER_REV));
+        assert_eq!(w.epb_disp_raw, 1);
+        assert_eq!(w.active_warning_count(), 5);
+
+        // Wire roundtrip + truncation + SimInject.
+        let ev = HalEvent::VehicleWarnings(w);
+        assert!(ev.requires_extended_telemetry());
+        let wire = HalFrame::Event(ev.clone()).encode().unwrap();
+        assert_eq!(wire.len(), MZD_HAL_HDR_SIZE + 24);
+        assert_eq!(HalFrame::decode(&wire).unwrap(), HalFrame::Event(ev));
+
+        let trunc_hdr = MzdHalHdr::new(
+            HalOpcode::EvtVehicleWarnings as u16,
+            HalFlags::EVENT,
+            0,
+            0,
+            23,
+        );
+        assert!(matches!(
+            HalFrame::decode_parts(trunc_hdr, &[0u8; 23]),
+            Err(ProtocolError::Truncated)
+        ));
+
+        let sim = HalFrame::Command {
+            id: 104,
+            want_ack: true,
+            cmd: HalCommand::SimInject(SimInject::VehicleWarnings(w)),
         };
         let sim_wire = sim.encode().unwrap();
         assert_eq!(sim_wire.len(), MZD_HAL_HDR_SIZE + 4 + 24);
