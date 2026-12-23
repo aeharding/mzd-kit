@@ -998,6 +998,52 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             vc.power_mode_raw()
                 .map_or_else(|| "-".to_string(), |v| v.to_string()),
         ),
+        HalEvent::VehicleCapabilities(c) => format!(
+            "[hal]   vehicle_capabilities blocks=0x{:04x} feat=0x{:04x} brand=0x{:02x} vtype=0x{:04x} body=0x{:02x} fuel={} gbx={} tire_mm={} amp={} bsm={} regen={} mrcc={} psm={} hud={} dest={} drv={}",
+            c.observed_blocks_mask,
+            c.feature_flags,
+            c.brand,
+            c.vehicle_type,
+            c.body_style,
+            c.fuel_capability,
+            c.gearbox_type,
+            c.tire_circumference_mm()
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
+            c.amp_type,
+            c.bsm_type,
+            c.regen_type,
+            c.pcs_mrcc_type,
+            c.psm_type,
+            c.hud_type,
+            c.destination_region,
+            c.drive_type,
+        ),
+        HalEvent::ParkingSensors(p) => format!(
+            "[hal]   parking_sensors mask=0x{:02x} status=0x{:02x} sys_var={} zones=[{},{},{},{},{},{}] cam_view={} view_sys={}",
+            p.valid_mask,
+            p.status_flags,
+            p.sys_variation,
+            p.zones[0],
+            p.zones[1],
+            p.zones[2],
+            p.zones[3],
+            p.zones[4],
+            p.zones[5],
+            p.camera_view_status,
+            p.view_system_status,
+        ),
+        HalEvent::VehicleDynamics(d) => format!(
+            "[hal]   vehicle_dynamics mask=0x{:02x} yaw={} long={} lat={} brake={}",
+            d.valid_mask,
+            d.yaw_rate_deg_s_x10()
+                .map_or_else(|| "SNA".to_string(), |v| format!("{:+.1}deg/s", f64::from(v) * 0.1)),
+            d.long_accel_cm_s2()
+                .map_or_else(|| "SNA".to_string(), |v| format!("{:+.2}m/s2", f64::from(v) * 0.01)),
+            d.lat_accel_cm_s2()
+                .map_or_else(|| "SNA".to_string(), |v| format!("{:+.2}m/s2", f64::from(v) * 0.01)),
+            d.brake_pressure_kpa()
+                .map_or_else(|| "SNA".to_string(), |v| format!("{v}kPa")),
+        ),
     }
 }
 
@@ -1442,6 +1488,60 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             vc.ig_on_timer_s()
                 .map_or_else(|| "null".to_string(), |v| v.to_string()),
             vc.power_mode_raw()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+        ),
+        HalEvent::VehicleCapabilities(c) => format!(
+            "{{\"source\":\"hal\",\"type\":\"vehicle_capabilities\",\"observed_blocks_mask\":{},\"feature_flags\":{},\"vehicle_type\":{},\"tire_circumference_mm\":{},\"brand\":{},\"body_style\":{},\"fuel_capability\":{},\"gearbox_type\":{},\"amp_type\":{},\"bsm_type\":{},\"regen_type\":{},\"pcs_mrcc_type\":{},\"psm_type\":{},\"hud_type\":{},\"destination_region\":{},\"drive_type\":{}}}",
+            c.observed_blocks_mask,
+            c.feature_flags,
+            c.vehicle_type,
+            c.tire_circumference_mm()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+            c.brand,
+            c.body_style,
+            c.fuel_capability,
+            c.gearbox_type,
+            c.amp_type,
+            c.bsm_type,
+            c.regen_type,
+            c.pcs_mrcc_type,
+            c.psm_type,
+            c.hud_type,
+            c.destination_region,
+            c.drive_type,
+        ),
+        HalEvent::ParkingSensors(p) => format!(
+            "{{\"source\":\"hal\",\"type\":\"parking_sensors\",\"valid_mask\":{},\"status_flags\":{},\"sys_variation\":{},\"zones\":[{},{},{},{},{},{}],\"camera_view_status\":{},\"view_system_status\":{}}}",
+            p.valid_mask,
+            p.status_flags,
+            p.sys_variation,
+            p.zones[0],
+            p.zones[1],
+            p.zones[2],
+            p.zones[3],
+            p.zones[4],
+            p.zones[5],
+            p.camera_view_status,
+            p.view_system_status,
+        ),
+        HalEvent::VehicleDynamics(d) => format!(
+            "{{\"source\":\"hal\",\"type\":\"vehicle_dynamics\",\"valid_mask\":{},\"yaw_rate_sum_raw\":{},\"yaw_sample_count\":{},\"yaw_rate_deg_s_x10\":{},\"long_accel_raw\":{},\"long_accel_qf\":{},\"long_accel_cm_s2\":{},\"brake_pressure_raw\":{},\"brake_pressure_qf\":{},\"brake_pressure_kpa\":{},\"lat_accel_raw\":{},\"lat_accel_qf\":{},\"lat_accel_cm_s2\":{}}}",
+            d.valid_mask,
+            d.yaw_rate_sum_raw,
+            d.yaw_sample_count,
+            d.yaw_rate_deg_s_x10()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+            d.long_accel_raw,
+            d.long_accel_qf,
+            d.long_accel_cm_s2()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+            d.brake_pressure_raw,
+            d.brake_pressure_qf,
+            d.brake_pressure_kpa()
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+            d.lat_accel_raw,
+            d.lat_accel_qf,
+            d.lat_accel_cm_s2()
                 .map_or_else(|| "null".to_string(), |v| v.to_string()),
         ),
     }

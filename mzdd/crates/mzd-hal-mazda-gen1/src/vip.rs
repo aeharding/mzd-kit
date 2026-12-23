@@ -4,25 +4,37 @@
 //! and `HwBusCommand` <-> `VipMessage` translation for Mazda Connect Gen-1.
 
 use mzd_protocol::{
+    calibrate_accel_cm_s2, calibrate_brake_pressure_kpa, calibrate_yaw_rate_deg_s_x10,
     AudioEqParam, AudioStream, BodyLightingWipersEvent, CarKey, IgnitionState, KeylessDriverEvent,
-    MaintenanceActionKind, MzdInputEvent, PowertrainTelemetry, RadioBand, RotaryId,
-    SafetyAdasEvent, VehicleClockEvent, VehicleGear, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_DRSS_FAIL,
-    ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
-    ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS,
-    BODY_VALID_STOP_HAZARD, BSM_RCTA_BSM_BUZZER, BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT,
-    BSM_RCTA_OFF, BSM_RCTA_RIGHT, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT,
-    DOOR_AJAR_REAR_RIGHT, DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ,
-    DSC_ACTIVE_DSC, DSC_ACTIVE_TCS, EXT_LAMP_FRONT_FOG, EXT_LAMP_HEADLIGHT_FAULT,
+    MaintenanceActionKind, MzdInputEvent, ParkingSensorsEvent, PowertrainTelemetry, RadioBand,
+    RotaryId, SafetyAdasEvent, VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent,
+    VehicleGear, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL,
+    ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_DOORS,
+    BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD, BSM_RCTA_BSM_BUZZER,
+    BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_OFF, BSM_RCTA_RIGHT,
+    DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT,
+    DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ, DSC_ACTIVE_DSC,
+    DSC_ACTIVE_TCS, DYNAMICS_VALID_BRAKE_PRESSURE, DYNAMICS_VALID_LAT_ACCEL,
+    DYNAMICS_VALID_LONG_ACCEL, DYNAMICS_VALID_YAW, EXT_LAMP_FRONT_FOG, EXT_LAMP_HEADLIGHT_FAULT,
     EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP, KEYLESS_START_KEY_UNSEEN,
     KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KEY_FLAG_BATTERY_LOW, KEY_FLAG_BUZZER,
     KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEY_FLAG_POWER_NOT_OFF, KEY_FLAG_SYSTEM_CHECK,
     MAX_PLAUSIBLE_BATTERY_MV, MIN_PLAUSIBLE_BATTERY_MV, OCCUPANT_AIRBAG_WARN,
     OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, OCCUPANT_CRASH_FUEL_CUTOFF,
-    OCCUPANT_DEPLOY_FRONT, OCCUPANT_DEPLOY_REAR, SAFETY_VALID_BSM, SAFETY_VALID_CCM,
-    SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE,
-    SAFETY_VALID_TPMS, TURN_HAZARD_ESS, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT,
-    VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
-    VEHICLE_CLOCK_IG_TIMER_SNA, VEHICLE_CLOCK_POWER_MODE_SNA,
+    OCCUPANT_DEPLOY_FRONT, OCCUPANT_DEPLOY_REAR, PARKING_STATUS_ACTIVE, PARKING_STATUS_DISP_REQ,
+    PARKING_STATUS_ERROR, PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, SAFETY_VALID_BSM,
+    SAFETY_VALID_CCM, SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS,
+    SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS, TURN_HAZARD_ESS, TURN_HAZARD_HAZARD,
+    TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT, VEHICLE_CLOCK_FLAG_HAS_GRT,
+    VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEHICLE_CLOCK_IG_TIMER_SNA,
+    VEHICLE_CLOCK_POWER_MODE_SNA, VEH_CAP_BLK_BF01, VEH_CAP_BLK_BF02, VEH_CAP_BLK_BF03,
+    VEH_CAP_BLK_BF04, VEH_CAP_BLK_BF05, VEH_CAP_BLK_BF06, VEH_CAP_BLK_BF07, VEH_CAP_BLK_BF08,
+    VEH_CAP_BLK_BF09, VEH_CAP_BLK_BF10, VEH_CAP_BLK_BF11_P1, VEH_CAP_BLK_BF11_P2, VEH_CAP_BLK_C103,
+    VEH_CAP_BLK_C104, VEH_CAP_BLK_HEC_0134, VEH_CAP_BLK_WIPER_0101, VEH_CAP_FEAT_AA_OEM,
+    VEH_CAP_FEAT_AUTO_LIGHT_OFF, VEH_CAP_FEAT_BISG, VEH_CAP_FEAT_BOSE, VEH_CAP_FEAT_BSM,
+    VEH_CAP_FEAT_CARPLAY_OEM, VEH_CAP_FEAT_DRIVER_ID_UI, VEH_CAP_FEAT_FSC_LKA,
+    VEH_CAP_FEAT_HUD_ACTIVE, VEH_CAP_FEAT_IELOOP, VEH_CAP_FEAT_LHD, VEH_CAP_FEAT_MRCC_PCS,
+    VEH_CAP_FEAT_PSM, VEH_CAP_FEAT_REAR_WIDE_VIEW, VEH_CAP_FEAT_TOP_VIEW,
 };
 use mzdd_core::audio::AMP_MAX_VOLUME;
 use mzdd_core::bus::{
@@ -79,6 +91,7 @@ pub const MSG_SAFE_SHUTDOWN: u16 = 0x00e1;
 pub const MSG_CAN_IGNITION: u16 = 0x00e2;
 pub const MSG_WHEEL_SPEED: u16 = 0x0100;
 pub const MSG_WIPER_LIGHTS_TURN_STATUS: u16 = 0x0101;
+pub const MSG_PARKING_ASSISTANCE: u16 = 0x0102;
 pub const MSG_DSC_CONTROL_STATUS: u16 = 0x0104;
 pub const MSG_KEYLESS_CONTROL_STATUS: u16 = 0x0105;
 pub const MSG_POWERTRAIN_DATA: u16 = 0x0107;
@@ -88,7 +101,9 @@ pub const MSG_RCM_AIRBAG_SEATBELT_STATUS: u16 = 0x010d;
 pub const MSG_SMART_BRAKE_SYSTEM_STATUS: u16 = 0x010e;
 pub const MSG_BSM_BLIND_SPOT_STATUS: u16 = 0x0110;
 pub const MSG_REGEN_CONTROL: u16 = 0x0112;
+pub const MSG_PARKING_SENSOR_INFO: u16 = 0x0114;
 pub const MSG_HUD_TILT_STATUS: u16 = 0x0115;
+pub const MSG_YAW_RATE_BRAKE_CONTROL: u16 = 0x0116;
 pub const MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
 pub const MSG_EPAS_CONTROL: u16 = 0x0119;
 pub const MSG_TRANS_GEAR_ENGINE_INFO: u16 = 0x011a;
@@ -125,6 +140,7 @@ pub const MSG_ENGINE_VEHICLE_THROTTLE: u16 = 0x015b;
 pub const MSG_SPI_COMM_READY: u16 = 0x0160;
 pub const MSG_HUD_BRIGHTNESS_STATUS: u16 = 0x0161;
 pub const MSG_FBCM_INFO_GROUP: u16 = 0x0162;
+pub const MSG_PT_BMS_INFO: u16 = 0x0169;
 pub const MSG_HEC_CUSTOMISED_2: u16 = 0x016e;
 pub const MSG_IDM_CYL_STATE: u16 = 0x0175;
 pub const MSG_SMART_KEYLESS_KEY_ID: u16 = 0x0176;
@@ -163,6 +179,22 @@ pub const STEERING_ANGLE_MAX_ABS_X10: i32 = 7_800;
 /// running status (`p[2..=3]`), ignition-on timer (`p[4..=5]` `u16 LE`, `1 s/LSB`; SNA `0xFFFF`),
 /// and battery state-of-charge (`p[6]`) (`payload[0..2] == [0x00, 0xBF]`, `len >= 7`).
 pub const GCC_SUBOP_DIAG_IG_TIMER: u16 = 0xbf00;
+/// `0x0123` sub-opcode carrying destination market (`p[2]`) and drive type (`p[3]`) (`len >= 4`).
+pub const GCC_SUBOP_DEST_DRIVE: u16 = 0xbf01;
+/// `0x0123` sub-opcode carrying ABS/DSC chassis trim (`len >= 8`).
+pub const GCC_SUBOP_CHASSIS_DSC: u16 = 0xbf02;
+/// `0x0123` sub-opcode carrying exterior lighting & liftgate trim (`len >= 6`).
+pub const GCC_SUBOP_LIGHT_LIFTGATE: u16 = 0xbf03;
+/// `0x0123` sub-opcode carrying EPAS and Parking Sensor Module (`p[7]`) trim (`len >= 12`).
+pub const GCC_SUBOP_EPAS_PSM: u16 = 0xbf04;
+/// `0x0123` sub-opcode carrying PCS / MRCC (`p[2]`) trim (`len >= 9`).
+pub const GCC_SUBOP_PCS_MRCC: u16 = 0xbf05;
+/// `0x0123` sub-opcode carrying FSC (`p[2]`), RVM (`p[3]`), and LKA (`p[8]`) trim (`len >= 10`).
+pub const GCC_SUBOP_FSC_RVM_LKA: u16 = 0xbf06;
+/// `0x0123` sub-opcode carrying ACU and Blind-Spot Monitoring (`p[6]`) trim (`len >= 11`).
+pub const GCC_SUBOP_ACU_BSM: u16 = 0xbf07;
+/// `0x0123` sub-opcode carrying HVAC / EATC equipment trim (`len >= 7`).
+pub const GCC_SUBOP_HVAC_EATC: u16 = 0xbf08;
 /// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying as-built
 /// ASC (`p[2]`) and ICA (`p[7]`, `4 | 5` = Gen-2 camera-based SCBS) types
 /// (`payload[0..2] == [0x09, 0xBF]`, `len >= 12`).
@@ -171,6 +203,9 @@ pub const GCC_SUBOP_ASC_ICA: u16 = 0xbf09;
 /// i-ELOOP (`REGEN_Types`), Bose amp (`AMP_Types`), and mild-hybrid (`BISG_Types`) flags
 /// (`payload[0..2] == [0x10, 0xBF]`, `len >= 14`).
 pub const GCC_SUBOP_REGEN_AMP_ROOF: u16 = 0xbf10;
+/// `0x0123` sub-opcode carrying paginated CMU connectivity/camera/DriverID UI config
+/// (`p[2] == 0x01`, `len >= 16`; `p[2] == 0x11`, `len >= 12`).
+pub const GCC_SUBOP_CMU_CONNECTIVITY: u16 = 0xbf11;
 /// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying global runtime
 /// (`0.1 s/LSB` deciseconds), power mode, and coarse `250 mV`-step CAN supply voltage
 /// (`payload[0..2] == [0x00, 0xC0]`).
@@ -182,6 +217,8 @@ pub const GCC_SUBOP_ODOMETER_AMBIENT: u16 = 0xc001;
 /// body style, gearbox, steering side, and `EngineFuelCap` at `payload[5]`
 /// (`payload[0..2] == [0x03, 0xC1]`, `len >= 9`).
 pub const GCC_SUBOP_VEHICLE_SPEC: u16 = 0xc103;
+/// `0x0123` sub-opcode carrying factory tire circumference in millimeters (`u16 LE p[2..=3]`, `len >= 4`).
+pub const GCC_SUBOP_TIRE_CIRCUMFERENCE: u16 = 0xc104;
 
 /// Decoded 20-byte VIP SPI message (stack-allocated, zero heap allocations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1254,6 +1291,27 @@ pub enum GccTelemetryFrame {
     DiagIgTimer {
         ig_on_timer_s: u16,
     },
+    DestDrive {
+        destination_region: u8,
+        drive_type: u8,
+    },
+    ChassisDsc,
+    LightLiftgate,
+    EpasPsm {
+        psm_type: u8,
+    },
+    PcsMrcc {
+        pcs_mrcc_type: u8,
+    },
+    FscRvmLka {
+        fsc_type: Option<u8>,
+        rvm_type: Option<u8>,
+        lka_type: Option<u8>,
+    },
+    AcuBsm {
+        bsm_type: u8,
+    },
+    HvacEatc,
     AscIca {
         asc_type: Option<u8>,
         ica_type: Option<u8>,
@@ -1272,8 +1330,26 @@ pub enum GccTelemetryFrame {
         amp_type: Option<u8>,
         bisg_type: Option<u8>,
     },
+    CmuConnectivityPage1 {
+        top_view: bool,
+        rear_wide_view: bool,
+        destination_1: u8,
+        driver_id_ui: bool,
+        carplay_oem: bool,
+    },
+    CmuConnectivityPage2 {
+        android_auto_oem: bool,
+    },
     VehicleSpec {
+        brand: u8,
+        vehicle_type: u16,
         engine_fuel_cap: Option<u8>,
+        body_style: u8,
+        gearbox_type: u8,
+        steering_wheel_location: u8,
+    },
+    TireCircumference {
+        tire_circumference_mm: u16,
     },
 }
 
@@ -1294,6 +1370,64 @@ impl GccTelemetryFrame {
                     ig_on_timer_s: raw_ig,
                 })
             }
+            GCC_SUBOP_DEST_DRIVE => {
+                if payload.len() < 4 || (payload[2] == 0xff && payload[3] == 0xff) {
+                    return None;
+                }
+                Some(Self::DestDrive {
+                    destination_region: if payload[2] != 0xff { payload[2] } else { 0 },
+                    drive_type: if payload[3] != 0xff { payload[3] } else { 0 },
+                })
+            }
+            GCC_SUBOP_CHASSIS_DSC => (payload.len() >= 8
+                && !payload[2..8].iter().all(|&b| b == 0xff))
+            .then_some(Self::ChassisDsc),
+            GCC_SUBOP_LIGHT_LIFTGATE => (payload.len() >= 6
+                && !payload[2..6].iter().all(|&b| b == 0xff))
+            .then_some(Self::LightLiftgate),
+            GCC_SUBOP_EPAS_PSM => {
+                if payload.len() < 12 || payload[7] == 0xff {
+                    return None;
+                }
+                Some(Self::EpasPsm {
+                    psm_type: payload[7],
+                })
+            }
+            GCC_SUBOP_PCS_MRCC => {
+                if payload.len() < 9 || payload[2] == 0xff {
+                    return None;
+                }
+                Some(Self::PcsMrcc {
+                    pcs_mrcc_type: payload[2],
+                })
+            }
+            GCC_SUBOP_FSC_RVM_LKA => {
+                if payload.len() < 10 {
+                    return None;
+                }
+                let fsc_type = (payload[2] != 0xff).then_some(payload[2]);
+                let rvm_type = (payload[3] != 0xff).then_some(payload[3]);
+                let lka_type = (payload[8] != 0xff).then_some(payload[8]);
+                if fsc_type.is_none() && lka_type.is_none() {
+                    return None;
+                }
+                Some(Self::FscRvmLka {
+                    fsc_type,
+                    rvm_type,
+                    lka_type,
+                })
+            }
+            GCC_SUBOP_ACU_BSM => {
+                if payload.len() < 11 || payload[6] == 0xff {
+                    return None;
+                }
+                Some(Self::AcuBsm {
+                    bsm_type: payload[6],
+                })
+            }
+            GCC_SUBOP_HVAC_EATC => (payload.len() >= 7
+                && !payload[2..7].iter().all(|&b| b == 0xff))
+            .then_some(Self::HvacEatc),
             GCC_SUBOP_ASC_ICA => {
                 if payload.len() < 12 {
                     return None;
@@ -1320,6 +1454,26 @@ impl GccTelemetryFrame {
                     amp_type,
                     bisg_type,
                 })
+            }
+            GCC_SUBOP_CMU_CONNECTIVITY => {
+                let page = *payload.get(2)?;
+                match page {
+                    0x01 if payload.len() >= 16 && !payload[3..16].iter().all(|&b| b == 0xff) => {
+                        Some(Self::CmuConnectivityPage1 {
+                            top_view: (1..=0xfe).contains(&payload[5]),
+                            rear_wide_view: (1..=0xfe).contains(&payload[6]),
+                            destination_1: if payload[7] != 0xff { payload[7] } else { 0 },
+                            driver_id_ui: (1..=0xfe).contains(&payload[12]),
+                            carplay_oem: (1..=0xfe).contains(&payload[15]),
+                        })
+                    }
+                    0x11 if payload.len() >= 12 && payload[4] != 0xff => {
+                        Some(Self::CmuConnectivityPage2 {
+                            android_auto_oem: (1..=0xfe).contains(&payload[4]),
+                        })
+                    }
+                    _ => None,
+                }
             }
             GCC_SUBOP_RUNTIME_VOLTAGE => {
                 if payload.len() < 8 {
@@ -1357,14 +1511,187 @@ impl GccTelemetryFrame {
                 })
             }
             GCC_SUBOP_VEHICLE_SPEC => {
-                if payload.len() < 9 {
+                if payload.len() < 9 || payload[2..9].iter().all(|&b| b == 0xff) {
                     return None;
                 }
-                let engine_fuel_cap = (payload[5] != 0xff).then_some(payload[5]);
-                engine_fuel_cap?;
-                Some(Self::VehicleSpec { engine_fuel_cap })
+                let raw_vtype = u16::from_le_bytes([payload[3], payload[4]]);
+                Some(Self::VehicleSpec {
+                    brand: if payload[2] != 0xff { payload[2] } else { 0 },
+                    vehicle_type: if raw_vtype != u16::MAX { raw_vtype } else { 0 },
+                    engine_fuel_cap: (payload[5] != 0xff).then_some(payload[5]),
+                    body_style: if payload[6] != 0xff { payload[6] } else { 0 },
+                    gearbox_type: if payload[7] != 0xff { payload[7] } else { 0 },
+                    steering_wheel_location: if payload[8] != 0xff { payload[8] } else { 0 },
+                })
+            }
+            GCC_SUBOP_TIRE_CIRCUMFERENCE => {
+                if payload.len() < 4 {
+                    return None;
+                }
+                let mm = u16::from_le_bytes([payload[2], payload[3]]);
+                if mm == 0 || mm == u16::MAX {
+                    return None;
+                }
+                Some(Self::TireCircumference {
+                    tire_circumference_mm: mm,
+                })
             }
             _ => None,
+        }
+    }
+
+    /// Translate as-built / trim GCC sub-blocks (`0xBF01..=0xBF11`, `0xC103`, `0xC104`) into a
+    /// partial [`VehicleCapabilitiesEvent`] delta (`EvtVehicleCapabilities`, `0x0018`).
+    pub fn to_capabilities_delta(&self) -> Option<VehicleCapabilitiesEvent> {
+        match *self {
+            Self::DestDrive {
+                destination_region,
+                drive_type,
+            } => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_BF01,
+                destination_region,
+                drive_type,
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::ChassisDsc => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_BF02,
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::LightLiftgate => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_BF03,
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::EpasPsm { psm_type } => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_BF04,
+                feature_flags: if psm_type != 0 { VEH_CAP_FEAT_PSM } else { 0 },
+                psm_type,
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::PcsMrcc { pcs_mrcc_type } => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_BF05,
+                feature_flags: if pcs_mrcc_type != 0 {
+                    VEH_CAP_FEAT_MRCC_PCS
+                } else {
+                    0
+                },
+                pcs_mrcc_type,
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::FscRvmLka {
+                fsc_type, lka_type, ..
+            } => {
+                let has_fsc_lka =
+                    matches!(fsc_type, Some(1..=0xfe)) || matches!(lka_type, Some(1..=0xfe));
+                Some(VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF06,
+                    feature_flags: if has_fsc_lka { VEH_CAP_FEAT_FSC_LKA } else { 0 },
+                    ..VehicleCapabilitiesEvent::default()
+                })
+            }
+            Self::AcuBsm { bsm_type } => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_BF07,
+                feature_flags: if bsm_type != 0 { VEH_CAP_FEAT_BSM } else { 0 },
+                bsm_type,
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::HvacEatc => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_BF08,
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::AscIca { .. } => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_BF09,
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::RegenAmpRoof {
+                regen_type,
+                amp_type,
+                bisg_type,
+            } => {
+                let mut feat = 0u32;
+                if amp_type == Some(2) {
+                    feat |= VEH_CAP_FEAT_BOSE;
+                }
+                if regen_type == Some(2) {
+                    feat |= VEH_CAP_FEAT_IELOOP;
+                }
+                if matches!(bisg_type, Some(1..=0xfe)) {
+                    feat |= VEH_CAP_FEAT_BISG;
+                }
+                Some(VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF10,
+                    feature_flags: feat,
+                    amp_type: amp_type.unwrap_or(0),
+                    regen_type: regen_type.unwrap_or(0),
+                    ..VehicleCapabilitiesEvent::default()
+                })
+            }
+            Self::CmuConnectivityPage1 {
+                top_view,
+                rear_wide_view,
+                destination_1,
+                driver_id_ui,
+                carplay_oem,
+            } => {
+                let mut feat = 0u32;
+                if top_view {
+                    feat |= VEH_CAP_FEAT_TOP_VIEW;
+                }
+                if rear_wide_view {
+                    feat |= VEH_CAP_FEAT_REAR_WIDE_VIEW;
+                }
+                if driver_id_ui {
+                    feat |= VEH_CAP_FEAT_DRIVER_ID_UI;
+                }
+                if carplay_oem {
+                    feat |= VEH_CAP_FEAT_CARPLAY_OEM;
+                }
+                Some(VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF11_P1,
+                    feature_flags: feat,
+                    destination_region: destination_1,
+                    ..VehicleCapabilitiesEvent::default()
+                })
+            }
+            Self::CmuConnectivityPage2 { android_auto_oem } => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_BF11_P2,
+                feature_flags: if android_auto_oem {
+                    VEH_CAP_FEAT_AA_OEM
+                } else {
+                    0
+                },
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::VehicleSpec {
+                brand,
+                vehicle_type,
+                engine_fuel_cap,
+                body_style,
+                gearbox_type,
+                steering_wheel_location,
+            } => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_C103,
+                feature_flags: if steering_wheel_location == 0x01 {
+                    VEH_CAP_FEAT_LHD
+                } else {
+                    0
+                },
+                vehicle_type,
+                brand,
+                body_style,
+                fuel_capability: engine_fuel_cap.unwrap_or(0),
+                gearbox_type,
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::TireCircumference {
+                tire_circumference_mm,
+            } => Some(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_C104,
+                tire_circumference_mm,
+                ..VehicleCapabilitiesEvent::default()
+            }),
+            Self::DiagIgTimer { .. }
+            | Self::RuntimeVoltage { .. }
+            | Self::OdometerAmbient { .. } => None,
         }
     }
 
@@ -1402,9 +1729,20 @@ impl GccTelemetryFrame {
                 epas_assist_power: None,
             },
             Self::DiagIgTimer { .. }
+            | Self::DestDrive { .. }
+            | Self::ChassisDsc
+            | Self::LightLiftgate
+            | Self::EpasPsm { .. }
+            | Self::PcsMrcc { .. }
+            | Self::FscRvmLka { .. }
+            | Self::AcuBsm { .. }
+            | Self::HvacEatc
             | Self::AscIca { .. }
             | Self::RegenAmpRoof { .. }
-            | Self::VehicleSpec { .. } => PowertrainTelemetry {
+            | Self::CmuConnectivityPage1 { .. }
+            | Self::CmuConnectivityPage2 { .. }
+            | Self::VehicleSpec { .. }
+            | Self::TireCircumference { .. } => PowertrainTelemetry {
                 engine_rpm: None,
                 pcm_speed_kph_x100: None,
                 accel_pedal_raw: None,
@@ -2362,6 +2700,129 @@ pub fn decode_ccm_information(payload: &[u8]) -> Option<SafetyAdasEvent> {
     })
 }
 
+/// Decode Mazda Gen-1 Public CAN `0x0114` (`ParkingSensorInfo`, `11 B`, `p[0] == 0x01`, `PID 0xDA20`).
+///
+/// Normalizes Mazda's wire zone order (`p[3]=FC, p[4]=FR, p[5]=FL, p[6]=RC, p[7]=RR, p[8]=RL`)
+/// into `[front_l, front_c, front_r, rear_l, rear_c, rear_r]`.
+pub fn decode_parking_sensor_info(payload: &[u8]) -> Option<ParkingSensorsEvent> {
+    if payload.len() < 11 || payload[0] != 0x01 {
+        return None;
+    }
+    let mut status_flags = 0u8;
+    if payload[1] != 0 {
+        status_flags |= PARKING_STATUS_ACTIVE;
+    }
+    if payload[2] != 0 {
+        status_flags |= PARKING_STATUS_ERROR;
+    }
+    if payload[10] != 0 {
+        status_flags |= PARKING_STATUS_DISP_REQ;
+    }
+    Some(ParkingSensorsEvent {
+        valid_mask: PARKING_VALID_SONAR_0114,
+        status_flags,
+        sys_variation: payload[9],
+        zones: [
+            payload[5], payload[3], payload[4], payload[8], payload[6], payload[7],
+        ],
+        ..ParkingSensorsEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0102` (`ParkingAssistance`, `10 B`, `p[0] == 0x01`, `PID 0xFE01`).
+pub fn decode_parking_assistance(payload: &[u8]) -> Option<ParkingSensorsEvent> {
+    if payload.len() < 10 || payload[0] != 0x01 {
+        return None;
+    }
+    Some(ParkingSensorsEvent {
+        valid_mask: PARKING_VALID_VIEW_0102,
+        view_system_status: payload[7],
+        camera_view_status: payload[9],
+        ..ParkingSensorsEvent::default()
+    })
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0116` (`YawRate_BrakeControl`, HS-CAN `0x078`, 1-byte PID mask
+/// `0x07`, 10 B full frame = 3 × 3-byte PIDs: yaw sum/count, longitudinal accel, brake pressure).
+///
+/// Returns `(delta, source_mask)` where `source_mask` contains all sensors present in `payload[0]`
+/// so SNA values (`qf != 3`, `sample_count == 0`, out-of-range) clear stale validity bits in
+/// `MzdCoreEngine` without affecting `0x0169` lateral acceleration.
+pub fn decode_yaw_brake_dynamics(payload: &[u8]) -> Option<(VehicleDynamicsEvent, u32)> {
+    let mask = *payload.first()?;
+    if (mask & 0x80) != 0 || (mask & 0x07) == 0 {
+        return None;
+    }
+    let needed = 1 + 3 * ((mask & 0x07).count_ones() as usize);
+    if payload.len() < needed {
+        return None;
+    }
+    let mut idx = 1usize;
+    let mut ev = VehicleDynamicsEvent::default();
+    let mut source_mask = 0u32;
+
+    if (mask & 0x01) != 0 {
+        source_mask |= DYNAMICS_VALID_YAW;
+        let sum_raw = u16::from_le_bytes([payload[idx], payload[idx + 1]]);
+        let cnt = payload[idx + 2];
+        idx += 3;
+        ev.yaw_rate_sum_raw = sum_raw;
+        ev.yaw_sample_count = cnt;
+        if let Some(yaw_x10) = calibrate_yaw_rate_deg_s_x10(sum_raw, cnt) {
+            ev.yaw_rate_deg_s_x10 = yaw_x10;
+            ev.valid_mask |= DYNAMICS_VALID_YAW;
+        }
+    }
+    if (mask & 0x02) != 0 {
+        source_mask |= DYNAMICS_VALID_LONG_ACCEL;
+        let qf = payload[idx];
+        let raw = u16::from_le_bytes([payload[idx + 1], payload[idx + 2]]);
+        idx += 3;
+        ev.long_accel_qf = qf;
+        ev.long_accel_raw = raw;
+        if let Some(cm_s2) = calibrate_accel_cm_s2(raw, qf) {
+            ev.long_accel_cm_s2 = cm_s2;
+            ev.valid_mask |= DYNAMICS_VALID_LONG_ACCEL;
+        }
+    }
+    if (mask & 0x04) != 0 {
+        source_mask |= DYNAMICS_VALID_BRAKE_PRESSURE;
+        let raw = u16::from_le_bytes([payload[idx], payload[idx + 1]]);
+        let qf = payload[idx + 2];
+        ev.brake_pressure_raw = raw;
+        ev.brake_pressure_qf = qf;
+        if let Some(kpa) = calibrate_brake_pressure_kpa(raw, qf) {
+            ev.brake_pressure_kpa = kpa;
+            ev.valid_mask |= DYNAMICS_VALID_BRAKE_PRESSURE;
+        }
+    }
+
+    Some((ev, source_mask))
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0169` (`PT_BMS_Info` / `0xD902` Lateral Acceleration, HS-CAN
+/// `0x079`, strictly `4 B` with `p[0] == 0x02`).
+///
+/// Strictly rejects `p[0] == 0x01` (BMS-only) and unknown masks so non-IMU payloads are never
+/// misinterpreted as lateral acceleration.
+pub fn decode_lateral_accel_dynamics(payload: &[u8]) -> Option<(VehicleDynamicsEvent, u32)> {
+    if payload.len() < 4 || payload[0] != 0x02 {
+        return None;
+    }
+    let qf = payload[1];
+    let raw = u16::from_le_bytes([payload[2], payload[3]]);
+    let mut ev = VehicleDynamicsEvent {
+        lat_accel_qf: qf,
+        lat_accel_raw: raw,
+        ..VehicleDynamicsEvent::default()
+    };
+    if let Some(cm_s2) = calibrate_accel_cm_s2(raw, qf) {
+        ev.lat_accel_cm_s2 = cm_s2;
+        ev.valid_mask |= DYNAMICS_VALID_LAT_ACCEL;
+    }
+    Some((ev, DYNAMICS_VALID_LAT_ACCEL))
+}
+
 /// Decoded Mazda Gen-1 Public CAN `0x0143` (`MSG_CLUSTER_WARNINGS`, 2B cont mask `ff 0f`, 13 B).
 ///
 /// Extracts `MntSwtch_B_Actl` (`payload[3]` on full mask `ff 0f` = `0x07FF`, 11 × 1 B fields).
@@ -2702,6 +3163,8 @@ pub struct VipLinkState {
     door_rule: Option<DoorUnlockRule>,
     input_seq: u32,
     last_dimmer_level: u8,
+    last_0134_hud_active: bool,
+    last_0134_hud_type: u8,
     /// Bitmask covering `0x008b..=0x00bb` (49 IDs) for once-per-ID loud logging of
     /// unmapped VIP switch / resistor-ladder fault MsgIDs (zero heap allocations).
     unmapped_switch_logged_mask: u64,
@@ -2722,6 +3185,8 @@ impl VipLinkState {
             door_rule: None,
             input_seq: 0,
             last_dimmer_level: 0,
+            last_0134_hud_active: false,
+            last_0134_hud_type: 0,
             unmapped_switch_logged_mask: 0,
         }
     }
@@ -2991,6 +3456,7 @@ impl VipLinkState {
                         }
                         GccTelemetryFrame::VehicleSpec {
                             engine_fuel_cap: Some(fuel_cap),
+                            ..
                         } => {
                             out.push(HwBusEvent::EcoUpdate(EcoBusDelta {
                                 fuel_type_fallback: Some(fuel_cap),
@@ -2998,6 +3464,9 @@ impl VipLinkState {
                             }));
                         }
                         _ => {}
+                    }
+                    if let Some(cap_delta) = f.to_capabilities_delta() {
+                        out.push(HwBusEvent::VehicleCapabilitiesUpdate(cap_delta));
                     }
                     let delta = f.to_powertrain_delta();
                     if !delta.is_empty() {
@@ -3060,11 +3529,29 @@ impl VipLinkState {
                         }));
                     }
                     if st.hud_active.is_some() || st.hud_type.is_some() {
+                        if let Some(active) = st.hud_active {
+                            self.last_0134_hud_active = active;
+                        }
+                        if let Some(hud_type) = st.hud_type {
+                            self.last_0134_hud_type = hud_type;
+                        }
                         out.push(HwBusEvent::VehicleSettingsRx(VehicleSettingsBusDelta {
                             hud_active: st.hud_active,
                             hud_type: st.hud_type,
                             ..VehicleSettingsBusDelta::default()
                         }));
+                        out.push(HwBusEvent::VehicleCapabilitiesUpdate(
+                            VehicleCapabilitiesEvent {
+                                observed_blocks_mask: VEH_CAP_BLK_HEC_0134,
+                                feature_flags: if self.last_0134_hud_active {
+                                    VEH_CAP_FEAT_HUD_ACTIVE
+                                } else {
+                                    0
+                                },
+                                hud_type: self.last_0134_hud_type,
+                                ..VehicleCapabilitiesEvent::default()
+                            },
+                        ));
                     }
                 }
             }
@@ -3189,6 +3676,39 @@ impl VipLinkState {
             MSG_WIPER_LIGHTS_TURN_STATUS => {
                 if let Some(body) = decode_wiper_lights_turn_status(p) {
                     out.push(HwBusEvent::BodyLightingWipersUpdate(body));
+                    if p[9] != 0xff {
+                        out.push(HwBusEvent::VehicleCapabilitiesUpdate(
+                            VehicleCapabilitiesEvent {
+                                observed_blocks_mask: VEH_CAP_BLK_WIPER_0101,
+                                feature_flags: if p[9] != 0 {
+                                    VEH_CAP_FEAT_AUTO_LIGHT_OFF
+                                } else {
+                                    0
+                                },
+                                ..VehicleCapabilitiesEvent::default()
+                            },
+                        ));
+                    }
+                }
+            }
+            MSG_PARKING_ASSISTANCE => {
+                if let Some(parking) = decode_parking_assistance(p) {
+                    out.push(HwBusEvent::ParkingSensorsUpdate(parking));
+                }
+            }
+            MSG_PARKING_SENSOR_INFO => {
+                if let Some(parking) = decode_parking_sensor_info(p) {
+                    out.push(HwBusEvent::ParkingSensorsUpdate(parking));
+                }
+            }
+            MSG_YAW_RATE_BRAKE_CONTROL => {
+                if let Some((delta, source_mask)) = decode_yaw_brake_dynamics(p) {
+                    out.push(HwBusEvent::VehicleDynamicsUpdate { delta, source_mask });
+                }
+            }
+            MSG_PT_BMS_INFO => {
+                if let Some((delta, source_mask)) = decode_lateral_accel_dynamics(p) {
+                    out.push(HwBusEvent::VehicleDynamicsUpdate { delta, source_mask });
                 }
             }
             MSG_DSC_CONTROL_STATUS => {
@@ -8712,5 +9232,219 @@ mod tests {
                     && vc.ig_on_timer_s() == Some(20)
                     && vc.power_mode_raw() == Some(6)
         )));
+    }
+
+    #[test]
+    fn tier2_0123_capabilities_0134_0101_0114_0102_0116_0169_decoders_and_0119_bleed_isolation() {
+        use mzd_protocol::{HalEvent, DYNAMICS_INVALID_I16, GUEST_CAP_EXTENDED_TELEMETRY};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        let mut link = VipLinkState::default();
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+
+        // 1. Real-car 0x0123 GCC blocks + static BF01/BF03/BF04/BF06/BF11 P1 & P2.
+        let gcc_frames: &[&[u8]] = &[
+            &[0x01, 0xbf, 0x02, 0x01],                         // BF01: dest=2, drive=1
+            &[0x02, 0xbf, 0x02, 0, 0, 0, 0, 0],                // BF02 (real-car)
+            &[0x03, 0xbf, 0x01, 0, 0, 0],                      // BF03
+            &[0x04, 0xbf, 0, 0, 0, 0, 0, 0x03, 0, 0, 0, 0],    // BF04: psm_type=3
+            &[0x05, 0xbf, 0x07, 0, 0, 0, 0, 0, 0],             // BF05 (real-car): pcs_mrcc_type=7
+            &[0x06, 0xbf, 0x02, 0x01, 0, 0, 0, 0, 0x01, 0],    // BF06: fsc=2, lka=1
+            &[0x07, 0xbf, 0, 0, 0, 0, 0x02, 0, 0, 0, 0],       // BF07 (real-car): bsm_type=2
+            &[0x08, 0xbf, 0x02, 0x01, 0x02, 0, 0],             // BF08 (real-car)
+            &[0x09, 0xbf, 0x03, 0, 0, 0, 0, 0x02, 0, 0, 0, 0], // BF09 (real-car)
+            &[0x10, 0xbf, 0x02, 0, 0, 0, 0, 0x02, 0, 0, 0, 0, 0, 0x00], // BF10 (real-car): i-ELOOP + Bose
+            &[
+                0x11, 0xbf, 0x01, 0, 0, 0x01, 0x02, 0x09, 0, 0, 0, 0, 0x01, 0, 0, 0x01,
+            ], // BF11 P1: topView, rearWide, dest1=9 (must NOT overwrite BF01 dest=2!), driverIdUi, carPlay
+            &[0x11, 0xbf, 0x11, 0, 0x01, 0, 0, 0, 0, 0, 0, 0], // BF11 P2: androidAuto
+            &[0x03, 0xc1, 0x07, 0x36, 0x00, 0x00, 0x13, 0x02, 0x01], // C103 (real-car)
+            &[0x04, 0xc1, 0xbd, 0x07],                         // C104 (real-car): 1981 mm
+        ];
+        for (i, payload) in gcc_frames.iter().enumerate() {
+            let t = 100 + (i as u64) * 10;
+            let evs = link.handle_rx(VipMessage::new(MSG_GCC_TELEMETRY, payload), t);
+            let _ = eng.on_bus_events(&evs, t);
+        }
+
+        // 0x0134 sparse preservation: fuel-unit-only frame MUST NOT mark HUD observed;
+        // hud_active=true followed by hud_type=2 preserves both.
+        let evs_0134_fuel_only = link.handle_rx(
+            VipMessage::new(MSG_HEC_DISP_STATUS, &[0x80, 0x10, 0x01]),
+            250,
+        );
+        assert!(!evs_0134_fuel_only
+            .iter()
+            .any(|e| matches!(e, HwBusEvent::VehicleCapabilitiesUpdate(_))));
+        let evs_0134_act = link.handle_rx(
+            VipMessage::new(
+                MSG_HEC_DISP_STATUS,
+                &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+            ),
+            260,
+        );
+        let _ = eng.on_bus_events(&evs_0134_act, 260);
+        let evs_0134_type = link.handle_rx(
+            VipMessage::new(MSG_HEC_DISP_STATUS, &[0x80, 0x04, 0x02]),
+            270,
+        );
+        let _ = eng.on_bus_events(&evs_0134_type, 270);
+
+        // 0x0101 real-car payload: p[9] = 1 -> AUTO_LIGHT_OFF; p[9] = 0xFF skipped as SNA.
+        let evs_0101 = link.handle_rx(
+            VipMessage::new(
+                MSG_WIPER_LIGHTS_TURN_STATUS,
+                &[0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+            ),
+            280,
+        );
+        let _ = eng.on_bus_events(&evs_0101, 280);
+        let evs_0101_sna = link.handle_rx(
+            VipMessage::new(
+                MSG_WIPER_LIGHTS_TURN_STATUS,
+                &[0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0],
+            ),
+            285,
+        );
+        assert!(!evs_0101_sna
+            .iter()
+            .any(|e| matches!(e, HwBusEvent::VehicleCapabilitiesUpdate(_))));
+
+        let caps = eng.vehicle_capabilities();
+        assert_eq!(caps.observed_blocks_mask, 0xFFFF);
+        assert_eq!(caps.destination_region, 2); // BF01 precedence over BF11 P1 (9)!
+        assert_eq!(caps.drive_type, 1);
+        assert_eq!(caps.brand, 0x07);
+        assert_eq!(caps.vehicle_type, 0x0036);
+        assert_eq!(caps.body_style, 0x13);
+        assert_eq!(caps.gearbox_type, 0x02);
+        assert_eq!(caps.amp_type, 2);
+        assert_eq!(caps.bsm_type, 2);
+        assert_eq!(caps.regen_type, 2);
+        assert_eq!(caps.pcs_mrcc_type, 7);
+        assert_eq!(caps.psm_type, 3);
+        assert_eq!(caps.hud_type, 2);
+        assert_eq!(caps.tire_circumference_mm(), Some(1981));
+        assert_eq!(caps.has_bose_amp(), Some(true));
+        assert_eq!(caps.has_bsm(), Some(true));
+        assert_eq!(caps.has_ieloop(), Some(true));
+        assert_eq!(caps.has_hud_active(), Some(true));
+        assert_eq!(caps.has_psm(), Some(true));
+        assert_eq!(caps.is_lhd(), Some(true));
+        assert!(caps.has_feature(VEH_CAP_FEAT_MRCC_PCS));
+        assert!(caps.has_feature(VEH_CAP_FEAT_FSC_LKA));
+        assert!(caps.has_feature(VEH_CAP_FEAT_AUTO_LIGHT_OFF));
+        assert!(caps.has_feature(VEH_CAP_FEAT_DRIVER_ID_UI));
+        assert!(caps.has_feature(VEH_CAP_FEAT_CARPLAY_OEM));
+        assert!(caps.has_feature(VEH_CAP_FEAT_AA_OEM));
+        assert!(caps.has_feature(VEH_CAP_FEAT_TOP_VIEW));
+        assert!(caps.has_feature(VEH_CAP_FEAT_REAR_WIDE_VIEW));
+        assert!(!caps.has_feature(VEH_CAP_FEAT_BISG));
+
+        // Invalid / SNA GCC sub-blocks fail closed.
+        assert!(GccTelemetryFrame::decode(&[0x04, 0xc1, 0x00, 0x00]).is_none());
+        assert!(GccTelemetryFrame::decode(&[0x04, 0xc1, 0xff, 0xff]).is_none());
+        assert!(
+            GccTelemetryFrame::decode(&[0x11, 0xbf, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none()
+        );
+        assert!(GccTelemetryFrame::decode(&[0x11, 0xbf, 0x01, 0, 0]).is_none());
+        assert!(GccTelemetryFrame::decode(&[0x07, 0xbf, 0, 0, 0, 0, 0xff, 0, 0, 0, 0]).is_none());
+
+        // 2. 0x0114 sonar zone reordering ([FL=p5, FC=p3, FR=p4, RL=p8, RC=p6, RR=p7]) + 0x0102 view.
+        let p_0114 = [0x01, 1, 0, 2, 3, 1, 5, 6, 4, 0x02, 1];
+        let p_0102 = [0x01, 0, 0, 0, 0, 0, 0, 0x04, 0, 0x05];
+        let _ = eng.on_bus_events(
+            &link.handle_rx(VipMessage::new(MSG_PARKING_SENSOR_INFO, &p_0114), 300),
+            300,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(VipMessage::new(MSG_PARKING_ASSISTANCE, &p_0102), 310),
+            310,
+        );
+        let park = eng.parking_sensors();
+        assert_eq!(
+            park.valid_mask,
+            PARKING_VALID_SONAR_0114 | PARKING_VALID_VIEW_0102
+        );
+        assert!(park.is_active() && !park.is_error() && park.is_display_requested());
+        assert_eq!(park.sys_variation, 2);
+        assert_eq!(park.zones, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(park.view_system_status, 4);
+        assert_eq!(park.camera_view_status, 5);
+        assert!(decode_parking_sensor_info(&[0x01; 10]).is_none());
+        assert!(decode_parking_sensor_info(&[0x02; 11]).is_none());
+        assert!(decode_parking_assistance(&[0x01; 9]).is_none());
+        assert!(decode_parking_assistance(&[0x02; 10]).is_none());
+
+        // 3. 0x0116 & 0x0169 real-car IMU/brake golden bytes + sparse masks + SNA rejection.
+        let real_0116 = [0x07, 0xa8, 0x27, 0x05, 0x03, 0x73, 0x0f, 0x98, 0x00, 0x03];
+        let real_0169 = [0x02, 0x03, 0x4e, 0x0f];
+        let _ = eng.on_bus_events(
+            &link.handle_rx(VipMessage::new(MSG_YAW_RATE_BRAKE_CONTROL, &real_0116), 400),
+            400,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(VipMessage::new(MSG_PT_BMS_INFO, &real_0169), 410),
+            410,
+        );
+        let dyn_ev = eng.vehicle_dynamics();
+        assert_eq!(
+            dyn_ev.valid_mask,
+            DYNAMICS_VALID_YAW
+                | DYNAMICS_VALID_LONG_ACCEL
+                | DYNAMICS_VALID_BRAKE_PRESSURE
+                | DYNAMICS_VALID_LAT_ACCEL
+        );
+        assert_eq!(dyn_ev.yaw_rate_deg_s_x10(), Some(-6));
+        assert_eq!(dyn_ev.long_accel_cm_s2(), Some(-45));
+        assert_eq!(dyn_ev.brake_pressure_kpa(), Some(-19));
+        assert_eq!(dyn_ev.lat_accel_cm_s2(), Some(-82));
+
+        // Sparse 0x0116 (mask=0x01 yaw-only) updates yaw without disturbing long/brake/lat!
+        let (sparse_yaw, sparse_src) =
+            decode_yaw_brake_dynamics(&[0x01, 0x20, 0x20, 0x04]).expect("sparse 0x0116 yaw-only");
+        assert_eq!(sparse_src, DYNAMICS_VALID_YAW);
+        assert_eq!(sparse_yaw.valid_mask, DYNAMICS_VALID_YAW);
+        assert_eq!(sparse_yaw.long_accel_cm_s2, DYNAMICS_INVALID_I16);
+
+        // 0x0169 strictly rejects mask != 0x02 (BMS-only 0x01 / hybrid 0x03 / cont 0x82 / short).
+        assert!(decode_lateral_accel_dynamics(&[0x01, 0x03, 0x4e, 0x0f]).is_none());
+        assert!(decode_lateral_accel_dynamics(&[0x03, 0x03, 0x4e, 0x0f]).is_none());
+        assert!(decode_lateral_accel_dynamics(&[0x82, 0x03, 0x4e, 0x0f]).is_none());
+        assert!(decode_lateral_accel_dynamics(&[0x02, 0x03, 0x4e]).is_none());
+        assert!(decode_yaw_brake_dynamics(&[0x07; 9]).is_none());
+        assert!(decode_yaw_brake_dynamics(&[0x87; 10]).is_none());
+        assert!(decode_yaw_brake_dynamics(&[0x00; 10]).is_none());
+
+        // 4. 0x0119 (mask=0x7E with trailing 0x0116 bleed bytes) MUST NOT touch dynamics or steering!
+        let raw_119_bleed = [0x7e, 0x0a, 0x5e, 0x00, 0x00, 0x00, 0x00, 0x98, 0x00, 0x03];
+        let evs_119 = link.handle_rx(VipMessage::new(MSG_EPAS_CONTROL, &raw_119_bleed), 420);
+        assert!(!evs_119.iter().any(|e| matches!(
+            e,
+            HwBusEvent::VehicleDynamicsUpdate { .. } | HwBusEvent::SteeringAngle(_)
+        )));
+
+        // 5. Latched unicast replay on CmdGuestReady(GUEST_CAP_EXTENDED_TELEMETRY).
+        let (_, ready) = eng.handle_command(
+            mzd_protocol::HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            500,
+        );
+        assert!(ready
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VehicleCapabilities(c) if c == &caps)));
+        assert!(ready
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::ParkingSensors(p) if p == &park)));
+        assert!(ready
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VehicleDynamics(d) if d == &dyn_ev)));
     }
 }

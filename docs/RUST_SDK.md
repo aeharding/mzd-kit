@@ -655,6 +655,53 @@ pub const ADAS_FAULT_RADAR_BLOCKED: u8 = 1 << 3;
 pub const ADAS_FAULT_DRSS_FAIL: u8 = 1 << 4;
 pub const ADAS_FAULT_ACC_FAIL: u8 = 1 << 5;
 pub const ADAS_FAULT_PCS_FAIL: u8 = 1 << 6;
+/// Observed GCC/HEC block presence bits for [`VehicleCapabilitiesEvent::observed_blocks_mask`]
+pub const VEH_CAP_BLK_BF01: u32 = 1 << 0;
+pub const VEH_CAP_BLK_BF02: u32 = 1 << 1;
+pub const VEH_CAP_BLK_BF03: u32 = 1 << 2;
+pub const VEH_CAP_BLK_BF04: u32 = 1 << 3;
+pub const VEH_CAP_BLK_BF05: u32 = 1 << 4;
+pub const VEH_CAP_BLK_BF06: u32 = 1 << 5;
+pub const VEH_CAP_BLK_BF07: u32 = 1 << 6;
+pub const VEH_CAP_BLK_BF08: u32 = 1 << 7;
+pub const VEH_CAP_BLK_BF09: u32 = 1 << 8;
+pub const VEH_CAP_BLK_BF10: u32 = 1 << 9;
+pub const VEH_CAP_BLK_BF11_P1: u32 = 1 << 10;
+pub const VEH_CAP_BLK_BF11_P2: u32 = 1 << 11;
+pub const VEH_CAP_BLK_C103: u32 = 1 << 12;
+pub const VEH_CAP_BLK_C104: u32 = 1 << 13;
+pub const VEH_CAP_BLK_HEC_0134: u32 = 1 << 14;
+pub const VEH_CAP_BLK_WIPER_0101: u32 = 1 << 15;
+/// As-built feature capability bits for [`VehicleCapabilitiesEvent::feature_flags`]
+pub const VEH_CAP_FEAT_BOSE: u32 = 1 << 0;
+pub const VEH_CAP_FEAT_BSM: u32 = 1 << 1;
+pub const VEH_CAP_FEAT_IELOOP: u32 = 1 << 2;
+pub const VEH_CAP_FEAT_BISG: u32 = 1 << 3;
+pub const VEH_CAP_FEAT_HUD_ACTIVE: u32 = 1 << 4;
+pub const VEH_CAP_FEAT_DRIVER_ID_UI: u32 = 1 << 5;
+pub const VEH_CAP_FEAT_PSM: u32 = 1 << 6;
+pub const VEH_CAP_FEAT_MRCC_PCS: u32 = 1 << 7;
+pub const VEH_CAP_FEAT_FSC_LKA: u32 = 1 << 8;
+pub const VEH_CAP_FEAT_AUTO_LIGHT_OFF: u32 = 1 << 9;
+pub const VEH_CAP_FEAT_CARPLAY_OEM: u32 = 1 << 10;
+pub const VEH_CAP_FEAT_AA_OEM: u32 = 1 << 11;
+pub const VEH_CAP_FEAT_TOP_VIEW: u32 = 1 << 12;
+pub const VEH_CAP_FEAT_REAR_WIDE_VIEW: u32 = 1 << 13;
+pub const VEH_CAP_FEAT_LHD: u32 = 1 << 14;
+/// Source presence bits for [`ParkingSensorsEvent::valid_mask`] (`MZD_PARKING_VALID_*`).
+pub const PARKING_VALID_SONAR_0114: u8 = 1 << 0;
+pub const PARKING_VALID_VIEW_0102: u8 = 1 << 1;
+/// Status flag bits for [`ParkingSensorsEvent::status_flags`] (`MZD_PARKING_STATUS_*`).
+pub const PARKING_STATUS_ACTIVE: u8 = 1 << 0;
+pub const PARKING_STATUS_ERROR: u8 = 1 << 1;
+pub const PARKING_STATUS_DISP_REQ: u8 = 1 << 2;
+/// Sensor presence bits for [`VehicleDynamicsEvent::valid_mask`] (`MZD_DYNAMICS_VALID_*`).
+pub const DYNAMICS_VALID_YAW: u32 = 1 << 0;
+pub const DYNAMICS_VALID_LONG_ACCEL: u32 = 1 << 1;
+pub const DYNAMICS_VALID_BRAKE_PRESSURE: u32 = 1 << 2;
+pub const DYNAMICS_VALID_LAT_ACCEL: u32 = 1 << 3;
+/// Sentinel value (`i16::MIN == -32768`) used in calibrated [`VehicleDynamicsEvent`] fields
+pub const DYNAMICS_INVALID_I16: i16 = i16::MIN;
 /// Presence bitmask bits for [`MaintenanceEvent`] (`MZD_MAINT_VALID_*` in `sdk/include/mzd.h`).
 pub const MAINT_VALID_OIL_DTR_PCT: u32 = 1 << 0;
 pub const MAINT_VALID_OIL_DTR_WARN: u32 = 1 << 1;
@@ -746,9 +793,12 @@ pub enum HalOpcode {
     EvtUsbBundleReady = 0x0015,
     EvtPowertrain = 0x0016,
     EvtGnssFix = 0x0017,
+    EvtVehicleCapabilities = 0x0018,
     EvtKeylessAndDriver = 0x0019,
     EvtBodyLightingWipers = 0x001A,
     EvtSafetyAndAdas = 0x001B,
+    EvtParkingSensors = 0x001C,
+    EvtVehicleDynamics = 0x001D,
     EvtEnergyEconomy = 0x001E,
     EvtMaintenance = 0x0021,
     EvtVehicleClock = 0x0025,
@@ -1682,6 +1732,122 @@ impl SafetyAdasEvent {
 }
 ```
 
+#### `VehicleCapabilitiesEvent` (struct)
+
+```rust
+/// Normalized Mazda Gen-1 as-built and trim capability snapshot
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleCapabilitiesEvent {
+    pub observed_blocks_mask: u32,
+    pub feature_flags: u32,
+    pub vehicle_type: u16,
+    pub tire_circumference_mm: u16,
+    pub brand: u8,
+    pub body_style: u8,
+    pub fuel_capability: u8,
+    pub gearbox_type: u8,
+    pub amp_type: u8,
+    pub bsm_type: u8,
+    pub regen_type: u8,
+    pub pcs_mrcc_type: u8,
+    pub psm_type: u8,
+    pub hud_type: u8,
+    pub destination_region: u8,
+    pub drive_type: u8,
+}
+
+impl VehicleCapabilitiesEvent {
+    pub const fn is_empty(&self) -> bool;
+    pub const fn has_block(&self, block_bit: u32) -> bool;
+    pub const fn has_feature(&self, feat_bit: u32) -> bool;
+    /// Bose external amplifier presence (`0x0123 BF10 p[7] == 2`), `None` if `BF10` unobserved.
+    pub const fn has_bose_amp(&self) -> Option<bool>;
+    /// Blind-Spot Monitoring presence (`0x0123 BF07 p[6]`), `None` if `BF07` unobserved.
+    pub const fn has_bsm(&self) -> Option<bool>;
+    /// i-ELOOP capacitor regen presence (`0x0123 BF10 p[2] == 2`), `None` if `BF10` unobserved.
+    pub const fn has_ieloop(&self) -> Option<bool>;
+    /// Active Driving Display (HUD) active state (`0x0134 p[10]`), `None` if `0x0134` unobserved.
+    pub const fn has_hud_active(&self) -> Option<bool>;
+    /// Parking Sensor Module (PSM) presence (`0x0123 BF04 p[7]`), `None` if `BF04` unobserved.
+    pub const fn has_psm(&self) -> Option<bool>;
+    /// Left-hand-drive steering location (`0x0123 C103 p[8] == 0x01`), `None` if `C103` unobserved.
+    pub const fn is_lhd(&self) -> Option<bool>;
+    /// Factory tire circumference in millimeters (`0x0123 C104`, rejecting `0` and `0xFFFF` SNA).
+    pub const fn tire_circumference_mm(&self) -> Option<u16>;
+    /// Merge all fields and feature bits owned by blocks present in `delta.observed_blocks_mask`
+    pub fn merge_from(&mut self, delta: &Self);
+}
+```
+
+#### `ParkingSensorsEvent` (struct)
+
+```rust
+/// Normalized 6-zone ultrasonic parking sensor & camera-view status snapshot
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParkingSensorsEvent {
+    pub valid_mask: u8,
+    pub status_flags: u8,
+    pub sys_variation: u8,
+    pub zones: [u8; 6],
+    pub camera_view_status: u8,
+    pub view_system_status: u8,
+}
+
+impl ParkingSensorsEvent {
+    pub const fn is_empty(&self) -> bool;
+    pub const fn has_sonar(&self) -> bool;
+    pub const fn has_view(&self) -> bool;
+    pub const fn is_active(&self) -> bool;
+    pub const fn is_error(&self) -> bool;
+    pub const fn is_display_requested(&self) -> bool;
+    /// Front three sonar zones `[front_l, front_c, front_r]` (`0..=7`), `None` if `0x0114` unseen.
+    pub const fn front_zones(&self) -> Option<[u8; 3]>;
+    /// Rear three sonar zones `[rear_l, rear_c, rear_r]` (`0..=7`), `None` if `0x0114` unseen.
+    pub const fn rear_zones(&self) -> Option<[u8; 3]>;
+    /// True when `0x0114` is valid and at least one sonar zone reports a non-zero proximity level.
+    pub const fn any_zone_active(&self) -> bool;
+    /// Merge all source groups covered by `delta.valid_mask` into `self` without clobbering the
+    pub fn merge_from(&mut self, delta: &Self);
+}
+```
+
+#### `VehicleDynamicsEvent` (struct)
+
+```rust
+/// Normalized factory-calibrated vehicle IMU & hydraulic brake pressure snapshot
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VehicleDynamicsEvent {
+    pub valid_mask: u32,
+    pub yaw_rate_sum_raw: u16,
+    pub long_accel_raw: u16,
+    pub brake_pressure_raw: u16,
+    pub lat_accel_raw: u16,
+    pub yaw_rate_deg_s_x10: i16,
+    pub lat_accel_cm_s2: i16,
+    pub long_accel_cm_s2: i16,
+    pub brake_pressure_kpa: i16,
+    pub yaw_sample_count: u8,
+    pub long_accel_qf: u8,
+    pub brake_pressure_qf: u8,
+    pub lat_accel_qf: u8,
+}
+// impl Default for VehicleDynamicsEvent
+
+impl VehicleDynamicsEvent {
+    pub const fn is_empty(&self) -> bool;
+    pub const fn yaw_rate_deg_s_x10(&self) -> Option<i16>;
+    pub const fn lat_accel_cm_s2(&self) -> Option<i16>;
+    pub const fn long_accel_cm_s2(&self) -> Option<i16>;
+    pub const fn brake_pressure_kpa(&self) -> Option<i16>;
+    /// True if at least one valid calibrated sensor field is populated.
+    pub const fn has_any_valid_sensor(&self) -> bool;
+    /// Merge all valid sensors present in `delta.valid_mask` into `self` without clobbering
+    pub fn merge_from(&mut self, delta: &Self);
+    /// Apply a live hardware frame update for all sensors owned by `source_mask` (`0x0116` owns
+    pub fn apply_source_group(&mut self, delta: &Self, source_mask: u32);
+}
+```
+
 #### `MaintenanceEvent` (struct)
 
 ```rust
@@ -1822,16 +1988,19 @@ pub enum HalEvent {
     UsbBundleReady(UsbBundleInfo),
     Powertrain(PowertrainTelemetry),
     GnssFix(GnssFixObservation),
+    VehicleCapabilities(VehicleCapabilitiesEvent),
     KeylessAndDriver(KeylessDriverEvent),
     BodyLightingWipers(BodyLightingWipersEvent),
     SafetyAndAdas(SafetyAdasEvent),
+    ParkingSensors(ParkingSensorsEvent),
+    VehicleDynamics(VehicleDynamicsEvent),
     EnergyEconomy(EnergyEconomyEvent),
     Maintenance(MaintenanceEvent),
     VehicleClock(VehicleClockEvent),
 }
 
 impl HalEvent {
-    /// Returns `true` for additive extended telemetry events (`EvtKeylessAndDriver` `0x0019`,
+    /// Returns `true` for additive extended telemetry events (`EvtVehicleCapabilities` `0x0018`,
     pub const fn requires_extended_telemetry(&self) -> bool;
 }
 ```
@@ -1864,6 +2033,9 @@ pub enum SimInject {
     BodyLightingWipers(BodyLightingWipersEvent),
     SafetyAndAdas(SafetyAdasEvent),
     VehicleClock(VehicleClockEvent),
+    VehicleCapabilities(VehicleCapabilitiesEvent),
+    ParkingSensors(ParkingSensorsEvent),
+    VehicleDynamics(VehicleDynamicsEvent),
 }
 ```
 
@@ -2012,6 +2184,12 @@ impl HalServer {
 ```rust
 /// Validate a single bounded, checksum-verified NMEA-0183 sentence (`$xxGGA`/`$xxRMC`/`$xxVTG`/`$xxHDT`).
 pub fn is_valid_gnss_nmea_sentence(s: &str) -> bool;
+/// Factory-calibrated yaw rate in `0.1 deg/s` (`+CCW / Left`) from `0x0116`:
+pub const fn calibrate_yaw_rate_deg_s_x10(sum_raw: u16, sample_count: u8) -> Option<i16>;
+/// Factory-calibrated longitudinal or lateral acceleration in `0.01 m/s^2` (`cm/s^2`) from
+pub const fn calibrate_accel_cm_s2(raw: u16, qf: u8) -> Option<i16>;
+/// Factory-calibrated hydraulic brake line pressure in `kPa` from `0x0116`:
+pub const fn calibrate_brake_pressure_kpa(raw: u16, qf: u8) -> Option<i16>;
 ```
 
 #### Submodule `pub mod tlv_tags`
@@ -2625,9 +2803,12 @@ pub enum CapabilityId {
     TelemetrySteeringAngle,
     TelemetryGearAndParkingBrake,
     TelemetryPowertrainAndOdometer,
+    TelemetryVehicleCapabilities,
     TelemetryDriverKeyIdentity,
     TelemetryBodyLightingWipers,
     TelemetrySafetyAndAdas,
+    TelemetryParkingSensors,
+    TelemetryVehicleDynamics,
     TelemetryUnmappedVipFrames,
     TelemetryWallClockAndGpsUtc,
     TelemetryCanMaintenanceReset,

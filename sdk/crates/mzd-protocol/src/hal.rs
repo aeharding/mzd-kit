@@ -182,9 +182,12 @@ pub enum HalOpcode {
     EvtUsbBundleReady = 0x0015,
     EvtPowertrain = 0x0016,
     EvtGnssFix = 0x0017,
+    EvtVehicleCapabilities = 0x0018,
     EvtKeylessAndDriver = 0x0019,
     EvtBodyLightingWipers = 0x001A,
     EvtSafetyAndAdas = 0x001B,
+    EvtParkingSensors = 0x001C,
+    EvtVehicleDynamics = 0x001D,
     EvtEnergyEconomy = 0x001E,
     EvtMaintenance = 0x0021,
     EvtVehicleClock = 0x0025,
@@ -265,9 +268,12 @@ impl TryFrom<u16> for HalOpcode {
             0x0015 => Ok(Self::EvtUsbBundleReady),
             0x0016 => Ok(Self::EvtPowertrain),
             0x0017 => Ok(Self::EvtGnssFix),
+            0x0018 => Ok(Self::EvtVehicleCapabilities),
             0x0019 => Ok(Self::EvtKeylessAndDriver),
             0x001A => Ok(Self::EvtBodyLightingWipers),
             0x001B => Ok(Self::EvtSafetyAndAdas),
+            0x001C => Ok(Self::EvtParkingSensors),
+            0x001D => Ok(Self::EvtVehicleDynamics),
             0x001E => Ok(Self::EvtEnergyEconomy),
             0x0021 => Ok(Self::EvtMaintenance),
             0x0025 => Ok(Self::EvtVehicleClock),
@@ -2954,6 +2960,671 @@ impl SafetyAdasEvent {
     }
 }
 
+/// Observed GCC/HEC block presence bits for [`VehicleCapabilitiesEvent::observed_blocks_mask`]
+/// (`MZD_VEH_CAP_BLK_*` in `sdk/include/mzd.h`).
+pub const VEH_CAP_BLK_BF01: u32 = 1 << 0;
+pub const VEH_CAP_BLK_BF02: u32 = 1 << 1;
+pub const VEH_CAP_BLK_BF03: u32 = 1 << 2;
+pub const VEH_CAP_BLK_BF04: u32 = 1 << 3;
+pub const VEH_CAP_BLK_BF05: u32 = 1 << 4;
+pub const VEH_CAP_BLK_BF06: u32 = 1 << 5;
+pub const VEH_CAP_BLK_BF07: u32 = 1 << 6;
+pub const VEH_CAP_BLK_BF08: u32 = 1 << 7;
+pub const VEH_CAP_BLK_BF09: u32 = 1 << 8;
+pub const VEH_CAP_BLK_BF10: u32 = 1 << 9;
+pub const VEH_CAP_BLK_BF11_P1: u32 = 1 << 10;
+pub const VEH_CAP_BLK_BF11_P2: u32 = 1 << 11;
+pub const VEH_CAP_BLK_C103: u32 = 1 << 12;
+pub const VEH_CAP_BLK_C104: u32 = 1 << 13;
+pub const VEH_CAP_BLK_HEC_0134: u32 = 1 << 14;
+pub const VEH_CAP_BLK_WIPER_0101: u32 = 1 << 15;
+
+const VEH_CAP_BLK_KNOWN: u32 = VEH_CAP_BLK_BF01
+    | VEH_CAP_BLK_BF02
+    | VEH_CAP_BLK_BF03
+    | VEH_CAP_BLK_BF04
+    | VEH_CAP_BLK_BF05
+    | VEH_CAP_BLK_BF06
+    | VEH_CAP_BLK_BF07
+    | VEH_CAP_BLK_BF08
+    | VEH_CAP_BLK_BF09
+    | VEH_CAP_BLK_BF10
+    | VEH_CAP_BLK_BF11_P1
+    | VEH_CAP_BLK_BF11_P2
+    | VEH_CAP_BLK_C103
+    | VEH_CAP_BLK_C104
+    | VEH_CAP_BLK_HEC_0134
+    | VEH_CAP_BLK_WIPER_0101;
+
+/// As-built feature capability bits for [`VehicleCapabilitiesEvent::feature_flags`]
+/// (`MZD_VEH_CAP_FEAT_*` in `sdk/include/mzd.h`).
+pub const VEH_CAP_FEAT_BOSE: u32 = 1 << 0;
+pub const VEH_CAP_FEAT_BSM: u32 = 1 << 1;
+pub const VEH_CAP_FEAT_IELOOP: u32 = 1 << 2;
+pub const VEH_CAP_FEAT_BISG: u32 = 1 << 3;
+pub const VEH_CAP_FEAT_HUD_ACTIVE: u32 = 1 << 4;
+pub const VEH_CAP_FEAT_DRIVER_ID_UI: u32 = 1 << 5;
+pub const VEH_CAP_FEAT_PSM: u32 = 1 << 6;
+pub const VEH_CAP_FEAT_MRCC_PCS: u32 = 1 << 7;
+pub const VEH_CAP_FEAT_FSC_LKA: u32 = 1 << 8;
+pub const VEH_CAP_FEAT_AUTO_LIGHT_OFF: u32 = 1 << 9;
+pub const VEH_CAP_FEAT_CARPLAY_OEM: u32 = 1 << 10;
+pub const VEH_CAP_FEAT_AA_OEM: u32 = 1 << 11;
+pub const VEH_CAP_FEAT_TOP_VIEW: u32 = 1 << 12;
+pub const VEH_CAP_FEAT_REAR_WIDE_VIEW: u32 = 1 << 13;
+pub const VEH_CAP_FEAT_LHD: u32 = 1 << 14;
+
+/// Normalized Mazda Gen-1 as-built and trim capability snapshot
+/// (`EvtVehicleCapabilities`, `0x0018`, fixed 32 B C-ABI `struct mzd_evt_vehicle_capabilities`).
+///
+/// Delivered strictly to clients that opt in via `CmdGuestReady { caps }` with
+/// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+///
+/// Every bit in [`Self::observed_blocks_mask`] (`VEH_CAP_BLK_*`) records which GCC (`0x0123`),
+/// HEC (`0x0134`), or wiper (`0x0101`) capability blocks have actually been observed on the bus,
+/// so Guests can cleanly distinguish an unobserved option from an explicitly unequipped option.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleCapabilitiesEvent {
+    pub observed_blocks_mask: u32,
+    pub feature_flags: u32,
+    pub vehicle_type: u16,
+    pub tire_circumference_mm: u16,
+    pub brand: u8,
+    pub body_style: u8,
+    pub fuel_capability: u8,
+    pub gearbox_type: u8,
+    pub amp_type: u8,
+    pub bsm_type: u8,
+    pub regen_type: u8,
+    pub pcs_mrcc_type: u8,
+    pub psm_type: u8,
+    pub hud_type: u8,
+    pub destination_region: u8,
+    pub drive_type: u8,
+}
+
+impl VehicleCapabilitiesEvent {
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        (self.observed_blocks_mask & VEH_CAP_BLK_KNOWN) == 0
+    }
+
+    #[inline]
+    pub const fn has_block(&self, block_bit: u32) -> bool {
+        (self.observed_blocks_mask & block_bit) != 0
+    }
+
+    #[inline]
+    pub const fn has_feature(&self, feat_bit: u32) -> bool {
+        (self.feature_flags & feat_bit) != 0
+    }
+
+    /// Bose external amplifier presence (`0x0123 BF10 p[7] == 2`), `None` if `BF10` unobserved.
+    #[inline]
+    pub const fn has_bose_amp(&self) -> Option<bool> {
+        if self.has_block(VEH_CAP_BLK_BF10) {
+            Some(self.has_feature(VEH_CAP_FEAT_BOSE))
+        } else {
+            None
+        }
+    }
+
+    /// Blind-Spot Monitoring presence (`0x0123 BF07 p[6]`), `None` if `BF07` unobserved.
+    #[inline]
+    pub const fn has_bsm(&self) -> Option<bool> {
+        if self.has_block(VEH_CAP_BLK_BF07) {
+            Some(self.has_feature(VEH_CAP_FEAT_BSM))
+        } else {
+            None
+        }
+    }
+
+    /// i-ELOOP capacitor regen presence (`0x0123 BF10 p[2] == 2`), `None` if `BF10` unobserved.
+    #[inline]
+    pub const fn has_ieloop(&self) -> Option<bool> {
+        if self.has_block(VEH_CAP_BLK_BF10) {
+            Some(self.has_feature(VEH_CAP_FEAT_IELOOP))
+        } else {
+            None
+        }
+    }
+
+    /// Active Driving Display (HUD) active state (`0x0134 p[10]`), `None` if `0x0134` unobserved.
+    #[inline]
+    pub const fn has_hud_active(&self) -> Option<bool> {
+        if self.has_block(VEH_CAP_BLK_HEC_0134) {
+            Some(self.has_feature(VEH_CAP_FEAT_HUD_ACTIVE))
+        } else {
+            None
+        }
+    }
+
+    /// Parking Sensor Module (PSM) presence (`0x0123 BF04 p[7]`), `None` if `BF04` unobserved.
+    #[inline]
+    pub const fn has_psm(&self) -> Option<bool> {
+        if self.has_block(VEH_CAP_BLK_BF04) {
+            Some(self.has_feature(VEH_CAP_FEAT_PSM))
+        } else {
+            None
+        }
+    }
+
+    /// Left-hand-drive steering location (`0x0123 C103 p[8] == 0x01`), `None` if `C103` unobserved.
+    #[inline]
+    pub const fn is_lhd(&self) -> Option<bool> {
+        if self.has_block(VEH_CAP_BLK_C103) {
+            Some(self.has_feature(VEH_CAP_FEAT_LHD))
+        } else {
+            None
+        }
+    }
+
+    /// Factory tire circumference in millimeters (`0x0123 C104`, rejecting `0` and `0xFFFF` SNA).
+    #[inline]
+    pub const fn tire_circumference_mm(&self) -> Option<u16> {
+        if self.has_block(VEH_CAP_BLK_C104)
+            && self.tire_circumference_mm != 0
+            && self.tire_circumference_mm != u16::MAX
+        {
+            Some(self.tire_circumference_mm)
+        } else {
+            None
+        }
+    }
+
+    /// Merge all fields and feature bits owned by blocks present in `delta.observed_blocks_mask`
+    /// into `self` without clobbering unrelated blocks or feature bits.
+    ///
+    /// Unknown upper bits outside `VEH_CAP_BLK_BF01..=VEH_CAP_BLK_WIPER_0101` are ignored, and
+    /// `0xBF01` always takes precedence over `0xBF11` Page 1 for `destination_region`.
+    pub fn merge_from(&mut self, delta: &Self) {
+        let m = delta.observed_blocks_mask & VEH_CAP_BLK_KNOWN;
+        if m == 0 {
+            return;
+        }
+        let mut accepted = 0u32;
+
+        if (m & VEH_CAP_BLK_BF01) != 0 {
+            self.destination_region = delta.destination_region;
+            self.drive_type = delta.drive_type;
+            accepted |= VEH_CAP_BLK_BF01;
+        }
+        if (m & VEH_CAP_BLK_BF02) != 0 {
+            accepted |= VEH_CAP_BLK_BF02;
+        }
+        if (m & VEH_CAP_BLK_BF03) != 0 {
+            accepted |= VEH_CAP_BLK_BF03;
+        }
+        if (m & VEH_CAP_BLK_BF04) != 0 {
+            self.psm_type = delta.psm_type;
+            let bits = VEH_CAP_FEAT_PSM;
+            self.feature_flags = (self.feature_flags & !bits) | (delta.feature_flags & bits);
+            accepted |= VEH_CAP_BLK_BF04;
+        }
+        if (m & VEH_CAP_BLK_BF05) != 0 {
+            self.pcs_mrcc_type = delta.pcs_mrcc_type;
+            let bits = VEH_CAP_FEAT_MRCC_PCS;
+            self.feature_flags = (self.feature_flags & !bits) | (delta.feature_flags & bits);
+            accepted |= VEH_CAP_BLK_BF05;
+        }
+        if (m & VEH_CAP_BLK_BF06) != 0 {
+            let bits = VEH_CAP_FEAT_FSC_LKA;
+            self.feature_flags = (self.feature_flags & !bits) | (delta.feature_flags & bits);
+            accepted |= VEH_CAP_BLK_BF06;
+        }
+        if (m & VEH_CAP_BLK_BF07) != 0 {
+            self.bsm_type = delta.bsm_type;
+            let bits = VEH_CAP_FEAT_BSM;
+            self.feature_flags = (self.feature_flags & !bits) | (delta.feature_flags & bits);
+            accepted |= VEH_CAP_BLK_BF07;
+        }
+        if (m & VEH_CAP_BLK_BF08) != 0 {
+            accepted |= VEH_CAP_BLK_BF08;
+        }
+        if (m & VEH_CAP_BLK_BF09) != 0 {
+            accepted |= VEH_CAP_BLK_BF09;
+        }
+        if (m & VEH_CAP_BLK_BF10) != 0 {
+            self.amp_type = delta.amp_type;
+            self.regen_type = delta.regen_type;
+            let bits = VEH_CAP_FEAT_BOSE | VEH_CAP_FEAT_IELOOP | VEH_CAP_FEAT_BISG;
+            self.feature_flags = (self.feature_flags & !bits) | (delta.feature_flags & bits);
+            accepted |= VEH_CAP_BLK_BF10;
+        }
+        if (m & VEH_CAP_BLK_BF11_P1) != 0 {
+            let bits = VEH_CAP_FEAT_DRIVER_ID_UI
+                | VEH_CAP_FEAT_CARPLAY_OEM
+                | VEH_CAP_FEAT_TOP_VIEW
+                | VEH_CAP_FEAT_REAR_WIDE_VIEW;
+            self.feature_flags = (self.feature_flags & !bits) | (delta.feature_flags & bits);
+            if (self.observed_blocks_mask & VEH_CAP_BLK_BF01) == 0 && (m & VEH_CAP_BLK_BF01) == 0 {
+                self.destination_region = delta.destination_region;
+            }
+            accepted |= VEH_CAP_BLK_BF11_P1;
+        }
+        if (m & VEH_CAP_BLK_BF11_P2) != 0 {
+            let bits = VEH_CAP_FEAT_AA_OEM;
+            self.feature_flags = (self.feature_flags & !bits) | (delta.feature_flags & bits);
+            accepted |= VEH_CAP_BLK_BF11_P2;
+        }
+        if (m & VEH_CAP_BLK_C103) != 0 {
+            self.brand = delta.brand;
+            self.vehicle_type = delta.vehicle_type;
+            self.fuel_capability = delta.fuel_capability;
+            self.body_style = delta.body_style;
+            self.gearbox_type = delta.gearbox_type;
+            let bits = VEH_CAP_FEAT_LHD;
+            self.feature_flags = (self.feature_flags & !bits) | (delta.feature_flags & bits);
+            accepted |= VEH_CAP_BLK_C103;
+        }
+        if (m & VEH_CAP_BLK_C104) != 0
+            && delta.tire_circumference_mm != 0
+            && delta.tire_circumference_mm != u16::MAX
+        {
+            self.tire_circumference_mm = delta.tire_circumference_mm;
+            accepted |= VEH_CAP_BLK_C104;
+        }
+        if (m & VEH_CAP_BLK_HEC_0134) != 0 {
+            self.hud_type = delta.hud_type;
+            let bits = VEH_CAP_FEAT_HUD_ACTIVE;
+            self.feature_flags = (self.feature_flags & !bits) | (delta.feature_flags & bits);
+            accepted |= VEH_CAP_BLK_HEC_0134;
+        }
+        if (m & VEH_CAP_BLK_WIPER_0101) != 0 {
+            let bits = VEH_CAP_FEAT_AUTO_LIGHT_OFF;
+            self.feature_flags = (self.feature_flags & !bits) | (delta.feature_flags & bits);
+            accepted |= VEH_CAP_BLK_WIPER_0101;
+        }
+
+        self.observed_blocks_mask |= accepted;
+    }
+}
+
+/// Source presence bits for [`ParkingSensorsEvent::valid_mask`] (`MZD_PARKING_VALID_*`).
+pub const PARKING_VALID_SONAR_0114: u8 = 1 << 0;
+pub const PARKING_VALID_VIEW_0102: u8 = 1 << 1;
+const PARKING_VALID_KNOWN: u8 = PARKING_VALID_SONAR_0114 | PARKING_VALID_VIEW_0102;
+
+/// Status flag bits for [`ParkingSensorsEvent::status_flags`] (`MZD_PARKING_STATUS_*`).
+pub const PARKING_STATUS_ACTIVE: u8 = 1 << 0;
+pub const PARKING_STATUS_ERROR: u8 = 1 << 1;
+pub const PARKING_STATUS_DISP_REQ: u8 = 1 << 2;
+
+/// Normalized 6-zone ultrasonic parking sensor & camera-view status snapshot
+/// (`EvtParkingSensors`, `0x001C`, fixed 16 B C-ABI `struct mzd_evt_parking_sensors`).
+///
+/// Delivered strictly to clients that opt in via `CmdGuestReady { caps }` with
+/// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
+///
+/// `zones` is normalized to `[front_l, front_c, front_r, rear_l, rear_c, rear_r]` (`0..=7`),
+/// translating Mazda's `0x0114` wire byte order (`p[5], p[3], p[4], p[8], p[6], p[7]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParkingSensorsEvent {
+    pub valid_mask: u8,
+    pub status_flags: u8,
+    pub sys_variation: u8,
+    pub zones: [u8; 6],
+    pub camera_view_status: u8,
+    pub view_system_status: u8,
+}
+
+impl ParkingSensorsEvent {
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        (self.valid_mask & PARKING_VALID_KNOWN) == 0
+    }
+
+    #[inline]
+    pub const fn has_sonar(&self) -> bool {
+        (self.valid_mask & PARKING_VALID_SONAR_0114) != 0
+    }
+
+    #[inline]
+    pub const fn has_view(&self) -> bool {
+        (self.valid_mask & PARKING_VALID_VIEW_0102) != 0
+    }
+
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.has_sonar() && (self.status_flags & PARKING_STATUS_ACTIVE) != 0
+    }
+
+    #[inline]
+    pub const fn is_error(&self) -> bool {
+        self.has_sonar() && (self.status_flags & PARKING_STATUS_ERROR) != 0
+    }
+
+    #[inline]
+    pub const fn is_display_requested(&self) -> bool {
+        self.has_sonar() && (self.status_flags & PARKING_STATUS_DISP_REQ) != 0
+    }
+
+    /// Front three sonar zones `[front_l, front_c, front_r]` (`0..=7`), `None` if `0x0114` unseen.
+    #[inline]
+    pub const fn front_zones(&self) -> Option<[u8; 3]> {
+        if self.has_sonar() {
+            Some([self.zones[0], self.zones[1], self.zones[2]])
+        } else {
+            None
+        }
+    }
+
+    /// Rear three sonar zones `[rear_l, rear_c, rear_r]` (`0..=7`), `None` if `0x0114` unseen.
+    #[inline]
+    pub const fn rear_zones(&self) -> Option<[u8; 3]> {
+        if self.has_sonar() {
+            Some([self.zones[3], self.zones[4], self.zones[5]])
+        } else {
+            None
+        }
+    }
+
+    /// True when `0x0114` is valid and at least one sonar zone reports a non-zero proximity level.
+    #[inline]
+    pub const fn any_zone_active(&self) -> bool {
+        self.has_sonar()
+            && (self.zones[0] != 0
+                || self.zones[1] != 0
+                || self.zones[2] != 0
+                || self.zones[3] != 0
+                || self.zones[4] != 0
+                || self.zones[5] != 0)
+    }
+
+    /// Merge all source groups covered by `delta.valid_mask` into `self` without clobbering the
+    /// sibling source (`0x0114` sonar vs `0x0102` camera view).
+    pub fn merge_from(&mut self, delta: &Self) {
+        let m = delta.valid_mask & PARKING_VALID_KNOWN;
+        if m == 0 {
+            return;
+        }
+        if (m & PARKING_VALID_SONAR_0114) != 0 {
+            self.status_flags = delta.status_flags;
+            self.sys_variation = delta.sys_variation;
+            self.zones = delta.zones;
+        }
+        if (m & PARKING_VALID_VIEW_0102) != 0 {
+            self.camera_view_status = delta.camera_view_status;
+            self.view_system_status = delta.view_system_status;
+        }
+        self.valid_mask |= m;
+    }
+}
+
+/// Sensor presence bits for [`VehicleDynamicsEvent::valid_mask`] (`MZD_DYNAMICS_VALID_*`).
+pub const DYNAMICS_VALID_YAW: u32 = 1 << 0;
+pub const DYNAMICS_VALID_LONG_ACCEL: u32 = 1 << 1;
+pub const DYNAMICS_VALID_BRAKE_PRESSURE: u32 = 1 << 2;
+pub const DYNAMICS_VALID_LAT_ACCEL: u32 = 1 << 3;
+const DYNAMICS_VALID_KNOWN: u32 = DYNAMICS_VALID_YAW
+    | DYNAMICS_VALID_LONG_ACCEL
+    | DYNAMICS_VALID_BRAKE_PRESSURE
+    | DYNAMICS_VALID_LAT_ACCEL;
+
+/// Sentinel value (`i16::MIN == -32768`) used in calibrated [`VehicleDynamicsEvent`] fields
+/// whenever the corresponding sensor is unobserved or SNA (`MZD_DYNAMICS_INVALID_I16`).
+pub const DYNAMICS_INVALID_I16: i16 = i16::MIN;
+
+/// Pure-integer round-half-away-from-zero division (`den > 0`), matching `f64::round()` verbatim.
+#[inline]
+const fn round_div_i64_half_away(num: i64, den: i64) -> i64 {
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+/// Factory-calibrated yaw rate in `0.1 deg/s` (`+CCW / Left`) from `0x0116`:
+/// `round((sum / cnt - 2047.0) * 10.0 / 26.5)`.
+///
+/// Rejects `sample_count == 0` and SNA average `>= 4094` (`sum >= 4094 * cnt`).
+#[inline]
+pub const fn calibrate_yaw_rate_deg_s_x10(sum_raw: u16, sample_count: u8) -> Option<i16> {
+    if sample_count == 0 {
+        return None;
+    }
+    let cnt = sample_count as u32;
+    if (sum_raw as u32) >= 4094 * cnt {
+        return None;
+    }
+    let cnt_i = sample_count as i64;
+    let num = (sum_raw as i64 - 2047 * cnt_i) * 20;
+    let den = 53 * cnt_i;
+    Some(round_div_i64_half_away(num, den) as i16)
+}
+
+/// Factory-calibrated longitudinal or lateral acceleration in `0.01 m/s^2` (`cm/s^2`) from
+/// `0x0116` (`+Forward`) or `0x0169 0xD902` (`+Left`): `(raw as i32 - 4000)`.
+///
+/// Requires `qf == 3` and 13-bit range `raw <= 8191`.
+#[inline]
+pub const fn calibrate_accel_cm_s2(raw: u16, qf: u8) -> Option<i16> {
+    if qf != 3 || raw > 8191 {
+        return None;
+    }
+    Some((raw as i32 - 4000) as i16)
+}
+
+/// Factory-calibrated hydraulic brake line pressure in `kPa` from `0x0116`:
+/// `round(raw * 32.768 - 5000.0)` (`0.032768 MPa/LSB - 5.0 MPa`, resting baseline `152 ≈ -19 kPa`).
+///
+/// Requires `qf == 3` and valid sensor range `raw <= 762`.
+#[inline]
+pub const fn calibrate_brake_pressure_kpa(raw: u16, qf: u8) -> Option<i16> {
+    if qf != 3 || raw > 762 {
+        return None;
+    }
+    let num = (raw as i64) * 32_768 - 5_000_000;
+    Some(round_div_i64_half_away(num, 1_000) as i16)
+}
+
+/// Normalized factory-calibrated vehicle IMU & hydraulic brake pressure snapshot
+/// (`EvtVehicleDynamics`, `0x001D`, fixed 24 B C-ABI `struct mzd_evt_vehicle_dynamics`).
+///
+/// Delivered strictly to clients that opt in via `CmdGuestReady { caps }` with
+/// [`GUEST_CAP_EXTENDED_TELEMETRY`] set, rate-limited to `<= 20 Hz` (`>= 50 ms` cadence) in
+/// `mzdd-core`.
+///
+/// Exposes BOTH raw CAN counts/QF AND factory-calibrated fixed-point derived values (`i16::MIN`
+/// when unobserved or SNA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VehicleDynamicsEvent {
+    pub valid_mask: u32,
+    pub yaw_rate_sum_raw: u16,
+    pub long_accel_raw: u16,
+    pub brake_pressure_raw: u16,
+    pub lat_accel_raw: u16,
+    pub yaw_rate_deg_s_x10: i16,
+    pub lat_accel_cm_s2: i16,
+    pub long_accel_cm_s2: i16,
+    pub brake_pressure_kpa: i16,
+    pub yaw_sample_count: u8,
+    pub long_accel_qf: u8,
+    pub brake_pressure_qf: u8,
+    pub lat_accel_qf: u8,
+}
+
+impl Default for VehicleDynamicsEvent {
+    fn default() -> Self {
+        Self {
+            valid_mask: 0,
+            yaw_rate_sum_raw: 0,
+            long_accel_raw: 0,
+            brake_pressure_raw: 0,
+            lat_accel_raw: 0,
+            yaw_rate_deg_s_x10: DYNAMICS_INVALID_I16,
+            lat_accel_cm_s2: DYNAMICS_INVALID_I16,
+            long_accel_cm_s2: DYNAMICS_INVALID_I16,
+            brake_pressure_kpa: DYNAMICS_INVALID_I16,
+            yaw_sample_count: 0,
+            long_accel_qf: 0,
+            brake_pressure_qf: 0,
+            lat_accel_qf: 0,
+        }
+    }
+}
+
+impl VehicleDynamicsEvent {
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        (self.valid_mask & DYNAMICS_VALID_KNOWN) == 0
+    }
+
+    #[inline]
+    pub const fn yaw_rate_deg_s_x10(&self) -> Option<i16> {
+        if (self.valid_mask & DYNAMICS_VALID_YAW) != 0
+            && self.yaw_rate_deg_s_x10 != DYNAMICS_INVALID_I16
+        {
+            Some(self.yaw_rate_deg_s_x10)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn lat_accel_cm_s2(&self) -> Option<i16> {
+        if (self.valid_mask & DYNAMICS_VALID_LAT_ACCEL) != 0
+            && self.lat_accel_cm_s2 != DYNAMICS_INVALID_I16
+        {
+            Some(self.lat_accel_cm_s2)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn long_accel_cm_s2(&self) -> Option<i16> {
+        if (self.valid_mask & DYNAMICS_VALID_LONG_ACCEL) != 0
+            && self.long_accel_cm_s2 != DYNAMICS_INVALID_I16
+        {
+            Some(self.long_accel_cm_s2)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn brake_pressure_kpa(&self) -> Option<i16> {
+        if (self.valid_mask & DYNAMICS_VALID_BRAKE_PRESSURE) != 0
+            && self.brake_pressure_kpa != DYNAMICS_INVALID_I16
+        {
+            Some(self.brake_pressure_kpa)
+        } else {
+            None
+        }
+    }
+
+    /// True if at least one valid calibrated sensor field is populated.
+    #[inline]
+    pub const fn has_any_valid_sensor(&self) -> bool {
+        self.yaw_rate_deg_s_x10().is_some()
+            || self.lat_accel_cm_s2().is_some()
+            || self.long_accel_cm_s2().is_some()
+            || self.brake_pressure_kpa().is_some()
+    }
+
+    /// Merge all valid sensors present in `delta.valid_mask` into `self` without clobbering
+    /// unrelated sensors. Sensors carrying [`DYNAMICS_INVALID_I16`] are rejected fail-closed.
+    pub fn merge_from(&mut self, delta: &Self) {
+        let m = delta.valid_mask & DYNAMICS_VALID_KNOWN;
+        if m == 0 {
+            return;
+        }
+        if (m & DYNAMICS_VALID_YAW) != 0 && delta.yaw_rate_deg_s_x10 != DYNAMICS_INVALID_I16 {
+            self.yaw_rate_sum_raw = delta.yaw_rate_sum_raw;
+            self.yaw_sample_count = delta.yaw_sample_count;
+            self.yaw_rate_deg_s_x10 = delta.yaw_rate_deg_s_x10;
+            self.valid_mask |= DYNAMICS_VALID_YAW;
+        }
+        if (m & DYNAMICS_VALID_LONG_ACCEL) != 0 && delta.long_accel_cm_s2 != DYNAMICS_INVALID_I16 {
+            self.long_accel_raw = delta.long_accel_raw;
+            self.long_accel_qf = delta.long_accel_qf;
+            self.long_accel_cm_s2 = delta.long_accel_cm_s2;
+            self.valid_mask |= DYNAMICS_VALID_LONG_ACCEL;
+        }
+        if (m & DYNAMICS_VALID_BRAKE_PRESSURE) != 0
+            && delta.brake_pressure_kpa != DYNAMICS_INVALID_I16
+        {
+            self.brake_pressure_raw = delta.brake_pressure_raw;
+            self.brake_pressure_qf = delta.brake_pressure_qf;
+            self.brake_pressure_kpa = delta.brake_pressure_kpa;
+            self.valid_mask |= DYNAMICS_VALID_BRAKE_PRESSURE;
+        }
+        if (m & DYNAMICS_VALID_LAT_ACCEL) != 0 && delta.lat_accel_cm_s2 != DYNAMICS_INVALID_I16 {
+            self.lat_accel_raw = delta.lat_accel_raw;
+            self.lat_accel_qf = delta.lat_accel_qf;
+            self.lat_accel_cm_s2 = delta.lat_accel_cm_s2;
+            self.valid_mask |= DYNAMICS_VALID_LAT_ACCEL;
+        }
+    }
+
+    /// Apply a live hardware frame update for all sensors owned by `source_mask` (`0x0116` owns
+    /// yaw + long_accel + brake_pressure; `0x0169` owns lat_accel).
+    ///
+    /// Unlike [`Self::merge_from`], if a sensor inside `source_mask` drops to SNA (`qf != 3` or
+    /// invalid range), its `valid_mask` bit is cleared and its calibrated field resets to
+    /// [`DYNAMICS_INVALID_I16`] while keeping sensors from other source frames intact.
+    pub fn apply_source_group(&mut self, delta: &Self, source_mask: u32) {
+        let sm = source_mask & DYNAMICS_VALID_KNOWN;
+        if sm == 0 {
+            return;
+        }
+        if (sm & DYNAMICS_VALID_YAW) != 0 {
+            self.yaw_rate_sum_raw = delta.yaw_rate_sum_raw;
+            self.yaw_sample_count = delta.yaw_sample_count;
+            if (delta.valid_mask & DYNAMICS_VALID_YAW) != 0
+                && delta.yaw_rate_deg_s_x10 != DYNAMICS_INVALID_I16
+            {
+                self.yaw_rate_deg_s_x10 = delta.yaw_rate_deg_s_x10;
+                self.valid_mask |= DYNAMICS_VALID_YAW;
+            } else {
+                self.yaw_rate_deg_s_x10 = DYNAMICS_INVALID_I16;
+                self.valid_mask &= !DYNAMICS_VALID_YAW;
+            }
+        }
+        if (sm & DYNAMICS_VALID_LONG_ACCEL) != 0 {
+            self.long_accel_raw = delta.long_accel_raw;
+            self.long_accel_qf = delta.long_accel_qf;
+            if (delta.valid_mask & DYNAMICS_VALID_LONG_ACCEL) != 0
+                && delta.long_accel_cm_s2 != DYNAMICS_INVALID_I16
+            {
+                self.long_accel_cm_s2 = delta.long_accel_cm_s2;
+                self.valid_mask |= DYNAMICS_VALID_LONG_ACCEL;
+            } else {
+                self.long_accel_cm_s2 = DYNAMICS_INVALID_I16;
+                self.valid_mask &= !DYNAMICS_VALID_LONG_ACCEL;
+            }
+        }
+        if (sm & DYNAMICS_VALID_BRAKE_PRESSURE) != 0 {
+            self.brake_pressure_raw = delta.brake_pressure_raw;
+            self.brake_pressure_qf = delta.brake_pressure_qf;
+            if (delta.valid_mask & DYNAMICS_VALID_BRAKE_PRESSURE) != 0
+                && delta.brake_pressure_kpa != DYNAMICS_INVALID_I16
+            {
+                self.brake_pressure_kpa = delta.brake_pressure_kpa;
+                self.valid_mask |= DYNAMICS_VALID_BRAKE_PRESSURE;
+            } else {
+                self.brake_pressure_kpa = DYNAMICS_INVALID_I16;
+                self.valid_mask &= !DYNAMICS_VALID_BRAKE_PRESSURE;
+            }
+        }
+        if (sm & DYNAMICS_VALID_LAT_ACCEL) != 0 {
+            self.lat_accel_raw = delta.lat_accel_raw;
+            self.lat_accel_qf = delta.lat_accel_qf;
+            if (delta.valid_mask & DYNAMICS_VALID_LAT_ACCEL) != 0
+                && delta.lat_accel_cm_s2 != DYNAMICS_INVALID_I16
+            {
+                self.lat_accel_cm_s2 = delta.lat_accel_cm_s2;
+                self.valid_mask |= DYNAMICS_VALID_LAT_ACCEL;
+            } else {
+                self.lat_accel_cm_s2 = DYNAMICS_INVALID_I16;
+                self.valid_mask &= !DYNAMICS_VALID_LAT_ACCEL;
+            }
+        }
+    }
+}
+
 /// Presence bitmask bits for [`MaintenanceEvent`] (`MZD_MAINT_VALID_*` in `sdk/include/mzd.h`).
 pub const MAINT_VALID_OIL_DTR_PCT: u32 = 1 << 0;
 pub const MAINT_VALID_OIL_DTR_WARN: u32 = 1 << 1;
@@ -3461,17 +4132,21 @@ pub enum HalEvent {
     UsbBundleReady(UsbBundleInfo),
     Powertrain(PowertrainTelemetry),
     GnssFix(GnssFixObservation),
+    VehicleCapabilities(VehicleCapabilitiesEvent),
     KeylessAndDriver(KeylessDriverEvent),
     BodyLightingWipers(BodyLightingWipersEvent),
     SafetyAndAdas(SafetyAdasEvent),
+    ParkingSensors(ParkingSensorsEvent),
+    VehicleDynamics(VehicleDynamicsEvent),
     EnergyEconomy(EnergyEconomyEvent),
     Maintenance(MaintenanceEvent),
     VehicleClock(VehicleClockEvent),
 }
 
 impl HalEvent {
-    /// Returns `true` for additive extended telemetry events (`EvtKeylessAndDriver` `0x0019`,
-    /// `EvtBodyLightingWipers` `0x001A`, `EvtSafetyAndAdas` `0x001B`, `EvtEnergyEconomy`
+    /// Returns `true` for additive extended telemetry events (`EvtVehicleCapabilities` `0x0018`,
+    /// `EvtKeylessAndDriver` `0x0019`, `EvtBodyLightingWipers` `0x001A`, `EvtSafetyAndAdas`
+    /// `0x001B`, `EvtParkingSensors` `0x001C`, `EvtVehicleDynamics` `0x001D`, `EvtEnergyEconomy`
     /// `0x001E`, `EvtMaintenance` `0x0021`, `EvtVehicleClock` `0x0025`) that MUST ONLY be
     /// delivered to clients that opted in via `CmdGuestReady { caps }` with
     /// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
@@ -3479,9 +4154,12 @@ impl HalEvent {
     pub const fn requires_extended_telemetry(&self) -> bool {
         matches!(
             self,
-            Self::KeylessAndDriver(_)
+            Self::VehicleCapabilities(_)
+                | Self::KeylessAndDriver(_)
                 | Self::BodyLightingWipers(_)
                 | Self::SafetyAndAdas(_)
+                | Self::ParkingSensors(_)
+                | Self::VehicleDynamics(_)
                 | Self::EnergyEconomy(_)
                 | Self::Maintenance(_)
                 | Self::VehicleClock(_)
@@ -3549,6 +4227,9 @@ pub enum SimInject {
     BodyLightingWipers(BodyLightingWipersEvent),
     SafetyAndAdas(SafetyAdasEvent),
     VehicleClock(VehicleClockEvent),
+    VehicleCapabilities(VehicleCapabilitiesEvent),
+    ParkingSensors(ParkingSensorsEvent),
+    VehicleDynamics(VehicleDynamicsEvent),
 }
 
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
@@ -4061,6 +4742,119 @@ fn decode_bt_device_tlv(val: &[u8]) -> Result<BluetoothDevice, ProtocolError> {
     })
 }
 
+fn encode_vehicle_capabilities_event(c: &VehicleCapabilitiesEvent) -> [u8; 32] {
+    let mut p = [0u8; 32];
+    p[0..4].copy_from_slice(&c.observed_blocks_mask.to_le_bytes());
+    p[4..8].copy_from_slice(&c.feature_flags.to_le_bytes());
+    p[8..10].copy_from_slice(&c.vehicle_type.to_le_bytes());
+    p[10..12].copy_from_slice(&c.tire_circumference_mm.to_le_bytes());
+    p[12] = c.brand;
+    p[13] = c.body_style;
+    p[14] = c.fuel_capability;
+    p[15] = c.gearbox_type;
+    p[16] = c.amp_type;
+    p[17] = c.bsm_type;
+    p[18] = c.regen_type;
+    p[19] = c.pcs_mrcc_type;
+    p[20] = c.psm_type;
+    p[21] = c.hud_type;
+    p[22] = c.destination_region;
+    p[23] = c.drive_type;
+    p
+}
+
+fn decode_vehicle_capabilities_event(
+    payload: &[u8],
+) -> Result<VehicleCapabilitiesEvent, ProtocolError> {
+    if payload.len() < 32 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(VehicleCapabilitiesEvent {
+        observed_blocks_mask: read_u32_le(payload, 0)?,
+        feature_flags: read_u32_le(payload, 4)?,
+        vehicle_type: read_u16_le(payload, 8)?,
+        tire_circumference_mm: read_u16_le(payload, 10)?,
+        brand: payload[12],
+        body_style: payload[13],
+        fuel_capability: payload[14],
+        gearbox_type: payload[15],
+        amp_type: payload[16],
+        bsm_type: payload[17],
+        regen_type: payload[18],
+        pcs_mrcc_type: payload[19],
+        psm_type: payload[20],
+        hud_type: payload[21],
+        destination_region: payload[22],
+        drive_type: payload[23],
+    })
+}
+
+fn encode_parking_sensors_event(ps: &ParkingSensorsEvent) -> [u8; 16] {
+    let mut p = [0u8; 16];
+    p[0] = ps.valid_mask;
+    p[1] = ps.status_flags;
+    p[2] = ps.sys_variation;
+    p[3..9].copy_from_slice(&ps.zones);
+    p[9] = ps.camera_view_status;
+    p[10] = ps.view_system_status;
+    p
+}
+
+fn decode_parking_sensors_event(payload: &[u8]) -> Result<ParkingSensorsEvent, ProtocolError> {
+    if payload.len() < 16 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(ParkingSensorsEvent {
+        valid_mask: payload[0],
+        status_flags: payload[1],
+        sys_variation: payload[2],
+        zones: [
+            payload[3], payload[4], payload[5], payload[6], payload[7], payload[8],
+        ],
+        camera_view_status: payload[9],
+        view_system_status: payload[10],
+    })
+}
+
+fn encode_vehicle_dynamics_event(d: &VehicleDynamicsEvent) -> [u8; 24] {
+    let mut p = [0u8; 24];
+    p[0..4].copy_from_slice(&d.valid_mask.to_le_bytes());
+    p[4..6].copy_from_slice(&d.yaw_rate_sum_raw.to_le_bytes());
+    p[6..8].copy_from_slice(&d.long_accel_raw.to_le_bytes());
+    p[8..10].copy_from_slice(&d.brake_pressure_raw.to_le_bytes());
+    p[10..12].copy_from_slice(&d.lat_accel_raw.to_le_bytes());
+    p[12..14].copy_from_slice(&d.yaw_rate_deg_s_x10.to_le_bytes());
+    p[14..16].copy_from_slice(&d.lat_accel_cm_s2.to_le_bytes());
+    p[16..18].copy_from_slice(&d.long_accel_cm_s2.to_le_bytes());
+    p[18..20].copy_from_slice(&d.brake_pressure_kpa.to_le_bytes());
+    p[20] = d.yaw_sample_count;
+    p[21] = d.long_accel_qf;
+    p[22] = d.brake_pressure_qf;
+    p[23] = d.lat_accel_qf;
+    p
+}
+
+fn decode_vehicle_dynamics_event(payload: &[u8]) -> Result<VehicleDynamicsEvent, ProtocolError> {
+    if payload.len() < 24 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(VehicleDynamicsEvent {
+        valid_mask: read_u32_le(payload, 0)?,
+        yaw_rate_sum_raw: read_u16_le(payload, 4)?,
+        long_accel_raw: read_u16_le(payload, 6)?,
+        brake_pressure_raw: read_u16_le(payload, 8)?,
+        lat_accel_raw: read_u16_le(payload, 10)?,
+        yaw_rate_deg_s_x10: read_i16_le(payload, 12)?,
+        lat_accel_cm_s2: read_i16_le(payload, 14)?,
+        long_accel_cm_s2: read_i16_le(payload, 16)?,
+        brake_pressure_kpa: read_i16_le(payload, 18)?,
+        yaw_sample_count: payload[20],
+        long_accel_qf: payload[21],
+        brake_pressure_qf: payload[22],
+        lat_accel_qf: payload[23],
+    })
+}
+
 fn encode_keyless_driver_event(k: &KeylessDriverEvent) -> [u8; 20] {
     let mut p = [0u8; 20];
     p[0..4].copy_from_slice(&k.valid_mask.to_le_bytes());
@@ -4557,9 +5351,12 @@ impl HalFrame {
             | HalOpcode::EvtUsbBundleReady
             | HalOpcode::EvtPowertrain
             | HalOpcode::EvtGnssFix
+            | HalOpcode::EvtVehicleCapabilities
             | HalOpcode::EvtKeylessAndDriver
             | HalOpcode::EvtBodyLightingWipers
             | HalOpcode::EvtSafetyAndAdas
+            | HalOpcode::EvtParkingSensors
+            | HalOpcode::EvtVehicleDynamics
             | HalOpcode::EvtEnergyEconomy
             | HalOpcode::EvtMaintenance
             | HalOpcode::EvtVehicleClock => Ok(Self::Event(decode_event(op, payload)?)),
@@ -5106,6 +5903,10 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             let p = encode_gnss_fix(fix)?;
             finish_frame(HalOpcode::EvtGnssFix, HalFlags::EVENT, 0, 0, &p)
         }
+        HalEvent::VehicleCapabilities(caps) => {
+            let p = encode_vehicle_capabilities_event(caps);
+            finish_frame(HalOpcode::EvtVehicleCapabilities, HalFlags::EVENT, 0, 0, &p)
+        }
         HalEvent::KeylessAndDriver(k) => {
             let p = encode_keyless_driver_event(k);
             finish_frame(HalOpcode::EvtKeylessAndDriver, HalFlags::EVENT, 0, 0, &p)
@@ -5117,6 +5918,14 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
         HalEvent::SafetyAndAdas(s) => {
             let p = encode_safety_adas_event(s);
             finish_frame(HalOpcode::EvtSafetyAndAdas, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::ParkingSensors(ps) => {
+            let p = encode_parking_sensors_event(ps);
+            finish_frame(HalOpcode::EvtParkingSensors, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::VehicleDynamics(d) => {
+            let p = encode_vehicle_dynamics_event(d);
+            finish_frame(HalOpcode::EvtVehicleDynamics, HalFlags::EVENT, 0, 0, &p)
         }
         HalEvent::EnergyEconomy(eem) => {
             let p = encode_energy_economy(eem);
@@ -5439,6 +6248,9 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
         }
         HalOpcode::EvtPowertrain => Ok(HalEvent::Powertrain(decode_powertrain_telemetry(payload)?)),
         HalOpcode::EvtGnssFix => Ok(HalEvent::GnssFix(decode_gnss_fix(payload)?)),
+        HalOpcode::EvtVehicleCapabilities => Ok(HalEvent::VehicleCapabilities(
+            decode_vehicle_capabilities_event(payload)?,
+        )),
         HalOpcode::EvtKeylessAndDriver => Ok(HalEvent::KeylessAndDriver(
             decode_keyless_driver_event(payload)?,
         )),
@@ -5448,6 +6260,12 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
         HalOpcode::EvtSafetyAndAdas => {
             Ok(HalEvent::SafetyAndAdas(decode_safety_adas_event(payload)?))
         }
+        HalOpcode::EvtParkingSensors => Ok(HalEvent::ParkingSensors(decode_parking_sensors_event(
+            payload,
+        )?)),
+        HalOpcode::EvtVehicleDynamics => Ok(HalEvent::VehicleDynamics(
+            decode_vehicle_dynamics_event(payload)?,
+        )),
         HalOpcode::EvtEnergyEconomy => Ok(HalEvent::EnergyEconomy(decode_energy_economy(payload)?)),
         HalOpcode::EvtMaintenance => Ok(HalEvent::Maintenance(decode_maintenance_event(payload)?)),
         HalOpcode::EvtVehicleClock => {
@@ -5827,6 +6645,18 @@ fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
             p.extend_from_slice(&[22, 0, 0, 0]);
             p.extend_from_slice(&encode_vehicle_clock_event(vc));
         }
+        SimInject::VehicleCapabilities(caps) => {
+            p.extend_from_slice(&[23, 0, 0, 0]);
+            p.extend_from_slice(&encode_vehicle_capabilities_event(caps));
+        }
+        SimInject::ParkingSensors(ps) => {
+            p.extend_from_slice(&[24, 0, 0, 0]);
+            p.extend_from_slice(&encode_parking_sensors_event(ps));
+        }
+        SimInject::VehicleDynamics(dyn_ev) => {
+            p.extend_from_slice(&[25, 0, 0, 0]);
+            p.extend_from_slice(&encode_vehicle_dynamics_event(dyn_ev));
+        }
     }
     Ok(p)
 }
@@ -5995,6 +6825,15 @@ fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolError> {
         )),
         21 => Ok(SimInject::SafetyAndAdas(decode_safety_adas_event(body)?)),
         22 => Ok(SimInject::VehicleClock(decode_vehicle_clock_event(body)?)),
+        23 => Ok(SimInject::VehicleCapabilities(
+            decode_vehicle_capabilities_event(body)?,
+        )),
+        24 => Ok(SimInject::ParkingSensors(decode_parking_sensors_event(
+            body,
+        )?)),
+        25 => Ok(SimInject::VehicleDynamics(decode_vehicle_dynamics_event(
+            body,
+        )?)),
         _ => Err(ProtocolError::InvalidField("sim.kind")),
     }
 }
@@ -9351,6 +10190,331 @@ mod tests {
         };
         let sim_wire = sim.encode().unwrap();
         assert_eq!(sim_wire.len(), MZD_HAL_HDR_SIZE + 4 + 16);
+        assert_eq!(HalFrame::decode(&sim_wire).unwrap(), sim);
+    }
+
+    #[test]
+    fn vehicle_capabilities_merge_isolation_roundtrip_and_truncation() {
+        let mut caps = VehicleCapabilitiesEvent::default();
+        assert!(caps.is_empty());
+        assert_eq!(caps.has_bose_amp(), None);
+        assert_eq!(caps.has_bsm(), None);
+        assert_eq!(caps.has_ieloop(), None);
+        assert_eq!(caps.has_hud_active(), None);
+        assert_eq!(caps.has_psm(), None);
+        assert_eq!(caps.is_lhd(), None);
+        assert_eq!(caps.tire_circumference_mm(), None);
+
+        // Unknown upper bits are ignored fail-closed.
+        caps.merge_from(&VehicleCapabilitiesEvent {
+            observed_blocks_mask: 1 << 30,
+            feature_flags: VEH_CAP_FEAT_BOSE,
+            ..VehicleCapabilitiesEvent::default()
+        });
+        assert!(caps.is_empty());
+        assert_eq!(caps.feature_flags, 0);
+
+        // BF11_P1 provides fallback destination_region before BF01 arrives.
+        caps.merge_from(&VehicleCapabilitiesEvent {
+            observed_blocks_mask: VEH_CAP_BLK_BF11_P1,
+            feature_flags: VEH_CAP_FEAT_DRIVER_ID_UI | VEH_CAP_FEAT_CARPLAY_OEM,
+            destination_region: 0x05,
+            ..VehicleCapabilitiesEvent::default()
+        });
+        assert_eq!(caps.destination_region, 0x05);
+        assert!(caps.has_feature(VEH_CAP_FEAT_DRIVER_ID_UI));
+        assert!(caps.has_feature(VEH_CAP_FEAT_CARPLAY_OEM));
+
+        // BF01 overrides destination_region and sets drive_type without touching BF11_P1 bits.
+        caps.merge_from(&VehicleCapabilitiesEvent {
+            observed_blocks_mask: VEH_CAP_BLK_BF01,
+            destination_region: 0x01,
+            drive_type: 0x02,
+            ..VehicleCapabilitiesEvent::default()
+        });
+        assert_eq!(caps.destination_region, 0x01);
+        assert_eq!(caps.drive_type, 0x02);
+        assert!(caps.has_feature(VEH_CAP_FEAT_DRIVER_ID_UI));
+
+        // Subsequent BF11_P1 update does NOT clobber BF01 destination_region.
+        caps.merge_from(&VehicleCapabilitiesEvent {
+            observed_blocks_mask: VEH_CAP_BLK_BF11_P1,
+            feature_flags: VEH_CAP_FEAT_TOP_VIEW,
+            destination_region: 0x99,
+            ..VehicleCapabilitiesEvent::default()
+        });
+        assert_eq!(caps.destination_region, 0x01);
+        assert!(!caps.has_feature(VEH_CAP_FEAT_DRIVER_ID_UI));
+        assert!(caps.has_feature(VEH_CAP_FEAT_TOP_VIEW));
+
+        // C104 rejects 0 and 0xFFFF SNA, accepts 1981 mm.
+        caps.merge_from(&VehicleCapabilitiesEvent {
+            observed_blocks_mask: VEH_CAP_BLK_C104,
+            tire_circumference_mm: u16::MAX,
+            ..VehicleCapabilitiesEvent::default()
+        });
+        assert_eq!(caps.tire_circumference_mm(), None);
+        caps.merge_from(&VehicleCapabilitiesEvent {
+            observed_blocks_mask: VEH_CAP_BLK_C104,
+            tire_circumference_mm: 1_981,
+            ..VehicleCapabilitiesEvent::default()
+        });
+        assert_eq!(caps.tire_circumference_mm(), Some(1_981));
+
+        // BF10 + C103 + HEC_0134 + BF07 + BF04 merge independently.
+        caps.merge_from(&VehicleCapabilitiesEvent {
+            observed_blocks_mask: VEH_CAP_BLK_BF10 | VEH_CAP_BLK_C103 | VEH_CAP_BLK_HEC_0134,
+            feature_flags: VEH_CAP_FEAT_BOSE
+                | VEH_CAP_FEAT_IELOOP
+                | VEH_CAP_FEAT_LHD
+                | VEH_CAP_FEAT_HUD_ACTIVE,
+            brand: 0x07,
+            vehicle_type: 0x0036,
+            body_style: 0x13,
+            gearbox_type: 0x02,
+            amp_type: 2,
+            regen_type: 2,
+            hud_type: 1,
+            ..VehicleCapabilitiesEvent::default()
+        });
+        assert_eq!(caps.has_bose_amp(), Some(true));
+        assert_eq!(caps.has_ieloop(), Some(true));
+        assert_eq!(caps.is_lhd(), Some(true));
+        assert_eq!(caps.has_hud_active(), Some(true));
+        assert_eq!(caps.has_bsm(), None);
+
+        let ev = HalEvent::VehicleCapabilities(caps);
+        assert!(ev.requires_extended_telemetry());
+        let wire = HalFrame::Event(ev.clone()).encode().unwrap();
+        assert_eq!(wire.len(), MZD_HAL_HDR_SIZE + 32);
+        assert_eq!(HalFrame::decode(&wire).unwrap(), HalFrame::Event(ev));
+
+        // Truncated payload rejected fail-closed.
+        let mut trunc_hdr = MzdHalHdr::new(
+            HalOpcode::EvtVehicleCapabilities as u16,
+            HalFlags::EVENT,
+            0,
+            0,
+            31,
+        );
+        assert!(matches!(
+            HalFrame::decode_parts(trunc_hdr, &[0u8; 31]),
+            Err(ProtocolError::Truncated)
+        ));
+        trunc_hdr.payload_len = 0;
+        assert!(matches!(
+            HalFrame::decode_parts(trunc_hdr, &[]),
+            Err(ProtocolError::Truncated)
+        ));
+
+        let sim = HalFrame::Command {
+            id: 100,
+            want_ack: true,
+            cmd: HalCommand::SimInject(SimInject::VehicleCapabilities(caps)),
+        };
+        let sim_wire = sim.encode().unwrap();
+        assert_eq!(sim_wire.len(), MZD_HAL_HDR_SIZE + 4 + 32);
+        assert_eq!(HalFrame::decode(&sim_wire).unwrap(), sim);
+    }
+
+    #[test]
+    fn parking_sensors_merge_roundtrip_and_truncation() {
+        let mut ps = ParkingSensorsEvent::default();
+        assert!(ps.is_empty());
+        assert_eq!(ps.front_zones(), None);
+        assert_eq!(ps.rear_zones(), None);
+        assert!(!ps.any_zone_active());
+
+        ps.merge_from(&ParkingSensorsEvent {
+            valid_mask: PARKING_VALID_SONAR_0114,
+            status_flags: PARKING_STATUS_ACTIVE | PARKING_STATUS_DISP_REQ,
+            sys_variation: 3,
+            zones: [1, 2, 0, 4, 5, 3],
+            camera_view_status: 9,
+            view_system_status: 9,
+        });
+        assert!(ps.has_sonar());
+        assert!(!ps.has_view());
+        assert!(ps.is_active());
+        assert!(!ps.is_error());
+        assert!(ps.is_display_requested());
+        assert_eq!(ps.front_zones(), Some([1, 2, 0]));
+        assert_eq!(ps.rear_zones(), Some([4, 5, 3]));
+        assert!(ps.any_zone_active());
+        assert_eq!(ps.camera_view_status, 0);
+        assert_eq!(ps.view_system_status, 0);
+
+        // Merging 0x0102 view preserves 0x0114 sonar verbatim.
+        ps.merge_from(&ParkingSensorsEvent {
+            valid_mask: PARKING_VALID_VIEW_0102,
+            camera_view_status: 2,
+            view_system_status: 1,
+            ..ParkingSensorsEvent::default()
+        });
+        assert!(ps.has_sonar() && ps.has_view());
+        assert_eq!(ps.zones, [1, 2, 0, 4, 5, 3]);
+        assert_eq!(ps.camera_view_status, 2);
+        assert_eq!(ps.view_system_status, 1);
+
+        let ev = HalEvent::ParkingSensors(ps);
+        assert!(ev.requires_extended_telemetry());
+        let wire = HalFrame::Event(ev.clone()).encode().unwrap();
+        assert_eq!(wire.len(), MZD_HAL_HDR_SIZE + 16);
+        assert_eq!(HalFrame::decode(&wire).unwrap(), HalFrame::Event(ev));
+
+        let trunc_hdr = MzdHalHdr::new(
+            HalOpcode::EvtParkingSensors as u16,
+            HalFlags::EVENT,
+            0,
+            0,
+            15,
+        );
+        assert!(matches!(
+            HalFrame::decode_parts(trunc_hdr, &[0u8; 15]),
+            Err(ProtocolError::Truncated)
+        ));
+
+        let sim = HalFrame::Command {
+            id: 101,
+            want_ack: true,
+            cmd: HalCommand::SimInject(SimInject::ParkingSensors(ps)),
+        };
+        let sim_wire = sim.encode().unwrap();
+        assert_eq!(sim_wire.len(), MZD_HAL_HDR_SIZE + 4 + 16);
+        assert_eq!(HalFrame::decode(&sim_wire).unwrap(), sim);
+    }
+
+    #[test]
+    fn vehicle_dynamics_factory_calibration_exactness_and_source_group_clear() {
+        // Verify integer brake calibration agrees 100% with IEEE-754 f64::round() across all 0..=762!
+        for raw in 0u16..=762 {
+            let expected = ((f64::from(raw) * 32.768) - 5000.0).round() as i16;
+            assert_eq!(
+                calibrate_brake_pressure_kpa(raw, 3),
+                Some(expected),
+                "brake_pressure_kpa mismatch at raw={raw}"
+            );
+        }
+        assert_eq!(calibrate_brake_pressure_kpa(763, 3), None);
+        assert_eq!(calibrate_brake_pressure_kpa(152, 1), None);
+        assert_eq!(calibrate_brake_pressure_kpa(152, 0), None);
+        assert_eq!(calibrate_brake_pressure_kpa(152, 3), Some(-19));
+        assert_eq!(calibrate_brake_pressure_kpa(318, 3), Some(5420));
+
+        // Verify integer yaw calibration agrees 100% with IEEE-754 f64::round() on representative counts.
+        for cnt in [1u8, 4, 5, 6] {
+            for avg in [0u32, 1154, 2032, 2047, 2048, 2841, 4093] {
+                let sum = (avg * u32::from(cnt)) as u16;
+                let expected =
+                    (((f64::from(sum) / f64::from(cnt)) - 2047.0) * 10.0 / 26.5).round() as i16;
+                assert_eq!(
+                    calibrate_yaw_rate_deg_s_x10(sum, cnt),
+                    Some(expected),
+                    "yaw mismatch at sum={sum} cnt={cnt}"
+                );
+            }
+            assert_eq!(
+                calibrate_yaw_rate_deg_s_x10((4094 * u32::from(cnt)) as u16, cnt),
+                None
+            );
+        }
+        assert_eq!(calibrate_yaw_rate_deg_s_x10(10235, 0), None);
+        assert_eq!(calibrate_yaw_rate_deg_s_x10(10235, 5), Some(0));
+
+        // Accel range + QF checks.
+        assert_eq!(calibrate_accel_cm_s2(4000, 3), Some(0));
+        assert_eq!(calibrate_accel_cm_s2(3738, 3), Some(-262));
+        assert_eq!(calibrate_accel_cm_s2(4264, 3), Some(264));
+        assert_eq!(calibrate_accel_cm_s2(8191, 3), Some(4191));
+        assert_eq!(calibrate_accel_cm_s2(8192, 3), None);
+        assert_eq!(calibrate_accel_cm_s2(4000, 1), None);
+
+        // Default sentinels & apply_source_group SNA clear without touching sibling source.
+        let mut d = VehicleDynamicsEvent::default();
+        assert!(d.is_empty());
+        assert_eq!(d.yaw_rate_deg_s_x10, DYNAMICS_INVALID_I16);
+        assert_eq!(d.lat_accel_cm_s2, DYNAMICS_INVALID_I16);
+        assert_eq!(d.long_accel_cm_s2, DYNAMICS_INVALID_I16);
+        assert_eq!(d.brake_pressure_kpa, DYNAMICS_INVALID_I16);
+
+        d.apply_source_group(
+            &VehicleDynamicsEvent {
+                valid_mask: DYNAMICS_VALID_YAW
+                    | DYNAMICS_VALID_LONG_ACCEL
+                    | DYNAMICS_VALID_BRAKE_PRESSURE,
+                yaw_rate_sum_raw: 11_000,
+                yaw_sample_count: 5,
+                yaw_rate_deg_s_x10: calibrate_yaw_rate_deg_s_x10(11_000, 5).unwrap(),
+                long_accel_raw: 4_120,
+                long_accel_qf: 3,
+                long_accel_cm_s2: 120,
+                brake_pressure_raw: 220,
+                brake_pressure_qf: 3,
+                brake_pressure_kpa: calibrate_brake_pressure_kpa(220, 3).unwrap(),
+                ..VehicleDynamicsEvent::default()
+            },
+            DYNAMICS_VALID_YAW | DYNAMICS_VALID_LONG_ACCEL | DYNAMICS_VALID_BRAKE_PRESSURE,
+        );
+        d.apply_source_group(
+            &VehicleDynamicsEvent {
+                valid_mask: DYNAMICS_VALID_LAT_ACCEL,
+                lat_accel_raw: 3_850,
+                lat_accel_qf: 3,
+                lat_accel_cm_s2: -150,
+                ..VehicleDynamicsEvent::default()
+            },
+            DYNAMICS_VALID_LAT_ACCEL,
+        );
+        assert_eq!(d.lat_accel_cm_s2(), Some(-150));
+        assert_eq!(d.brake_pressure_kpa(), Some(2209));
+
+        // 0x0116 drops brake pressure to QF=0 -> clears brake bit, preserves lat accel!
+        d.apply_source_group(
+            &VehicleDynamicsEvent {
+                valid_mask: DYNAMICS_VALID_YAW | DYNAMICS_VALID_LONG_ACCEL,
+                yaw_rate_sum_raw: 10_235,
+                yaw_sample_count: 5,
+                yaw_rate_deg_s_x10: 0,
+                long_accel_raw: 4_000,
+                long_accel_qf: 3,
+                long_accel_cm_s2: 0,
+                brake_pressure_raw: 0xFFFF,
+                brake_pressure_qf: 0,
+                brake_pressure_kpa: DYNAMICS_INVALID_I16,
+                ..VehicleDynamicsEvent::default()
+            },
+            DYNAMICS_VALID_YAW | DYNAMICS_VALID_LONG_ACCEL | DYNAMICS_VALID_BRAKE_PRESSURE,
+        );
+        assert_eq!(d.brake_pressure_kpa(), None);
+        assert_eq!(d.brake_pressure_kpa, DYNAMICS_INVALID_I16);
+        assert_eq!(d.lat_accel_cm_s2(), Some(-150));
+
+        // Wire roundtrip + truncation + SimInject.
+        let ev = HalEvent::VehicleDynamics(d);
+        assert!(ev.requires_extended_telemetry());
+        let wire = HalFrame::Event(ev.clone()).encode().unwrap();
+        assert_eq!(wire.len(), MZD_HAL_HDR_SIZE + 24);
+        assert_eq!(HalFrame::decode(&wire).unwrap(), HalFrame::Event(ev));
+
+        let trunc_hdr = MzdHalHdr::new(
+            HalOpcode::EvtVehicleDynamics as u16,
+            HalFlags::EVENT,
+            0,
+            0,
+            23,
+        );
+        assert!(matches!(
+            HalFrame::decode_parts(trunc_hdr, &[0u8; 23]),
+            Err(ProtocolError::Truncated)
+        ));
+
+        let sim = HalFrame::Command {
+            id: 102,
+            want_ack: true,
+            cmd: HalCommand::SimInject(SimInject::VehicleDynamics(d)),
+        };
+        let sim_wire = sim.encode().unwrap();
+        assert_eq!(sim_wire.len(), MZD_HAL_HDR_SIZE + 4 + 24);
         assert_eq!(HalFrame::decode(&sim_wire).unwrap(), sim);
     }
 }

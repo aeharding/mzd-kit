@@ -1565,4 +1565,65 @@ mod tests {
         server_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn format_tier2_extended_telemetry_events_text_and_json() {
+        use mzd_protocol::{
+            ParkingSensorsEvent, VehicleCapabilitiesEvent, VehicleDynamicsEvent,
+            DYNAMICS_VALID_BRAKE_PRESSURE, DYNAMICS_VALID_YAW, PARKING_STATUS_ACTIVE,
+            PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, VEH_CAP_BLK_BF10, VEH_CAP_BLK_C104,
+            VEH_CAP_FEAT_BOSE,
+        };
+
+        let cap = HalFrame::Event(HalEvent::VehicleCapabilities(VehicleCapabilitiesEvent {
+            observed_blocks_mask: VEH_CAP_BLK_BF10 | VEH_CAP_BLK_C104,
+            feature_flags: VEH_CAP_FEAT_BOSE,
+            tire_circumference_mm: 1981,
+            amp_type: 2,
+            ..VehicleCapabilitiesEvent::default()
+        }));
+        let cap_txt = format_hal_frame_text(&cap);
+        let cap_json = format_hal_frame_json(&cap);
+        assert!(cap_txt.contains("vehicle_capabilities") && cap_txt.contains("tire_mm=1981"));
+        assert!(
+            cap_json.contains("\"type\":\"vehicle_capabilities\"")
+                && cap_json.contains("\"tire_circumference_mm\":1981")
+        );
+
+        let park = HalFrame::Event(HalEvent::ParkingSensors(ParkingSensorsEvent {
+            valid_mask: PARKING_VALID_SONAR_0114 | PARKING_VALID_VIEW_0102,
+            status_flags: PARKING_STATUS_ACTIVE,
+            sys_variation: 2,
+            zones: [1, 2, 3, 4, 5, 6],
+            camera_view_status: 5,
+            view_system_status: 4,
+        }));
+        let park_txt = format_hal_frame_text(&park);
+        let park_json = format_hal_frame_json(&park);
+        assert!(park_txt.contains("zones=[1,2,3,4,5,6]"));
+        assert!(
+            park_json.contains("\"type\":\"parking_sensors\"")
+                && park_json.contains("\"zones\":[1,2,3,4,5,6]")
+        );
+
+        let dyn_ev = HalFrame::Event(HalEvent::VehicleDynamics(VehicleDynamicsEvent {
+            valid_mask: DYNAMICS_VALID_YAW | DYNAMICS_VALID_BRAKE_PRESSURE,
+            yaw_rate_sum_raw: 10_152,
+            yaw_sample_count: 5,
+            yaw_rate_deg_s_x10: -6,
+            brake_pressure_raw: 152,
+            brake_pressure_qf: 3,
+            brake_pressure_kpa: -19,
+            ..VehicleDynamicsEvent::default()
+        }));
+        let dyn_txt = format_hal_frame_text(&dyn_ev);
+        let dyn_json = format_hal_frame_json(&dyn_ev);
+        assert!(dyn_txt.contains("yaw=-0.6deg/s") && dyn_txt.contains("lat=SNA"));
+        assert!(
+            dyn_json.contains("\"type\":\"vehicle_dynamics\"")
+                && dyn_json.contains("\"yaw_rate_deg_s_x10\":-6")
+                && dyn_json.contains("\"lat_accel_cm_s2\":null")
+                && dyn_json.contains("\"brake_pressure_kpa\":-19")
+        );
+    }
 }

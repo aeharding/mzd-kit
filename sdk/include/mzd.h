@@ -298,9 +298,12 @@ struct mzd_input_event {
 #define MZD_OP_EVT_USB_BUNDLE_READY   0x0015u
 #define MZD_OP_EVT_POWERTRAIN           0x0016u
 #define MZD_OP_EVT_GNSS_FIX             0x0017u
+#define MZD_OP_EVT_VEHICLE_CAPABILITIES 0x0018u
 #define MZD_OP_EVT_KEYLESS_AND_DRIVER   0x0019u
 #define MZD_OP_EVT_BODY_LIGHTING_WIPERS 0x001Au
 #define MZD_OP_EVT_SAFETY_AND_ADAS      0x001Bu
+#define MZD_OP_EVT_PARKING_SENSORS      0x001Cu
+#define MZD_OP_EVT_VEHICLE_DYNAMICS     0x001Du
 #define MZD_OP_EVT_ENERGY_ECONOMY       0x001Eu
 #define MZD_OP_EVT_MAINTENANCE          0x0021u
 #define MZD_OP_EVT_VEHICLE_CLOCK        0x0025u
@@ -374,6 +377,9 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_BODY_LIGHTING_WIPERS 20u
 #define MZD_SIM_INJECT_SAFETY_AND_ADAS      21u
 #define MZD_SIM_INJECT_VEHICLE_CLOCK        22u
+#define MZD_SIM_INJECT_VEHICLE_CAPABILITIES 23u
+#define MZD_SIM_INJECT_PARKING_SENSORS      24u
+#define MZD_SIM_INJECT_VEHICLE_DYNAMICS     25u
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -584,6 +590,40 @@ struct mzd_input_event {
 #define MZD_GNSS_MAX_NMEA_SENTENCES  4u
 #define MZD_GNSS_MAX_NMEA_BYTES      120u
 
+/* EvtVehicleCapabilities (0x0018) observed block bitmask & feature flags */
+#define MZD_VEH_CAP_BLK_BF01             (1u << 0)  /* 0x0123 0xBF01 destination_region, drive_type */
+#define MZD_VEH_CAP_BLK_BF02             (1u << 1)  /* 0x0123 0xBF02 observed */
+#define MZD_VEH_CAP_BLK_BF03             (1u << 2)  /* 0x0123 0xBF03 observed */
+#define MZD_VEH_CAP_BLK_BF04             (1u << 3)  /* 0x0123 0xBF04 psm_type */
+#define MZD_VEH_CAP_BLK_BF05             (1u << 4)  /* 0x0123 0xBF05 pcs_mrcc_type */
+#define MZD_VEH_CAP_BLK_BF06             (1u << 5)  /* 0x0123 0xBF06 FSC/RVM/LKA */
+#define MZD_VEH_CAP_BLK_BF07             (1u << 6)  /* 0x0123 0xBF07 bsm_type */
+#define MZD_VEH_CAP_BLK_BF08             (1u << 7)  /* 0x0123 0xBF08 observed */
+#define MZD_VEH_CAP_BLK_BF09             (1u << 8)  /* 0x0123 0xBF09 observed */
+#define MZD_VEH_CAP_BLK_BF10             (1u << 9)  /* 0x0123 0xBF10 regen_type, amp_type, bisg_type */
+#define MZD_VEH_CAP_BLK_BF11_P1          (1u << 10) /* 0x0123 0xBF11 page 0x01 */
+#define MZD_VEH_CAP_BLK_BF11_P2          (1u << 11) /* 0x0123 0xBF11 page 0x11 */
+#define MZD_VEH_CAP_BLK_C103             (1u << 12) /* 0x0123 0xC103 vehicle identity & LHD */
+#define MZD_VEH_CAP_BLK_C104             (1u << 13) /* 0x0123 0xC104 tire_circumference_mm */
+#define MZD_VEH_CAP_BLK_HEC_0134         (1u << 14) /* 0x0134 HUD_ACTIVE_B, HUD_TYPE */
+#define MZD_VEH_CAP_BLK_WIPER_0101       (1u << 15) /* 0x0101 p[9] auto_light_off */
+
+#define MZD_VEH_CAP_FEAT_BOSE            (1u << 0)  /* BF10 p[7] == 2 */
+#define MZD_VEH_CAP_FEAT_BSM             (1u << 1)  /* BF07 p[6] != 0 && != 0xFF */
+#define MZD_VEH_CAP_FEAT_IELOOP          (1u << 2)  /* BF10 p[2] == 2 */
+#define MZD_VEH_CAP_FEAT_BISG            (1u << 3)  /* BF10 p[13] != 0 && != 0xFF */
+#define MZD_VEH_CAP_FEAT_HUD_ACTIVE      (1u << 4)  /* 0x0134 p[10] != 0 */
+#define MZD_VEH_CAP_FEAT_DRIVER_ID_UI    (1u << 5)  /* BF11 p1[12] != 0 && != 0xFF */
+#define MZD_VEH_CAP_FEAT_PSM             (1u << 6)  /* BF04 p[7] != 0 && != 0xFF */
+#define MZD_VEH_CAP_FEAT_MRCC_PCS        (1u << 7)  /* BF05 p[2] != 0 && != 0xFF */
+#define MZD_VEH_CAP_FEAT_FSC_LKA         (1u << 8)  /* BF06 p[2] FSC_Types or p[8] LKA_Types != 0 && != 0xFF */
+#define MZD_VEH_CAP_FEAT_AUTO_LIGHT_OFF  (1u << 9)  /* 0x0101 p[9] != 0 */
+#define MZD_VEH_CAP_FEAT_CARPLAY_OEM     (1u << 10) /* BF11 p1[15] != 0 && != 0xFF */
+#define MZD_VEH_CAP_FEAT_AA_OEM          (1u << 11) /* BF11 p2[4] != 0 && != 0xFF */
+#define MZD_VEH_CAP_FEAT_TOP_VIEW        (1u << 12) /* BF11 p1[5] != 0 && != 0xFF */
+#define MZD_VEH_CAP_FEAT_REAR_WIDE_VIEW  (1u << 13) /* BF11 p1[6] != 0 && != 0xFF */
+#define MZD_VEH_CAP_FEAT_LHD             (1u << 14) /* C103 p[8] == 0x01 */
+
 /* EvtKeylessAndDriver (0x0019) presence bitmask, key flags & sentinel */
 #define MZD_KEYLESS_VALID_STATUS         (1u << 0) /* 0x0105 KeyLessControl_Status seen */
 #define MZD_KEYLESS_VALID_START_KEY      (1u << 1) /* 0x0176 Eng_StartKey seen */
@@ -656,6 +696,21 @@ struct mzd_input_event {
 #define MZD_ADAS_FAULT_DRSS_FAIL         (1u << 4) /* 0x0151 p[2] DRSS_Failed */
 #define MZD_ADAS_FAULT_ACC_FAIL          (1u << 5) /* 0x010E p[13] ACC_Failed */
 #define MZD_ADAS_FAULT_PCS_FAIL          (1u << 6) /* 0x010E p[14] PCS_Failed */
+
+/* EvtParkingSensors (0x001C) presence bitmask & status flags */
+#define MZD_PARKING_VALID_SONAR_0114     (1u << 0) /* 0x0114 6-zone sonar + status + variation */
+#define MZD_PARKING_VALID_VIEW_0102      (1u << 1) /* 0x0102 p[7] view_system + p[9] camera_view */
+
+#define MZD_PARKING_STATUS_ACTIVE        (1u << 0) /* 0x0114 p[1] cstm_stat != 0 */
+#define MZD_PARKING_STATUS_ERROR         (1u << 1) /* 0x0114 p[2] cstm_errstat != 0 */
+#define MZD_PARKING_STATUS_DISP_REQ      (1u << 2) /* 0x0114 p[10] dispReqFlag != 0 */
+
+/* EvtVehicleDynamics (0x001D) presence bitmask & invalid sentinel */
+#define MZD_DYNAMICS_VALID_YAW           (1u << 0) /* 0x0116 p[1..=3] yaw rate sum/count */
+#define MZD_DYNAMICS_VALID_LONG_ACCEL    (1u << 1) /* 0x0116 p[4..=6] longitudinal accel */
+#define MZD_DYNAMICS_VALID_BRAKE_PRESSURE (1u << 2)/* 0x0116 p[7..=9] hydraulic brake pressure */
+#define MZD_DYNAMICS_VALID_LAT_ACCEL     (1u << 3) /* 0x0169 0xD902 p[1..=3] lateral accel */
+#define MZD_DYNAMICS_INVALID_I16         ((int16_t)(-32768))
 
 /* EvtEnergyEconomy (0x001E) presence bitmask (`valid_mask`) */
 #define MZD_EEM_VALID_PULSES          (1u << 0)  /* 0x0107 payload[2..4] odo_roll_count + fuel_pulse */
@@ -988,6 +1043,26 @@ struct mzd_evt_energy_economy {
     uint8_t  _reserved[4];          /* 44..48 zero-filled */
 };
 
+struct mzd_evt_vehicle_capabilities {
+    uint32_t observed_blocks_mask;  /*  0..4  MZD_VEH_CAP_BLK_* */
+    uint32_t feature_flags;         /*  4..8  MZD_VEH_CAP_FEAT_* */
+    uint16_t vehicle_type;          /*  8..10 0x0123 0xC103 p[3..=4] u16 LE */
+    uint16_t tire_circumference_mm; /* 10..12 0x0123 0xC104 p[2..=3] u16 LE (0=unknown/SNA) */
+    uint8_t  brand;                 /* 12     0x0123 0xC103 p[2] */
+    uint8_t  body_style;            /* 13     0x0123 0xC103 p[6] */
+    uint8_t  fuel_capability;       /* 14     0x0123 0xC103 p[5] */
+    uint8_t  gearbox_type;          /* 15     0x0123 0xC103 p[7] */
+    uint8_t  amp_type;              /* 16     0x0123 0xBF10 p[7] (2=Bose) */
+    uint8_t  bsm_type;              /* 17     0x0123 0xBF07 p[6] */
+    uint8_t  regen_type;            /* 18     0x0123 0xBF10 p[2] (2=i-ELOOP) */
+    uint8_t  pcs_mrcc_type;         /* 19     0x0123 0xBF05 p[2] */
+    uint8_t  psm_type;              /* 20     0x0123 0xBF04 p[7] */
+    uint8_t  hud_type;              /* 21     0x0134 p[11] HUD_TYPE */
+    uint8_t  destination_region;    /* 22     0x0123 0xBF01 p[2] (fallback BF11 p1[7]) */
+    uint8_t  drive_type;            /* 23     0x0123 0xBF01 p[3] */
+    uint8_t  _reserved[8];          /* 24..32 zero-filled */
+};
+
 struct mzd_evt_keyless_driver {
     uint32_t valid_mask;       /*  0..4  MZD_KEYLESS_VALID_* */
     uint16_t engine_start_key; /*  4..6  0x0176 p[1] (0=Unknown, 1..=5=Driver 1..=5, >5->0; 0xFFFF=unseen) */
@@ -1038,6 +1113,32 @@ struct mzd_evt_safety_adas {
     uint8_t  adas_lamps_acc_ldw_hbc[3]; /* 20..23 0x010E p[1], p[2], p[3] */
     uint8_t  adas_fault_flags;          /* 23     MZD_ADAS_FAULT_* */
     uint8_t  _reserved[8];              /* 24..32 zero-filled */
+};
+
+struct mzd_evt_parking_sensors {
+    uint8_t valid_mask;         /*  0     MZD_PARKING_VALID_* */
+    uint8_t status_flags;       /*  1     MZD_PARKING_STATUS_* (0x0114 p[1,2,10]) */
+    uint8_t sys_variation;      /*  2     0x0114 p[9] PSM_SysVariation (0..=3) */
+    uint8_t zones[6];           /*  3..9  [front_l, front_c, front_r, rear_l, rear_c, rear_r] (0..=7) */
+    uint8_t camera_view_status; /*  9     0x0102 p[9] Camera_View_Status */
+    uint8_t view_system_status; /* 10     0x0102 p[7] ViewSystem_Status */
+    uint8_t _reserved[5];       /* 11..16 zero-filled */
+};
+
+struct mzd_evt_vehicle_dynamics {
+    uint32_t valid_mask;         /*  0..4  MZD_DYNAMICS_VALID_* */
+    uint16_t yaw_rate_sum_raw;   /*  4..6  0x0116 p[1..=2] LE sum of yaw_sample_count 12-bit samples */
+    uint16_t long_accel_raw;     /*  6..8  0x0116 p[5..=6] LE 13-bit 0..=8191 */
+    uint16_t brake_pressure_raw; /*  8..10 0x0116 p[7..=8] LE 13-bit 0..=762 */
+    uint16_t lat_accel_raw;      /* 10..12 0x0169 p[2..=3] LE 13-bit 0..=8191 */
+    int16_t  yaw_rate_deg_s_x10; /* 12..14 round((sum/cnt - 2047) * 10 / 26.5), +CCW/Left, INT16_MIN=invalid */
+    int16_t  lat_accel_cm_s2;    /* 14..16 (raw - 4000) in 0.01 m/s^2, +Left, INT16_MIN=invalid */
+    int16_t  long_accel_cm_s2;   /* 16..18 (raw - 4000) in 0.01 m/s^2, +Fwd, INT16_MIN=invalid */
+    int16_t  brake_pressure_kpa; /* 18..20 round(raw * 32.768 - 5000.0) in kPa, INT16_MIN=invalid */
+    uint8_t  yaw_sample_count;   /* 20     0x0116 p[3] accumulated CAN sample count (0=invalid) */
+    uint8_t  long_accel_qf;      /* 21     0x0116 p[4] QF (3=valid) */
+    uint8_t  brake_pressure_qf;  /* 22     0x0116 p[9] QF (3=valid) */
+    uint8_t  lat_accel_qf;       /* 23     0x0169 p[1] QF (3=valid) */
 };
 
 struct mzd_evt_maintenance {
@@ -1339,6 +1440,17 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, heading_mdeg) == 40, "gnss h
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, hdop_e2) == 44, "gnss hdop_e2 offset must be 44");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, fix_quality) == 46, "gnss fix_quality offset must be 46");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, satellites) == 47, "gnss satellites offset must be 47");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_vehicle_capabilities) == 32, "mzd_evt_vehicle_capabilities must be 32 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_vehicle_capabilities) == 4, "mzd_evt_vehicle_capabilities align must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_capabilities, feature_flags) == 4, "veh_cap feature_flags offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_capabilities, vehicle_type) == 8, "veh_cap vehicle_type offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_capabilities, tire_circumference_mm) == 10, "veh_cap tire_circumference_mm offset must be 10");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_capabilities, brand) == 12, "veh_cap brand offset must be 12");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_capabilities, gearbox_type) == 15, "veh_cap gearbox_type offset must be 15");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_capabilities, amp_type) == 16, "veh_cap amp_type offset must be 16");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_capabilities, hud_type) == 21, "veh_cap hud_type offset must be 21");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_capabilities, drive_type) == 23, "veh_cap drive_type offset must be 23");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_capabilities, _reserved) == 24, "veh_cap _reserved offset must be 24");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_keyless_driver) == 20, "mzd_evt_keyless_driver must be 20 bytes");
 MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_keyless_driver) == 4, "mzd_evt_keyless_driver align must be 4");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_keyless_driver, engine_start_key) == 4, "keyless engine_start_key offset must be 4");
@@ -1361,6 +1473,22 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, dsc_active_flags) == 16, 
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, adas_lamps_acc_ldw_hbc) == 20, "safety adas_lamps offset must be 20");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, adas_fault_flags) == 23, "safety adas_fault_flags offset must be 23");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_safety_adas, _reserved) == 24, "safety _reserved offset must be 24");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_parking_sensors) == 16, "mzd_evt_parking_sensors must be 16 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_parking_sensors) == 1, "mzd_evt_parking_sensors align must be 1");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_parking_sensors, valid_mask) == 0, "parking valid_mask offset must be 0");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_parking_sensors, status_flags) == 1, "parking status_flags offset must be 1");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_parking_sensors, zones) == 3, "parking zones offset must be 3");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_parking_sensors, camera_view_status) == 9, "parking camera_view_status offset must be 9");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_parking_sensors, view_system_status) == 10, "parking view_system_status offset must be 10");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_parking_sensors, _reserved) == 11, "parking _reserved offset must be 11");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_vehicle_dynamics) == 24, "mzd_evt_vehicle_dynamics must be 24 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_vehicle_dynamics) == 4, "mzd_evt_vehicle_dynamics align must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_dynamics, yaw_rate_sum_raw) == 4, "dynamics yaw_rate_sum_raw offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_dynamics, lat_accel_raw) == 10, "dynamics lat_accel_raw offset must be 10");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_dynamics, yaw_rate_deg_s_x10) == 12, "dynamics yaw_rate_deg_s_x10 offset must be 12");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_dynamics, brake_pressure_kpa) == 18, "dynamics brake_pressure_kpa offset must be 18");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_dynamics, yaw_sample_count) == 20, "dynamics yaw_sample_count offset must be 20");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_vehicle_dynamics, lat_accel_qf) == 23, "dynamics lat_accel_qf offset must be 23");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_energy_economy) == 48, "mzd_evt_energy_economy must be 48 bytes");
 MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_evt_energy_economy) == 4, "mzd_evt_energy_economy align must be 4");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_energy_economy, odo_pulse_total) == 4, "eem odo_pulse_total offset must be 4");

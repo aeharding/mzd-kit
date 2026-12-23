@@ -19,21 +19,22 @@ use mzd_protocol::{
     GuestStorageInfo, HalAck, HalCommand, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode,
     HudGuidanceSource, IgnitionState, InputKind, InputPhase, InterlockBlock, KeylessDriverEvent,
     MaintenanceAction, MaintenanceEvent, MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm,
-    NightModePolicy, PowerPhase, PowertrainTelemetry, RadioBand, ReverseSource, RotaryId,
-    SafetyAdasEvent, ShutdownReason, SimInject, StateShmWriter, TimeObservation, TimeSource,
-    UsbBundleInfo, UsbUpdateMode, VehicleClockEvent, VehicleGear, VehicleRegion,
-    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
-    VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, ADAS_FAULT_ACC_FAIL,
-    ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED,
-    ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
-    AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ,
-    AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ, BACKLIGHT_SCALE_MAX_RAMP_MS,
-    BATTERY_FRESH_TTL_MS, BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS,
-    BODY_VALID_STOP_HAZARD, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
-    BSM_RCTA_BSM_BUZZER, BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_OFF,
-    BSM_RCTA_RIGHT, BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE, BT_FLAG_READY,
-    CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM,
-    CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
+    NightModePolicy, ParkingSensorsEvent, PowerPhase, PowertrainTelemetry, RadioBand,
+    ReverseSource, RotaryId, SafetyAdasEvent, ShutdownReason, SimInject, StateShmWriter,
+    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleCapabilitiesEvent,
+    VehicleClockEvent, VehicleDynamicsEvent, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    ACC_OFF_POWER_CUT_MS, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL,
+    ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
+    ADAS_FAULT_SCBS_UNAVAIL, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ,
+    AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ,
+    AM_NA_MIN_KHZ, AM_NA_STEP_KHZ, BACKLIGHT_SCALE_MAX_RAMP_MS, BATTERY_FRESH_TTL_MS,
+    BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
+    BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, BSM_RCTA_BSM_BUZZER,
+    BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_OFF, BSM_RCTA_RIGHT,
+    BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE, BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG,
+    CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED,
+    CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
     CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, CRASH_LOOP_BANNER_THRESHOLD,
     CRITICAL_BATTERY_MV, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY,
     DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DISPLAY_PIXFMT_RGBA8888, DISPLAY_PIXFMT_XRGB8888,
@@ -42,37 +43,40 @@ use mzd_protocol::{
     DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH, DOOR_AJAR_DRIVER,
     DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT, DRM_YIELD_TIMEOUT_MS,
     DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ, DSC_ACTIVE_DSC,
-    DSC_ACTIVE_TCS, EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT, EEM_VALID_DCDC,
-    EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
-    EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS,
-    EEM_VALID_ISTOP_STATE, EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES, EEM_VALID_REGEN_EQUIP,
-    EEM_VALID_UNITS, ESCAPE_HATCH_HOLD_MS, EXT_LAMP_FRONT_FOG, EXT_LAMP_HEADLIGHT_FAULT,
-    EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP, FM_EU_MAX_KHZ,
-    FM_EU_MIN_KHZ, FM_EU_STEP_KHZ, FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ, FM_NA_MAX_KHZ,
-    FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GNSS_VALID_ALT,
-    GNSS_VALID_GEOID, GNSS_VALID_HDOP, GNSS_VALID_HEADING, GNSS_VALID_POS, GNSS_VALID_SPEED,
-    GNSS_VALID_UTC, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
-    GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
-    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT,
-    ISTOP_FLAG_DENY_BRAKE, ISTOP_FLAG_DENY_DPF, ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE,
-    ISTOP_FLAG_DENY_STEER, ISTOP_FLAG_HEC_AVG_RESET, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN,
-    ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY, KEYLESS_START_KEY_UNSEEN, KEYLESS_VALID_DSM_MEMORY,
-    KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KEY_FLAG_BATTERY_LOW, KEY_FLAG_BUZZER,
-    KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEY_FLAG_POWER_NOT_OFF, KEY_FLAG_SYSTEM_CHECK,
-    LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV, MAINT_ACTION_POLL_ENGINE_CONF,
-    MAINT_ACTION_RESET_AVG_FUEL, MAINT_ACTION_RESET_OIL_CHANGE,
-    MAINT_ACTION_RESET_OIL_DETERIORATION, MAINT_ACTION_RESET_SCHEDULED_MAINT,
-    MAINT_ACTION_RESET_TIRE_ROTATION, MAINT_ACTION_SET_OIL_MONITOR_MODE,
-    MAINT_ACTION_SET_SCHEDULED_DIST, MAINT_ACTION_SET_SCHEDULED_PERIOD, MAINT_SCHED_DIST_MAX,
-    MAINT_SCHED_PERIOD_INACTIVE, MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH,
-    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO,
-    MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN,
-    MAINT_VALID_OLS_VARIANT, MAX_DMABUF_FDS, MAX_GNSS_NMEA_SENTENCES, MAX_GNSS_NMEA_SENTENCE_BYTES,
-    MAX_HAL_PAYLOAD_BYTES, MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES,
-    MIN_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER,
-    MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION, NAV_SILENCE_HOLD_MS, OCCUPANT_AIRBAG_WARN,
-    OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, OCCUPANT_CRASH_FUEL_CUTOFF,
-    OCCUPANT_DEPLOY_FRONT, OCCUPANT_DEPLOY_REAR, PRESENT_FLAG_CAM_SIGNAL,
+    DSC_ACTIVE_TCS, DYNAMICS_INVALID_I16, DYNAMICS_VALID_BRAKE_PRESSURE, DYNAMICS_VALID_LAT_ACCEL,
+    DYNAMICS_VALID_LONG_ACCEL, DYNAMICS_VALID_YAW, EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT,
+    EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS,
+    EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
+    EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES,
+    EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, ESCAPE_HATCH_HOLD_MS, EXT_LAMP_FRONT_FOG,
+    EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP,
+    FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ, FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ,
+    FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12,
+    GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP, GNSS_VALID_HEADING, GNSS_VALID_POS,
+    GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY,
+    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT,
+    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_BRAKE, ISTOP_FLAG_DENY_DPF,
+    ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE, ISTOP_FLAG_DENY_STEER,
+    ISTOP_FLAG_HEC_AVG_RESET, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY,
+    ISTOP_FLAG_READY, KEYLESS_START_KEY_UNSEEN, KEYLESS_VALID_DSM_MEMORY, KEYLESS_VALID_START_KEY,
+    KEYLESS_VALID_STATUS, KEY_FLAG_BATTERY_LOW, KEY_FLAG_BUZZER, KEY_FLAG_GREEN,
+    KEY_FLAG_NOT_FOUND, KEY_FLAG_POWER_NOT_OFF, KEY_FLAG_SYSTEM_CHECK, LOW_BATTERY_CUTOFF_MV,
+    LOW_BATTERY_HYSTERESIS_MV, MAINT_ACTION_POLL_ENGINE_CONF, MAINT_ACTION_RESET_AVG_FUEL,
+    MAINT_ACTION_RESET_OIL_CHANGE, MAINT_ACTION_RESET_OIL_DETERIORATION,
+    MAINT_ACTION_RESET_SCHEDULED_MAINT, MAINT_ACTION_RESET_TIRE_ROTATION,
+    MAINT_ACTION_SET_OIL_MONITOR_MODE, MAINT_ACTION_SET_SCHEDULED_DIST,
+    MAINT_ACTION_SET_SCHEDULED_PERIOD, MAINT_SCHED_DIST_MAX, MAINT_SCHED_PERIOD_INACTIVE,
+    MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
+    MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN,
+    MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT,
+    MAX_DMABUF_FDS, MAX_GNSS_NMEA_SENTENCES, MAX_GNSS_NMEA_SENTENCE_BYTES, MAX_HAL_PAYLOAD_BYTES,
+    MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV,
+    MIN_SAFE_BATTERY_MV, MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE,
+    MZD_STATE_VERSION, NAV_SILENCE_HOLD_MS, OCCUPANT_AIRBAG_WARN, OCCUPANT_BUCKLE_DRIVER,
+    OCCUPANT_BUCKLE_PASSENGER, OCCUPANT_CRASH_FUEL_CUTOFF, OCCUPANT_DEPLOY_FRONT,
+    OCCUPANT_DEPLOY_REAR, PARKING_STATUS_ACTIVE, PARKING_STATUS_DISP_REQ, PARKING_STATUS_ERROR,
+    PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, PRESENT_FLAG_CAM_SIGNAL,
     PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME, PROTOCOL_VERSION, PT_VALID_ACCEL_PEDAL,
     PT_VALID_AMBIENT_TEMP, PT_VALID_BARO_KPA, PT_VALID_CAN_BATTERY_MV, PT_VALID_COOLANT_TEMP,
     PT_VALID_EPAS_POWER, PT_VALID_FUEL_LEVEL, PT_VALID_ODOMETER_KM, PT_VALID_PCM_SPEED,
@@ -83,7 +87,14 @@ use mzd_protocol::{
     TURN_HAZARD_RIGHT, UNCALIBRATED_POWER_HOLD_MS, USB_BUNDLE_FLAG_CAN_INSTALL,
     USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT, VEHICLE_CLOCK_FLAG_HAS_GRT,
     VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEHICLE_CLOCK_GRT_SNA,
-    VEHICLE_CLOCK_IG_TIMER_SNA, VEHICLE_CLOCK_POWER_MODE_SNA, VIP_POWER_CUT_CEILING_MS,
+    VEHICLE_CLOCK_IG_TIMER_SNA, VEHICLE_CLOCK_POWER_MODE_SNA, VEH_CAP_BLK_BF01, VEH_CAP_BLK_BF02,
+    VEH_CAP_BLK_BF03, VEH_CAP_BLK_BF04, VEH_CAP_BLK_BF05, VEH_CAP_BLK_BF06, VEH_CAP_BLK_BF07,
+    VEH_CAP_BLK_BF08, VEH_CAP_BLK_BF09, VEH_CAP_BLK_BF10, VEH_CAP_BLK_BF11_P1, VEH_CAP_BLK_BF11_P2,
+    VEH_CAP_BLK_C103, VEH_CAP_BLK_C104, VEH_CAP_BLK_HEC_0134, VEH_CAP_BLK_WIPER_0101,
+    VEH_CAP_FEAT_AA_OEM, VEH_CAP_FEAT_AUTO_LIGHT_OFF, VEH_CAP_FEAT_BISG, VEH_CAP_FEAT_BOSE,
+    VEH_CAP_FEAT_BSM, VEH_CAP_FEAT_CARPLAY_OEM, VEH_CAP_FEAT_DRIVER_ID_UI, VEH_CAP_FEAT_FSC_LKA,
+    VEH_CAP_FEAT_HUD_ACTIVE, VEH_CAP_FEAT_IELOOP, VEH_CAP_FEAT_LHD, VEH_CAP_FEAT_MRCC_PCS,
+    VEH_CAP_FEAT_PSM, VEH_CAP_FEAT_REAR_WIDE_VIEW, VEH_CAP_FEAT_TOP_VIEW, VIP_POWER_CUT_CEILING_MS,
     WDI_PERIOD_MS,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -317,7 +328,7 @@ static void emit_hal_frame(const char *name, uint16_t op, uint16_t flags, uint16
 }
 
 static void emit_constants_and_layouts(void) {
-    char text[16384];
+    char text[32768];
     size_t pos = 0u;
 
 #define ADD_U64(k, v) do { \
@@ -498,9 +509,12 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_USB_BUNDLE_READY", MZD_OP_EVT_USB_BUNDLE_READY);
     ADD_U64("MZD_OP_EVT_POWERTRAIN", MZD_OP_EVT_POWERTRAIN);
     ADD_U64("MZD_OP_EVT_GNSS_FIX", MZD_OP_EVT_GNSS_FIX);
+    ADD_U64("MZD_OP_EVT_VEHICLE_CAPABILITIES", MZD_OP_EVT_VEHICLE_CAPABILITIES);
     ADD_U64("MZD_OP_EVT_KEYLESS_AND_DRIVER", MZD_OP_EVT_KEYLESS_AND_DRIVER);
     ADD_U64("MZD_OP_EVT_BODY_LIGHTING_WIPERS", MZD_OP_EVT_BODY_LIGHTING_WIPERS);
     ADD_U64("MZD_OP_EVT_SAFETY_AND_ADAS", MZD_OP_EVT_SAFETY_AND_ADAS);
+    ADD_U64("MZD_OP_EVT_PARKING_SENSORS", MZD_OP_EVT_PARKING_SENSORS);
+    ADD_U64("MZD_OP_EVT_VEHICLE_DYNAMICS", MZD_OP_EVT_VEHICLE_DYNAMICS);
     ADD_U64("MZD_OP_EVT_ENERGY_ECONOMY", MZD_OP_EVT_ENERGY_ECONOMY);
     ADD_U64("MZD_OP_EVT_MAINTENANCE", MZD_OP_EVT_MAINTENANCE);
     ADD_U64("MZD_OP_EVT_VEHICLE_CLOCK", MZD_OP_EVT_VEHICLE_CLOCK);
@@ -683,6 +697,50 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_SIM_INJECT_BODY_LIGHTING_WIPERS", MZD_SIM_INJECT_BODY_LIGHTING_WIPERS);
     ADD_U64("MZD_SIM_INJECT_SAFETY_AND_ADAS", MZD_SIM_INJECT_SAFETY_AND_ADAS);
     ADD_U64("MZD_SIM_INJECT_VEHICLE_CLOCK", MZD_SIM_INJECT_VEHICLE_CLOCK);
+    ADD_U64("MZD_SIM_INJECT_VEHICLE_CAPABILITIES", MZD_SIM_INJECT_VEHICLE_CAPABILITIES);
+    ADD_U64("MZD_SIM_INJECT_PARKING_SENSORS", MZD_SIM_INJECT_PARKING_SENSORS);
+    ADD_U64("MZD_SIM_INJECT_VEHICLE_DYNAMICS", MZD_SIM_INJECT_VEHICLE_DYNAMICS);
+    ADD_U64("MZD_VEH_CAP_BLK_BF01", MZD_VEH_CAP_BLK_BF01);
+    ADD_U64("MZD_VEH_CAP_BLK_BF02", MZD_VEH_CAP_BLK_BF02);
+    ADD_U64("MZD_VEH_CAP_BLK_BF03", MZD_VEH_CAP_BLK_BF03);
+    ADD_U64("MZD_VEH_CAP_BLK_BF04", MZD_VEH_CAP_BLK_BF04);
+    ADD_U64("MZD_VEH_CAP_BLK_BF05", MZD_VEH_CAP_BLK_BF05);
+    ADD_U64("MZD_VEH_CAP_BLK_BF06", MZD_VEH_CAP_BLK_BF06);
+    ADD_U64("MZD_VEH_CAP_BLK_BF07", MZD_VEH_CAP_BLK_BF07);
+    ADD_U64("MZD_VEH_CAP_BLK_BF08", MZD_VEH_CAP_BLK_BF08);
+    ADD_U64("MZD_VEH_CAP_BLK_BF09", MZD_VEH_CAP_BLK_BF09);
+    ADD_U64("MZD_VEH_CAP_BLK_BF10", MZD_VEH_CAP_BLK_BF10);
+    ADD_U64("MZD_VEH_CAP_BLK_BF11_P1", MZD_VEH_CAP_BLK_BF11_P1);
+    ADD_U64("MZD_VEH_CAP_BLK_BF11_P2", MZD_VEH_CAP_BLK_BF11_P2);
+    ADD_U64("MZD_VEH_CAP_BLK_C103", MZD_VEH_CAP_BLK_C103);
+    ADD_U64("MZD_VEH_CAP_BLK_C104", MZD_VEH_CAP_BLK_C104);
+    ADD_U64("MZD_VEH_CAP_BLK_HEC_0134", MZD_VEH_CAP_BLK_HEC_0134);
+    ADD_U64("MZD_VEH_CAP_BLK_WIPER_0101", MZD_VEH_CAP_BLK_WIPER_0101);
+    ADD_U64("MZD_VEH_CAP_FEAT_BOSE", MZD_VEH_CAP_FEAT_BOSE);
+    ADD_U64("MZD_VEH_CAP_FEAT_BSM", MZD_VEH_CAP_FEAT_BSM);
+    ADD_U64("MZD_VEH_CAP_FEAT_IELOOP", MZD_VEH_CAP_FEAT_IELOOP);
+    ADD_U64("MZD_VEH_CAP_FEAT_BISG", MZD_VEH_CAP_FEAT_BISG);
+    ADD_U64("MZD_VEH_CAP_FEAT_HUD_ACTIVE", MZD_VEH_CAP_FEAT_HUD_ACTIVE);
+    ADD_U64("MZD_VEH_CAP_FEAT_DRIVER_ID_UI", MZD_VEH_CAP_FEAT_DRIVER_ID_UI);
+    ADD_U64("MZD_VEH_CAP_FEAT_PSM", MZD_VEH_CAP_FEAT_PSM);
+    ADD_U64("MZD_VEH_CAP_FEAT_MRCC_PCS", MZD_VEH_CAP_FEAT_MRCC_PCS);
+    ADD_U64("MZD_VEH_CAP_FEAT_FSC_LKA", MZD_VEH_CAP_FEAT_FSC_LKA);
+    ADD_U64("MZD_VEH_CAP_FEAT_AUTO_LIGHT_OFF", MZD_VEH_CAP_FEAT_AUTO_LIGHT_OFF);
+    ADD_U64("MZD_VEH_CAP_FEAT_CARPLAY_OEM", MZD_VEH_CAP_FEAT_CARPLAY_OEM);
+    ADD_U64("MZD_VEH_CAP_FEAT_AA_OEM", MZD_VEH_CAP_FEAT_AA_OEM);
+    ADD_U64("MZD_VEH_CAP_FEAT_TOP_VIEW", MZD_VEH_CAP_FEAT_TOP_VIEW);
+    ADD_U64("MZD_VEH_CAP_FEAT_REAR_WIDE_VIEW", MZD_VEH_CAP_FEAT_REAR_WIDE_VIEW);
+    ADD_U64("MZD_VEH_CAP_FEAT_LHD", MZD_VEH_CAP_FEAT_LHD);
+    ADD_U64("MZD_PARKING_VALID_SONAR_0114", MZD_PARKING_VALID_SONAR_0114);
+    ADD_U64("MZD_PARKING_VALID_VIEW_0102", MZD_PARKING_VALID_VIEW_0102);
+    ADD_U64("MZD_PARKING_STATUS_ACTIVE", MZD_PARKING_STATUS_ACTIVE);
+    ADD_U64("MZD_PARKING_STATUS_ERROR", MZD_PARKING_STATUS_ERROR);
+    ADD_U64("MZD_PARKING_STATUS_DISP_REQ", MZD_PARKING_STATUS_DISP_REQ);
+    ADD_U64("MZD_DYNAMICS_VALID_YAW", MZD_DYNAMICS_VALID_YAW);
+    ADD_U64("MZD_DYNAMICS_VALID_LONG_ACCEL", MZD_DYNAMICS_VALID_LONG_ACCEL);
+    ADD_U64("MZD_DYNAMICS_VALID_BRAKE_PRESSURE", MZD_DYNAMICS_VALID_BRAKE_PRESSURE);
+    ADD_U64("MZD_DYNAMICS_VALID_LAT_ACCEL", MZD_DYNAMICS_VALID_LAT_ACCEL);
+    ADD_U64("MZD_DYNAMICS_INVALID_I16_U16", (uint16_t)MZD_DYNAMICS_INVALID_I16);
     ADD_U64("MZD_VEHICLE_CLOCK_FLAG_HAS_GRT", MZD_VEHICLE_CLOCK_FLAG_HAS_GRT);
     ADD_U64("MZD_VEHICLE_CLOCK_FLAG_HAS_IG_TIMER", MZD_VEHICLE_CLOCK_FLAG_HAS_IG_TIMER);
     ADD_U64("MZD_VEHICLE_CLOCK_FLAG_HAS_POWER_MODE", MZD_VEHICLE_CLOCK_FLAG_HAS_POWER_MODE);
@@ -877,6 +935,11 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_evt_usb_bundle_ready", sizeof(struct mzd_evt_usb_bundle_ready));
     ADD_U64("sizeof_evt_powertrain", sizeof(struct mzd_evt_powertrain));
     ADD_U64("sizeof_evt_gnss_fix", sizeof(struct mzd_evt_gnss_fix));
+    ADD_U64("sizeof_evt_vehicle_capabilities", sizeof(struct mzd_evt_vehicle_capabilities));
+    ADD_U64("off_veh_cap_vehicle_type", offsetof(struct mzd_evt_vehicle_capabilities, vehicle_type));
+    ADD_U64("off_veh_cap_tire_mm", offsetof(struct mzd_evt_vehicle_capabilities, tire_circumference_mm));
+    ADD_U64("off_veh_cap_gearbox", offsetof(struct mzd_evt_vehicle_capabilities, gearbox_type));
+    ADD_U64("off_veh_cap_drive_type", offsetof(struct mzd_evt_vehicle_capabilities, drive_type));
     ADD_U64("sizeof_evt_keyless_driver", sizeof(struct mzd_evt_keyless_driver));
     ADD_U64("off_keyless_start_key", offsetof(struct mzd_evt_keyless_driver, engine_start_key));
     ADD_U64("off_keyless_key_flags", offsetof(struct mzd_evt_keyless_driver, key_flags));
@@ -886,6 +949,13 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_evt_safety_adas", sizeof(struct mzd_evt_safety_adas));
     ADD_U64("off_safety_tpms_lamp", offsetof(struct mzd_evt_safety_adas, tpms_lamp));
     ADD_U64("off_safety_adas_fault_flags", offsetof(struct mzd_evt_safety_adas, adas_fault_flags));
+    ADD_U64("sizeof_evt_parking_sensors", sizeof(struct mzd_evt_parking_sensors));
+    ADD_U64("off_parking_zones", offsetof(struct mzd_evt_parking_sensors, zones));
+    ADD_U64("off_parking_view_sys", offsetof(struct mzd_evt_parking_sensors, view_system_status));
+    ADD_U64("sizeof_evt_vehicle_dynamics", sizeof(struct mzd_evt_vehicle_dynamics));
+    ADD_U64("off_dynamics_yaw_x10", offsetof(struct mzd_evt_vehicle_dynamics, yaw_rate_deg_s_x10));
+    ADD_U64("off_dynamics_brake_kpa", offsetof(struct mzd_evt_vehicle_dynamics, brake_pressure_kpa));
+    ADD_U64("off_dynamics_lat_qf", offsetof(struct mzd_evt_vehicle_dynamics, lat_accel_qf));
     ADD_U64("sizeof_evt_energy_economy", sizeof(struct mzd_evt_energy_economy));
     ADD_U64("off_eem_istop_flags", offsetof(struct mzd_evt_energy_economy, istop_flags));
     ADD_U64("off_eem_trip_reset_sync_mode", offsetof(struct mzd_evt_energy_economy, trip_reset_sync_mode));
@@ -1459,6 +1529,32 @@ static void emit_hal_events(void) {
     emit_hal_frame("evt_energy_economy", MZD_OP_EVT_ENERGY_ECONOMY, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&eem, sizeof(eem));
 
+    /* 0x0018 EvtVehicleCapabilities (32 B fixed C-ABI) */
+    struct mzd_evt_vehicle_capabilities vcap;
+    memset(&vcap, 0, sizeof(vcap));
+    vcap.observed_blocks_mask = MZD_VEH_CAP_BLK_BF01 | MZD_VEH_CAP_BLK_BF05 | MZD_VEH_CAP_BLK_BF07
+                              | MZD_VEH_CAP_BLK_BF10 | MZD_VEH_CAP_BLK_C103 | MZD_VEH_CAP_BLK_C104
+                              | MZD_VEH_CAP_BLK_HEC_0134 | MZD_VEH_CAP_BLK_WIPER_0101;
+    vcap.feature_flags = MZD_VEH_CAP_FEAT_BOSE | MZD_VEH_CAP_FEAT_BSM | MZD_VEH_CAP_FEAT_IELOOP
+                       | MZD_VEH_CAP_FEAT_HUD_ACTIVE | MZD_VEH_CAP_FEAT_MRCC_PCS
+                       | MZD_VEH_CAP_FEAT_AUTO_LIGHT_OFF | MZD_VEH_CAP_FEAT_LHD;
+    vcap.vehicle_type = 0x0036u;
+    vcap.tire_circumference_mm = 1981u;
+    vcap.brand = 0x07u;
+    vcap.body_style = 0x13u;
+    vcap.fuel_capability = 0u;
+    vcap.gearbox_type = 0x02u;
+    vcap.amp_type = 2u;
+    vcap.bsm_type = 2u;
+    vcap.regen_type = 2u;
+    vcap.pcs_mrcc_type = 7u;
+    vcap.psm_type = 0u;
+    vcap.hud_type = 1u;
+    vcap.destination_region = 1u;
+    vcap.drive_type = 1u;
+    emit_hal_frame("evt_vehicle_capabilities", MZD_OP_EVT_VEHICLE_CAPABILITIES, MZD_HAL_FLAG_EVENT,
+                   0u, 0u, (const uint8_t *)&vcap, sizeof(vcap));
+
     /* 0x0019 EvtKeylessAndDriver (20 B fixed C-ABI) */
     struct mzd_evt_keyless_driver kd;
     memset(&kd, 0, sizeof(kd));
@@ -1520,6 +1616,43 @@ static void emit_hal_events(void) {
     sad.adas_fault_flags = (uint8_t)(MZD_ADAS_FAULT_CAM_OVERTEMP | MZD_ADAS_FAULT_RADAR_BLOCKED);
     emit_hal_frame("evt_safety_adas", MZD_OP_EVT_SAFETY_AND_ADAS, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&sad, sizeof(sad));
+
+    /* 0x001C EvtParkingSensors (16 B fixed C-ABI) */
+    struct mzd_evt_parking_sensors ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.valid_mask = (uint8_t)(MZD_PARKING_VALID_SONAR_0114 | MZD_PARKING_VALID_VIEW_0102);
+    ps.status_flags = (uint8_t)(MZD_PARKING_STATUS_ACTIVE | MZD_PARKING_STATUS_DISP_REQ);
+    ps.sys_variation = 3u;
+    ps.zones[0] = 1u;
+    ps.zones[1] = 2u;
+    ps.zones[2] = 0u;
+    ps.zones[3] = 4u;
+    ps.zones[4] = 5u;
+    ps.zones[5] = 3u;
+    ps.camera_view_status = 2u;
+    ps.view_system_status = 1u;
+    emit_hal_frame("evt_parking_sensors", MZD_OP_EVT_PARKING_SENSORS, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&ps, sizeof(ps));
+
+    /* 0x001D EvtVehicleDynamics (24 B fixed C-ABI) */
+    struct mzd_evt_vehicle_dynamics vd;
+    memset(&vd, 0, sizeof(vd));
+    vd.valid_mask = MZD_DYNAMICS_VALID_YAW | MZD_DYNAMICS_VALID_LONG_ACCEL
+                  | MZD_DYNAMICS_VALID_BRAKE_PRESSURE | MZD_DYNAMICS_VALID_LAT_ACCEL;
+    vd.yaw_rate_sum_raw = 11000u;
+    vd.long_accel_raw = 4120u;
+    vd.brake_pressure_raw = 220u;
+    vd.lat_accel_raw = 3850u;
+    vd.yaw_rate_deg_s_x10 = (int16_t)58;
+    vd.lat_accel_cm_s2 = (int16_t)-150;
+    vd.long_accel_cm_s2 = (int16_t)120;
+    vd.brake_pressure_kpa = (int16_t)2209;
+    vd.yaw_sample_count = 5u;
+    vd.long_accel_qf = 3u;
+    vd.brake_pressure_qf = 3u;
+    vd.lat_accel_qf = 3u;
+    emit_hal_frame("evt_vehicle_dynamics", MZD_OP_EVT_VEHICLE_DYNAMICS, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&vd, sizeof(vd));
 
     /* 0x0021 EvtMaintenance (24 B fixed C-ABI) */
     struct mzd_evt_maintenance maint;
@@ -1917,6 +2050,55 @@ static void emit_hal_commands(void) {
     buf_append(p, sizeof(p), &pos, &shvc, sizeof(shvc));
     buf_append(p, sizeof(p), &pos, &svc, sizeof(svc));
     emit_hal_frame("cmd_sim_inject_vehicle_clock", MZD_OP_CMD_SIM_INJECT, cack, 0u, 56u, p, pos);
+
+    /* 0x0F00 CmdSimInject (VehicleCapabilities variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shvc2 = { MZD_SIM_INJECT_VEHICLE_CAPABILITIES, { 0u, 0u, 0u } };
+    struct mzd_evt_vehicle_capabilities svcap;
+    memset(&svcap, 0, sizeof(svcap));
+    svcap.observed_blocks_mask = MZD_VEH_CAP_BLK_BF10 | MZD_VEH_CAP_BLK_C103;
+    svcap.feature_flags = MZD_VEH_CAP_FEAT_BOSE | MZD_VEH_CAP_FEAT_IELOOP | MZD_VEH_CAP_FEAT_LHD;
+    svcap.vehicle_type = 0x0036u;
+    svcap.brand = 0x07u;
+    svcap.body_style = 0x13u;
+    svcap.gearbox_type = 0x02u;
+    svcap.amp_type = 2u;
+    svcap.regen_type = 2u;
+    buf_append(p, sizeof(p), &pos, &shvc2, sizeof(shvc2));
+    buf_append(p, sizeof(p), &pos, &svcap, sizeof(svcap));
+    emit_hal_frame("cmd_sim_inject_vehicle_capabilities", MZD_OP_CMD_SIM_INJECT, cack, 0u, 57u, p, pos);
+
+    /* 0x0F00 CmdSimInject (ParkingSensors variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shps = { MZD_SIM_INJECT_PARKING_SENSORS, { 0u, 0u, 0u } };
+    struct mzd_evt_parking_sensors sps;
+    memset(&sps, 0, sizeof(sps));
+    sps.valid_mask = MZD_PARKING_VALID_SONAR_0114;
+    sps.status_flags = MZD_PARKING_STATUS_ACTIVE;
+    sps.sys_variation = 2u;
+    sps.zones[3] = 3u;
+    sps.zones[4] = 6u;
+    buf_append(p, sizeof(p), &pos, &shps, sizeof(shps));
+    buf_append(p, sizeof(p), &pos, &sps, sizeof(sps));
+    emit_hal_frame("cmd_sim_inject_parking_sensors", MZD_OP_CMD_SIM_INJECT, cack, 0u, 58u, p, pos);
+
+    /* 0x0F00 CmdSimInject (VehicleDynamics variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shvd = { MZD_SIM_INJECT_VEHICLE_DYNAMICS, { 0u, 0u, 0u } };
+    struct mzd_evt_vehicle_dynamics svd;
+    memset(&svd, 0, sizeof(svd));
+    svd.valid_mask = MZD_DYNAMICS_VALID_YAW | MZD_DYNAMICS_VALID_LAT_ACCEL;
+    svd.yaw_rate_sum_raw = 11000u;
+    svd.lat_accel_raw = 3850u;
+    svd.yaw_rate_deg_s_x10 = (int16_t)58;
+    svd.lat_accel_cm_s2 = (int16_t)-150;
+    svd.long_accel_cm_s2 = MZD_DYNAMICS_INVALID_I16;
+    svd.brake_pressure_kpa = MZD_DYNAMICS_INVALID_I16;
+    svd.yaw_sample_count = 5u;
+    svd.lat_accel_qf = 3u;
+    buf_append(p, sizeof(p), &pos, &shvd, sizeof(shvd));
+    buf_append(p, sizeof(p), &pos, &svd, sizeof(svd));
+    emit_hal_frame("cmd_sim_inject_vehicle_dynamics", MZD_OP_CMD_SIM_INJECT, cack, 0u, 59u, p, pos);
 }
 
 int main(int argc, char **argv) {
@@ -1945,9 +2127,12 @@ int main() {
     mzd_evt_usb_bundle_ready u{};
     mzd_evt_powertrain pt{};
     mzd_evt_gnss_fix gf{};
+    mzd_evt_vehicle_capabilities vcap{};
     mzd_evt_keyless_driver kd{};
     mzd_evt_body_lighting_wipers blw{};
     mzd_evt_safety_adas sad{};
+    mzd_evt_parking_sensors ps{};
+    mzd_evt_vehicle_dynamics vd{};
     mzd_evt_energy_economy eem{};
     mzd_evt_maintenance maint{};
     mzd_evt_vehicle_clock vc{};
@@ -1957,8 +2142,9 @@ int main() {
     return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(d) == 64 &&
             sizeof(h) == 40 && sizeof(v) == 8 && sizeof(y) == 4 &&
             sizeof(f) == 12 && sizeof(t) == 32 && sizeof(u) == 16 &&
-            sizeof(pt) == 32 && sizeof(gf) == 48 && sizeof(kd) == 20 &&
-            sizeof(blw) == 24 && sizeof(sad) == 32 && sizeof(eem) == 48 &&
+            sizeof(pt) == 32 && sizeof(gf) == 48 && sizeof(vcap) == 32 &&
+            sizeof(kd) == 20 && sizeof(blw) == 24 && sizeof(sad) == 32 &&
+            sizeof(ps) == 16 && sizeof(vd) == 24 && sizeof(eem) == 48 &&
             sizeof(maint) == 24 && sizeof(vc) == 16 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 7u) ? 0 : 1;
 }
 "#;
@@ -2439,6 +2625,10 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("MZD_OP_EVT_POWERTRAIN", HalOpcode::EvtPowertrain as u64),
         ("MZD_OP_EVT_GNSS_FIX", HalOpcode::EvtGnssFix as u64),
         (
+            "MZD_OP_EVT_VEHICLE_CAPABILITIES",
+            HalOpcode::EvtVehicleCapabilities as u64,
+        ),
+        (
             "MZD_OP_EVT_KEYLESS_AND_DRIVER",
             HalOpcode::EvtKeylessAndDriver as u64,
         ),
@@ -2449,6 +2639,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         (
             "MZD_OP_EVT_SAFETY_AND_ADAS",
             HalOpcode::EvtSafetyAndAdas as u64,
+        ),
+        (
+            "MZD_OP_EVT_PARKING_SENSORS",
+            HalOpcode::EvtParkingSensors as u64,
+        ),
+        (
+            "MZD_OP_EVT_VEHICLE_DYNAMICS",
+            HalOpcode::EvtVehicleDynamics as u64,
         ),
         (
             "MZD_OP_EVT_ENERGY_ECONOMY",
@@ -2879,6 +3077,98 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("MZD_SIM_INJECT_BODY_LIGHTING_WIPERS", 20),
         ("MZD_SIM_INJECT_SAFETY_AND_ADAS", 21),
         ("MZD_SIM_INJECT_VEHICLE_CLOCK", 22),
+        ("MZD_SIM_INJECT_VEHICLE_CAPABILITIES", 23),
+        ("MZD_SIM_INJECT_PARKING_SENSORS", 24),
+        ("MZD_SIM_INJECT_VEHICLE_DYNAMICS", 25),
+        ("MZD_VEH_CAP_BLK_BF01", u64::from(VEH_CAP_BLK_BF01)),
+        ("MZD_VEH_CAP_BLK_BF02", u64::from(VEH_CAP_BLK_BF02)),
+        ("MZD_VEH_CAP_BLK_BF03", u64::from(VEH_CAP_BLK_BF03)),
+        ("MZD_VEH_CAP_BLK_BF04", u64::from(VEH_CAP_BLK_BF04)),
+        ("MZD_VEH_CAP_BLK_BF05", u64::from(VEH_CAP_BLK_BF05)),
+        ("MZD_VEH_CAP_BLK_BF06", u64::from(VEH_CAP_BLK_BF06)),
+        ("MZD_VEH_CAP_BLK_BF07", u64::from(VEH_CAP_BLK_BF07)),
+        ("MZD_VEH_CAP_BLK_BF08", u64::from(VEH_CAP_BLK_BF08)),
+        ("MZD_VEH_CAP_BLK_BF09", u64::from(VEH_CAP_BLK_BF09)),
+        ("MZD_VEH_CAP_BLK_BF10", u64::from(VEH_CAP_BLK_BF10)),
+        ("MZD_VEH_CAP_BLK_BF11_P1", u64::from(VEH_CAP_BLK_BF11_P1)),
+        ("MZD_VEH_CAP_BLK_BF11_P2", u64::from(VEH_CAP_BLK_BF11_P2)),
+        ("MZD_VEH_CAP_BLK_C103", u64::from(VEH_CAP_BLK_C103)),
+        ("MZD_VEH_CAP_BLK_C104", u64::from(VEH_CAP_BLK_C104)),
+        ("MZD_VEH_CAP_BLK_HEC_0134", u64::from(VEH_CAP_BLK_HEC_0134)),
+        (
+            "MZD_VEH_CAP_BLK_WIPER_0101",
+            u64::from(VEH_CAP_BLK_WIPER_0101),
+        ),
+        ("MZD_VEH_CAP_FEAT_BOSE", u64::from(VEH_CAP_FEAT_BOSE)),
+        ("MZD_VEH_CAP_FEAT_BSM", u64::from(VEH_CAP_FEAT_BSM)),
+        ("MZD_VEH_CAP_FEAT_IELOOP", u64::from(VEH_CAP_FEAT_IELOOP)),
+        ("MZD_VEH_CAP_FEAT_BISG", u64::from(VEH_CAP_FEAT_BISG)),
+        (
+            "MZD_VEH_CAP_FEAT_HUD_ACTIVE",
+            u64::from(VEH_CAP_FEAT_HUD_ACTIVE),
+        ),
+        (
+            "MZD_VEH_CAP_FEAT_DRIVER_ID_UI",
+            u64::from(VEH_CAP_FEAT_DRIVER_ID_UI),
+        ),
+        ("MZD_VEH_CAP_FEAT_PSM", u64::from(VEH_CAP_FEAT_PSM)),
+        (
+            "MZD_VEH_CAP_FEAT_MRCC_PCS",
+            u64::from(VEH_CAP_FEAT_MRCC_PCS),
+        ),
+        ("MZD_VEH_CAP_FEAT_FSC_LKA", u64::from(VEH_CAP_FEAT_FSC_LKA)),
+        (
+            "MZD_VEH_CAP_FEAT_AUTO_LIGHT_OFF",
+            u64::from(VEH_CAP_FEAT_AUTO_LIGHT_OFF),
+        ),
+        (
+            "MZD_VEH_CAP_FEAT_CARPLAY_OEM",
+            u64::from(VEH_CAP_FEAT_CARPLAY_OEM),
+        ),
+        ("MZD_VEH_CAP_FEAT_AA_OEM", u64::from(VEH_CAP_FEAT_AA_OEM)),
+        (
+            "MZD_VEH_CAP_FEAT_TOP_VIEW",
+            u64::from(VEH_CAP_FEAT_TOP_VIEW),
+        ),
+        (
+            "MZD_VEH_CAP_FEAT_REAR_WIDE_VIEW",
+            u64::from(VEH_CAP_FEAT_REAR_WIDE_VIEW),
+        ),
+        ("MZD_VEH_CAP_FEAT_LHD", u64::from(VEH_CAP_FEAT_LHD)),
+        (
+            "MZD_PARKING_VALID_SONAR_0114",
+            u64::from(PARKING_VALID_SONAR_0114),
+        ),
+        (
+            "MZD_PARKING_VALID_VIEW_0102",
+            u64::from(PARKING_VALID_VIEW_0102),
+        ),
+        (
+            "MZD_PARKING_STATUS_ACTIVE",
+            u64::from(PARKING_STATUS_ACTIVE),
+        ),
+        ("MZD_PARKING_STATUS_ERROR", u64::from(PARKING_STATUS_ERROR)),
+        (
+            "MZD_PARKING_STATUS_DISP_REQ",
+            u64::from(PARKING_STATUS_DISP_REQ),
+        ),
+        ("MZD_DYNAMICS_VALID_YAW", u64::from(DYNAMICS_VALID_YAW)),
+        (
+            "MZD_DYNAMICS_VALID_LONG_ACCEL",
+            u64::from(DYNAMICS_VALID_LONG_ACCEL),
+        ),
+        (
+            "MZD_DYNAMICS_VALID_BRAKE_PRESSURE",
+            u64::from(DYNAMICS_VALID_BRAKE_PRESSURE),
+        ),
+        (
+            "MZD_DYNAMICS_VALID_LAT_ACCEL",
+            u64::from(DYNAMICS_VALID_LAT_ACCEL),
+        ),
+        (
+            "MZD_DYNAMICS_INVALID_I16_U16",
+            u64::from(DYNAMICS_INVALID_I16 as u16),
+        ),
         (
             "MZD_VEHICLE_CLOCK_FLAG_HAS_GRT",
             u64::from(VEHICLE_CLOCK_FLAG_HAS_GRT),
@@ -3317,6 +3607,11 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_evt_usb_bundle_ready", 16),
         ("sizeof_evt_powertrain", 32),
         ("sizeof_evt_gnss_fix", 48),
+        ("sizeof_evt_vehicle_capabilities", 32),
+        ("off_veh_cap_vehicle_type", 8),
+        ("off_veh_cap_tire_mm", 10),
+        ("off_veh_cap_gearbox", 15),
+        ("off_veh_cap_drive_type", 23),
         ("sizeof_evt_keyless_driver", 20),
         ("off_keyless_start_key", 4),
         ("off_keyless_key_flags", 8),
@@ -3326,6 +3621,13 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_evt_safety_adas", 32),
         ("off_safety_tpms_lamp", 13),
         ("off_safety_adas_fault_flags", 23),
+        ("sizeof_evt_parking_sensors", 16),
+        ("off_parking_zones", 3),
+        ("off_parking_view_sys", 10),
+        ("sizeof_evt_vehicle_dynamics", 24),
+        ("off_dynamics_yaw_x10", 12),
+        ("off_dynamics_brake_kpa", 18),
+        ("off_dynamics_lat_qf", 23),
         ("sizeof_evt_energy_economy", 48),
         ("off_eem_istop_flags", 22),
         ("off_eem_trip_reset_sync_mode", 39),
@@ -3970,6 +4272,41 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     );
     assert_frame_parity(
         &mut records,
+        "evt_vehicle_capabilities",
+        HalFrame::Event(HalEvent::VehicleCapabilities(VehicleCapabilitiesEvent {
+            observed_blocks_mask: VEH_CAP_BLK_BF01
+                | VEH_CAP_BLK_BF05
+                | VEH_CAP_BLK_BF07
+                | VEH_CAP_BLK_BF10
+                | VEH_CAP_BLK_C103
+                | VEH_CAP_BLK_C104
+                | VEH_CAP_BLK_HEC_0134
+                | VEH_CAP_BLK_WIPER_0101,
+            feature_flags: VEH_CAP_FEAT_BOSE
+                | VEH_CAP_FEAT_BSM
+                | VEH_CAP_FEAT_IELOOP
+                | VEH_CAP_FEAT_HUD_ACTIVE
+                | VEH_CAP_FEAT_MRCC_PCS
+                | VEH_CAP_FEAT_AUTO_LIGHT_OFF
+                | VEH_CAP_FEAT_LHD,
+            vehicle_type: 0x0036,
+            tire_circumference_mm: 1_981,
+            brand: 0x07,
+            body_style: 0x13,
+            fuel_capability: 0,
+            gearbox_type: 0x02,
+            amp_type: 2,
+            bsm_type: 2,
+            regen_type: 2,
+            pcs_mrcc_type: 7,
+            psm_type: 0,
+            hud_type: 1,
+            destination_region: 1,
+            drive_type: 1,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
         "evt_keyless_driver",
         HalFrame::Event(HalEvent::KeylessAndDriver(KeylessDriverEvent {
             valid_mask: KEYLESS_VALID_STATUS | KEYLESS_VALID_START_KEY,
@@ -4034,6 +4371,40 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             scbs_status: 1,
             adas_lamps_acc_ldw_hbc: [0, 0, 1],
             adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP | ADAS_FAULT_RADAR_BLOCKED,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
+        "evt_parking_sensors",
+        HalFrame::Event(HalEvent::ParkingSensors(ParkingSensorsEvent {
+            valid_mask: PARKING_VALID_SONAR_0114 | PARKING_VALID_VIEW_0102,
+            status_flags: PARKING_STATUS_ACTIVE | PARKING_STATUS_DISP_REQ,
+            sys_variation: 3,
+            zones: [1, 2, 0, 4, 5, 3],
+            camera_view_status: 2,
+            view_system_status: 1,
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
+        "evt_vehicle_dynamics",
+        HalFrame::Event(HalEvent::VehicleDynamics(VehicleDynamicsEvent {
+            valid_mask: DYNAMICS_VALID_YAW
+                | DYNAMICS_VALID_LONG_ACCEL
+                | DYNAMICS_VALID_BRAKE_PRESSURE
+                | DYNAMICS_VALID_LAT_ACCEL,
+            yaw_rate_sum_raw: 11_000,
+            long_accel_raw: 4_120,
+            brake_pressure_raw: 220,
+            lat_accel_raw: 3_850,
+            yaw_rate_deg_s_x10: 58,
+            lat_accel_cm_s2: -150,
+            long_accel_cm_s2: 120,
+            brake_pressure_kpa: 2_209,
+            yaw_sample_count: 5,
+            long_accel_qf: 3,
+            brake_pressure_qf: 3,
+            lat_accel_qf: 3,
         })),
     );
     assert_frame_parity(
@@ -4569,6 +4940,49 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                     | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
                     | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
                 power_mode_raw: 6,
+            })),
+        ),
+        (
+            "cmd_sim_inject_vehicle_capabilities",
+            57,
+            true,
+            HalCommand::SimInject(SimInject::VehicleCapabilities(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_BF10 | VEH_CAP_BLK_C103,
+                feature_flags: VEH_CAP_FEAT_BOSE | VEH_CAP_FEAT_IELOOP | VEH_CAP_FEAT_LHD,
+                vehicle_type: 0x0036,
+                brand: 0x07,
+                body_style: 0x13,
+                gearbox_type: 0x02,
+                amp_type: 2,
+                regen_type: 2,
+                ..VehicleCapabilitiesEvent::default()
+            })),
+        ),
+        (
+            "cmd_sim_inject_parking_sensors",
+            58,
+            true,
+            HalCommand::SimInject(SimInject::ParkingSensors(ParkingSensorsEvent {
+                valid_mask: PARKING_VALID_SONAR_0114,
+                status_flags: PARKING_STATUS_ACTIVE,
+                sys_variation: 2,
+                zones: [0, 0, 0, 3, 6, 0],
+                ..ParkingSensorsEvent::default()
+            })),
+        ),
+        (
+            "cmd_sim_inject_vehicle_dynamics",
+            59,
+            true,
+            HalCommand::SimInject(SimInject::VehicleDynamics(VehicleDynamicsEvent {
+                valid_mask: DYNAMICS_VALID_YAW | DYNAMICS_VALID_LAT_ACCEL,
+                yaw_rate_sum_raw: 11_000,
+                lat_accel_raw: 3_850,
+                yaw_rate_deg_s_x10: 58,
+                lat_accel_cm_s2: -150,
+                yaw_sample_count: 5,
+                lat_accel_qf: 3,
+                ..VehicleDynamicsEvent::default()
             })),
         ),
     ];

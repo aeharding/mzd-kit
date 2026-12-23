@@ -749,7 +749,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "WiperLightsTurnStatus",
-        summary: "15 B (mask=0x0F, bulk p[1..=14]): R/L turn, ESS, hi-beam, headlight mode, F/R fog, TNS, auto-light equip, RLS, washer/brake fluid, front wiper",
+        summary: "15 B (mask=0x0F, bulk p[1..=14]): R/L turn, ESS, hi-beam, headlight mode, F/R fog, TNS, auto-light equip (EvtVehicleCapabilities), RLS, washer/brake fluid, front wiper (EvtBodyLightingWipers)",
     },
     VipMsgEntry {
         msg_id: 0x0102,
@@ -759,7 +759,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "ParkingAssistAndMaintSwitch",
-        summary: "10 B (mask=0x01, PID 0xFE01): EPB red telltale/disp, active bonnet, EVP, run-flat, & 360 camera view status (cluster maint wrench is 0x0143)",
+        summary: "10 B (mask=0x01, PID 0xFE01): EPB red telltale/disp, active bonnet, EVP, run-flat, & 360 camera view status p[7]/p[9] (EvtParkingSensors; cluster maint wrench is 0x0143)",
     },
     VipMsgEntry {
         msg_id: 0x0103,
@@ -939,7 +939,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "ParkingSensorInfo",
-        summary: "11 B (mask=0x01, PID 0xDA20) 6-zone ultrasonic PSM sonar distances (0..=7 per zone), sys variation, & popup flag",
+        summary: "11 B (mask=0x01, PID 0xDA20) 6-zone ultrasonic PSM sonar distances (0..=7 per zone), sys variation, & popup flag (EvtParkingSensors 0x001C)",
     },
     VipMsgEntry {
         msg_id: 0x0115,
@@ -959,7 +959,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "YawAccelBrakePressure",
-        summary: "10 B (mask=0x07, CAN 0x078) IMU: yaw sum/cnt -> (avg-2047)/26.5 deg/s (+CCW); long accel (raw-4000)*0.01 m/s^2 (+Fwd); brake press raw*0.032768-5.0 MPa",
+        summary: "10 B (mask=0x07, CAN 0x078) IMU (EvtVehicleDynamics 0x001D, <= 20 Hz): yaw sum/cnt -> (avg-2047)/26.5 deg/s (+CCW); long accel (raw-4000)*0.01 m/s^2 (+Fwd); brake press raw*0.032768-5.0 MPa",
     },
     VipMsgEntry {
         msg_id: 0x0117,
@@ -1079,7 +1079,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "GccConfigAndTelemetry",
-        summary: "4-16 B LE u16 mode-data (19 sub-ops): 0xC000 globalRealTime (0.1 s/LSB, 0xFFFFFFFF SNA, EvtVehicleClock) & voltage (b7*250 mV), 0xBF00 ig_OnTimer (1 s/LSB, EvtVehicleClock), 0xC001 odo/ambient, 0xBF01..=11 as-built (BF09 ICA_Types, BF10 regen/amp/BISG), 0xC100..=04 VIN/spec/tire",
+        summary: "4-16 B LE u16 mode-data (19 sub-ops): 0xC000 globalRealTime (0.1 s/LSB, 0xFFFFFFFF SNA, EvtVehicleClock) & voltage (b7*250 mV), 0xBF00 ig_OnTimer (1 s/LSB, EvtVehicleClock), 0xC001 odo/ambient, 0xBF01..=11 & 0xC103..=04 as-built/spec/tire (EvtVehicleCapabilities 0x0018; BF09 ICA_Types, BF10 regen/amp/BISG), 0xC100..=02 VIN",
     },
     VipMsgEntry {
         msg_id: 0x0124,
@@ -1249,7 +1249,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "HecDispControlGroup2",
-        summary: "14 B (2B cont mask ff 1f, 12 slots) HEC display status: p[2..=9]=LDW/MRCC/FOW/DRS flags, p[10]=HUD_ACTIVE_B, p[11]=HUD_TYPE (0=mono,1=color,2=WHUD), p[12]=IELOOPCHARGEWG, p[13]=AVGFUELUNITCNFG",
+        summary: "14 B (2B cont mask ff 1f, 12 slots) HEC display status: p[2..=9]=LDW/MRCC/FOW/DRS flags, p[10]=HUD_ACTIVE_B & p[11]=HUD_TYPE (0=mono,1=color,2=WHUD; EvtVehicleCapabilities), p[12]=IELOOPCHARGEWG, p[13]=AVGFUELUNITCNFG",
     },
     VipMsgEntry {
         msg_id: 0x0135,
@@ -1739,7 +1739,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "PtBmsAndLatAccel",
-        summary: "4 B (mask=0x02, CAN 0x079) IMU lateral accel: p[1]=QF (3=valid), p[2..=3]=u16 LE 13-bit (raw-4000)*0.01 m/s^2 (+Left, 0xFFFF=SNA)",
+        summary: "4 B (mask=0x02, CAN 0x079) IMU lateral accel (EvtVehicleDynamics 0x001D, <= 20 Hz): p[1]=QF (3=valid), p[2..=3]=u16 LE 13-bit (raw-4000)*0.01 m/s^2 (+Left, 0xFFFF=SNA)",
     },
     VipMsgEntry {
         msg_id: 0x016a,

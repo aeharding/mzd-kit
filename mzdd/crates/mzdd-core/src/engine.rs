@@ -23,9 +23,10 @@ use mzd_protocol::{
     CapabilitySupport, CarKey, DrmYieldReason, GnssFixObservation, GuestStorageBacking,
     GuestStorageInfo, HalAck, HalCommand, HalEvent, HalHello, IgnitionState, InputKind, InputPhase,
     InterlockBlock, KeylessDriverEvent, MaintenanceActionKind, MzdFlags, MzdInputEvent,
-    PowertrainTelemetry, ReverseSource, RotaryId, SafetyAdasEvent, SimInject, StateSnapshot,
-    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleClockEvent, VehicleGear,
-    VehicleRegion, VideoStandard, VolumeEventOrigin, ADAS_FAULT_CAM_OVERTEMP, BODY_VALID_DOORS,
+    ParkingSensorsEvent, PowertrainTelemetry, ReverseSource, RotaryId, SafetyAdasEvent, SimInject,
+    StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode,
+    VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent, VehicleGear, VehicleRegion,
+    VideoStandard, VolumeEventOrigin, ADAS_FAULT_CAM_OVERTEMP, BODY_VALID_DOORS,
     BODY_VALID_LIGHTS_WIPERS, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
     BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
     DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, EXT_LAMP_REAR_FOG, GUEST_CAP_BOOT_UI,
@@ -53,6 +54,12 @@ pub const VEHICLE_CLOCK_STEADY_CADENCE_MS: u64 = 10_000;
 pub const VEHICLE_CLOCK_GRT_JUMP_MS: u64 = 2_000;
 /// Maximum `ig_OnTimer` vs `CLOCK_MONOTONIC` drift (`3.0 s`) treated as steady monotonic ticking.
 pub const VEHICLE_CLOCK_IG_JUMP_MS: u64 = 3_000;
+/// Minimum interval (`50 ms` = `<= 20 Hz`) between consecutive `EvtVehicleDynamics` (`0x001D`)
+/// IPC broadcasts during continuous IMU/brake streaming.
+///
+/// First valid observation and first-time newly-valid sensor bits bypass this throttle and emit
+/// immediately; subsequent changes within the `50 ms` window are coalesced and flushed by `tick()`.
+pub const VEHICLE_DYNAMICS_MIN_CADENCE_MS: u64 = 50;
 /// Maximum wait (`3.0 s`) for BlueZ to confirm `Powered && Pairable && Discoverable` after
 /// `CmdBtStartPairing` before failing loud with an explicit Bluetooth fault instead of faking a
 /// 120 s countdown.
@@ -349,6 +356,12 @@ pub struct MzdCoreEngine {
     last_vehicle_clock_emit_ms: Option<u64>,
     last_vehicle_clock_grt: Option<(u32, u64)>,
     last_vehicle_clock_ig: Option<(u16, u64)>,
+    vehicle_capabilities: VehicleCapabilitiesEvent,
+    parking_sensors: ParkingSensorsEvent,
+    vehicle_dynamics: VehicleDynamicsEvent,
+    last_emitted_vehicle_dynamics: Option<VehicleDynamicsEvent>,
+    last_vehicle_dynamics_emit_ms: Option<u64>,
+    vehicle_dynamics_ever_valid_mask: u32,
     last_global_real_time_ds: Option<(u32, u64)>,
     last_gnss_fix: Option<GnssFixObservation>,
     cam_signal: CameraSignalState,
@@ -522,6 +535,12 @@ impl MzdCoreEngine {
             last_vehicle_clock_emit_ms: None,
             last_vehicle_clock_grt: None,
             last_vehicle_clock_ig: None,
+            vehicle_capabilities: VehicleCapabilitiesEvent::default(),
+            parking_sensors: ParkingSensorsEvent::default(),
+            vehicle_dynamics: VehicleDynamicsEvent::default(),
+            last_emitted_vehicle_dynamics: None,
+            last_vehicle_dynamics_emit_ms: None,
+            vehicle_dynamics_ever_valid_mask: 0,
             last_global_real_time_ds: None,
             last_gnss_fix: None,
             cam_signal: CameraSignalState::Unknown,
@@ -633,6 +652,86 @@ impl MzdCoreEngine {
     /// Latched `EvtVehicleClock` (`0x0025`) snapshot, if any valid `0xC000`/`0xBF00` field has arrived.
     pub const fn vehicle_clock(&self) -> VehicleClockEvent {
         self.vehicle_clock
+    }
+
+    /// Latched `EvtVehicleCapabilities` (`0x0018`) snapshot accumulated from `0x0123`/`0x0134`/`0x0101`.
+    pub const fn vehicle_capabilities(&self) -> VehicleCapabilitiesEvent {
+        self.vehicle_capabilities
+    }
+
+    /// Latched `EvtParkingSensors` (`0x001C`) snapshot accumulated from `0x0114`/`0x0102`.
+    pub const fn parking_sensors(&self) -> ParkingSensorsEvent {
+        self.parking_sensors
+    }
+
+    /// Latched `EvtVehicleDynamics` (`0x001D`) snapshot accumulated from `0x0116`/`0x0169`.
+    pub const fn vehicle_dynamics(&self) -> VehicleDynamicsEvent {
+        self.vehicle_dynamics
+    }
+
+    fn vehicle_dynamics_flush_deadline_ms(&self) -> Option<u64> {
+        if self.last_emitted_vehicle_dynamics.is_none() && self.vehicle_dynamics.is_empty() {
+            return None;
+        }
+        if self.last_emitted_vehicle_dynamics == Some(self.vehicle_dynamics) {
+            return None;
+        }
+        self.last_vehicle_dynamics_emit_ms
+            .map(|t| t.saturating_add(VEHICLE_DYNAMICS_MIN_CADENCE_MS))
+    }
+
+    /// Apply a live IMU / hydraulic brake pressure update (`0x0116` / `0x0169`) and enforce
+    /// `<= 20 Hz` (`>= 50 ms`) rate discipline while emitting first observations & newly-discovered
+    /// sensors immediately.
+    fn apply_vehicle_dynamics_update(
+        &mut self,
+        delta: &VehicleDynamicsEvent,
+        source_mask: u32,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        self.vehicle_dynamics.apply_source_group(delta, source_mask);
+        if self.last_emitted_vehicle_dynamics.is_none() && self.vehicle_dynamics.is_empty() {
+            return;
+        }
+        let first_time_bit =
+            (self.vehicle_dynamics.valid_mask & !self.vehicle_dynamics_ever_valid_mask) != 0;
+        self.vehicle_dynamics_ever_valid_mask |= self.vehicle_dynamics.valid_mask;
+        let immediate = self.last_emitted_vehicle_dynamics.is_none() || first_time_bit;
+        let changed_since_emit = self.last_emitted_vehicle_dynamics != Some(self.vehicle_dynamics);
+        if !changed_since_emit {
+            return;
+        }
+        let cadence_due = match self.last_vehicle_dynamics_emit_ms {
+            None => true,
+            Some(t) => now_ms.saturating_sub(t) >= VEHICLE_DYNAMICS_MIN_CADENCE_MS,
+        };
+        if immediate || cadence_due {
+            self.last_vehicle_dynamics_emit_ms = Some(now_ms);
+            self.last_emitted_vehicle_dynamics = Some(self.vehicle_dynamics);
+            out.hal_events
+                .push(HalEvent::VehicleDynamics(self.vehicle_dynamics));
+        }
+    }
+
+    /// Flush any coalesced `EvtVehicleDynamics` change once the `50 ms` cadence window expires.
+    fn flush_pending_vehicle_dynamics(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
+        if self.last_emitted_vehicle_dynamics.is_none() && self.vehicle_dynamics.is_empty() {
+            return;
+        }
+        if self.last_emitted_vehicle_dynamics == Some(self.vehicle_dynamics) {
+            return;
+        }
+        let due = match self.last_vehicle_dynamics_emit_ms {
+            None => true,
+            Some(t) => now_ms.saturating_sub(t) >= VEHICLE_DYNAMICS_MIN_CADENCE_MS,
+        };
+        if due {
+            self.last_vehicle_dynamics_emit_ms = Some(now_ms);
+            self.last_emitted_vehicle_dynamics = Some(self.vehicle_dynamics);
+            out.hal_events
+                .push(HalEvent::VehicleDynamics(self.vehicle_dynamics));
+        }
     }
 
     /// Recompute `ADAS_FAULT_CAM_OVERTEMP` (`0x010C p[10]`) strictly under Stock VWM corroboration:
@@ -1026,6 +1125,7 @@ impl MzdCoreEngine {
             self.bt_pairing_pending_deadline_ms,
             self.early_boot_back.hold_deadline_ms(),
             self.audio.tau_gate.next_deadline_ms(audio_allowed),
+            self.vehicle_dynamics_flush_deadline_ms(),
         ]
         .into_iter()
         .flatten()
@@ -2757,6 +2857,29 @@ impl MzdCoreEngine {
                 HwBusEvent::VehicleClockUpdate(delta) => {
                     self.apply_vehicle_clock_update(delta, now_ms, &mut out);
                 }
+                HwBusEvent::VehicleCapabilitiesUpdate(delta) => {
+                    if !delta.is_empty() {
+                        let prev = self.vehicle_capabilities;
+                        self.vehicle_capabilities.merge_from(delta);
+                        if self.vehicle_capabilities != prev {
+                            out.hal_events
+                                .push(HalEvent::VehicleCapabilities(self.vehicle_capabilities));
+                        }
+                    }
+                }
+                HwBusEvent::ParkingSensorsUpdate(delta) => {
+                    if !delta.is_empty() {
+                        let prev = self.parking_sensors;
+                        self.parking_sensors.merge_from(delta);
+                        if self.parking_sensors != prev {
+                            out.hal_events
+                                .push(HalEvent::ParkingSensors(self.parking_sensors));
+                        }
+                    }
+                }
+                HwBusEvent::VehicleDynamicsUpdate { delta, source_mask } => {
+                    self.apply_vehicle_dynamics_update(delta, *source_mask, now_ms, &mut out);
+                }
                 HwBusEvent::VehicleSettingsRx(delta) => {
                     let policy_changed = self
                         .oem
@@ -3274,6 +3397,7 @@ impl MzdCoreEngine {
 
         let eco_step = self.eco.tick(now_ms);
         self.apply_eco_step(eco_step, now_ms, &mut out);
+        self.flush_pending_vehicle_dynamics(now_ms, &mut out);
 
         self.evaluate_drm_failover(now_ms, &mut out);
         out
@@ -4198,6 +4322,10 @@ impl MzdCoreEngine {
                     if let Some(maint) = self.eco.maint_snapshot() {
                         out.unicast_events.push(HalEvent::Maintenance(maint));
                     }
+                    if !self.vehicle_capabilities.is_empty() {
+                        out.unicast_events
+                            .push(HalEvent::VehicleCapabilities(self.vehicle_capabilities));
+                    }
                     if !self.keyless_driver.is_empty() {
                         out.unicast_events
                             .push(HalEvent::KeylessAndDriver(self.keyless_driver));
@@ -4209,6 +4337,14 @@ impl MzdCoreEngine {
                     if !self.safety_adas.is_empty() {
                         out.unicast_events
                             .push(HalEvent::SafetyAndAdas(self.safety_adas));
+                    }
+                    if !self.parking_sensors.is_empty() {
+                        out.unicast_events
+                            .push(HalEvent::ParkingSensors(self.parking_sensors));
+                    }
+                    if !self.vehicle_dynamics.is_empty() {
+                        out.unicast_events
+                            .push(HalEvent::VehicleDynamics(self.vehicle_dynamics));
                     }
                     if !self.vehicle_clock.is_empty() {
                         out.unicast_events
@@ -4677,6 +4813,43 @@ impl MzdCoreEngine {
                         out.hal_events
                             .push(HalEvent::VehicleClock(self.vehicle_clock));
                     }
+                }
+            }
+            SimInject::VehicleCapabilities(ev) => {
+                if ev.observed_blocks_mask == 0 {
+                    self.vehicle_capabilities = VehicleCapabilitiesEvent::default();
+                } else {
+                    let mut probe = VehicleCapabilitiesEvent::default();
+                    probe.merge_from(&ev);
+                    if !probe.is_empty() {
+                        self.vehicle_capabilities.merge_from(&ev);
+                        out.hal_events
+                            .push(HalEvent::VehicleCapabilities(self.vehicle_capabilities));
+                    }
+                }
+            }
+            SimInject::ParkingSensors(ev) => {
+                if ev.valid_mask == 0 {
+                    self.parking_sensors = ParkingSensorsEvent::default();
+                } else if !ev.is_empty() {
+                    self.parking_sensors.merge_from(&ev);
+                    out.hal_events
+                        .push(HalEvent::ParkingSensors(self.parking_sensors));
+                }
+            }
+            SimInject::VehicleDynamics(ev) => {
+                if ev.valid_mask == 0 {
+                    self.vehicle_dynamics = VehicleDynamicsEvent::default();
+                    self.last_emitted_vehicle_dynamics = None;
+                    self.last_vehicle_dynamics_emit_ms = None;
+                    self.vehicle_dynamics_ever_valid_mask = 0;
+                } else if ev.has_any_valid_sensor() {
+                    self.vehicle_dynamics.merge_from(&ev);
+                    self.vehicle_dynamics_ever_valid_mask |= self.vehicle_dynamics.valid_mask;
+                    self.last_emitted_vehicle_dynamics = Some(self.vehicle_dynamics);
+                    self.last_vehicle_dynamics_emit_ms = Some(now_ms);
+                    out.hal_events
+                        .push(HalEvent::VehicleDynamics(self.vehicle_dynamics));
                 }
             }
             SimInject::BtSsp {
@@ -9892,5 +10065,336 @@ mod tests {
             .unicast_events
             .iter()
             .any(|e| matches!(e, HalEvent::VehicleClock(_))));
+    }
+
+    #[test]
+    fn tier2_capabilities_parking_and_dynamics_cadence_replay_and_sim_inject() {
+        use mzd_protocol::{
+            DYNAMICS_INVALID_I16, DYNAMICS_VALID_BRAKE_PRESSURE, DYNAMICS_VALID_LAT_ACCEL,
+            DYNAMICS_VALID_LONG_ACCEL, DYNAMICS_VALID_YAW, PARKING_STATUS_ACTIVE,
+            PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, VEH_CAP_BLK_BF01, VEH_CAP_BLK_BF10,
+            VEH_CAP_BLK_BF11_P1, VEH_CAP_BLK_C104, VEH_CAP_FEAT_BOSE, VEH_CAP_FEAT_CARPLAY_OEM,
+            VEH_CAP_FEAT_IELOOP,
+        };
+
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // 1. EvtVehicleCapabilities: merge isolation, change-only dedup, BF01 precedence over BF11_P1.
+        let out_c1 = eng.on_bus_events(
+            &[HwBusEvent::VehicleCapabilitiesUpdate(
+                VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF10,
+                    feature_flags: VEH_CAP_FEAT_BOSE | VEH_CAP_FEAT_IELOOP,
+                    amp_type: 2,
+                    regen_type: 2,
+                    ..VehicleCapabilitiesEvent::default()
+                },
+            )],
+            100,
+        );
+        assert!(out_c1.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleCapabilities(c)
+                if c.has_bose_amp() == Some(true) && c.has_ieloop() == Some(true)
+        )));
+        // Duplicate update produces zero chatter.
+        let out_c1_dup = eng.on_bus_events(
+            &[HwBusEvent::VehicleCapabilitiesUpdate(
+                VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF10,
+                    feature_flags: VEH_CAP_FEAT_BOSE | VEH_CAP_FEAT_IELOOP,
+                    amp_type: 2,
+                    regen_type: 2,
+                    ..VehicleCapabilitiesEvent::default()
+                },
+            )],
+            110,
+        );
+        assert!(out_c1_dup.hal_events.is_empty());
+        // BF11_P1 fallback destination overridden by BF01.
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::VehicleCapabilitiesUpdate(VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF11_P1,
+                    feature_flags: VEH_CAP_FEAT_CARPLAY_OEM,
+                    destination_region: 9,
+                    ..VehicleCapabilitiesEvent::default()
+                }),
+                HwBusEvent::VehicleCapabilitiesUpdate(VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF01,
+                    destination_region: 1,
+                    drive_type: 2,
+                    ..VehicleCapabilitiesEvent::default()
+                }),
+            ],
+            120,
+        );
+        assert_eq!(eng.vehicle_capabilities().destination_region, 1);
+        assert_eq!(eng.vehicle_capabilities().drive_type, 2);
+        assert!(eng
+            .vehicle_capabilities()
+            .has_feature(VEH_CAP_FEAT_CARPLAY_OEM));
+
+        // 2. EvtParkingSensors: 0x0114 sonar + 0x0102 view merge isolation + change-only dedup.
+        let out_p1 = eng.on_bus_events(
+            &[HwBusEvent::ParkingSensorsUpdate(ParkingSensorsEvent {
+                valid_mask: PARKING_VALID_SONAR_0114,
+                status_flags: PARKING_STATUS_ACTIVE,
+                sys_variation: 2,
+                zones: [1, 2, 3, 4, 5, 6],
+                ..ParkingSensorsEvent::default()
+            })],
+            200,
+        );
+        assert_eq!(out_p1.hal_events.len(), 1);
+        let out_p1_dup = eng.on_bus_events(
+            &[HwBusEvent::ParkingSensorsUpdate(ParkingSensorsEvent {
+                valid_mask: PARKING_VALID_SONAR_0114,
+                status_flags: PARKING_STATUS_ACTIVE,
+                sys_variation: 2,
+                zones: [1, 2, 3, 4, 5, 6],
+                ..ParkingSensorsEvent::default()
+            })],
+            210,
+        );
+        assert!(out_p1_dup.hal_events.is_empty());
+        let out_p2 = eng.on_bus_events(
+            &[HwBusEvent::ParkingSensorsUpdate(ParkingSensorsEvent {
+                valid_mask: PARKING_VALID_VIEW_0102,
+                camera_view_status: 3,
+                view_system_status: 1,
+                ..ParkingSensorsEvent::default()
+            })],
+            220,
+        );
+        assert!(out_p2.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::ParkingSensors(p)
+                if p.has_sonar()
+                    && p.has_view()
+                    && p.zones == [1, 2, 3, 4, 5, 6]
+                    && p.camera_view_status == 3
+                    && p.view_system_status == 1
+        )));
+
+        // 3. EvtVehicleDynamics: all-SNA before first valid observation emits 0 events.
+        let src_0116 =
+            DYNAMICS_VALID_YAW | DYNAMICS_VALID_LONG_ACCEL | DYNAMICS_VALID_BRAKE_PRESSURE;
+        let out_sna_boot = eng.on_bus_events(
+            &[HwBusEvent::VehicleDynamicsUpdate {
+                delta: VehicleDynamicsEvent::default(),
+                source_mask: src_0116,
+            }],
+            300,
+        );
+        assert!(out_sna_boot.hal_events.is_empty());
+        assert!(eng.vehicle_dynamics().is_empty());
+
+        // First valid 0x0116 emits immediately at t=1000.
+        let d_0116_a = VehicleDynamicsEvent {
+            valid_mask: src_0116,
+            yaw_rate_sum_raw: 10_152,
+            yaw_sample_count: 5,
+            yaw_rate_deg_s_x10: -6,
+            long_accel_raw: 3955,
+            long_accel_qf: 3,
+            long_accel_cm_s2: -45,
+            brake_pressure_raw: 152,
+            brake_pressure_qf: 3,
+            brake_pressure_kpa: -19,
+            ..VehicleDynamicsEvent::default()
+        };
+        let out_d1 = eng.on_bus_events(
+            &[HwBusEvent::VehicleDynamicsUpdate {
+                delta: d_0116_a,
+                source_mask: src_0116,
+            }],
+            1_000,
+        );
+        assert_eq!(out_d1.hal_events.len(), 1);
+
+        // First valid 0x0169 10 ms later emits immediately (first-time LAT_ACCEL sensor bit).
+        let d_0169_a = VehicleDynamicsEvent {
+            valid_mask: DYNAMICS_VALID_LAT_ACCEL,
+            lat_accel_raw: 3918,
+            lat_accel_qf: 3,
+            lat_accel_cm_s2: -82,
+            ..VehicleDynamicsEvent::default()
+        };
+        let out_d2 = eng.on_bus_events(
+            &[HwBusEvent::VehicleDynamicsUpdate {
+                delta: d_0169_a,
+                source_mask: DYNAMICS_VALID_LAT_ACCEL,
+            }],
+            1_010,
+        );
+        assert!(out_d2.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleDynamics(d)
+                if d.yaw_rate_deg_s_x10() == Some(-6) && d.lat_accel_cm_s2() == Some(-82)
+        )));
+
+        // Rapid burst within < 50 ms window is coalesced and schedules a <= 20 ms wakeup deadline.
+        for (idx, dt) in [10u64, 20, 30, 40].into_iter().enumerate() {
+            let mut d = d_0116_a;
+            d.brake_pressure_kpa = 100 + (idx as i16) * 50;
+            let burst = eng.on_bus_events(
+                &[HwBusEvent::VehicleDynamicsUpdate {
+                    delta: d,
+                    source_mask: src_0116,
+                }],
+                1_010 + dt,
+            );
+            assert!(
+                burst.hal_events.is_empty(),
+                "updates within 50 ms window must be rate-limited (dt={dt})"
+            );
+        }
+        assert!(
+            eng.next_poll_timeout_ms(1_040) <= 20,
+            "pending dynamics flush must tighten reactor poll timeout"
+        );
+
+        // tick(1_060) (>= 50 ms since 1_010) flushes the latest coalesced value (250 kPa).
+        let flush = eng.tick(1_060);
+        assert!(flush.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleDynamics(d)
+                if d.brake_pressure_kpa() == Some(250) && d.lat_accel_cm_s2() == Some(-82)
+        )));
+        assert_eq!(
+            eng.next_poll_timeout_ms(1_060),
+            100,
+            "no pending dynamics flush -> idle 100 ms reactor timeout"
+        );
+
+        // Flapping SNA drop + recovery within < 50 ms NEVER bypasses the 50 ms ceiling, while a
+        // sustained SNA drop clears stale validity cleanly after >= 50 ms.
+        let drop_lat = VehicleDynamicsEvent {
+            valid_mask: 0,
+            lat_accel_raw: 0xffff,
+            lat_accel_qf: 0,
+            lat_accel_cm_s2: DYNAMICS_INVALID_I16,
+            ..VehicleDynamicsEvent::default()
+        };
+        assert!(eng
+            .on_bus_events(
+                &[HwBusEvent::VehicleDynamicsUpdate {
+                    delta: drop_lat,
+                    source_mask: DYNAMICS_VALID_LAT_ACCEL,
+                }],
+                1_070,
+            )
+            .hal_events
+            .is_empty());
+        let drop_flush = eng.tick(1_110);
+        assert!(drop_flush.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleDynamics(d)
+                if d.lat_accel_cm_s2().is_none()
+                    && d.lat_accel_cm_s2 == DYNAMICS_INVALID_I16
+                    && d.yaw_rate_deg_s_x10() == Some(-6)
+        )));
+        // Re-acquiring LAT_ACCEL only 10 ms later (1_120) must STILL respect the 50 ms throttle!
+        assert!(eng
+            .on_bus_events(
+                &[HwBusEvent::VehicleDynamicsUpdate {
+                    delta: d_0169_a,
+                    source_mask: DYNAMICS_VALID_LAT_ACCEL,
+                }],
+                1_120,
+            )
+            .hal_events
+            .is_empty());
+        let recover_flush = eng.tick(1_160);
+        assert!(recover_flush.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleDynamics(d) if d.lat_accel_cm_s2() == Some(-82)
+        )));
+
+        // 4. CmdGuestReady gating: legacy client gets 0; opt-in client gets all 3 snapshots.
+        let (_, legacy) = eng.handle_command(HalCommand::GuestReady { caps: 0x0003 }, 1_200);
+        assert!(!legacy.unicast_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleCapabilities(_)
+                | HalEvent::ParkingSensors(_)
+                | HalEvent::VehicleDynamics(_)
+        )));
+        let (_, opt_in) = eng.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            1_210,
+        );
+        assert!(opt_in
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VehicleCapabilities(_))));
+        assert!(opt_in
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::ParkingSensors(_))));
+        assert!(opt_in
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VehicleDynamics(_))));
+
+        // 5. SimInject unknown-bit / SNA-only no-op & reset hygiene for all 3 events.
+        let (_, cap_noop) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleCapabilities(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_C104 | 0x8000_0000,
+                tire_circumference_mm: u16::MAX,
+                ..VehicleCapabilitiesEvent::default()
+            })),
+            1_300,
+        );
+        assert!(cap_noop.hal_events.is_empty());
+        assert!(!eng.vehicle_capabilities().is_empty());
+
+        let (_, park_noop) = eng.handle_command(
+            HalCommand::SimInject(SimInject::ParkingSensors(ParkingSensorsEvent {
+                valid_mask: 0x80,
+                ..ParkingSensorsEvent::default()
+            })),
+            1_310,
+        );
+        assert!(park_noop.hal_events.is_empty());
+        assert!(!eng.parking_sensors().is_empty());
+
+        let (_, dyn_noop) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleDynamics(VehicleDynamicsEvent {
+                valid_mask: DYNAMICS_VALID_YAW,
+                yaw_rate_deg_s_x10: DYNAMICS_INVALID_I16,
+                ..VehicleDynamicsEvent::default()
+            })),
+            1_320,
+        );
+        assert!(dyn_noop.hal_events.is_empty());
+        assert!(!eng.vehicle_dynamics().is_empty());
+
+        // Reset all 3 via zero masks -> zero broadcasts, clean empty state.
+        let (_, r1) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleCapabilities(
+                VehicleCapabilitiesEvent::default(),
+            )),
+            1_330,
+        );
+        let (_, r2) = eng.handle_command(
+            HalCommand::SimInject(SimInject::ParkingSensors(ParkingSensorsEvent::default())),
+            1_340,
+        );
+        let (_, r3) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleDynamics(VehicleDynamicsEvent::default())),
+            1_350,
+        );
+        assert!(r1.hal_events.is_empty() && eng.vehicle_capabilities().is_empty());
+        assert!(r2.hal_events.is_empty() && eng.parking_sensors().is_empty());
+        assert!(r3.hal_events.is_empty() && eng.vehicle_dynamics().is_empty());
     }
 }

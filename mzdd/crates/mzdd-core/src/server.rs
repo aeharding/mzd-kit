@@ -354,9 +354,9 @@ pub struct ClientSlot {
     pub peer_pid: Option<libc::pid_t>,
     pub sent_guest_lifecycle: bool,
     pub sent_utility_cmd: bool,
-    /// Per-client opt-in for additive extended telemetry (`EvtEnergyEconomy` `0x001E`,
-    /// `EvtMaintenance` `0x0021`), enabled strictly when this peer sends `CmdGuestReady { caps }`
-    /// with `GUEST_CAP_EXTENDED_TELEMETRY` set.
+    /// Per-client opt-in for additive extended telemetry (`0x0018..=0x001E`, `0x0021`, `0x0025`),
+    /// enabled strictly when this peer sends `CmdGuestReady { caps }` with
+    /// `GUEST_CAP_EXTENDED_TELEMETRY` set.
     pub extended_telemetry_opt_in: bool,
 }
 
@@ -573,7 +573,7 @@ impl MzdRuntimeServer {
     /// Broadcast one HAL event, cleanly evicting any dead peers (removing them from `epoll` and
     /// immediately notifying `engine.on_peer_disconnected` so DRM failover NEVER misses a crash!).
     ///
-    /// Extended telemetry events (`EvtEnergyEconomy`, `EvtMaintenance`) are strictly filtered
+    /// Extended telemetry events (`0x0018..=0x001E`, `0x0021`, `0x0025`) are strictly filtered
     /// per client so peers without `GUEST_CAP_EXTENDED_TELEMETRY` never receive unknown opcodes.
     pub fn broadcast_event(&mut self, ev: &HalEvent) {
         let needs_ext = ev.requires_extended_telemetry();
@@ -2049,16 +2049,25 @@ mod tests {
         srv.dispatch_outputs(&mut post_opt_out);
         assert_eq!(w28.try_recv().unwrap(), None);
 
-        // 5. Keyless (0x0019), Body (0x001A), Safety (0x001B), and VehicleClock (0x0025) obey
+        // 5. VehicleCapabilities (0x0018), Keyless (0x0019), Body (0x001A), Safety (0x001B),
+        //    ParkingSensors (0x001C), VehicleDynamics (0x001D), and VehicleClock (0x0025) obey
         //    the exact same GUEST_CAP_EXTENDED_TELEMETRY unicast-replay & live-broadcast gating!
         use mzd_protocol::{
-            BodyLightingWipersEvent, KeylessDriverEvent, SafetyAdasEvent, VehicleClockEvent,
-            BODY_VALID_DOORS, DOOR_AJAR_DRIVER, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN,
-            OCCUPANT_BUCKLE_DRIVER, SAFETY_VALID_RCM, VEHICLE_CLOCK_FLAG_HAS_GRT,
-            VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+            BodyLightingWipersEvent, KeylessDriverEvent, ParkingSensorsEvent, SafetyAdasEvent,
+            VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent, BODY_VALID_DOORS,
+            DOOR_AJAR_DRIVER, DYNAMICS_VALID_YAW, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN,
+            OCCUPANT_BUCKLE_DRIVER, PARKING_STATUS_ACTIVE, PARKING_VALID_SONAR_0114,
+            SAFETY_VALID_RCM, VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+            VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF10, VEH_CAP_FEAT_BOSE,
         };
         let mut seed_kbs = srv.engine.on_bus_events(
             &[
+                crate::bus::HwBusEvent::VehicleCapabilitiesUpdate(VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF10,
+                    feature_flags: VEH_CAP_FEAT_BOSE,
+                    amp_type: 2,
+                    ..VehicleCapabilitiesEvent::default()
+                }),
                 crate::bus::HwBusEvent::KeylessDriverUpdate(KeylessDriverEvent {
                     valid_mask: KEYLESS_VALID_STATUS,
                     key_flags: KEY_FLAG_GREEN,
@@ -2074,6 +2083,22 @@ mod tests {
                     occupant_flags: OCCUPANT_BUCKLE_DRIVER,
                     ..SafetyAdasEvent::default()
                 }),
+                crate::bus::HwBusEvent::ParkingSensorsUpdate(ParkingSensorsEvent {
+                    valid_mask: PARKING_VALID_SONAR_0114,
+                    status_flags: PARKING_STATUS_ACTIVE,
+                    zones: [1, 2, 3, 4, 5, 6],
+                    ..ParkingSensorsEvent::default()
+                }),
+                crate::bus::HwBusEvent::VehicleDynamicsUpdate {
+                    delta: VehicleDynamicsEvent {
+                        valid_mask: DYNAMICS_VALID_YAW,
+                        yaw_rate_sum_raw: 10_500,
+                        yaw_sample_count: 5,
+                        yaw_rate_deg_s_x10: 20,
+                        ..VehicleDynamicsEvent::default()
+                    },
+                    source_mask: DYNAMICS_VALID_YAW,
+                },
                 crate::bus::HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
                     observed_mono_ms: 1_000,
                     global_real_time_ds: 0xc060_bc3b,
@@ -2087,11 +2112,11 @@ mod tests {
             1_000,
         );
         srv.dispatch_outputs(&mut seed_kbs);
-        // Neither w27 nor revoked w28 receives any of 0x0019..=0x001B or 0x0025.
+        // Neither w27 nor revoked w28 receives any of 0x0018..=0x001D or 0x0025.
         assert_eq!(w27.try_recv().unwrap(), None);
         assert_eq!(w28.try_recv().unwrap(), None);
 
-        // Re-enabling GUEST_CAP_EXTENDED_TELEMETRY replays all 4 latched snapshots before Ack::Ok.
+        // Re-enabling GUEST_CAP_EXTENDED_TELEMETRY replays all 7 latched snapshots before Ack::Ok.
         w28.send_cmd(
             4,
             true,
@@ -2101,10 +2126,16 @@ mod tests {
         )
         .unwrap();
         let _ = srv.poll_sockets();
-        let (mut saw_k, mut saw_b, mut saw_s, mut saw_vc, mut saw_ack4) =
-            (false, false, false, false, false);
+        let (mut saw_cap, mut saw_k, mut saw_b, mut saw_s, mut saw_p, mut saw_d, mut saw_vc) =
+            (false, false, false, false, false, false, false);
+        let mut saw_ack4 = false;
         while let Ok(Some(frame)) = w28.try_recv() {
             match frame {
+                HalFrame::Event(HalEvent::VehicleCapabilities(c)) => {
+                    assert!(!saw_ack4);
+                    assert_eq!(c.has_bose_amp(), Some(true));
+                    saw_cap = true;
+                }
                 HalFrame::Event(HalEvent::KeylessAndDriver(k)) => {
                     assert!(!saw_ack4);
                     assert!(k.is_key_green());
@@ -2119,6 +2150,16 @@ mod tests {
                     assert!(!saw_ack4);
                     assert_eq!(s.driver_seatbelt_buckled(), Some(true));
                     saw_s = true;
+                }
+                HalFrame::Event(HalEvent::ParkingSensors(p)) => {
+                    assert!(!saw_ack4);
+                    assert_eq!(p.zones, [1, 2, 3, 4, 5, 6]);
+                    saw_p = true;
+                }
+                HalFrame::Event(HalEvent::VehicleDynamics(d)) => {
+                    assert!(!saw_ack4);
+                    assert_eq!(d.yaw_rate_deg_s_x10(), Some(20));
+                    saw_d = true;
                 }
                 HalFrame::Event(HalEvent::VehicleClock(vc)) => {
                     assert!(!saw_ack4);
@@ -2135,8 +2176,8 @@ mod tests {
             }
         }
         assert!(
-            saw_k && saw_b && saw_s && saw_vc && saw_ack4,
-            "opt-in client must receive latched 0x0019/0x001A/0x001B/0x0025 before Ack::Ok"
+            saw_cap && saw_k && saw_b && saw_s && saw_p && saw_d && saw_vc && saw_ack4,
+            "opt-in client must receive latched 0x0018..=0x001D/0x0025 before Ack::Ok"
         );
 
         drop(w28);

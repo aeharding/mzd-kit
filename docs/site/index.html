@@ -2550,7 +2550,7 @@ cargo run --release --bin mzd-pack -- pack \
         <a class="cap-nav-link active" href="#cap-screen-and-camera" data-cap-nav="screen-and-camera"><span class="cap-nav-num">01</span><span class="cap-nav-text">Screen &amp; Camera</span><span class="cap-nav-count" data-cap-nav-count="screen-and-camera">7</span></a>
         <a class="cap-nav-link" href="#cap-controls-and-touch" data-cap-nav="controls-and-touch"><span class="cap-nav-num">02</span><span class="cap-nav-text">Controls &amp; Touch</span><span class="cap-nav-count" data-cap-nav-count="controls-and-touch">4</span></a>
         <a class="cap-nav-link" href="#cap-audio-and-radio" data-cap-nav="audio-and-radio"><span class="cap-nav-num">03</span><span class="cap-nav-text">Audio &amp; Radio</span><span class="cap-nav-count" data-cap-nav-count="audio-and-radio">5</span></a>
-        <a class="cap-nav-link" href="#cap-car-data-and-settings" data-cap-nav="car-data-and-settings"><span class="cap-nav-num">04</span><span class="cap-nav-text">Car Data &amp; Settings</span><span class="cap-nav-count" data-cap-nav-count="car-data-and-settings">12</span></a>
+        <a class="cap-nav-link" href="#cap-car-data-and-settings" data-cap-nav="car-data-and-settings"><span class="cap-nav-num">04</span><span class="cap-nav-text">Car Data &amp; Settings</span><span class="cap-nav-count" data-cap-nav-count="car-data-and-settings">15</span></a>
         <a class="cap-nav-link" href="#cap-power-and-storage" data-cap-nav="power-and-storage"><span class="cap-nav-num">05</span><span class="cap-nav-text">Power &amp; Storage</span><span class="cap-nav-count" data-cap-nav-count="power-and-storage">9</span></a>
         <a class="cap-nav-link" href="#cap-wireless-and-carplay" data-cap-nav="wireless-and-carplay"><span class="cap-nav-num">06</span><span class="cap-nav-text">Wireless &amp; CarPlay</span><span class="cap-nav-count" data-cap-nav-count="wireless-and-carplay">4</span></a>
         <a class="cap-nav-link" href="#cap-still-decoding-and-limits" data-cap-nav="still-decoding-and-limits"><span class="cap-nav-num">07</span><span class="cap-nav-text">Still Decoding &amp; Limits</span><span class="cap-nav-count" data-cap-nav-count="still-decoding-and-limits">3</span></a>
@@ -2580,10 +2580,10 @@ cargo run --release --bin mzd-pack -- pack \
 
       <div class="cap-toolbar" role="region" aria-label="Filter capabilities">
         <div class="cap-filters" role="group" aria-label="Filter by verification status">
-          <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">44</span></button>
+          <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">47</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="car" aria-pressed="false"><span class="cap-dot dot-car" aria-hidden="true"></span>Verified on car <span class="cap-count">22</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false"><span class="cap-dot dot-bench" aria-hidden="true"></span>Verified on bench <span class="cap-count">6</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">13</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">16</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false"><span class="cap-dot dot-gap" aria-hidden="true"></span>Still decoding <span class="cap-count">1</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="not-possible" aria-pressed="false"><span class="cap-dot dot-no" aria-hidden="true"></span>Gen-1 limit <span class="cap-count">2</span></button>
         </div>
@@ -2878,7 +2878,7 @@ cargo run --release --bin mzd-pack -- pack \
           <span class="cap-chapter-num">Chapter 04</span>
           <div class="cap-chapter-title-row">
             <h2>Car Data &amp; Settings</h2>
-            <span class="cap-domain-count">12</span>
+            <span class="cap-domain-count">15</span>
           </div>
           <p>Live vehicle telemetry, headlights, customizable car preferences, and the windshield head-up display.</p>
         </header>
@@ -2958,6 +2958,21 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §4 (28..30) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings as-built trim &amp; vehicle config simulator only simulator only read factory mazda as-built trim data—including model code, body style, gearbox, left- or right-hand drive, tire circumference, bose amp, bsm, i-eloop, hud, and safety equipment—with block-level presence tracking. opt-in `guest_cap_extended_telemetry` (`1 &lt;&lt; 2`): `evtvehiclecapabilities` (`0x0018`, 32 b) decodes `0x0123` (`bf01..=bf11`, `c103`, `c104`), `0x0134` (`hud_active_b`, `hud_type`), and `0x0101 p[9]` (`auto_light_off`) with per-block `observed_blocks_mask` (`mzd_veh_cap_blk_*`), emitted on change and replayed on `cmdguestready`. car → os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
+                <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
+              </div>
+              <h3 class="cap-card-title">As-built trim &amp; vehicle config</h3>
+              <p class="cap-card-desc">Read factory Mazda as-built trim data—including model code, body style, gearbox, left- or right-hand drive, tire circumference, Bose amp, BSM, i-ELOOP, HUD, and safety equipment—with block-level presence tracking.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body">Opt-in <code>GUEST_CAP_EXTENDED_TELEMETRY</code> (<code>1 &lt;&lt; 2</code>): <code>EvtVehicleCapabilities</code> (<code>0x0018</code>, 32 B) decodes <code>0x0123</code> (<code>BF01..=BF11</code>, <code>C103</code>, <code>C104</code>), <code>0x0134</code> (<code>HUD_ACTIVE_B</code>, <code>HUD_TYPE</code>), and <code>0x0101 p[9]</code> (<code>auto_light_off</code>) with per-block <code>observed_blocks_mask</code> (<code>MZD_VEH_CAP_BLK_*</code>), emitted on change and replayed on <code>CmdGuestReady</code>.</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.14 (0x0018) in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
             <article class="cap-card" data-status="sim" data-search="car data &amp; settings driver &amp; key-fob identity simulator only simulator only read smartkey readiness, low-battery alerts, key-absent status, steering-lock state, and driver fob identity when broadcast by the car so your os can react to key state or switch driver profiles. opt-in `guest_cap_extended_telemetry` (`1 &lt;&lt; 2`): `evtkeylessanddriver` (`0x0019`, 20 b) decodes car-observed `0x0105` (`key_green_cntrl`, `key_battery_low`, `key_not_found`, `escl_display`, `drlockstat_d_actl`, raw `transmitterno`) and statically decoded `0x0176` (`eng_startkey` `0..=5`, `&gt;5 -&gt; 0`, `0xffff` unseen; `0` live hits in 31-drive corpus — live two-fob capture tracked in `#7`). car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
@@ -3001,6 +3016,36 @@ cargo run --release --bin mzd-pack -- pack \
                   <p class="cap-tech-body">Opt-in <code>GUEST_CAP_EXTENDED_TELEMETRY</code> (<code>1 &lt;&lt; 2</code>): <code>EvtSafetyAndAdas</code> (<code>0x001B</code>, 32 B) decodes car-observed VIP <code>0x010D</code> (seatbelts, airbag/RIL/OCS/PAD, crash fuel cutoff <code>0x0A</code>), <code>0x0110</code> (BSM/RCTA), <code>0x0120</code> (indirect ABS TPMS lamp/display/buzzer; zero per-wheel PSI), <code>0x0104</code> (ABS/DSC/TCS), <code>0x010C</code> (SCBS, with Stock VWM corroboration gating <code>ADAS_FAULT_CAM_OVERTEMP</code> to suppress 5 Hz Gen-1 laser-SCBS <code>p[10]</code> chatter), <code>0x010E</code> (ACC/LDW/HBC/PCS), and <code>0x0151</code> (radar blocked, DRSS fail).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.13 (0x001B) in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings six-zone parking sonar &amp; camera view simulator only simulator only read front and rear ultrasonic parking sensor proximity zones, system active or error status, and factory parking camera view state on equipped trims. opt-in `guest_cap_extended_telemetry` (`1 &lt;&lt; 2`): `evtparkingsensors` (`0x001c`, 16 b) decodes `0x0114` 6-zone sonar normalized to `[front_l, front_c, front_r, rear_l, rear_c, rear_r]` (`0..=7`) + `0x0102` (`p[7]` `view_system_status`, `p[9]` `camera_view_status`) with explicit `valid_mask` (`parking_valid_sonar_0114`, `parking_valid_view_0102`). car → os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
+                <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
+              </div>
+              <h3 class="cap-card-title">Six-zone parking sonar &amp; camera view</h3>
+              <p class="cap-card-desc">Read front and rear ultrasonic parking sensor proximity zones, system active or error status, and factory parking camera view state on equipped trims.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body">Opt-in <code>GUEST_CAP_EXTENDED_TELEMETRY</code> (<code>1 &lt;&lt; 2</code>): <code>EvtParkingSensors</code> (<code>0x001C</code>, 16 B) decodes <code>0x0114</code> 6-zone sonar normalized to <code>[front_l, front_c, front_r, rear_l, rear_c, rear_r]</code> (<code>0..=7</code>) + <code>0x0102</code> (<code>p[7]</code> <code>view_system_status</code>, <code>p[9]</code> <code>camera_view_status</code>) with explicit <code>valid_mask</code> (<code>PARKING_VALID_SONAR_0114</code>, <code>PARKING_VALID_VIEW_0102</code>).</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.14 (0x001C) in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings yaw rate, g-forces &amp; brake pressure simulator only simulator only read factory-calibrated yaw rate, longitudinal and lateral acceleration, and hydraulic brake line pressure at up to 20 hz for performance gauges, g-meters, and drive logging. opt-in `guest_cap_extended_telemetry` (`1 &lt;&lt; 2`): `evtvehicledynamics` (`0x001d`, 24 b, rate-limited `&lt;= 20 hz`) decodes car-observed vip `0x0116` (yaw sum/count, longitudinal accel, brake line pressure) and `0x0169` (`0xd902` lateral accel), exposing both raw counts/qf and exact factory-calibrated `i16` values (`i16::min` = invalid/sna). car → os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
+                <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
+              </div>
+              <h3 class="cap-card-title">Yaw rate, G-forces &amp; brake pressure</h3>
+              <p class="cap-card-desc">Read factory-calibrated yaw rate, longitudinal and lateral acceleration, and hydraulic brake line pressure at up to 20 Hz for performance gauges, G-meters, and drive logging.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body">Opt-in <code>GUEST_CAP_EXTENDED_TELEMETRY</code> (<code>1 &lt;&lt; 2</code>): <code>EvtVehicleDynamics</code> (<code>0x001D</code>, 24 B, rate-limited <code>&lt;= 20 Hz</code>) decodes car-observed VIP <code>0x0116</code> (yaw sum/count, longitudinal accel, brake line pressure) and <code>0x0169</code> (<code>0xD902</code> lateral accel), exposing both raw counts/QF and exact factory-calibrated <code>i16</code> values (<code>i16::MIN</code> = invalid/SNA).</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.14 (0x001D) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="car data &amp; settings clock, gps time &amp; gnss fix simulator only simulator only receive normalized gps fixes, bounded nmea sentences, and separate time readings from gps, the hardware clock, and the car—and set the linux system clock directly as root. legacy teseo ii uart3 wiring is active; live sky-antenna fix, wcp u-blox strap support, and rtc retention await car confirmation. normalized `evttimeobservation` (`0x0014`) + `evtgnssfix` (`0x0017`, 48 b + opt `tlv_nmea_sentence` `0x0019`) from `/dev/ttymxc2` (`&amp;uart3`, `115200 8n1`) + `config_rtc_drv_snvs=y` + opt-in `evtvehicleclock` (`0x0025`, 16 b, `guest_cap_extended_telemetry`) exposing bcm `0x0123 0xc000` `globalrealtime` (`0.1 s/lsb` deciseconds) + `pwmdeextern_d_actl` and `0x0123 0xbf00` `ig_ontimer` (`1 s/lsb`) with optional guest-side `globalrealtimeanchor` offline utc reconstruction (gen-1 has no cluster wall-clock protocol). note (`docs/board_bus_map.md` §2): wcp u-blox `neo-m8l` boards (`gpio-115`/`135` straps) swap `gpio-83`/`gpio-161` vs st teseo ii and attach ddc port 0 to vip i2c `0x42` (`0x005b`/`0x005a`). car → os">
@@ -3299,17 +3344,17 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="cap-subgroup" data-cap-subgroup="stock-gap">
           <h3 class="cap-subhead">Known in Mazda&rsquo;s factory software &mdash; still decoding</h3>
           <div class="cap-grid">
-            <article class="cap-card" data-status="stock-gap" data-search="still decoding &amp; limits parking sonar, imu &amp; capabilities known in stock, not yet decoded still decoding factory-calibrated yaw rate, acceleration, brake line pressure, six-zone parking sonar, forward laser target range, and full as-built vehicle capabilities are wire-documented and queued for future ipc promotion. keyless (`0x0019`), body/lighting/wipers (`0x001a`), and safety/bsm/tpms (`0x001b`) are promoted in `protocol_v1 §6.13`. remaining car-mapped atlas groups in `vip_catalog.rs` (`310` entries, `0` unknown ids) — 6-zone psm (`0x0114`), calibrated imu yaw/accel/brake (`0x0116`/`0x0169`), scbs nir laser (`0x010b`), and 19-block gcc capabilities (`0x0123`) — remain queued for additive promotion (`#8`). car → os">
+            <article class="cap-card" data-status="stock-gap" data-search="still decoding &amp; limits forward laser range &amp; niche frames known in stock, not yet decoded still decoding short-range forward city-safety laser target distance and closing rate, plus niche diagnostic and regional bus frames, are wire-documented in the atlas and queued for future ipc promotion. vehicle capabilities (`0x0018`), keyless (`0x0019`), body/lighting/wipers (`0x001a`), safety/bsm/tpms (`0x001b`), 6-zone parking sonar (`0x001c`), and calibrated imu/brake dynamics (`0x001d`) are promoted in `protocol_v1 §6.13–§6.14`. remaining car-mapped atlas entries in `vip_catalog.rs` (`310` entries, `0` unknown ids) — such as scbs nir laser target range (`0x010b`) and traffic sign recognition (`0x014f`) — remain queued (`#8`). car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-gap" title="Known in stock, not yet decoded"><span class="cap-dot" aria-hidden="true"></span>Still decoding</span>
                 <span class="cap-dir-chip" title="Read live from the car">Car → OS</span>
               </div>
-              <h3 class="cap-card-title">Parking sonar, IMU &amp; capabilities</h3>
-              <p class="cap-card-desc">Factory-calibrated yaw rate, acceleration, brake line pressure, six-zone parking sonar, forward laser target range, and full as-built vehicle capabilities are wire-documented and queued for future IPC promotion.</p>
+              <h3 class="cap-card-title">Forward laser range &amp; niche frames</h3>
+              <p class="cap-card-desc">Short-range forward city-safety laser target distance and closing rate, plus niche diagnostic and regional bus frames, are wire-documented in the atlas and queued for future IPC promotion.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Keyless (<code>0x0019</code>), body/lighting/wipers (<code>0x001A</code>), and safety/BSM/TPMS (<code>0x001B</code>) are promoted in <code>PROTOCOL_V1 §6.13</code>. Remaining car-mapped atlas groups in <code>vip_catalog.rs</code> (<code>310</code> entries, <code>0</code> unknown IDs) — 6-zone PSM (<code>0x0114</code>), calibrated IMU yaw/accel/brake (<code>0x0116</code>/<code>0x0169</code>), SCBS NIR laser (<code>0x010B</code>), and 19-block GCC capabilities (<code>0x0123</code>) — remain queued for additive promotion (<code>#8</code>).</p>
+                  <p class="cap-tech-body">Vehicle capabilities (<code>0x0018</code>), keyless (<code>0x0019</code>), body/lighting/wipers (<code>0x001A</code>), safety/BSM/TPMS (<code>0x001B</code>), 6-zone parking sonar (<code>0x001C</code>), and calibrated IMU/brake dynamics (<code>0x001D</code>) are promoted in <code>PROTOCOL_V1 §6.13–§6.14</code>. Remaining car-mapped atlas entries in <code>vip_catalog.rs</code> (<code>310</code> entries, <code>0</code> unknown IDs) — such as SCBS NIR laser target range (<code>0x010B</code>) and Traffic Sign Recognition (<code>0x014F</code>) — remain queued (<code>#8</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="https://github.com/aeharding/mzd-kit/issues/8" target="_blank" rel="noopener" title="Issue #8">Track #8 &rarr;</a>
               </div>
@@ -4237,9 +4282,12 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0015</td><td><code>EvtUsbBundleReady</code> (<code>16 B</code> + TLVs) &mdash; verified removable USB OS bundle insert/remove notification</td></tr>
                 <tr><td class="num">0x0016</td><td><code>EvtPowertrain</code> (<code>32 B</code>) &mdash; merged powertrain, coolant, ambient, fuel, odometer &amp; EPAS telemetry</td></tr>
                 <tr><td class="num">0x0017</td><td><code>EvtGnssFix</code> (<code>48 B</code> + TLVs) &mdash; normalized onboard GNSS fix + bounded verified NMEA TLVs</td></tr>
+                <tr><td class="num">0x0018</td><td><code>EvtVehicleCapabilities</code> (<code>32 B</code>) &mdash; opt-in Mazda as-built trim, hardware config &amp; equipment flags</td></tr>
                 <tr><td class="num">0x0019</td><td><code>EvtKeylessAndDriver</code> (<code>20 B</code>) &mdash; opt-in SmartKey status, fob alerts &amp; Eng_StartKey driver ID</td></tr>
                 <tr><td class="num">0x001A</td><td><code>EvtBodyLightingWipers</code> (<code>24 B</code>) &mdash; opt-in 4 cabin doors, exterior lamps, turn/hazard &amp; wipers</td></tr>
                 <tr><td class="num">0x001B</td><td><code>EvtSafetyAndAdas</code> (<code>32 B</code>) &mdash; opt-in seatbelts, airbags, BSM/RCTA, indirect TPMS &amp; ADAS</td></tr>
+                <tr><td class="num">0x001C</td><td><code>EvtParkingSensors</code> (<code>16 B</code>) &mdash; opt-in 6-zone parking sonar &amp; camera view status</td></tr>
+                <tr><td class="num">0x001D</td><td><code>EvtVehicleDynamics</code> (<code>24 B</code>) &mdash; opt-in &lt;= 20 Hz calibrated yaw rate, G-forces &amp; brake pressure</td></tr>
                 <tr><td class="num">0x001E</td><td><code>EvtEnergyEconomy</code> (<code>48 B</code>) &mdash; opt-in i-ELOOP, fuel economy, i-stop &amp; cylinder telemetry</td></tr>
                 <tr><td class="num">0x0021</td><td><code>EvtMaintenance</code> (<code>24 B</code>) &mdash; opt-in oil life %, oil level, wrench &amp; engine config</td></tr>
                 <tr><td class="num">0x0025</td><td><code>EvtVehicleClock</code> (<code>16 B</code>) &mdash; opt-in BCM GlobalRealTime clock, IG-on timer &amp; power mode</td></tr>

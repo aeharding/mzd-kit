@@ -4,8 +4,9 @@
 
 use mzd_protocol::{
     AudioEqParam, BodyLightingWipersEvent, CarKey, IgnitionState, KeylessDriverEvent,
-    MaintenanceAction, MzdInputEvent, PowertrainTelemetry, RadioBand, SafetyAdasEvent,
-    TimeObservation, VehicleClockEvent, VehicleGear,
+    MaintenanceAction, MzdInputEvent, ParkingSensorsEvent, PowertrainTelemetry, RadioBand,
+    SafetyAdasEvent, TimeObservation, VehicleCapabilitiesEvent, VehicleClockEvent,
+    VehicleDynamicsEvent, VehicleGear,
 };
 
 /// Decoded external-amp status frame (`0x019b` `AMP_Status_2` on Mazda Gen-1 Bose).
@@ -533,6 +534,17 @@ pub enum HwBusEvent {
     IcaType(u8),
     /// Normalized partial delta for `EvtVehicleClock` (`0x0025`: `0x0123 0xC000` / `0xBF00`).
     VehicleClockUpdate(VehicleClockEvent),
+    /// Normalized partial delta for `EvtVehicleCapabilities` (`0x0018`: `0x0123` / `0x0134` / `0x0101`).
+    VehicleCapabilitiesUpdate(VehicleCapabilitiesEvent),
+    /// Normalized partial delta for `EvtParkingSensors` (`0x001C`: `0x0114` / `0x0102`).
+    ParkingSensorsUpdate(ParkingSensorsEvent),
+    /// Normalized live IMU/brake update for `EvtVehicleDynamics` (`0x001D`: `0x0116` / `0x0169`).
+    /// `source_mask` identifies all sensors owned by this source frame so SNA drops clear stale
+    /// validity bits without disturbing sensors owned by sibling frames.
+    VehicleDynamicsUpdate {
+        delta: VehicleDynamicsEvent,
+        source_mask: u32,
+    },
     /// Vehicle customization / cluster-unit / HUD setting status observed from RBCM/SSU/HEC/FSC2/HUD.
     VehicleSettingsRx(VehicleSettingsBusDelta),
 }

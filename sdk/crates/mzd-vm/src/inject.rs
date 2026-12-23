@@ -11,23 +11,33 @@ use mzd_protocol::{
     BSM_RCTA_BSM_OFF, BSM_RCTA_OFF, BluetoothDevice, BodyLightingWipersEvent, CameraSignalState,
     CarKey, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY,
     DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER,
-    DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT, EEM_VALID_CLUSTER_AVG, EEM_VALID_DCDC,
-    EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS,
-    EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, EXT_LAMP_FRONT_FOG,
-    EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP, EnergyEconomyEvent,
-    HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient, HalCommand, HalFrame, IgnitionState,
-    InputPhase, KEY_FLAG_BATTERY_LOW, KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEYLESS_VALID_START_KEY,
-    KEYLESS_VALID_STATUS, KeylessDriverEvent, MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH,
-    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO,
-    MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN,
-    MAINT_VALID_OLS_VARIANT, MaintenanceEvent, MzdInputEvent, OCCUPANT_AIRBAG_WARN,
-    OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, PowertrainTelemetry, RadioBand,
-    ReverseSource, RotaryId, SAFETY_VALID_BSM, SAFETY_VALID_RCM, SAFETY_VALID_TPMS, STATE_SHM_FILE,
+    DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT, DYNAMICS_VALID_BRAKE_PRESSURE,
+    DYNAMICS_VALID_LAT_ACCEL, DYNAMICS_VALID_LONG_ACCEL, DYNAMICS_VALID_YAW, EEM_VALID_CLUSTER_AVG,
+    EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS,
+    EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS,
+    EXT_LAMP_FRONT_FOG, EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP,
+    EnergyEconomyEvent, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient, HalCommand, HalFrame,
+    IgnitionState, InputPhase, KEY_FLAG_BATTERY_LOW, KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND,
+    KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KeylessDriverEvent, MAINT_VALID_FUEL_TYPE,
+    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+    MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
+    MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT, MaintenanceEvent, MzdInputEvent,
+    OCCUPANT_AIRBAG_WARN, OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, PARKING_STATUS_ACTIVE,
+    PARKING_STATUS_DISP_REQ, PARKING_STATUS_ERROR, PARKING_VALID_SONAR_0114,
+    PARKING_VALID_VIEW_0102, ParkingSensorsEvent, PowertrainTelemetry, RadioBand, ReverseSource,
+    RotaryId, SAFETY_VALID_BSM, SAFETY_VALID_RCM, SAFETY_VALID_TPMS, STATE_SHM_FILE,
     SafetyAdasEvent, SimInject, StateShmReader, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT,
-    TURN_HAZARD_RIGHT, TimeObservation, TimeSource, UsbBundleInfo, VEHICLE_CLOCK_FLAG_HAS_GRT,
-    VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEHICLE_CLOCK_GRT_SNA,
-    VEHICLE_CLOCK_IG_TIMER_SNA, VEHICLE_CLOCK_POWER_MODE_SNA, VehicleClockEvent, VehicleGear,
-    VideoStandard, endpoint_path,
+    TURN_HAZARD_RIGHT, TimeObservation, TimeSource, UsbBundleInfo, VEH_CAP_BLK_BF01,
+    VEH_CAP_BLK_BF04, VEH_CAP_BLK_BF05, VEH_CAP_BLK_BF06, VEH_CAP_BLK_BF07, VEH_CAP_BLK_BF10,
+    VEH_CAP_BLK_BF11_P1, VEH_CAP_BLK_BF11_P2, VEH_CAP_BLK_C103, VEH_CAP_BLK_C104,
+    VEH_CAP_BLK_HEC_0134, VEH_CAP_BLK_WIPER_0101, VEH_CAP_FEAT_AA_OEM, VEH_CAP_FEAT_AUTO_LIGHT_OFF,
+    VEH_CAP_FEAT_BISG, VEH_CAP_FEAT_BOSE, VEH_CAP_FEAT_BSM, VEH_CAP_FEAT_CARPLAY_OEM,
+    VEH_CAP_FEAT_DRIVER_ID_UI, VEH_CAP_FEAT_FSC_LKA, VEH_CAP_FEAT_HUD_ACTIVE, VEH_CAP_FEAT_IELOOP,
+    VEH_CAP_FEAT_LHD, VEH_CAP_FEAT_MRCC_PCS, VEH_CAP_FEAT_PSM, VEH_CAP_FEAT_REAR_WIDE_VIEW,
+    VEH_CAP_FEAT_TOP_VIEW, VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+    VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEHICLE_CLOCK_GRT_SNA, VEHICLE_CLOCK_IG_TIMER_SNA,
+    VEHICLE_CLOCK_POWER_MODE_SNA, VehicleCapabilitiesEvent, VehicleClockEvent,
+    VehicleDynamicsEvent, VehicleGear, VideoStandard, endpoint_path,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -155,6 +165,21 @@ pub const SCRIPT_COMMANDS: &[ScriptCommandDoc] = &[
         command: "safety",
         syntax: "safety [--belt-drv|--belt-psngr|--airbag-warn|--bsm-off|--rcta-off|--tpms-buzz on|off] [--bsm-left N] [--bsm-right N] [--bsm-status N] [--rcta-status N] [--tpms-lamp N] [--tpms-disp N] [--reset]",
         summary: "Merge per VIP source group (0x010D RCM / 0x0110 BSM+RCTA / 0x0120 TPMS; or --reset) EvtSafetyAndAdas fields — pass co-grouped flags in one command",
+    },
+    ScriptCommandDoc {
+        command: "capabilities",
+        syntax: "capabilities [--bose|--bsm|--ieloop|--bisg|--hud-active|--psm|--mrcc|--fsc-lka|--auto-light-off|--carplay-oem|--aa-oem|--top-view|--rear-wide|--driver-id-ui|--lhd on|off] [--hud-type N] [--tire-mm N] [--brand N] [--vehicle-type N] [--body-style N] [--fuel-cap N] [--gearbox N] [--dest N] [--drive N] [--reset]",
+        summary: "Merge per GCC/HEC block (0x0123 / 0x0134 / 0x0101; or --reset) EvtVehicleCapabilities (0x0018) fields",
+    },
+    ScriptCommandDoc {
+        command: "parking",
+        syntax: "parking [--active|--error|--disp-req on|off] [--sys-var N] [--zones FL,FC,FR,RL,RC,RR] [--cam-view N] [--view-sys N] [--reset]",
+        summary: "Merge per source group (0x0114 sonar / 0x0102 view; or --reset) EvtParkingSensors (0x001C) fields",
+    },
+    ScriptCommandDoc {
+        command: "dynamics",
+        syntax: "dynamics [--yaw DEG_S] [--long-accel M_S2] [--lat-accel M_S2] [--brake-kpa KPA] [--reset]",
+        summary: "Merge calibrated IMU/brake EvtVehicleDynamics (0x001D) sensors (or --reset)",
     },
     ScriptCommandDoc {
         command: "bt-ssp",
@@ -1554,6 +1579,467 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                 Ok(SimAction::Inject(SimInject::VehicleClock(vc)))
             }
         }
+        "capabilities" | "caps" => {
+            let mut c = VehicleCapabilitiesEvent::default();
+            let mut reset = false;
+            let mut i = 1usize;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--reset" => reset = true,
+                    "--bose" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--bose")? {
+                            c.feature_flags |= VEH_CAP_FEAT_BOSE;
+                            c.amp_type = 2;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_BOSE;
+                            c.amp_type = 0;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF10;
+                    }
+                    "--ieloop" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--ieloop")? {
+                            c.feature_flags |= VEH_CAP_FEAT_IELOOP;
+                            c.regen_type = 2;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_IELOOP;
+                            c.regen_type = 0;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF10;
+                    }
+                    "--bisg" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--bisg")? {
+                            c.feature_flags |= VEH_CAP_FEAT_BISG;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_BISG;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF10;
+                    }
+                    "--bsm" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--bsm")? {
+                            c.feature_flags |= VEH_CAP_FEAT_BSM;
+                            c.bsm_type = 2;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_BSM;
+                            c.bsm_type = 0;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF07;
+                    }
+                    "--psm" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--psm")? {
+                            c.feature_flags |= VEH_CAP_FEAT_PSM;
+                            c.psm_type = 1;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_PSM;
+                            c.psm_type = 0;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF04;
+                    }
+                    "--mrcc" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--mrcc")? {
+                            c.feature_flags |= VEH_CAP_FEAT_MRCC_PCS;
+                            c.pcs_mrcc_type = 7;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_MRCC_PCS;
+                            c.pcs_mrcc_type = 0;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF05;
+                    }
+                    "--fsc-lka" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--fsc-lka")? {
+                            c.feature_flags |= VEH_CAP_FEAT_FSC_LKA;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_FSC_LKA;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF06;
+                    }
+                    "--hud-active" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--hud-active")? {
+                            c.feature_flags |= VEH_CAP_FEAT_HUD_ACTIVE;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_HUD_ACTIVE;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_HEC_0134;
+                    }
+                    "--hud-type" => {
+                        i += 1;
+                        c.hud_type = tokens
+                            .get(i)
+                            .ok_or_else(|| "--hud-type requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --hud-type".to_string())?;
+                        c.observed_blocks_mask |= VEH_CAP_BLK_HEC_0134;
+                    }
+                    "--auto-light-off" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--auto-light-off")? {
+                            c.feature_flags |= VEH_CAP_FEAT_AUTO_LIGHT_OFF;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_AUTO_LIGHT_OFF;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_WIPER_0101;
+                    }
+                    "--carplay-oem" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--carplay-oem")? {
+                            c.feature_flags |= VEH_CAP_FEAT_CARPLAY_OEM;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_CARPLAY_OEM;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF11_P1;
+                    }
+                    "--top-view" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--top-view")? {
+                            c.feature_flags |= VEH_CAP_FEAT_TOP_VIEW;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_TOP_VIEW;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF11_P1;
+                    }
+                    "--rear-wide" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--rear-wide")? {
+                            c.feature_flags |= VEH_CAP_FEAT_REAR_WIDE_VIEW;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_REAR_WIDE_VIEW;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF11_P1;
+                    }
+                    "--driver-id-ui" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--driver-id-ui")? {
+                            c.feature_flags |= VEH_CAP_FEAT_DRIVER_ID_UI;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_DRIVER_ID_UI;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF11_P1;
+                    }
+                    "--aa-oem" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--aa-oem")? {
+                            c.feature_flags |= VEH_CAP_FEAT_AA_OEM;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_AA_OEM;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF11_P2;
+                    }
+                    "--lhd" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--lhd")? {
+                            c.feature_flags |= VEH_CAP_FEAT_LHD;
+                        } else {
+                            c.feature_flags &= !VEH_CAP_FEAT_LHD;
+                        }
+                        c.observed_blocks_mask |= VEH_CAP_BLK_C103;
+                    }
+                    "--brand" => {
+                        i += 1;
+                        c.brand = tokens
+                            .get(i)
+                            .ok_or_else(|| "--brand requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --brand".to_string())?;
+                        c.observed_blocks_mask |= VEH_CAP_BLK_C103;
+                    }
+                    "--vehicle-type" => {
+                        i += 1;
+                        c.vehicle_type = tokens
+                            .get(i)
+                            .ok_or_else(|| "--vehicle-type requires u16".to_string())?
+                            .parse::<u16>()
+                            .map_err(|_| "invalid --vehicle-type".to_string())?;
+                        c.observed_blocks_mask |= VEH_CAP_BLK_C103;
+                    }
+                    "--body-style" => {
+                        i += 1;
+                        c.body_style = tokens
+                            .get(i)
+                            .ok_or_else(|| "--body-style requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --body-style".to_string())?;
+                        c.observed_blocks_mask |= VEH_CAP_BLK_C103;
+                    }
+                    "--fuel-cap" => {
+                        i += 1;
+                        c.fuel_capability = tokens
+                            .get(i)
+                            .ok_or_else(|| "--fuel-cap requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --fuel-cap".to_string())?;
+                        c.observed_blocks_mask |= VEH_CAP_BLK_C103;
+                    }
+                    "--gearbox" => {
+                        i += 1;
+                        c.gearbox_type = tokens
+                            .get(i)
+                            .ok_or_else(|| "--gearbox requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --gearbox".to_string())?;
+                        c.observed_blocks_mask |= VEH_CAP_BLK_C103;
+                    }
+                    "--tire-mm" => {
+                        i += 1;
+                        let mm = tokens
+                            .get(i)
+                            .ok_or_else(|| "--tire-mm requires u16 (1..=65534)".to_string())?
+                            .parse::<u16>()
+                            .map_err(|_| "invalid --tire-mm".to_string())?;
+                        if mm == 0 || mm == u16::MAX {
+                            return Err("--tire-mm must be in 1..=65534 (0/65535 SNA)".to_string());
+                        }
+                        c.tire_circumference_mm = mm;
+                        c.observed_blocks_mask |= VEH_CAP_BLK_C104;
+                    }
+                    "--dest" => {
+                        i += 1;
+                        c.destination_region = tokens
+                            .get(i)
+                            .ok_or_else(|| "--dest requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --dest".to_string())?;
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF01;
+                    }
+                    "--drive" => {
+                        i += 1;
+                        c.drive_type = tokens
+                            .get(i)
+                            .ok_or_else(|| "--drive requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --drive".to_string())?;
+                        c.observed_blocks_mask |= VEH_CAP_BLK_BF01;
+                    }
+                    other => return Err(format!("unknown capabilities option '{other}'")),
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::VehicleCapabilities(
+                    VehicleCapabilitiesEvent::default(),
+                )))
+            } else if c.is_empty() {
+                Err(
+                    "capabilities requires at least one flag (e.g. --bose, --bsm, --tire-mm, --reset)"
+                        .to_string(),
+                )
+            } else {
+                Ok(SimAction::Inject(SimInject::VehicleCapabilities(c)))
+            }
+        }
+        "parking" | "sonar" => {
+            let mut p = ParkingSensorsEvent::default();
+            let mut reset = false;
+            let mut i = 1usize;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--reset" => reset = true,
+                    "--active" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--active")? {
+                            p.status_flags |= PARKING_STATUS_ACTIVE;
+                        } else {
+                            p.status_flags &= !PARKING_STATUS_ACTIVE;
+                        }
+                        p.valid_mask |= PARKING_VALID_SONAR_0114;
+                    }
+                    "--error" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--error")? {
+                            p.status_flags |= PARKING_STATUS_ERROR;
+                        } else {
+                            p.status_flags &= !PARKING_STATUS_ERROR;
+                        }
+                        p.valid_mask |= PARKING_VALID_SONAR_0114;
+                    }
+                    "--disp-req" => {
+                        i += 1;
+                        if parse_on_off(tokens.get(i).copied(), "--disp-req")? {
+                            p.status_flags |= PARKING_STATUS_DISP_REQ;
+                        } else {
+                            p.status_flags &= !PARKING_STATUS_DISP_REQ;
+                        }
+                        p.valid_mask |= PARKING_VALID_SONAR_0114;
+                    }
+                    "--sys-var" => {
+                        i += 1;
+                        p.sys_variation = tokens
+                            .get(i)
+                            .ok_or_else(|| "--sys-var requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --sys-var".to_string())?;
+                        p.valid_mask |= PARKING_VALID_SONAR_0114;
+                    }
+                    "--zones" => {
+                        i += 1;
+                        let raw = tokens.get(i).ok_or_else(|| {
+                            "--zones requires FL,FC,FR,RL,RC,RR (0..=7)".to_string()
+                        })?;
+                        let parts: Vec<&str> = raw.split(',').collect();
+                        if parts.len() != 6 {
+                            return Err(format!(
+                                "--zones requires 6 comma-separated values FL,FC,FR,RL,RC,RR (got {})",
+                                parts.len()
+                            ));
+                        }
+                        for (idx, part) in parts.iter().enumerate() {
+                            let v = part
+                                .trim()
+                                .parse::<u8>()
+                                .map_err(|_| format!("invalid --zones element '{part}'"))?;
+                            if v > 7 {
+                                return Err(format!("--zones level out of range (0..=7): {v}"));
+                            }
+                            p.zones[idx] = v;
+                        }
+                        p.valid_mask |= PARKING_VALID_SONAR_0114;
+                    }
+                    "--cam-view" => {
+                        i += 1;
+                        p.camera_view_status = tokens
+                            .get(i)
+                            .ok_or_else(|| "--cam-view requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --cam-view".to_string())?;
+                        p.valid_mask |= PARKING_VALID_VIEW_0102;
+                    }
+                    "--view-sys" => {
+                        i += 1;
+                        p.view_system_status = tokens
+                            .get(i)
+                            .ok_or_else(|| "--view-sys requires u8".to_string())?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid --view-sys".to_string())?;
+                        p.valid_mask |= PARKING_VALID_VIEW_0102;
+                    }
+                    other => return Err(format!("unknown parking option '{other}'")),
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::ParkingSensors(
+                    ParkingSensorsEvent::default(),
+                )))
+            } else if p.is_empty() {
+                Err(
+                    "parking requires at least one flag (e.g. --active, --zones, --cam-view, --reset)"
+                        .to_string(),
+                )
+            } else {
+                Ok(SimAction::Inject(SimInject::ParkingSensors(p)))
+            }
+        }
+        "dynamics" | "imu" => {
+            let mut d = VehicleDynamicsEvent::default();
+            let mut reset = false;
+            let mut i = 1usize;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--reset" => reset = true,
+                    "--yaw" => {
+                        i += 1;
+                        let deg_s = tokens
+                            .get(i)
+                            .ok_or_else(|| "--yaw requires deg/s (-77.0..=77.0)".to_string())?
+                            .parse::<f64>()
+                            .map_err(|_| "invalid --yaw".to_string())?;
+                        if !deg_s.is_finite() || !(-77.0..=77.0).contains(&deg_s) {
+                            return Err(format!(
+                                "--yaw out of range (-77.0..=77.0 deg/s): {deg_s}"
+                            ));
+                        }
+                        let yaw_x10 = (deg_s * 10.0).round() as i16;
+                        let cnt: u8 = 5;
+                        let sum_raw = ((deg_s * 26.5 + 2047.0) * f64::from(cnt))
+                            .round()
+                            .clamp(0.0, 20_465.0) as u16;
+                        d.yaw_sample_count = cnt;
+                        d.yaw_rate_sum_raw = sum_raw;
+                        d.yaw_rate_deg_s_x10 = yaw_x10;
+                        d.valid_mask |= DYNAMICS_VALID_YAW;
+                    }
+                    "--long-accel" => {
+                        i += 1;
+                        let m_s2 = tokens
+                            .get(i)
+                            .ok_or_else(|| {
+                                "--long-accel requires m/s^2 (-40.0..=41.91)".to_string()
+                            })?
+                            .parse::<f64>()
+                            .map_err(|_| "invalid --long-accel".to_string())?;
+                        if !m_s2.is_finite() || !(-40.0..=41.91).contains(&m_s2) {
+                            return Err(format!(
+                                "--long-accel out of range (-40.0..=41.91 m/s^2): {m_s2}"
+                            ));
+                        }
+                        let cm_s2 = (m_s2 * 100.0).round() as i16;
+                        d.long_accel_qf = 3;
+                        d.long_accel_raw = (i32::from(cm_s2) + 4000) as u16;
+                        d.long_accel_cm_s2 = cm_s2;
+                        d.valid_mask |= DYNAMICS_VALID_LONG_ACCEL;
+                    }
+                    "--lat-accel" => {
+                        i += 1;
+                        let m_s2 = tokens
+                            .get(i)
+                            .ok_or_else(|| {
+                                "--lat-accel requires m/s^2 (-40.0..=41.91)".to_string()
+                            })?
+                            .parse::<f64>()
+                            .map_err(|_| "invalid --lat-accel".to_string())?;
+                        if !m_s2.is_finite() || !(-40.0..=41.91).contains(&m_s2) {
+                            return Err(format!(
+                                "--lat-accel out of range (-40.0..=41.91 m/s^2): {m_s2}"
+                            ));
+                        }
+                        let cm_s2 = (m_s2 * 100.0).round() as i16;
+                        d.lat_accel_qf = 3;
+                        d.lat_accel_raw = (i32::from(cm_s2) + 4000) as u16;
+                        d.lat_accel_cm_s2 = cm_s2;
+                        d.valid_mask |= DYNAMICS_VALID_LAT_ACCEL;
+                    }
+                    "--brake-kpa" => {
+                        i += 1;
+                        let kpa = tokens
+                            .get(i)
+                            .ok_or_else(|| "--brake-kpa requires kPa (-5000..=19969)".to_string())?
+                            .parse::<i16>()
+                            .map_err(|_| "invalid --brake-kpa".to_string())?;
+                        if !(-5_000..=19_969).contains(&kpa) {
+                            return Err(format!(
+                                "--brake-kpa out of range (-5000..=19969 kPa): {kpa}"
+                            ));
+                        }
+                        let raw = (((i64::from(kpa) + 5_000) * 1_000 + 16_384) / 32_768)
+                            .clamp(0, 762) as u16;
+                        d.brake_pressure_qf = 3;
+                        d.brake_pressure_raw = raw;
+                        d.brake_pressure_kpa = kpa;
+                        d.valid_mask |= DYNAMICS_VALID_BRAKE_PRESSURE;
+                    }
+                    other => return Err(format!("unknown dynamics option '{other}'")),
+                }
+                i += 1;
+            }
+            if reset {
+                Ok(SimAction::Inject(SimInject::VehicleDynamics(
+                    VehicleDynamicsEvent::default(),
+                )))
+            } else if !d.has_any_valid_sensor() {
+                Err(
+                    "dynamics requires at least one flag (e.g. --yaw, --long-accel, --lat-accel, --brake-kpa, --reset)"
+                        .to_string(),
+                )
+            } else {
+                Ok(SimAction::Inject(SimInject::VehicleDynamics(d)))
+            }
+        }
         "bt-ssp" | "bt_ssp" => {
             let Some(&first) = tokens.get(1) else {
                 return Err("usage: bt-ssp <clear | <address> <passkey> [name...]>".to_string());
@@ -2523,6 +3009,118 @@ mod tests {
         assert!(parse_command(&["vehicle-clock", "--ig-timer", "65535"]).is_err());
         assert!(parse_command(&["vehicle-clock", "--power-mode", "255"]).is_err());
         assert!(parse_command(&["vehicle-clock", "--mono-ms", "1000"]).is_err());
+
+        // Verify capabilities, parking, and dynamics DSL commands & validation.
+        match parse_command(&[
+            "capabilities",
+            "--bose",
+            "on",
+            "--bsm",
+            "on",
+            "--ieloop",
+            "on",
+            "--hud-active",
+            "on",
+            "--hud-type",
+            "1",
+            "--lhd",
+            "on",
+            "--tire-mm",
+            "1981",
+            "--dest",
+            "2",
+            "--drive",
+            "1",
+        ])
+        .expect("parse capabilities")
+        {
+            SimAction::Inject(SimInject::VehicleCapabilities(c)) => {
+                assert_eq!(c.has_bose_amp(), Some(true));
+                assert_eq!(c.has_bsm(), Some(true));
+                assert_eq!(c.has_ieloop(), Some(true));
+                assert_eq!(c.has_hud_active(), Some(true));
+                assert_eq!(c.hud_type, 1);
+                assert_eq!(c.is_lhd(), Some(true));
+                assert_eq!(c.tire_circumference_mm(), Some(1981));
+                assert_eq!(c.destination_region, 2);
+                assert_eq!(c.drive_type, 1);
+            }
+            other => panic!("unexpected capabilities action: {other:?}"),
+        }
+        assert!(parse_command(&["capabilities", "--tire-mm", "0"]).is_err());
+        assert!(parse_command(&["capabilities", "--tire-mm", "65535"]).is_err());
+        assert_eq!(
+            parse_command(&["capabilities", "--reset"]).unwrap(),
+            SimAction::Inject(SimInject::VehicleCapabilities(
+                VehicleCapabilitiesEvent::default()
+            ))
+        );
+
+        match parse_command(&[
+            "parking",
+            "--active",
+            "on",
+            "--disp-req",
+            "on",
+            "--sys-var",
+            "2",
+            "--zones",
+            "1,2,3,4,5,6",
+            "--cam-view",
+            "5",
+            "--view-sys",
+            "4",
+        ])
+        .expect("parse parking")
+        {
+            SimAction::Inject(SimInject::ParkingSensors(p)) => {
+                assert!(p.is_active());
+                assert!(p.is_display_requested());
+                assert_eq!(p.sys_variation, 2);
+                assert_eq!(p.zones, [1, 2, 3, 4, 5, 6]);
+                assert_eq!(p.camera_view_status, 5);
+                assert_eq!(p.view_system_status, 4);
+            }
+            other => panic!("unexpected parking action: {other:?}"),
+        }
+        assert!(parse_command(&["parking", "--zones", "1,2,3"]).is_err());
+        assert!(parse_command(&["parking", "--zones", "1,2,3,4,5,8"]).is_err());
+        assert_eq!(
+            parse_command(&["parking", "--reset"]).unwrap(),
+            SimAction::Inject(SimInject::ParkingSensors(ParkingSensorsEvent::default()))
+        );
+
+        match parse_command(&[
+            "dynamics",
+            "--yaw",
+            "-0.6",
+            "--long-accel",
+            "-0.45",
+            "--lat-accel",
+            "1.25",
+            "--brake-kpa",
+            "1500",
+        ])
+        .expect("parse dynamics")
+        {
+            SimAction::Inject(SimInject::VehicleDynamics(d)) => {
+                assert_eq!(d.yaw_rate_deg_s_x10(), Some(-6));
+                assert_eq!(d.long_accel_cm_s2(), Some(-45));
+                assert_eq!(d.lat_accel_cm_s2(), Some(125));
+                assert_eq!(d.brake_pressure_kpa(), Some(1500));
+                assert_eq!(d.long_accel_qf, 3);
+                assert_eq!(d.lat_accel_qf, 3);
+                assert_eq!(d.brake_pressure_qf, 3);
+            }
+            other => panic!("unexpected dynamics action: {other:?}"),
+        }
+        assert!(parse_command(&["dynamics", "--yaw", "99.0"]).is_err());
+        assert!(parse_command(&["dynamics", "--long-accel", "50.0"]).is_err());
+        assert!(parse_command(&["dynamics", "--brake-kpa", "25000"]).is_err());
+        assert_eq!(
+            parse_command(&["dynamics", "--reset"]).unwrap(),
+            SimAction::Inject(SimInject::VehicleDynamics(VehicleDynamicsEvent::default()))
+        );
 
         // Verify every command in SCRIPT_COMMANDS is recognized by parse_command (not unknown).
         for doc in SCRIPT_COMMANDS {
