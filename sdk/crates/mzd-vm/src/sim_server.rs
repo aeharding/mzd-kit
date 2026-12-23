@@ -307,6 +307,7 @@ struct ApiMockState {
     vehicle_warnings: VehicleWarningsEvent,
     vehicle_clock: VehicleClockEvent,
     hud_owner: Option<HudGuidanceSource>,
+    hud_nav_owner_client_id: Option<u64>,
     vehicle_settings: BTreeMap<VehicleSettingKey, VehicleSettingValue>,
     input_seq: u32,
 }
@@ -688,6 +689,7 @@ impl ApiMockState {
             vehicle_warnings: default_sim_vehicle_warnings(),
             vehicle_clock: default_sim_vehicle_clock(),
             hud_owner: None,
+            hud_nav_owner_client_id: None,
             vehicle_settings: default_sim_vehicle_settings(),
             input_seq: 0,
         }
@@ -1180,6 +1182,20 @@ impl ApiMockState {
         self.guest_last_heartbeat_ms = None;
         self.drm_yield_deadline_ms = None;
         self.boot_prompt_yield_deadline_ms = None;
+        self.release_hud_owner_for_safety(out);
+    }
+
+    fn release_hud_owner_for_safety(&mut self, out: &mut StepEvents) {
+        self.hud_owner = None;
+        self.hud_nav_owner_client_id = None;
+        if !self.hud_status.is_empty() {
+            let prev = self.hud_status;
+            self.hud_status.valid_mask |= HUD_VALID_OWNER;
+            self.hud_status.owner = HUD_OWNER_NONE;
+            if self.hud_status != prev {
+                out.broadcast.push(HalEvent::HudStatus(self.hud_status));
+            }
+        }
     }
 
     fn set_drm_mode(&mut self, mode: SimDrmMode, now_ms: u64, out: &mut StepEvents) {
@@ -1340,6 +1356,9 @@ impl ApiMockState {
         if self.backlight_scale_owner_id == Some(cid) {
             self.backlight_scale_pct = 100;
             self.backlight_scale_owner_id = None;
+        }
+        if self.hud_nav_owner_client_id == Some(cid) {
+            self.release_hud_owner_for_safety(&mut out);
         }
         if self.primary_guest_id == Some(cid) {
             self.evict_primary_guest("primary_guest_disconnected", now_ms, &mut out);
@@ -1739,6 +1758,9 @@ impl ApiMockState {
                     )
                 } else {
                     self.hud_owner = Some(source);
+                    if cid != 0 {
+                        self.hud_nav_owner_client_id = Some(cid);
+                    }
                     let prev = self.hud_status;
                     self.hud_status.valid_mask |= HUD_VALID_OWNER;
                     self.hud_status.owner = source as u8;
@@ -1781,6 +1803,7 @@ impl ApiMockState {
             HalCommand::ClearHud { source } => {
                 if self.hud_owner == Some(source) {
                     self.hud_owner = None;
+                    self.hud_nav_owner_client_id = None;
                     let prev = self.hud_status;
                     self.hud_status.valid_mask |= HUD_VALID_OWNER;
                     self.hud_status.owner = HUD_OWNER_NONE;
@@ -2208,6 +2231,9 @@ impl ApiMockState {
                     self.gear = self.prev_non_reverse_gear;
                 }
                 if now_rev != prev_rev {
+                    if now_rev {
+                        self.release_hud_owner_for_safety(out);
+                    }
                     self.log(
                         now_ms,
                         "reverse",
@@ -2243,6 +2269,7 @@ impl ApiMockState {
                     out.broadcast.push(self.lifecycle_event());
                 } else if self.is_reverse() {
                     // FMVSS 111: hold power while Reverse is active.
+                    self.release_hud_owner_for_safety(out);
                     self.quiescing = false;
                     self.power_hold_active = true;
                     self.power_phase = PowerPhase::PowerHold;
@@ -2250,6 +2277,7 @@ impl ApiMockState {
                     out.broadcast.push(self.lifecycle_event());
                 } else {
                     // Pure API-level mock: immediate normalized quiesce (no 6 s Mazda crank-sag delay).
+                    self.release_hud_owner_for_safety(out);
                     self.quiescing = true;
                     self.prewake_active = false;
                     self.power_phase = PowerPhase::Quiescing;
@@ -2568,6 +2596,7 @@ impl ApiMockState {
                 if ev.valid_mask == 0 {
                     self.hud_status = HudStatusEvent::default();
                     self.hud_owner = None;
+                    self.hud_nav_owner_client_id = None;
                 } else {
                     let mut probe = HudStatusEvent::default();
                     probe.merge_from(&ev);
@@ -2575,6 +2604,7 @@ impl ApiMockState {
                         self.hud_status.merge_from(&ev);
                         if (probe.valid_mask & HUD_VALID_OWNER) != 0 {
                             self.hud_owner = self.hud_status.guidance_owner();
+                            self.hud_nav_owner_client_id = None;
                         }
                         out.broadcast.push(HalEvent::HudStatus(self.hud_status));
                     }
@@ -4195,6 +4225,88 @@ mod tests {
             HalEvent::VehicleWarnings(w)
                 if w.has_warning(mzd_protocol::WARN_MIL) && w.is_coolant_cold() && !w.is_coolant_overheat()
         )));
+
+        // 5g. Safety clears (Reverse, ACC-off, and HUD owner disconnect) release hud_owner and
+        //     broadcast EvtHudStatus.owner = HUD_OWNER_NONE (matching mzdd-core contract).
+        let set_nav = |source: HudGuidanceSource| HalCommand::SetHudNav {
+            source,
+            maneuver: "Left".into(),
+            distance_m: 100,
+            road: None,
+            speed_limit_kph: None,
+        };
+        // Reverse entry clears owner
+        let (ack_nav1, _) = st.handle_command(set_nav(HudGuidanceSource::Carplay), 10, None, 79);
+        assert_eq!(ack_nav1.status, AckStatus::Ok);
+        assert_eq!(st.hud_owner, Some(HudGuidanceSource::Carplay));
+        let (_, rev_on) = st.handle_command(
+            HalCommand::SimInject(SimInject::Reverse {
+                engaged: true,
+                source: ReverseSource::Sim,
+            }),
+            2,
+            None,
+            79,
+        );
+        assert_eq!(st.hud_owner, None);
+        assert!(rev_on.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h) if h.owner == HUD_OWNER_NONE && h.guidance_owner().is_none()
+        )));
+        let _ = st.handle_command(
+            HalCommand::SimInject(SimInject::Reverse {
+                engaged: false,
+                source: ReverseSource::Sim,
+            }),
+            2,
+            None,
+            79,
+        );
+        // ACC-off clears owner
+        let (ack_nav2, _) = st.handle_command(set_nav(HudGuidanceSource::Guest), 10, None, 79);
+        assert_eq!(ack_nav2.status, AckStatus::Ok);
+        let (_, acc_off) = st.handle_command(
+            HalCommand::SimInject(SimInject::Acc {
+                on: false,
+                ignition: IgnitionState::Off,
+            }),
+            2,
+            None,
+            79,
+        );
+        assert_eq!(st.hud_owner, None);
+        assert!(acc_off.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h) if h.owner == HUD_OWNER_NONE
+        )));
+        let _ = st.handle_command(
+            HalCommand::SimInject(SimInject::Acc {
+                on: true,
+                ignition: IgnitionState::Run,
+            }),
+            2,
+            None,
+            79,
+        );
+        // Owner client disconnect releases owner so a new source is never wedged with InhibitedByTbtOwner
+        let (ack_nav3, _) = st.handle_command(set_nav(HudGuidanceSource::Carplay), 42, None, 79);
+        assert_eq!(ack_nav3.status, AckStatus::Ok);
+        let disc = st.on_peer_disconnected(42, 79);
+        assert_eq!(st.hud_owner, None);
+        assert!(disc.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h) if h.owner == HUD_OWNER_NONE
+        )));
+        let (ack_nav4, _) = st.handle_command(set_nav(HudGuidanceSource::Guest), 43, None, 79);
+        assert_eq!(ack_nav4.status, AckStatus::Ok);
+        let _ = st.handle_command(
+            HalCommand::ClearHud {
+                source: HudGuidanceSource::Guest,
+            },
+            43,
+            None,
+            79,
+        );
 
         // 6. --reset clears cached snapshots so subsequent opt-in CmdGuestReady omits them.
         for argv in [

@@ -31,7 +31,8 @@ use mzd_protocol::{
     BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS, BRIGHTNESS_STEP_MAX,
     BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
     DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, EXT_LAMP_REAR_FOG, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HUD_OWNER_NONE, HUD_TYPE_NONE,
+    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HUD_OWNER_NONE,
+    HUD_TYPE_COLOR_COMBINER, HUD_TYPE_J78_WINDSHIELD, HUD_TYPE_MONO_COMBINER, HUD_TYPE_NONE,
     HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE,
     INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
     SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, VEHICLE_CLOCK_FLAG_HAS_GRT,
@@ -366,6 +367,7 @@ pub struct MzdCoreEngine {
     last_vehicle_dynamics_emit_ms: Option<u64>,
     vehicle_dynamics_ever_valid_mask: u32,
     hud_status: HudStatusEvent,
+    hud_type_sim_override: Option<u8>,
     hud_tsr_mode: Option<u8>,
     hud_tsr_status: Option<u8>,
     vehicle_warnings: VehicleWarningsEvent,
@@ -559,6 +561,7 @@ impl MzdCoreEngine {
             last_vehicle_dynamics_emit_ms: None,
             vehicle_dynamics_ever_valid_mask: 0,
             hud_status,
+            hud_type_sim_override: None,
             hud_tsr_mode: None,
             hud_tsr_status: None,
             vehicle_warnings: VehicleWarningsEvent::default(),
@@ -715,7 +718,11 @@ impl MzdCoreEngine {
             ev.active = u8::from(act);
             has_any = true;
         }
-        if self.hud_equipped == Some(false) && self.hud_active != Some(true) {
+        if let Some(sim_t) = self.hud_type_sim_override {
+            ev.valid_mask |= HUD_VALID_TYPE;
+            ev.hud_type = sim_t;
+            has_any = true;
+        } else if self.hud_equipped == Some(false) && self.hud_active != Some(true) {
             ev.valid_mask |= HUD_VALID_TYPE;
             ev.hud_type = HUD_TYPE_NONE;
             has_any = true;
@@ -2772,6 +2779,9 @@ impl MzdCoreEngine {
                     }
                     if let Some(t) = *hud_type {
                         self.hud_type = Some(t);
+                    }
+                    if equipped.is_some() || hud_type.is_some() {
+                        self.hud_type_sim_override = None;
                     }
                     if let Some(v) = *version_status {
                         self.hud_version_status = Some(v);
@@ -4996,16 +5006,58 @@ impl MzdCoreEngine {
             SimInject::HudStatus(ev) => {
                 if ev.valid_mask == 0 {
                     self.hud_status = HudStatusEvent::default();
+                    self.hud_equipped = None;
+                    self.hud_active = None;
+                    self.hud_type = None;
+                    self.hud_type_sim_override = None;
                     self.hud_tsr_mode = None;
                     self.hud_tsr_status = None;
+                    self.oem.release_hud_owner();
+                    self.hud_nav_owner_client_id = None;
                 } else {
                     let mut probe = HudStatusEvent::default();
                     probe.merge_from(&ev);
                     if !probe.is_empty() {
                         self.hud_status.merge_from(&ev);
+                        if (probe.valid_mask & HUD_VALID_EQUIPPED) != 0 {
+                            let eq = probe.equipped != 0;
+                            self.hud_equipped = Some(eq);
+                            if eq {
+                                self.oem.policy.hud_support = CapabilitySupport::Verified;
+                                self.oem.policy.hud_live_tx = true;
+                            } else if !self.cfg.hud_live_tx_forced {
+                                self.oem.policy.hud_support = CapabilitySupport::Unsupported;
+                                self.oem.policy.hud_live_tx = false;
+                                if (probe.valid_mask & HUD_VALID_OWNER) == 0 {
+                                    self.oem.release_hud_owner();
+                                    self.hud_nav_owner_client_id = None;
+                                    if (self.hud_status.valid_mask & HUD_VALID_OWNER) != 0 {
+                                        self.hud_status.owner = HUD_OWNER_NONE;
+                                    }
+                                }
+                            }
+                        }
+                        if (probe.valid_mask & HUD_VALID_ACTIVE) != 0 {
+                            self.hud_active = Some(probe.active != 0);
+                        }
+                        if (probe.valid_mask & HUD_VALID_TYPE) != 0 {
+                            self.hud_type_sim_override = Some(probe.hud_type);
+                            self.hud_type = match probe.hud_type {
+                                HUD_TYPE_NONE => None,
+                                HUD_TYPE_MONO_COMBINER => Some(0),
+                                HUD_TYPE_COLOR_COMBINER => Some(1),
+                                HUD_TYPE_J78_WINDSHIELD => Some(2),
+                                _ => None,
+                            };
+                        }
                         if (probe.valid_mask & HUD_VALID_TSR) != 0 {
                             self.hud_tsr_mode = Some(probe.tsr_mode);
                             self.hud_tsr_status = Some(probe.tsr_status);
+                        }
+                        if (probe.valid_mask & HUD_VALID_OWNER) != 0 {
+                            self.oem
+                                .set_hud_owner_for_sim(self.hud_status.guidance_owner());
+                            self.hud_nav_owner_client_id = None;
                         }
                         out.hal_events.push(HalEvent::HudStatus(self.hud_status));
                     }
@@ -10760,16 +10812,52 @@ mod tests {
 
         let (_, hud_ok) = eng.handle_command(
             HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
-                valid_mask: HUD_VALID_TYPE,
+                valid_mask: HUD_VALID_EQUIPPED
+                    | HUD_VALID_ACTIVE
+                    | HUD_VALID_TYPE
+                    | HUD_VALID_OWNER,
+                equipped: 1,
+                active: 1,
                 hud_type: HUD_TYPE_COLOR_COMBINER,
+                owner: HudGuidanceSource::Carplay as u8,
                 ..HudStatusEvent::default()
             })),
             410,
         );
         assert!(hud_ok.hal_events.iter().any(|e| matches!(
             e,
-            HalEvent::HudStatus(h) if h.hud_type == HUD_TYPE_COLOR_COMBINER
+            HalEvent::HudStatus(h)
+                if h.hud_type == HUD_TYPE_COLOR_COMBINER
+                    && h.guidance_owner() == Some(HudGuidanceSource::Carplay)
         )));
+        // Follow-up HwBusEvent::TsrStatus preserves injected equipped/active/type/owner fields,
+        // and CmdSetHudNav from a competing source enforces InhibitedByTbtOwner!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::TsrStatus {
+                tsr_mode: 3,
+                tsr_status: 2,
+            }],
+            415,
+        );
+        assert_eq!(eng.hud_status().is_equipped(), Some(true));
+        assert_eq!(eng.hud_status().is_active(), Some(true));
+        assert_eq!(eng.hud_status().hud_type(), Some(HUD_TYPE_COLOR_COMBINER));
+        assert_eq!(
+            eng.hud_status().guidance_owner(),
+            Some(HudGuidanceSource::Carplay)
+        );
+        assert_eq!(eng.hud_status().tsr(), Some((3, 2)));
+        let (ack_tbt, _) = eng.handle_command(
+            HalCommand::SetHudNav {
+                source: HudGuidanceSource::Guest,
+                maneuver: "Right".into(),
+                distance_m: 80,
+                road: None,
+                speed_limit_kph: None,
+            },
+            418,
+        );
+        assert_eq!(ack_tbt.status, AckStatus::InhibitedByTbtOwner);
 
         let (_, warn_bad) = eng.handle_command(
             HalCommand::SimInject(SimInject::VehicleWarnings(VehicleWarningsEvent {
@@ -10791,6 +10879,19 @@ mod tests {
         );
         assert!(hud_rst.hal_events.is_empty() && eng.hud_status().is_empty());
         assert!(warn_rst.hal_events.is_empty() && eng.vehicle_warnings().is_empty());
+        // Follow-up HwBusEvent::TsrStatus after --reset MUST NOT resurrect cleared equipped/active/type/owner!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::TsrStatus {
+                tsr_mode: 1,
+                tsr_status: 1,
+            }],
+            445,
+        );
+        assert_eq!(eng.hud_status().is_equipped(), None);
+        assert_eq!(eng.hud_status().is_active(), None);
+        assert_eq!(eng.hud_status().hud_type(), None);
+        assert_eq!(eng.hud_status().guidance_owner(), None);
+        assert_eq!(eng.hud_status().tsr(), Some((1, 1)));
 
         // 4. Persisted hw-prefs hud_equipped=Some(false) hydrates initial hud_status cleanly.
         let tmp =

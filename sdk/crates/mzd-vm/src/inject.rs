@@ -2269,11 +2269,13 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                         w.valid_mask |= src;
                         if on {
                             w.warning_bits_lo |= bit;
-                            if bit == WARN_COOLANT_TEMP_HIGH && w.coolant_warn_raw == 0 {
+                            if bit == WARN_COOLANT_TEMP_HIGH
+                                && !(1..=2).contains(&w.coolant_warn_raw)
+                            {
                                 w.coolant_warn_raw = 1;
-                            } else if bit == WARN_TPMS && w.tpms_state_raw == 0 {
+                            } else if bit == WARN_TPMS && !(1..=5).contains(&w.tpms_state_raw) {
                                 w.tpms_state_raw = 1;
-                            } else if bit == WARN_EPB_MALFUNCTION && w.epb_disp_raw == 0 {
+                            } else if bit == WARN_EPB_MALFUNCTION && w.epb_disp_raw != 1 {
                                 w.epb_disp_raw = 1;
                             }
                         } else {
@@ -3453,6 +3455,46 @@ mod tests {
             other => panic!("unexpected warnings --clear action: {other:?}"),
         }
         assert!(parse_command(&["warnings", "--coolant-raw", "255"]).is_err());
+        // Flag-order normalization: --coolant-high/--tpms/--epb-fault on overrides out-of-range raw scalars
+        match parse_command(&[
+            "warnings",
+            "--coolant-raw",
+            "3",
+            "--coolant-high",
+            "on",
+            "--tpms-raw",
+            "9",
+            "--tpms",
+            "on",
+            "--epb-raw",
+            "2",
+            "--epb-fault",
+            "on",
+        ])
+        .expect("parse warnings flag-order override")
+        {
+            SimAction::Inject(SimInject::VehicleWarnings(w)) => {
+                assert_eq!(w.coolant_warn_raw, 1);
+                assert!(w.is_coolant_overheat());
+                assert!(!w.is_coolant_cold());
+                assert_eq!(w.tpms_state_raw, 1);
+                assert!(w.has_warning(WARN_TPMS));
+                assert_eq!(w.epb_disp_raw, 1);
+                assert!(w.has_warning(WARN_EPB_MALFUNCTION));
+            }
+            other => panic!("unexpected warnings override action: {other:?}"),
+        }
+        // Valid flash value (coolant_warn_raw=2) is preserved when --coolant-high on follows it.
+        match parse_command(&["warnings", "--coolant-raw", "2", "--coolant-high", "on"])
+            .expect("parse warnings valid flash")
+        {
+            SimAction::Inject(SimInject::VehicleWarnings(w)) => {
+                assert_eq!(w.coolant_warn_raw, 2);
+                assert!(w.is_coolant_overheat());
+                assert!(!w.is_coolant_cold());
+            }
+            other => panic!("unexpected warnings flash action: {other:?}"),
+        }
         assert_eq!(
             parse_command(&["warnings", "--reset"]).unwrap(),
             SimAction::Inject(SimInject::VehicleWarnings(VehicleWarningsEvent::default()))

@@ -254,6 +254,12 @@ impl OemControls {
         self.hud_owner = None;
     }
 
+    /// Synchronize the arbitrated HUD guidance owner from simulator injection
+    /// (`SimInject::HudStatus`) so `CmdSetHudNav` enforces `InhibitedByTbtOwner` consistently.
+    pub fn set_hud_owner_for_sim(&mut self, owner: Option<HudGuidanceSource>) {
+        self.hud_owner = owner;
+    }
+
     pub fn set_hud_brightness(
         &mut self,
         percent: u8,
