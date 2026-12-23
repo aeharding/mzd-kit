@@ -831,6 +831,8 @@ impl VehicleSettingsController {
         self.hud_equipped = hud_equipped;
         if let Some(t) = hud_type {
             self.hud_type = Some(t);
+        } else if !hud_equipped {
+            self.hud_type = None;
         }
         self.hud_live_tx = hud_live_tx;
 
@@ -895,6 +897,11 @@ impl VehicleSettingsController {
             }
         }
         out
+    }
+
+    /// Clear cached HUD type so simulator `--reset` drops stale J78 `HudTilt` gating cleanly.
+    pub fn reset_hud_type_for_sim(&mut self) {
+        self.hud_type = None;
     }
 
     fn record_rx_value(

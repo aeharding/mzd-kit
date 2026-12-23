@@ -5017,6 +5017,7 @@ impl MzdCoreEngine {
                     self.hud_nav_owner_client_id = None;
                     self.oem.policy.hud_support = self.cfg.oem_policy.hud_support;
                     self.oem.policy.hud_live_tx = self.cfg.oem_policy.hud_live_tx;
+                    self.oem.settings.reset_hud_type_for_sim();
                     let hud_effective = self.oem.policy.hud_support == CapabilitySupport::Verified;
                     let vs_hud = self.oem.sync_hud_settings(hud_effective, None, now_ms);
                     if vs_hud.hello_changed
@@ -5025,6 +5026,7 @@ impl MzdCoreEngine {
                     {
                         out.broadcast_hello = true;
                     }
+                    out.hal_events.extend(vs_hud.events);
                 } else {
                     let mut probe = HudStatusEvent::default();
                     probe.merge_from(&ev);
@@ -5050,7 +5052,7 @@ impl MzdCoreEngine {
                                 self.oem.policy.hud_support = CapabilitySupport::Verified;
                                 self.oem.policy.hud_live_tx = true;
                                 if (probe.valid_mask & HUD_VALID_TYPE) == 0
-                                    && self.hud_type_sim_override == Some(HUD_TYPE_NONE)
+                                    && self.hud_status.hud_type() == Some(HUD_TYPE_NONE)
                                 {
                                     self.hud_type_sim_override = None;
                                     self.hud_status.valid_mask &= !HUD_VALID_TYPE;
@@ -5061,6 +5063,14 @@ impl MzdCoreEngine {
                                     self.hud_type_sim_override = Some(HUD_TYPE_NONE);
                                     self.hud_status.valid_mask |= HUD_VALID_TYPE;
                                     self.hud_status.hud_type = HUD_TYPE_NONE;
+                                }
+                                if (probe.valid_mask & HUD_VALID_ACTIVE) == 0
+                                    && self.hud_active == Some(true)
+                                {
+                                    self.hud_active = Some(false);
+                                    if (self.hud_status.valid_mask & HUD_VALID_ACTIVE) != 0 {
+                                        self.hud_status.active = 0;
+                                    }
                                 }
                                 if !self.cfg.hud_live_tx_forced {
                                     self.oem.policy.hud_support = CapabilitySupport::Unsupported;
@@ -10909,8 +10919,24 @@ mod tests {
         );
         assert!(warn_bad.hal_events.is_empty());
 
-        // Injecting --equipped off without --type normalizes hud_type to HUD_TYPE_NONE,
-        // demotes policy + triggers broadcast_hello, and stays HUD_TYPE_NONE across follow-up TSR.
+        // Injecting --equipped off without --type normalizes hud_type to HUD_TYPE_NONE and
+        // active to 0, demotes policy + triggers broadcast_hello, and stays HUD_TYPE_NONE across
+        // follow-up TSR and real HwBusEvent::HudEquipment(equipped=false).
+        let (_, hud_j78) = eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_TYPE,
+                hud_type: HUD_TYPE_J78_WINDSHIELD,
+                ..HudStatusEvent::default()
+            })),
+            421,
+        );
+        assert!(hud_j78.broadcast_hello);
+        assert!(eng
+            .build_hello()
+            .vehicle_settings
+            .iter()
+            .any(|d| d.key_id == mzd_protocol::VehicleSettingKey::HudTilt));
+
         let (_, hud_off) = eng.handle_command(
             HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
                 valid_mask: HUD_VALID_EQUIPPED,
@@ -10921,21 +10947,30 @@ mod tests {
         );
         assert!(hud_off.broadcast_hello);
         assert_eq!(eng.hud_status().is_equipped(), Some(false));
+        assert_eq!(eng.hud_status().is_active(), Some(false));
         assert_eq!(eng.hud_status().hud_type(), Some(HUD_TYPE_NONE));
         assert_eq!(eng.hud_status().owner, HUD_OWNER_NONE);
         assert!(!eng.build_hello().has_hud);
         let _ = eng.on_bus_events(
-            &[HwBusEvent::TsrStatus {
-                tsr_mode: 2,
-                tsr_status: 2,
-            }],
+            &[
+                HwBusEvent::TsrStatus {
+                    tsr_mode: 2,
+                    tsr_status: 2,
+                },
+                HwBusEvent::HudEquipment {
+                    equipped: Some(false),
+                    active: None,
+                    hud_type: None,
+                    version_status: None,
+                    dist_unit_cfg: None,
+                },
+            ],
             424,
         );
         assert_eq!(eng.hud_status().hud_type(), Some(HUD_TYPE_NONE));
 
         // Re-enable equipped=on -> hello flips back on, clears stale HUD_TYPE_NONE override,
-        // then --reset restores cfg.oem_policy (Unsupported in default EngineConfig) and requests
-        // broadcast_hello with zero hal_events!
+        // and does NOT spuriously re-promote J78 HudTilt after --equipped off!
         let (_, hud_re_on) = eng.handle_command(
             HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
                 valid_mask: HUD_VALID_EQUIPPED,
@@ -10946,6 +10981,11 @@ mod tests {
         );
         assert!(hud_re_on.broadcast_hello && eng.build_hello().has_hud);
         assert_eq!(eng.hud_status().hud_type(), None);
+        assert!(!eng
+            .build_hello()
+            .vehicle_settings
+            .iter()
+            .any(|d| d.key_id == mzd_protocol::VehicleSettingKey::HudTilt));
 
         let (_, hud_rst) = eng.handle_command(
             HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent::default())),
@@ -10958,6 +10998,65 @@ mod tests {
         assert!(hud_rst.hal_events.is_empty() && eng.hud_status().is_empty());
         assert!(hud_rst.broadcast_hello && !eng.build_hello().has_hud);
         assert!(warn_rst.hal_events.is_empty() && eng.vehicle_warnings().is_empty());
+
+        // Verified-policy engine: --equipped on --type j78 -> --equipped off -> --reset restores
+        // Verified HUD settings, clears stale HudTilt, and emits cached RX hydration events.
+        let mut v_cfg = EngineConfig {
+            allow_sim_inject: true,
+            ..EngineConfig::default()
+        };
+        v_cfg.oem_policy.hud_support = CapabilitySupport::Verified;
+        v_cfg.oem_policy.hud_live_tx = true;
+        let mut v_eng = MzdCoreEngine::new(v_cfg, Arc::new(DualSourceReverse::new()));
+        let _ = v_eng.on_bus_events(
+            &[HwBusEvent::VehicleSettingsRx(
+                crate::bus::VehicleSettingsBusDelta {
+                    hud_height_raw: Some(15),
+                    ..crate::bus::VehicleSettingsBusDelta::default()
+                },
+            )],
+            10,
+        );
+        let _ = v_eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_EQUIPPED | HUD_VALID_TYPE,
+                equipped: 1,
+                hud_type: HUD_TYPE_J78_WINDSHIELD,
+                ..HudStatusEvent::default()
+            })),
+            20,
+        );
+        assert!(v_eng
+            .build_hello()
+            .vehicle_settings
+            .iter()
+            .any(|d| d.key_id == mzd_protocol::VehicleSettingKey::HudTilt));
+        let _ = v_eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_EQUIPPED,
+                equipped: 0,
+                ..HudStatusEvent::default()
+            })),
+            30,
+        );
+        assert!(!v_eng.build_hello().has_hud);
+        let (_, v_rst) = v_eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent::default())),
+            40,
+        );
+        assert!(v_rst.broadcast_hello && v_eng.build_hello().has_hud);
+        assert!(!v_eng
+            .build_hello()
+            .vehicle_settings
+            .iter()
+            .any(|d| d.key_id == mzd_protocol::VehicleSettingKey::HudTilt));
+        assert!(v_rst.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleSetting {
+                key_id: mzd_protocol::VehicleSettingKey::HudHeight,
+                ..
+            }
+        )));
         // Follow-up HwBusEvent::TsrStatus after --reset MUST NOT resurrect cleared equipped/active/type/owner!
         let _ = eng.on_bus_events(
             &[HwBusEvent::TsrStatus {

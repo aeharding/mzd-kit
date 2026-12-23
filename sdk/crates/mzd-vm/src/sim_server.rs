@@ -22,19 +22,19 @@ use mzd_protocol::{
     EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP,
     EEM_VALID_UNITS, EnergyEconomyEvent, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY,
     GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GnssFixObservation, GuestStorageBacking,
-    GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HUD_OWNER_NONE, HUD_TYPE_MONO_COMBINER,
-    HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TYPE, HalAck, HalCommand,
-    HalConn, HalEvent, HalFrame, HalHello, HalServer, HudGuidanceSource, HudStatusEvent,
-    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
-    INPUT_SOCK_FILE, ISTOP_FLAG_HEC_AVG_RESET, IgnitionState, InputKind, InputPhase, InputServer,
-    InterlockBlock, KEYLESS_START_KEY_UNSEEN, KEYLESS_VALID_STATUS, KeylessDriverEvent,
-    MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
-    MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN,
-    MAINT_VALID_OLS_VARIANT, MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MaintenanceActionKind,
-    MaintenanceEvent, MzdFlags, MzdInputEvent, NightModePolicy, PARKING_VALID_SONAR_0114,
-    PARKING_VALID_VIEW_0102, PROMPT_MIN_VOLUME, ParkingSensorsEvent, PowerPhase,
-    PowertrainTelemetry, ProtocolError, RadioBand, ReverseSource, SAFETY_VALID_BSM,
-    SAFETY_VALID_CCM, SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS,
+    GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HUD_OWNER_NONE, HUD_TYPE_J78_WINDSHIELD,
+    HUD_TYPE_MONO_COMBINER, HUD_TYPE_NONE, HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER,
+    HUD_VALID_TYPE, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalHello, HalServer,
+    HudGuidanceSource, HudStatusEvent, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, ISTOP_FLAG_HEC_AVG_RESET,
+    IgnitionState, InputKind, InputPhase, InputServer, InterlockBlock, KEYLESS_START_KEY_UNSEEN,
+    KEYLESS_VALID_STATUS, KeylessDriverEvent, MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH,
+    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO,
+    MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OLS_VARIANT, MAX_PLAUSIBLE_BATTERY_MV,
+    MIN_SAFE_BATTERY_MV, MaintenanceActionKind, MaintenanceEvent, MzdFlags, MzdInputEvent,
+    NightModePolicy, PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, PROMPT_MIN_VOLUME,
+    ParkingSensorsEvent, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand, ReverseSource,
+    SAFETY_VALID_BSM, SAFETY_VALID_CCM, SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS,
     SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS, STATE_SHM_FILE, STICKY_LATCH_MS, SafetyAdasEvent,
     ShutdownReason, SimInject, StateShmWriter, StateSnapshot, TimeObservation, TimeSource,
     UsbBundleInfo, UsbUpdateMode, VEH_CAP_BLK_BF05, VEH_CAP_BLK_BF07, VEH_CAP_BLK_BF10,
@@ -306,6 +306,7 @@ struct ApiMockState {
     hud_status: HudStatusEvent,
     vehicle_warnings: VehicleWarningsEvent,
     vehicle_clock: VehicleClockEvent,
+    has_hud: bool,
     hud_owner: Option<HudGuidanceSource>,
     hud_nav_owner_client_id: Option<u64>,
     vehicle_settings: BTreeMap<VehicleSettingKey, VehicleSettingValue>,
@@ -490,6 +491,35 @@ fn default_sim_safety_adas() -> SafetyAdasEvent {
         ..SafetyAdasEvent::default()
     }
 }
+
+const SIM_HUD_BASE_SETTINGS: [(VehicleSettingKey, VehicleSettingValue); 5] = [
+    (VehicleSettingKey::HudHeight, VehicleSettingValue::Int(0)),
+    (
+        VehicleSettingKey::HudBrightness,
+        VehicleSettingValue::Int(0),
+    ),
+    (
+        VehicleSettingKey::HudActive,
+        VehicleSettingValue::Bool(true),
+    ),
+    (
+        VehicleSettingKey::HudAutoBrightness,
+        VehicleSettingValue::Bool(true),
+    ),
+    (
+        VehicleSettingKey::HudCalibration,
+        VehicleSettingValue::Int(0),
+    ),
+];
+
+const SIM_HUD_ALL_KEYS: [VehicleSettingKey; 6] = [
+    VehicleSettingKey::HudHeight,
+    VehicleSettingKey::HudBrightness,
+    VehicleSettingKey::HudActive,
+    VehicleSettingKey::HudAutoBrightness,
+    VehicleSettingKey::HudCalibration,
+    VehicleSettingKey::HudTilt,
+];
 
 fn default_sim_vehicle_settings() -> BTreeMap<VehicleSettingKey, VehicleSettingValue> {
     let mut m = BTreeMap::new();
@@ -688,6 +718,7 @@ impl ApiMockState {
             hud_status: default_sim_hud_status(),
             vehicle_warnings: default_sim_vehicle_warnings(),
             vehicle_clock: default_sim_vehicle_clock(),
+            has_hud: true,
             hud_owner: None,
             hud_nav_owner_client_id: None,
             vehicle_settings: default_sim_vehicle_settings(),
@@ -976,9 +1007,13 @@ impl ApiMockState {
             has_backup_camera: true,
             has_carplay: true,
             has_tuner: true,
-            has_hud: true,
-            hud_support: CapabilitySupport::Verified,
-            hud_live_tx_enabled: true,
+            has_hud: self.has_hud,
+            hud_support: if self.has_hud {
+                CapabilitySupport::Verified
+            } else {
+                CapabilitySupport::Unsupported
+            },
+            hud_live_tx_enabled: self.has_hud,
             bose_amp: self.bose_amp,
             max_volume: self.max_volume(),
             region: self.region,
@@ -1196,6 +1231,59 @@ impl ApiMockState {
                 out.broadcast.push(HalEvent::HudStatus(self.hud_status));
             }
         }
+    }
+
+    /// Synchronize `vehicle_settings` HUD descriptors (`Hud*` base keys + `HudTilt` iff J78 WHUD)
+    /// to match `mzdd-core::settings::VehicleSettingsController::sync_hud_equipment`.
+    fn sync_sim_hud_settings(
+        &mut self,
+        hud_equipped: bool,
+        allow_tilt: bool,
+    ) -> (bool, Vec<HalEvent>) {
+        let mut changed = false;
+        let mut added_events = Vec::new();
+        if hud_equipped {
+            for (key, default_val) in SIM_HUD_BASE_SETTINGS {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    self.vehicle_settings.entry(key)
+                {
+                    e.insert(default_val);
+                    changed = true;
+                    added_events.push(HalEvent::VehicleSetting {
+                        key_id: key,
+                        key: key.as_str().to_owned(),
+                        value: default_val,
+                    });
+                }
+            }
+            if allow_tilt {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    self.vehicle_settings.entry(VehicleSettingKey::HudTilt)
+                {
+                    let val = VehicleSettingValue::Int(0);
+                    e.insert(val);
+                    changed = true;
+                    added_events.push(HalEvent::VehicleSetting {
+                        key_id: VehicleSettingKey::HudTilt,
+                        key: VehicleSettingKey::HudTilt.as_str().to_owned(),
+                        value: val,
+                    });
+                }
+            } else if self
+                .vehicle_settings
+                .remove(&VehicleSettingKey::HudTilt)
+                .is_some()
+            {
+                changed = true;
+            }
+        } else {
+            for key in SIM_HUD_ALL_KEYS {
+                if self.vehicle_settings.remove(&key).is_some() {
+                    changed = true;
+                }
+            }
+        }
+        (changed, added_events)
     }
 
     fn set_drm_mode(&mut self, mode: SimDrmMode, now_ms: u64, out: &mut StepEvents) {
@@ -1749,6 +1837,8 @@ impl ApiMockState {
             HalCommand::SetHudNav { source, .. } => {
                 if rev {
                     err_ack(AckStatus::InhibitedByReverse, "hud inhibited in reverse")
+                } else if !self.has_hud {
+                    err_ack(AckStatus::Unsupported, "hud unsupported on this vehicle")
                 } else if let Some(owner) = self.hud_owner
                     && owner != source
                 {
@@ -1773,6 +1863,8 @@ impl ApiMockState {
             HalCommand::SetHudBrightness { percent } => {
                 if rev {
                     err_ack(AckStatus::InhibitedByReverse, "hud inhibited in reverse")
+                } else if !self.has_hud {
+                    err_ack(AckStatus::Unsupported, "hud unsupported on this vehicle")
                 } else if self.ignition != IgnitionState::Run
                     || !self.acc_on
                     || self.stealth_dark
@@ -1801,17 +1893,21 @@ impl ApiMockState {
                 }
             }
             HalCommand::ClearHud { source } => {
-                if self.hud_owner == Some(source) {
-                    self.hud_owner = None;
-                    self.hud_nav_owner_client_id = None;
-                    let prev = self.hud_status;
-                    self.hud_status.valid_mask |= HUD_VALID_OWNER;
-                    self.hud_status.owner = HUD_OWNER_NONE;
-                    if self.hud_status != prev {
-                        out.broadcast.push(HalEvent::HudStatus(self.hud_status));
+                if !self.has_hud {
+                    err_ack(AckStatus::Unsupported, "hud unsupported on this vehicle")
+                } else {
+                    if self.hud_owner == Some(source) {
+                        self.hud_owner = None;
+                        self.hud_nav_owner_client_id = None;
+                        let prev = self.hud_status;
+                        self.hud_status.valid_mask |= HUD_VALID_OWNER;
+                        self.hud_status.owner = HUD_OWNER_NONE;
+                        if self.hud_status != prev {
+                            out.broadcast.push(HalEvent::HudStatus(self.hud_status));
+                        }
                     }
+                    ok_ack("hud cleared", false)
                 }
-                ok_ack("hud cleared", false)
             }
             HalCommand::SetVehicleSetting { key_id, key, value } => {
                 if rev {
@@ -2593,18 +2689,62 @@ impl ApiMockState {
                 ok_ack("sim injected", false)
             }
             SimInject::HudStatus(ev) => {
+                let prev_has_hud = self.has_hud;
                 if ev.valid_mask == 0 {
                     self.hud_status = HudStatusEvent::default();
                     self.hud_owner = None;
                     self.hud_nav_owner_client_id = None;
+                    self.has_hud = true;
+                    let (settings_changed, _) = self.sync_sim_hud_settings(true, false);
+                    if self.has_hud != prev_has_hud || settings_changed {
+                        out.broadcast_hello = true;
+                    }
                 } else {
                     let mut probe = HudStatusEvent::default();
                     probe.merge_from(&ev);
                     if !probe.is_empty() {
                         self.hud_status.merge_from(&ev);
+                        if (probe.valid_mask & HUD_VALID_EQUIPPED) != 0 {
+                            let eq = probe.equipped != 0;
+                            self.has_hud = eq;
+                            if eq {
+                                if (probe.valid_mask & HUD_VALID_TYPE) == 0
+                                    && self.hud_status.hud_type() == Some(HUD_TYPE_NONE)
+                                {
+                                    self.hud_status.valid_mask &= !HUD_VALID_TYPE;
+                                }
+                            } else {
+                                if (probe.valid_mask & HUD_VALID_TYPE) == 0 {
+                                    self.hud_status.valid_mask |= HUD_VALID_TYPE;
+                                    self.hud_status.hud_type = HUD_TYPE_NONE;
+                                }
+                                if (probe.valid_mask & HUD_VALID_ACTIVE) == 0
+                                    && (self.hud_status.valid_mask & HUD_VALID_ACTIVE) != 0
+                                {
+                                    self.hud_status.active = 0;
+                                }
+                                if (probe.valid_mask & HUD_VALID_OWNER) == 0 {
+                                    self.hud_owner = None;
+                                    self.hud_nav_owner_client_id = None;
+                                    if (self.hud_status.valid_mask & HUD_VALID_OWNER) != 0 {
+                                        self.hud_status.owner = HUD_OWNER_NONE;
+                                    }
+                                }
+                            }
+                        }
                         if (probe.valid_mask & HUD_VALID_OWNER) != 0 {
                             self.hud_owner = self.hud_status.guidance_owner();
                             self.hud_nav_owner_client_id = None;
+                        }
+                        if (probe.valid_mask & (HUD_VALID_EQUIPPED | HUD_VALID_TYPE)) != 0 {
+                            let allow_tilt =
+                                self.hud_status.hud_type() == Some(HUD_TYPE_J78_WINDSHIELD);
+                            let (settings_changed, added_events) =
+                                self.sync_sim_hud_settings(self.has_hud, allow_tilt);
+                            if self.has_hud != prev_has_hud || settings_changed {
+                                out.broadcast_hello = true;
+                            }
+                            out.broadcast.extend(added_events);
                         }
                         out.broadcast.push(HalEvent::HudStatus(self.hud_status));
                     }
@@ -4306,6 +4446,128 @@ mod tests {
             43,
             None,
             79,
+        );
+
+        // 5h. Dual-backend parity for hud-status --equipped off / --equipped on / --type j78 / --reset:
+        //     Hello caps, Hud* settings (incl. HudTilt), fail-closed HUD commands, and owner release.
+        let (ack_take, _) = st.handle_command(set_nav(HudGuidanceSource::Carplay), 44, None, 79);
+        assert_eq!(ack_take.status, AckStatus::Ok);
+        let (_, hud_off_step) = st.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_EQUIPPED,
+                equipped: 0,
+                ..HudStatusEvent::default()
+            })),
+            2,
+            None,
+            79,
+        );
+        assert!(hud_off_step.broadcast_hello);
+        let hello_off = st.build_hello();
+        assert!(!hello_off.has_hud);
+        assert_eq!(hello_off.hud_support, CapabilitySupport::Unsupported);
+        assert!(!hello_off.hud_live_tx_enabled);
+        for key in SIM_HUD_ALL_KEYS {
+            assert!(
+                !st.vehicle_settings.contains_key(&key),
+                "unequipped sim must remove {key:?}"
+            );
+        }
+        assert_eq!(st.hud_owner, None);
+        assert!(hud_off_step.broadcast.iter().any(|e| matches!(
+            e,
+            HalEvent::HudStatus(h)
+                if h.is_equipped() == Some(false)
+                    && h.is_active() == Some(false)
+                    && h.hud_type() == Some(HUD_TYPE_NONE)
+                    && h.owner == HUD_OWNER_NONE
+        )));
+        // All 3 HUD commands fail closed with Unsupported when unequipped (matching mzdd-core).
+        assert_eq!(
+            st.handle_command(set_nav(HudGuidanceSource::Guest), 45, None, 79)
+                .0
+                .status,
+            AckStatus::Unsupported
+        );
+        assert_eq!(
+            st.handle_command(HalCommand::SetHudBrightness { percent: 50 }, 45, None, 79)
+                .0
+                .status,
+            AckStatus::Unsupported
+        );
+        assert_eq!(
+            st.handle_command(
+                HalCommand::ClearHud {
+                    source: HudGuidanceSource::Guest,
+                },
+                45,
+                None,
+                79,
+            )
+            .0
+            .status,
+            AckStatus::Unsupported
+        );
+        assert!(
+            !st.vehicle_settings
+                .contains_key(&VehicleSettingKey::HudBrightness)
+        );
+
+        // Re-enable equipped=on (without --type) clears normalized NONE & restores 5 base Hud* keys (no HudTilt).
+        let (_, hud_on_step) = st.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_EQUIPPED,
+                equipped: 1,
+                ..HudStatusEvent::default()
+            })),
+            2,
+            None,
+            79,
+        );
+        assert!(hud_on_step.broadcast_hello);
+        assert!(st.build_hello().has_hud);
+        assert_eq!(st.hud_status.hud_type(), None);
+        assert!(
+            st.vehicle_settings
+                .contains_key(&VehicleSettingKey::HudBrightness)
+        );
+        assert!(
+            !st.vehicle_settings
+                .contains_key(&VehicleSettingKey::HudTilt)
+        );
+
+        // --type j78 promotes HudTilt and broadcasts Hello; --reset restores default 5 base Hud* (removes HudTilt) with zero broadcast!
+        let (_, hud_j78_step) = st.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_TYPE,
+                hud_type: HUD_TYPE_J78_WINDSHIELD,
+                ..HudStatusEvent::default()
+            })),
+            2,
+            None,
+            79,
+        );
+        assert!(hud_j78_step.broadcast_hello);
+        assert!(
+            st.vehicle_settings
+                .contains_key(&VehicleSettingKey::HudTilt)
+        );
+        let (_, hud_j78_rst) = st.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent::default())),
+            2,
+            None,
+            79,
+        );
+        assert!(hud_j78_rst.broadcast.is_empty());
+        assert!(hud_j78_rst.broadcast_hello);
+        assert!(st.build_hello().has_hud);
+        assert!(
+            !st.vehicle_settings
+                .contains_key(&VehicleSettingKey::HudTilt)
+        );
+        assert!(
+            st.vehicle_settings
+                .contains_key(&VehicleSettingKey::HudHeight)
         );
 
         // 6. --reset clears cached snapshots so subsequent opt-in CmdGuestReady omits them.
