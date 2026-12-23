@@ -1391,6 +1391,11 @@ impl MzdCoreEngine {
         HalEvent::WatchdogHeartbeat { seq, uptime_ms }
     }
 
+    fn has_hud_hello(&self) -> bool {
+        (self.cfg.has_hud && self.hud_equipped != Some(false))
+            || self.oem.policy.hud_support != mzd_protocol::CapabilitySupport::Unsupported
+    }
+
     pub fn build_hello(&self) -> HalHello {
         HalHello {
             board_id: self.cfg.board_id.clone(),
@@ -1398,8 +1403,7 @@ impl MzdCoreEngine {
             has_backup_camera: self.cfg.has_backup_camera,
             has_carplay: true,
             has_tuner: true,
-            has_hud: self.cfg.has_hud
-                || self.oem.policy.hud_support != mzd_protocol::CapabilitySupport::Unsupported,
+            has_hud: self.has_hud_hello(),
             hud_support: self.oem.policy.hud_support,
             hud_live_tx_enabled: self.oem.policy.hud_live_tx,
             bose_amp: self.audio.is_bose(),
@@ -2773,7 +2777,11 @@ impl MzdCoreEngine {
                         self.hud_dist_unit_cfg,
                         self.oem.policy.hud_live_tx,
                     );
-                    let prev_hud_caps = (self.oem.policy.hud_support, self.oem.policy.hud_live_tx);
+                    let prev_hud_caps = (
+                        self.has_hud_hello(),
+                        self.oem.policy.hud_support,
+                        self.oem.policy.hud_live_tx,
+                    );
                     if let Some(a) = *active {
                         self.hud_active = Some(a);
                     }
@@ -2811,15 +2819,16 @@ impl MzdCoreEngine {
                             out.persist_hw_prefs = true;
                         }
                     }
-                    let hud_effective = self.hud_equipped == Some(true)
-                        || (self.cfg.hud_live_tx_forced
-                            && self.oem.policy.hud_support == CapabilitySupport::Verified);
+                    let hud_effective = self.oem.policy.hud_support == CapabilitySupport::Verified;
                     let vs_hud = self
                         .oem
                         .sync_hud_settings(hud_effective, self.hud_type, now_ms);
                     if vs_hud.hello_changed
-                        || (self.oem.policy.hud_support, self.oem.policy.hud_live_tx)
-                            != prev_hud_caps
+                        || (
+                            self.has_hud_hello(),
+                            self.oem.policy.hud_support,
+                            self.oem.policy.hud_live_tx,
+                        ) != prev_hud_caps
                     {
                         out.broadcast_hello = true;
                     }
@@ -5004,7 +5013,11 @@ impl MzdCoreEngine {
                 }
             }
             SimInject::HudStatus(ev) => {
-                let prev_hud_caps = (self.oem.policy.hud_support, self.oem.policy.hud_live_tx);
+                let prev_hud_caps = (
+                    self.has_hud_hello(),
+                    self.oem.policy.hud_support,
+                    self.oem.policy.hud_live_tx,
+                );
                 if ev.valid_mask == 0 {
                     self.hud_status = HudStatusEvent::default();
                     self.hud_equipped = None;
@@ -5021,8 +5034,11 @@ impl MzdCoreEngine {
                     let hud_effective = self.oem.policy.hud_support == CapabilitySupport::Verified;
                     let vs_hud = self.oem.sync_hud_settings(hud_effective, None, now_ms);
                     if vs_hud.hello_changed
-                        || (self.oem.policy.hud_support, self.oem.policy.hud_live_tx)
-                            != prev_hud_caps
+                        || (
+                            self.has_hud_hello(),
+                            self.oem.policy.hud_support,
+                            self.oem.policy.hud_live_tx,
+                        ) != prev_hud_caps
                     {
                         out.broadcast_hello = true;
                     }
@@ -5044,6 +5060,9 @@ impl MzdCoreEngine {
                                 HUD_TYPE_J78_WINDSHIELD => Some(2),
                                 _ => None,
                             };
+                            if self.hud_type.is_none() {
+                                self.oem.settings.reset_hud_type_for_sim();
+                            }
                         }
                         if (probe.valid_mask & HUD_VALID_EQUIPPED) != 0 {
                             let eq = probe.equipped != 0;
@@ -5061,6 +5080,7 @@ impl MzdCoreEngine {
                                 if (probe.valid_mask & HUD_VALID_TYPE) == 0 {
                                     self.hud_type = None;
                                     self.hud_type_sim_override = Some(HUD_TYPE_NONE);
+                                    self.oem.settings.reset_hud_type_for_sim();
                                     self.hud_status.valid_mask |= HUD_VALID_TYPE;
                                     self.hud_status.hud_type = HUD_TYPE_NONE;
                                 }
@@ -5095,15 +5115,17 @@ impl MzdCoreEngine {
                             self.hud_nav_owner_client_id = None;
                         }
                         if (probe.valid_mask & (HUD_VALID_EQUIPPED | HUD_VALID_TYPE)) != 0 {
-                            let hud_effective = self.hud_equipped == Some(true)
-                                || (self.cfg.hud_live_tx_forced
-                                    && self.oem.policy.hud_support == CapabilitySupport::Verified);
+                            let hud_effective =
+                                self.oem.policy.hud_support == CapabilitySupport::Verified;
                             let vs_hud =
                                 self.oem
                                     .sync_hud_settings(hud_effective, self.hud_type, now_ms);
                             if vs_hud.hello_changed
-                                || (self.oem.policy.hud_support, self.oem.policy.hud_live_tx)
-                                    != prev_hud_caps
+                                || (
+                                    self.has_hud_hello(),
+                                    self.oem.policy.hud_support,
+                                    self.oem.policy.hud_live_tx,
+                                ) != prev_hud_caps
                             {
                                 out.broadcast_hello = true;
                             }
@@ -10999,9 +11021,14 @@ mod tests {
         assert!(hud_rst.broadcast_hello && !eng.build_hello().has_hud);
         assert!(warn_rst.hal_events.is_empty() && eng.vehicle_warnings().is_empty());
 
-        // Verified-policy engine: --equipped on --type j78 -> --equipped off -> --reset restores
-        // Verified HUD settings, clears stale HudTilt, and emits cached RX hydration events.
+        // Verified-policy engine matching `mzdd-sim --with-hud` (`has_hud=true`,
+        // `hud_support=Verified`, `hud_live_tx=true`, `hud_live_tx_forced=false`):
+        // - `--type j78` (without `--equipped`) preserves all 5 base `Hud*` keys & promotes `HudTilt`
+        // - `--type none` drops `HudTilt` while keeping the 5 base `Hud*` keys
+        // - `--equipped off` clears `HalHello.has_hud` & strips all 6 `Hud*` keys
+        // - `--reset` restores `has_hud`, base `Hud*` keys (no `HudTilt`), and cached RX hydration
         let mut v_cfg = EngineConfig {
+            has_hud: true,
             allow_sim_inject: true,
             ..EngineConfig::default()
         };
@@ -11017,6 +11044,56 @@ mod tests {
             )],
             10,
         );
+        let base_hud_keys = [
+            mzd_protocol::VehicleSettingKey::HudHeight,
+            mzd_protocol::VehicleSettingKey::HudBrightness,
+            mzd_protocol::VehicleSettingKey::HudActive,
+            mzd_protocol::VehicleSettingKey::HudAutoBrightness,
+            mzd_protocol::VehicleSettingKey::HudCalibration,
+        ];
+        let has_all_base_hud = |h: &HalHello| {
+            base_hud_keys
+                .iter()
+                .all(|k| h.vehicle_settings.iter().any(|d| d.key_id == *k))
+        };
+        let has_any_hud = |h: &HalHello| {
+            base_hud_keys
+                .iter()
+                .chain(std::iter::once(&mzd_protocol::VehicleSettingKey::HudTilt))
+                .any(|k| h.vehicle_settings.iter().any(|d| d.key_id == *k))
+        };
+        let (_, v_j78_only) = v_eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_TYPE,
+                hud_type: HUD_TYPE_J78_WINDSHIELD,
+                ..HudStatusEvent::default()
+            })),
+            15,
+        );
+        assert!(v_j78_only.broadcast_hello && v_eng.build_hello().has_hud);
+        let v_j78_hello = v_eng.build_hello();
+        assert!(has_all_base_hud(&v_j78_hello));
+        assert!(v_j78_hello
+            .vehicle_settings
+            .iter()
+            .any(|d| d.key_id == mzd_protocol::VehicleSettingKey::HudTilt));
+
+        let (_, v_none_type) = v_eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_TYPE,
+                hud_type: HUD_TYPE_NONE,
+                ..HudStatusEvent::default()
+            })),
+            18,
+        );
+        assert!(v_none_type.broadcast_hello && v_eng.build_hello().has_hud);
+        let v_none_hello = v_eng.build_hello();
+        assert!(has_all_base_hud(&v_none_hello));
+        assert!(!v_none_hello
+            .vehicle_settings
+            .iter()
+            .any(|d| d.key_id == mzd_protocol::VehicleSettingKey::HudTilt));
+
         let _ = v_eng.handle_command(
             HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
                 valid_mask: HUD_VALID_EQUIPPED | HUD_VALID_TYPE,
@@ -11031,7 +11108,7 @@ mod tests {
             .vehicle_settings
             .iter()
             .any(|d| d.key_id == mzd_protocol::VehicleSettingKey::HudTilt));
-        let _ = v_eng.handle_command(
+        let (_, v_off) = v_eng.handle_command(
             HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
                 valid_mask: HUD_VALID_EQUIPPED,
                 equipped: 0,
@@ -11039,12 +11116,14 @@ mod tests {
             })),
             30,
         );
-        assert!(!v_eng.build_hello().has_hud);
+        assert!(v_off.broadcast_hello && !v_eng.build_hello().has_hud);
+        assert!(!has_any_hud(&v_eng.build_hello()));
         let (_, v_rst) = v_eng.handle_command(
             HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent::default())),
             40,
         );
         assert!(v_rst.broadcast_hello && v_eng.build_hello().has_hud);
+        assert!(has_all_base_hud(&v_eng.build_hello()));
         assert!(!v_eng
             .build_hello()
             .vehicle_settings
