@@ -1184,4 +1184,66 @@ fn headless_exit_after_script_emits_structured_mzd_vm_ok_stdout_line() {
         "premature Guest exit 0 during wait-ready must never emit MZD_VM_OK"
     );
     let _ = fs::remove_dir_all(&dir5);
+
+    // 6. Guest crash (exit 42) occurring right after wait-ready / during the 10 ms poll
+    //    sleep window MUST preserve exit code 42 and never print MZD_VM_OK.
+    let dir6 = temp_dir("vm-crash-race");
+    let script6 = dir6.join("s6.txt");
+    fs::write(&script6, "wait-ready 5000\nnight on 40\n").expect("write script6");
+    let out6 = Command::new(bin)
+        .args([
+            "run",
+            "--run-dir",
+            dir6.to_str().unwrap(),
+            "--script",
+            script6.to_str().unwrap(),
+            "--exit-after-script",
+            "--",
+            "/bin/sh",
+            "-c",
+            "touch \"$MZD_RUN_DIR/healthy\" && exit 42",
+        ])
+        .output()
+        .expect("run mzd-vm with post-ready crash guest");
+    assert_eq!(
+        out6.status.code(),
+        Some(42),
+        "post-ready crash must return exit 42, got {:?}\nstdout: {}\nstderr: {}",
+        out6.status,
+        String::from_utf8_lossy(&out6.stdout),
+        String::from_utf8_lossy(&out6.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out6.stdout).contains("MZD_VM_OK:"),
+        "post-ready crash must never emit MZD_VM_OK, got:\n{}",
+        String::from_utf8_lossy(&out6.stdout)
+    );
+    let _ = fs::remove_dir_all(&dir6);
+
+    // 7. Short fast-completing script (`night on 40`) paired with an immediate crash guest
+    //    must also catch exit 42 across the 10 ms poll sleep window (zero false-green).
+    let dir7 = temp_dir("vm-fast-crash");
+    let script7 = dir7.join("s7.txt");
+    fs::write(&script7, "sleep 30\nnight on 40\n").expect("write script7");
+    let out7 = Command::new(bin)
+        .args([
+            "run",
+            "--run-dir",
+            dir7.to_str().unwrap(),
+            "--script",
+            script7.to_str().unwrap(),
+            "--exit-after-script",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 42",
+        ])
+        .output()
+        .expect("run mzd-vm with immediate crash guest");
+    assert_eq!(out7.status.code(), Some(42));
+    assert!(
+        !String::from_utf8_lossy(&out7.stdout).contains("MZD_VM_OK:"),
+        "immediate crash guest must never emit MZD_VM_OK"
+    );
+    let _ = fs::remove_dir_all(&dir7);
 }

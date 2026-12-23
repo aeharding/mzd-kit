@@ -1264,11 +1264,11 @@ else
         if (code ~ /(^|[[:space:];|&()])(declare|typeset)[[:space:]]/) printf "%d:Bashism declare/typeset\n", NR
         if (code ~ /(^|[[:space:];|&()])function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/) printf "%d:Bashism function keyword\n", NR
         if (code ~ /(^|[[:space:];|&()])set[[:space:]]+([^|;&]*[[:space:]])?-[A-Za-z]*o[[:space:]]+pipefail([[:space:];|&()]|$)/) printf "%d:Bashism set -o pipefail\n", NR
-        if (code ~ /(^|[[:space:];|&()])[A-Za-z_][A-Za-z0-9_]*=\(/) printf "%d:Bashism array assignment\n", NR
+        if (code ~ /(^|[[:space:];|&()])[A-Za-z_][A-Za-z0-9_]*\+?=\(/) printf "%d:Bashism array assignment\n", NR
         if (code ~ /<<</) printf "%d:Bashism here-string <<<\n", NR
         if (code ~ /(^|[^0-9])&>/) printf "%d:Bashism &> redirection\n", NR
-        if (no_comment ~ /(^|[[:space:];|&()\/])printf[[:space:]][^|;&]*[^0-9]1?>[[:space:]]*\/dev\/null([[:space:];|&()]|$)/) printf "%d:BusyBox 1.19 crash trap (printf stdout -> /dev/null)\n", NR
-        if (no_comment ~ /[^0-9]1?>[[:space:]]*\/dev\/null[[:space:]]+2>&1[[:space:]]*&([[:space:]]*([);]|"|$))/ || no_comment ~ /2>&1[[:space:]]+[^0-9]1?>[[:space:]]*\/dev\/null[[:space:]]*&([[:space:]]*([);]|"|$))/ || no_comment ~ /[^0-9]1?>[[:space:]]*\/dev\/null[[:space:]]+2>[[:space:]]*\/dev\/null[[:space:]]*&([[:space:]]*([);]|"|$))/) printf "%d:Dangerous detached >/dev/null 2>&1 & daemon launch (hides crash output / BusyBox 1.19 trap)\n", NR
+        if (code ~ /(^|[[:space:];|&()\/])printf[[:space:]][^|;&]*[^0-9]1?>[[:space:]]*\/dev\/null([[:space:];|&()]|$)/ || no_comment ~ /(^|[[:space:];|&()\/])printf[[:space:]][^|;&]*[^0-9]1?>[[:space:]]*\/dev\/null([[:space:];|&()]|$)/) printf "%d:BusyBox 1.19 crash trap (printf stdout -> /dev/null)\n", NR
+        if (no_comment ~ /[^0-9]1?>[[:space:]]*\/dev\/null[[:space:]]+2>&1[[:space:]]*&([^&]|$)/ || no_comment ~ /2>&1[[:space:]]+1?>[[:space:]]*\/dev\/null[[:space:]]*&([^&]|$)/ || no_comment ~ /[^0-9]1?>[[:space:]]*\/dev\/null[[:space:]]+2>[[:space:]]*\/dev\/null[[:space:]]*&([^&]|$)/) printf "%d:Dangerous detached >/dev/null 2>&1 & daemon launch (hides crash output / BusyBox 1.19 trap)\n", NR
         if (code ~ /(^|[[:space:];|&()\/])ps[[:space:]]+(aux|-ef|-eo)([[:space:]]|$)/) printf "%d:BusyBox-incompatible GNU ps flag\n", NR
         if (no_comment ~ /(^|[[:space:];|&()\/])date[[:space:]]+[^;|&]*%N/) printf "%d:BusyBox-incompatible GNU date %%N\n", NR
         if (code ~ /(^|[[:space:];|&()\/])grep[[:space:]]+-[A-Za-z]*P([[:space:]]|$)/) printf "%d:BusyBox-incompatible GNU grep -P\n", NR
@@ -1471,33 +1471,58 @@ if re.search(r"export\s+CPRX_(?:RUN_DIR|CONTROL_SOCK|HID_SOCK)\s*=\s*[\"\x27]?/r
     errs.append("cprxd.sh violates sidecar quarantine by placing CPRX_RUN_DIR/CONTROL_SOCK/HID_SOCK under /run/mzd")
 
 # 3. Sidecar CPRX_* Env Var Allowlist Parity (cprxd.sh <-> cprxd v0.4.1)
-# Parse POSIX `export` statements via shlex so inline (`export CPRX_FOO=1`),
-# two-step (`CPRX_FOO=1; export CPRX_FOO`), bare (`export CPRX_FOO`), and
-# multi-var (`export A=1 CPRX_FOO=2`) exports are all caught without false
-# positives on comments, RHS expansions, or string literals.
+# Parse POSIX `export` statements and inline per-command env prefixes via shlex
+# with a subshell state stack so inline (`export CPRX_FOO=1`), two-step
+# (`CPRX_FOO=1; export CPRX_FOO`), bare (`export CPRX_FOO`), multi-var with
+# command substitution (`export A=$(echo 1) CPRX_FOO=2`), and inline command
+# env prefixes (`CPRX_FOO=1 exec cprxd`) are all caught without false positives
+# on standalone shell variables (e.g. `CPRX_ROOT=...`), comments, or strings.
 exported_cprx = set()
 shell_prefix_words = {"then", "else", "do", "!", "{", "elif"}
 lex = shlex.shlex(cprxd_sh, posix=True, punctuation_chars=";&|()\n")
 lex.whitespace = " \t\r"
+lex.whitespace_split = True
 lex.commenters = "#"
 in_export = False
 cmd_start = True
+pending_env = []
+stack = []
 for tok in lex:
     if not tok:
         cmd_start = False
         continue
     if tok[0] in ";&|()\n":
-        in_export = False
-        cmd_start = True
+        for ch in tok:
+            if ch == "(":
+                stack.append((in_export, cmd_start, pending_env))
+                in_export = False
+                cmd_start = True
+                pending_env = []
+            elif ch == ")":
+                if stack:
+                    in_export, cmd_start, pending_env = stack.pop()
+                else:
+                    in_export = False
+                    cmd_start = True
+                    pending_env = []
+            else:
+                in_export = False
+                cmd_start = True
+                pending_env = []
         continue
     if cmd_start:
         if tok in shell_prefix_words:
             continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            pending_env.append(tok.split("=", 1)[0])
+            continue
+        for pname in pending_env:
+            if re.match(r"^CPRX_[A-Z0-9_]+$", pname):
+                exported_cprx.add(pname)
+        pending_env = []
         if tok == "export":
             in_export = True
             cmd_start = False
-            continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
             continue
         cmd_start = False
         continue
@@ -1507,6 +1532,8 @@ for tok in lex:
         name = tok.split("=", 1)[0]
         if re.match(r"^CPRX_[A-Z0-9_]+$", name):
             exported_cprx.add(name)
+    elif tok == "{":
+        cmd_start = True
 required_cprx = {
     "CPRX_RUN_DIR",
     "CPRX_CONTROL_SOCK",

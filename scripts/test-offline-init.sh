@@ -7555,8 +7555,11 @@ cat > "${W21W_DIR}/bad.sh" << 'BAD_SH'
 set -euo pipefail
 set -e -o pipefail
 arr=(a b)
+arr+=(c)
 printf 'boom\n' >/dev/null
+printf 'a|b\n' >/dev/null
 /bin/daemon --foo </dev/null >/dev/null 2>&1 &
+/bin/daemon --bar 2>&1 >/dev/null &
 BAD_SH
 
 cat > "${W21W_DIR}/good.sh" << 'GOOD_SH'
@@ -7573,9 +7576,9 @@ W21W_GOOD_HITS="$(awk -f "${W21W_AWK}" "${W21W_DIR}/good.sh")"
 
 if [ -s "${W21W_AWK}" ] \
     && [ "$(printf '%s\n' "${W21W_BAD_HITS}" | grep -Fc 'Bashism set -o pipefail')" -eq 2 ] \
-    && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'Bashism array assignment' \
-    && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'BusyBox 1.19 crash trap' \
-    && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'Dangerous detached >/dev/null 2>&1 &' \
+    && [ "$(printf '%s\n' "${W21W_BAD_HITS}" | grep -Fc 'Bashism array assignment')" -eq 2 ] \
+    && [ "$(printf '%s\n' "${W21W_BAD_HITS}" | grep -Fc 'BusyBox 1.19 crash trap')" -eq 2 ] \
+    && [ "$(printf '%s\n' "${W21W_BAD_HITS}" | grep -Fc 'Dangerous detached >/dev/null 2>&1 &')" -eq 2 ] \
     && [ -z "${W21W_GOOD_HITS}" ] \
     && ! grep -Fq '/var/lib/mzd/cprxd' "${INIT_DIR}/lib-runtime.sh" \
     && grep -Fq 'WIFI_PSK_WARN:' "${INIT_DIR}/init" \

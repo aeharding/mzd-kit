@@ -508,8 +508,16 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             let script_res = script_thread
                 .join()
                 .map_err(|_| "script injector thread panicked".to_string())?;
+            // Re-check child exit status after script completion (and again before teardown)
+            // so a Guest crash occurring during the 10 ms poll sleep window is never discarded.
+            if early_exit.is_none() {
+                early_exit = guard.try_exit_code();
+            }
             // Capture --screenshot-on-end strictly BEFORE tearing down the container!
             let shot_res = capture_end_shot(&display_host);
+            if early_exit.is_none() {
+                early_exit = guard.try_exit_code();
+            }
             if early_exit.is_none() {
                 stop_docker_container(&cname);
             }
@@ -576,8 +584,16 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             let script_res = script_thread
                 .join()
                 .map_err(|_| "script injector thread panicked".to_string())?;
+            // Re-check child exit status after script completion (and again before teardown)
+            // so a Guest crash occurring during the 10 ms poll sleep window is never discarded.
+            if early_exit.is_none() {
+                early_exit = guard.try_exit_code();
+            }
             // Capture --screenshot-on-end strictly BEFORE terminating the live Guest!
             let shot_res = capture_end_shot(&display_host);
+            if early_exit.is_none() {
+                early_exit = guard.try_exit_code();
+            }
             drop(guard);
             let end_shots = shot_res?;
             let (exit_code, ok_line) =
