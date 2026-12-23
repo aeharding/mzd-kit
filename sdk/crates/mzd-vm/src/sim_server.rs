@@ -2370,11 +2370,14 @@ impl ApiMockState {
                 if ev.is_empty() {
                     self.vehicle_clock = VehicleClockEvent::default();
                 } else {
-                    if ev.observed_mono_ms == 0 {
-                        ev.observed_mono_ms = now_ms;
-                    }
-                    self.vehicle_clock.merge_from(&ev);
-                    if !self.vehicle_clock.is_empty() {
+                    let has_valid_delta = ev.global_real_time_ds().is_some()
+                        || ev.ig_on_timer_s().is_some()
+                        || ev.power_mode_raw().is_some();
+                    if has_valid_delta {
+                        if ev.observed_mono_ms == 0 {
+                            ev.observed_mono_ms = now_ms;
+                        }
+                        self.vehicle_clock.merge_from(&ev);
                         out.broadcast
                             .push(HalEvent::VehicleClock(self.vehicle_clock));
                     }
@@ -3799,6 +3802,30 @@ mod tests {
                     && vc.ig_on_timer_s() == Some(20)
                     && vc.power_mode_raw() == Some(7)
         )));
+
+        // 5c. SNA-only SimInject::VehicleClock must emit zero spurious broadcasts and leave
+        //     latched state unchanged.
+        let before_sna = st.vehicle_clock;
+        let (ack_sna, step_sna) = st.handle_command(
+            HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent {
+                observed_mono_ms: 0,
+                global_real_time_ds: mzd_protocol::VEHICLE_CLOCK_GRT_SNA,
+                ig_on_timer_s: mzd_protocol::VEHICLE_CLOCK_IG_TIMER_SNA,
+                flags: mzd_protocol::VEHICLE_CLOCK_FLAG_HAS_GRT
+                    | mzd_protocol::VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                    | mzd_protocol::VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: mzd_protocol::VEHICLE_CLOCK_POWER_MODE_SNA,
+            })),
+            2,
+            None,
+            78,
+        );
+        assert_eq!(ack_sna.status, AckStatus::Ok);
+        assert!(
+            step_sna.broadcast.is_empty(),
+            "SNA-only SimInject::VehicleClock must not emit a spurious broadcast"
+        );
+        assert_eq!(st.vehicle_clock, before_sna);
 
         // 6. --reset clears cached snapshots so subsequent opt-in CmdGuestReady omits them.
         for argv in [

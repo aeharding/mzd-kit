@@ -4656,18 +4656,20 @@ impl MzdCoreEngine {
                     self.last_vehicle_clock_ig = None;
                     self.last_global_real_time_ds = None;
                 } else {
-                    if ev.observed_mono_ms == 0 {
-                        ev.observed_mono_ms = now_ms;
-                    }
-                    self.vehicle_clock.merge_from(&ev);
-                    if !self.vehicle_clock.is_empty() {
-                        if let Some(grt) = self.vehicle_clock.global_real_time_ds() {
-                            self.last_global_real_time_ds =
-                                Some((grt, self.vehicle_clock.observed_mono_ms));
-                            self.last_vehicle_clock_grt =
-                                Some((grt, self.vehicle_clock.observed_mono_ms));
+                    let new_grt = ev.global_real_time_ds();
+                    let new_ig = ev.ig_on_timer_s();
+                    let new_pm = ev.power_mode_raw();
+                    let has_valid_delta = new_grt.is_some() || new_ig.is_some() || new_pm.is_some();
+                    if has_valid_delta {
+                        if ev.observed_mono_ms == 0 {
+                            ev.observed_mono_ms = now_ms;
                         }
-                        if let Some(ig_s) = self.vehicle_clock.ig_on_timer_s() {
+                        self.vehicle_clock.merge_from(&ev);
+                        if let Some(grt) = new_grt {
+                            self.last_global_real_time_ds = Some((grt, ev.observed_mono_ms));
+                            self.last_vehicle_clock_grt = Some((grt, ev.observed_mono_ms));
+                        }
+                        if let Some(ig_s) = new_ig {
                             self.last_vehicle_clock_ig = Some((ig_s, now_ms));
                         }
                         self.last_vehicle_clock_emit_ms = Some(now_ms);
@@ -9811,10 +9813,72 @@ mod tests {
         assert_eq!(replayed.ig_on_timer_s(), Some(29));
         assert_eq!(replayed.power_mode_raw(), Some(7));
 
+        // 7b. SNA-only SimInject::VehicleClock must emit zero spurious broadcasts and leave
+        //     latched state/cadence intact; partial GRT-only SimInject must preserve
+        //     last_vehicle_clock_ig so the next smooth 1 Hz 0xBF00 tick is not falsely flagged
+        //     as an IG-timer discontinuity.
+        let before_sna = eng.vehicle_clock();
+        let (_, sna_out) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent {
+                observed_mono_ms: 0,
+                global_real_time_ds: mzd_protocol::VEHICLE_CLOCK_GRT_SNA,
+                ig_on_timer_s: mzd_protocol::VEHICLE_CLOCK_IG_TIMER_SNA,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT
+                    | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                    | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: mzd_protocol::VEHICLE_CLOCK_POWER_MODE_SNA,
+            })),
+            36_250,
+        );
+        assert!(
+            sna_out.hal_events.is_empty(),
+            "SNA-only SimInject::VehicleClock must not emit a spurious broadcast"
+        );
+        assert_eq!(eng.vehicle_clock(), before_sna);
+
+        // Anchor IG timer at t=40_000 (ig=50), then inject a GRT-only SimInject at t=45_000
+        // (5 s later). Next smooth 0xBF00 at t=46_000 (ig=56, matching 6 s elapsed since t=40_000)
+        // must NOT trigger a false immediate IG discontinuity!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 40_000,
+                global_real_time_ds: 0,
+                ig_on_timer_s: 50,
+                flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+                power_mode_raw: 0,
+            })],
+            40_000,
+        );
+        let (_, partial_grt_out) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent {
+                observed_mono_ms: 0,
+                global_real_time_ds: base_grt + 310,
+                ig_on_timer_s: 0,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT,
+                power_mode_raw: 0,
+            })),
+            45_000,
+        );
+        assert_eq!(partial_grt_out.hal_events.len(), 1);
+        let smooth_ig_after_partial = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 46_000,
+                global_real_time_ds: 0,
+                ig_on_timer_s: 56,
+                flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+                power_mode_raw: 0,
+            })],
+            46_000,
+        );
+        assert!(
+            smooth_ig_after_partial.hal_events.is_empty(),
+            "partial GRT SimInject must preserve last_vehicle_clock_ig baseline"
+        );
+
         // 8. SimInject::VehicleClock reset clears latch cleanly.
         let (_, reset_out) = eng.handle_command(
             HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent::default())),
-            36_300,
+            46_300,
         );
         assert!(reset_out.hal_events.is_empty());
         assert!(eng.vehicle_clock().is_empty());
@@ -9822,7 +9886,7 @@ mod tests {
             HalCommand::GuestReady {
                 caps: GUEST_CAP_EXTENDED_TELEMETRY,
             },
-            36_400,
+            46_400,
         );
         assert!(!ext_after_reset
             .unicast_events
