@@ -416,7 +416,9 @@ fn recover_wifi_ap_blocking(
                     "dev".to_owned(),
                     "wlan0".to_owned(),
                 ];
-                let _ = spawn_and_wait_logged(BUSYBOX_BIN_PATH, &ip_args);
+                if let Err(e) = spawn_and_wait_logged(BUSYBOX_BIN_PATH, &ip_args) {
+                    eprintln!("mzdd: WARNING: AP recovery ip addr replace failed: {e}");
+                }
             }
             if is_regular_non_symlink_file(Path::new(IW_BIN_PATH)) {
                 let iw_args = [
@@ -426,7 +428,9 @@ fn recover_wifi_ap_blocking(
                     "power_save".to_owned(),
                     "off".to_owned(),
                 ];
-                let _ = spawn_and_wait_logged(IW_BIN_PATH, &iw_args);
+                if let Err(e) = spawn_and_wait_logged(IW_BIN_PATH, &iw_args) {
+                    eprintln!("mzdd: WARNING: AP recovery wlan0 power_save off failed: {e}");
+                }
             }
             eprintln!("mzdd: Wi-Fi AP recovered after cancelled ACC-OFF");
         }
@@ -442,7 +446,9 @@ fn recover_wifi_ap_blocking(
     //    immediately tear the AP back down so RF stays off!
     if recover_gen.load(Ordering::Acquire) != expected_gen {
         let _ = stop_hostapd_for_acc_off();
-        let _ = bring_wlan0_down_ioctl();
+        if let Err(e) = bring_wlan0_down_ioctl() {
+            eprintln!("mzdd: WARNING: AP double-bounce teardown wlan0 down failed: {e}");
+        }
     }
 }
 
@@ -1513,7 +1519,14 @@ pub(crate) fn invoke_boot_menu<F: FnMut()>(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let args = build_boot_menu_args(stock_backup, installed.as_deref(), drm_device.as_deref());
-    let _ = spawn_and_wait_logged(MZD_BOOT_BIN, &args);
+    if let Err(e) = spawn_and_wait_logged(MZD_BOOT_BIN, &args) {
+        eprintln!("mzdd: WARNING: inline mzd-boot menu invocation failed: {e}");
+        flight.record(
+            now_ms,
+            "lifecycle",
+            &format!("inline mzd-boot menu failed ({e})"),
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1720,13 +1733,25 @@ pub(crate) fn invoke_usb_update<F: FnMut()>(
     before_reboot: F,
 ) {
     if req.bundle.bundle_dir.is_empty() {
+        eprintln!(
+            "mzdd: WARNING: refusing USB update ({:?}) with empty bundle_dir",
+            req.mode
+        );
+        flight.record(
+            now_ms,
+            "lifecycle",
+            &format!("usb_update {:?} refused (empty bundle_dir)", req.mode),
+        );
         return;
     }
     match req.mode {
         UsbUpdateMode::Try => {
             let backup_opt = verify_stock_backup(stock_backup).then_some(stock_backup);
             let args = build_usb_try_args(&req.bundle.bundle_dir, backup_opt);
-            let _ = spawn_and_wait_logged(MZD_BOOT_BIN, &args);
+            if let Err(e) = spawn_and_wait_logged(MZD_BOOT_BIN, &args) {
+                eprintln!("mzdd: WARNING: USB Try mzd-boot invocation failed: {e}");
+                flight.record(now_ms, "lifecycle", &format!("usb_try failed ({e})"));
+            }
         }
         UsbUpdateMode::Install => {
             if path_a_p4_has_os_meta() {

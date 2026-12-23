@@ -63,6 +63,7 @@ impl TunerController {
         }
     }
 
+    #[must_use = "forward outbound radio tune command to VIP bus"]
     pub fn tune(
         &mut self,
         band: RadioBand,
@@ -83,6 +84,7 @@ impl TunerController {
             .then_some(HwBusCommand::RadioDirectTune { band, freq_khz }))
     }
 
+    #[must_use = "forward outbound radio seek command to VIP bus"]
     pub fn seek(&mut self, up: bool) -> Option<HwBusCommand> {
         self.freq_khz = self.band.step_frequency(self.region, self.freq_khz, up);
         self.station = None;

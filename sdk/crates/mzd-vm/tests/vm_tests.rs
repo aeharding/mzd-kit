@@ -969,3 +969,143 @@ fn camera_shm_publishes_live_rgb565_ping_pong_and_handles_no_signal_and_demand()
     drop(guest);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn headless_exit_after_script_emits_structured_mzd_vm_ok_stdout_line() {
+    use mzd_vm::inject::format_vm_ok_line;
+
+    assert_eq!(
+        format_vm_ok_line(Some(42), 5, 2),
+        "MZD_VM_OK: ready_ms=42 script_steps=5 screenshots=2"
+    );
+    assert_eq!(
+        format_vm_ok_line(None, 3, 0),
+        "MZD_VM_OK: ready_ms=none script_steps=3 screenshots=0"
+    );
+
+    let bin = env!("CARGO_BIN_EXE_mzd-vm");
+
+    // 1. With live Guest + wait-ready + in-script screenshot + --screenshot-on-end ->
+    //    stdout contains exact MZD_VM_OK line with numeric ready_ms, script_steps=3, screenshots=2.
+    let dir1 = temp_dir("vm-ok-ready");
+    let shot_mid = dir1.join("mid.png");
+    let shot_end = dir1.join("end.png");
+    let script1 = dir1.join("s1.txt");
+    fs::write(
+        &script1,
+        format!(
+            "wait-ready 5000\nnight on 40\nscreenshot {}\n",
+            shot_mid.display()
+        ),
+    )
+    .expect("write script1");
+
+    let out1 = Command::new(bin)
+        .args([
+            "run",
+            "--run-dir",
+            dir1.to_str().unwrap(),
+            "--script",
+            script1.to_str().unwrap(),
+            "--exit-after-script",
+            "--screenshot-on-end",
+            shot_end.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            "touch \"$MZD_RUN_DIR/healthy\" && sleep 5",
+        ])
+        .output()
+        .expect("run mzd-vm with wait-ready");
+    assert!(
+        out1.status.success(),
+        "expected exit 0, got {:?}\nstderr: {}",
+        out1.status,
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let ok_lines1: Vec<&str> = stdout1
+        .lines()
+        .filter(|l| l.starts_with("MZD_VM_OK: "))
+        .collect();
+    assert_eq!(
+        ok_lines1.len(),
+        1,
+        "expected exactly 1 MZD_VM_OK line on stdout, got:\n{stdout1}"
+    );
+    let toks1: Vec<&str> = ok_lines1[0].split_whitespace().collect();
+    assert_eq!(toks1.len(), 4, "unexpected token count: {}", ok_lines1[0]);
+    assert_eq!(toks1[0], "MZD_VM_OK:");
+    let ready_val = toks1[1]
+        .strip_prefix("ready_ms=")
+        .expect("ready_ms=<u64> token");
+    let parsed_ms: u64 = ready_val
+        .parse()
+        .unwrap_or_else(|e| panic!("expected numeric ready_ms, got '{ready_val}': {e}"));
+    assert!(parsed_ms < 5000, "unexpected ready_ms={parsed_ms}");
+    assert_eq!(toks1[2], "script_steps=3");
+    assert_eq!(toks1[3], "screenshots=2");
+    assert!(shot_mid.is_file() && shot_end.is_file());
+    let _ = fs::remove_dir_all(&dir1);
+
+    // 2. Without wait-ready & without screenshots -> exact `ready_ms=none script_steps=2 screenshots=0`.
+    let dir2 = temp_dir("vm-ok-no-ready");
+    let script2 = dir2.join("s2.txt");
+    fs::write(&script2, "night on 60\nsleep 10\n").expect("write script2");
+    let out2 = Command::new(bin)
+        .args([
+            "run",
+            "--run-dir",
+            dir2.to_str().unwrap(),
+            "--script",
+            script2.to_str().unwrap(),
+            "--exit-after-script",
+            "--",
+            "/bin/sh",
+            "-c",
+            "sleep 5",
+        ])
+        .output()
+        .expect("run mzd-vm without wait-ready");
+    assert!(
+        out2.status.success(),
+        "expected exit 0, got {:?}\nstderr: {}",
+        out2.status,
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        stdout2
+            .lines()
+            .any(|l| l == "MZD_VM_OK: ready_ms=none script_steps=2 screenshots=0"),
+        "expected exact MZD_VM_OK line with ready_ms=none, got:\n{stdout2}"
+    );
+    let _ = fs::remove_dir_all(&dir2);
+
+    // 3. Non-zero guest exit MUST NOT emit MZD_VM_OK on stdout.
+    let dir3 = temp_dir("vm-fail-guest");
+    let script3 = dir3.join("s3.txt");
+    fs::write(&script3, "wait-ready 5000\n").expect("write script3");
+    let out3 = Command::new(bin)
+        .args([
+            "run",
+            "--run-dir",
+            dir3.to_str().unwrap(),
+            "--script",
+            script3.to_str().unwrap(),
+            "--exit-after-script",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 42",
+        ])
+        .output()
+        .expect("run mzd-vm with failing guest");
+    assert_eq!(out3.status.code(), Some(42));
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(
+        !stdout3.contains("MZD_VM_OK:"),
+        "non-zero exit must never emit MZD_VM_OK, got:\n{stdout3}"
+    );
+    let _ = fs::remove_dir_all(&dir3);
+}

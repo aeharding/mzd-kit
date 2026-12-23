@@ -78,8 +78,11 @@ cargo test --workspace
 ## 5. Zero-Footgun Build & Live-Silicon RC Rule
 
 1. **Fail Loudly — Never Silently Swallow Errors (`fail loud compile time >>>> fail loud runtime >>>> swallowing`):**
-   - Prefer **compile-time** enforcement first (`compile_error!`, type-system invariants, `_Static_assert`, mandatory feature/config guards), **loud runtime failure** second (non-OK `CmdAck`, clear UI error notice, non-zero exit + explicit diagnostic log line), and **silent swallowing NEVER**.
-   - Never use silent `return;`, `let _ = ...` on fallible hardware or lifecycle operations, `>/dev/null 2>&1` on detached services, or silent-degrade build defaults. Every user-triggered command, hardware probe, and build/pack gate must either succeed or emit a visible error.
+   - Prefer **compile-time** enforcement first (`compile_error!`, `#[must_use]`, type-system invariants, `_Static_assert`, mandatory feature/config guards), **loud runtime failure** second (non-OK `CmdAck`, clear UI error notice, non-zero exit + explicit diagnostic log line), and **silent swallowing NEVER**.
+   - **Mandatory P1 Review Checklist:**
+     - **Honest `CmdAck`:** Never return `AckStatus::Ok` when the requested command cannot execute or failed to dispatch (`RebootStock`, `Uninstall`, `UsbUpdate`, BT, audio, vehicle settings, maintenance).
+     - **Loud Hardware Bus Errors:** Never use silent `return;` or `let _ = ...` on fallible hardware bus opens/ioctls/termios (`spidev`, `ttymxc`, `i2c`, BlueZ D-Bus, ALSA, DRM, GPIO) or lifecycle spawns — fail closed or emit bounded structured diagnostics.
+     - **No Silent Shell Daemons:** Never hide detached daemon crash output behind `>/dev/null 2>&1 &` or silent-degrade build defaults. Every user-triggered command, hardware probe, and build/pack gate must either succeed or emit a visible error.
 2. **No Ad-Hoc `cargo build` for Release / Bench `cprxd`:**
    - **Never** build release or bench `cprxd` binaries with raw ad-hoc `cargo build --release` commands (which silently omit `--features bluez-dbus` and strip Wireless CarPlay EIR / BlueZ profile registration).
    - **Always** use the canonical reproducible build script (`cprxd/scripts/build-armhf-repro.sh`).

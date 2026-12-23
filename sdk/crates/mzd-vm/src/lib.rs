@@ -19,7 +19,10 @@ use docker::{
     DockerRunSpec, build_docker_args, gui_container_name, run_docker, stop_docker_container,
     validate_guest_id,
 };
-use inject::{parse_command, parse_script, run_actions, run_actions_cancelable, send_action};
+use inject::{
+    format_vm_ok_line, parse_command, parse_script, run_actions, run_actions_cancelable_summary,
+    send_action,
+};
 use mzd_protocol::{
     AckStatus, DISPLAY_SHM_FILE, DisplayShmHost, ENV_SIM_DISPLAY_SHM, HAL_SOCK_FILE, HEALTHY_FILE,
     HalClient, HalCommand, HalEvent, HalFrame, MzdFlags, MzdStateShm, SimInject, StateShmReader,
@@ -403,7 +406,7 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
     let display_host = DisplayShmHost::create(&display_shm_path)
         .map_err(|e| format!("create {}: {e}", display_shm_path.display()))?;
 
-    let capture_end_shot = |host: &DisplayShmHost| -> Result<(), String> {
+    let capture_end_shot = |host: &DisplayShmHost| -> Result<usize, String> {
         if let Some(ref shot_path) = cfg.screenshot_on_end {
             let src = capture_screenshot(&cfg.run_dir, Some(host), shot_path)?;
             eprintln!(
@@ -411,8 +414,9 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
                 shot_path.display(),
                 src.label()
             );
+            return Ok(1);
         }
-        Ok(())
+        Ok(0)
     };
 
     // Native cross-platform zero-X11 GUI mode (event loop runs on main thread as required by Cocoa/Wayland).
@@ -461,7 +465,7 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             }
 
             gui_res?;
-            shot_res?;
+            let _ = shot_res?;
             return Ok(exit_code);
         }
     }
@@ -478,6 +482,7 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
                 .unwrap_or_else(|| gui_container_name(&cfg.guest_id));
             spec.container_name = Some(cname.clone());
             let docker_args = build_docker_args(&spec)?;
+            let started = Instant::now();
             let child = Command::new("docker")
                 .args(&docker_args)
                 .spawn()
@@ -487,8 +492,9 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             let rd = cfg.run_dir.clone();
             let abort = Arc::new(AtomicBool::new(false));
             let abort_bg = Arc::clone(&abort);
-            let script_thread =
-                thread::spawn(move || run_actions_cancelable(&rd, &actions, 2000, Some(&abort_bg)));
+            let script_thread = thread::spawn(move || {
+                run_actions_cancelable_summary(&rd, &actions, 2000, Some(&abort_bg), Some(started))
+            });
             let mut early_exit: Option<i32> = None;
             while !script_thread.is_finished() {
                 if let Some(rc) = guard.try_exit_code() {
@@ -507,11 +513,33 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
                 stop_docker_container(&cname);
             }
             drop(guard);
+            let end_shots = shot_res?;
+            let exit_code = early_exit.unwrap_or(0);
             if early_exit.is_none() {
-                script_res?;
+                let summary = script_res?;
+                println!(
+                    "{}",
+                    format_vm_ok_line(
+                        summary.ready_ms,
+                        summary.script_steps,
+                        summary.screenshots + end_shots,
+                    )
+                );
+                return Ok(0);
             }
-            shot_res?;
-            return Ok(early_exit.unwrap_or(0));
+            if exit_code == 0
+                && let Ok(summary) = script_res
+            {
+                println!(
+                    "{}",
+                    format_vm_ok_line(
+                        summary.ready_ms,
+                        summary.script_steps,
+                        summary.screenshots + end_shots,
+                    )
+                );
+            }
+            return Ok(exit_code);
         }
 
         let script_thread = script_actions.map(|actions| {
@@ -525,7 +553,7 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
                 .map_err(|_| "script injector thread panicked".to_string())?;
             res?;
         }
-        capture_end_shot(&display_host)?;
+        let _ = capture_end_shot(&display_host)?;
         return Ok(rc);
     }
 
@@ -539,6 +567,7 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             .env("MZD_DRM_DEVICE", "virtual:800x480@60")
             .env(ENV_SIM_DISPLAY_SHM, &display_shm_path);
 
+        let started = Instant::now();
         let child = cmd
             .spawn()
             .map_err(|e| format!("failed to launch guest '{}': {e}", cfg.guest_cmd[0]))?;
@@ -550,8 +579,9 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             let rd = cfg.run_dir.clone();
             let abort = Arc::new(AtomicBool::new(false));
             let abort_bg = Arc::clone(&abort);
-            let script_thread =
-                thread::spawn(move || run_actions_cancelable(&rd, &actions, 2000, Some(&abort_bg)));
+            let script_thread = thread::spawn(move || {
+                run_actions_cancelable_summary(&rd, &actions, 2000, Some(&abort_bg), Some(started))
+            });
             let mut early_exit: Option<i32> = None;
             while !script_thread.is_finished() {
                 if let Some(rc) = guard.try_exit_code() {
@@ -567,11 +597,33 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             // Capture --screenshot-on-end strictly BEFORE terminating the live Guest!
             let shot_res = capture_end_shot(&display_host);
             drop(guard);
+            let end_shots = shot_res?;
+            let exit_code = early_exit.unwrap_or(0);
             if early_exit.is_none() {
-                script_res?;
+                let summary = script_res?;
+                println!(
+                    "{}",
+                    format_vm_ok_line(
+                        summary.ready_ms,
+                        summary.script_steps,
+                        summary.screenshots + end_shots,
+                    )
+                );
+                return Ok(0);
             }
-            shot_res?;
-            return Ok(early_exit.unwrap_or(0));
+            if exit_code == 0
+                && let Ok(summary) = script_res
+            {
+                println!(
+                    "{}",
+                    format_vm_ok_line(
+                        summary.ready_ms,
+                        summary.script_steps,
+                        summary.screenshots + end_shots,
+                    )
+                );
+            }
+            return Ok(exit_code);
         }
 
         let script_thread = script_actions.map(|actions| {
@@ -592,22 +644,38 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
                 .map_err(|_| "script injector thread panicked".to_string())?;
             res?;
         }
-        capture_end_shot(&display_host)?;
+        let _ = capture_end_shot(&display_host)?;
         return Ok(exit_code);
     }
 
     // Headless simulator mode (script and/or interactive REPL)
+    let mut headless_summary = None;
     if let Some(actions) = script_actions {
-        let n = run_actions(&cfg.run_dir, &actions, 2000)?;
+        let summary = run_actions_cancelable_summary(&cfg.run_dir, &actions, 2000, None, None)?;
         eprintln!(
-            "mzd-vm: executed {n} scenario action(s) on {}",
+            "mzd-vm: executed {} scenario action(s) on {}",
+            summary.script_steps,
             cfg.run_dir.display()
         );
+        headless_summary = Some(summary);
     }
     if cfg.interactive {
         run_repl(&cfg.run_dir)?;
     }
-    capture_end_shot(&display_host)?;
+    let end_shots = capture_end_shot(&display_host)?;
+    if cfg.exit_after_script
+        && !cfg.interactive
+        && let Some(summary) = headless_summary
+    {
+        println!(
+            "{}",
+            format_vm_ok_line(
+                summary.ready_ms,
+                summary.script_steps,
+                summary.screenshots + end_shots,
+            )
+        );
+    }
     Ok(0)
 }
 

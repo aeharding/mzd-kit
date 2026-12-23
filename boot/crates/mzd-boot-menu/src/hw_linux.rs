@@ -2614,8 +2614,11 @@ mod linux_hw {
 
             let fd = file.as_raw_fd();
             // SAFETY: Valid DRM fd; acquiring DRM master for dumb-buffer scanout.
-            unsafe {
-                let _ = ioctl(fd, DRM_IOCTL_SET_MASTER);
+            if unsafe { ioctl(fd, DRM_IOCTL_SET_MASTER) } != 0 {
+                eprintln!(
+                    "MZD_BOOT_DRM_WARN: DRM_IOCTL_SET_MASTER failed: {}",
+                    std::io::Error::last_os_error()
+                );
             }
 
             let mut create = DrmModeCreateDumb {
@@ -3207,9 +3210,24 @@ mod linux_hw {
             let speed = VIP_SPI_SPEED_HZ;
             // SAFETY: Valid spidev fd and correctly sized UAPI pointers.
             unsafe {
-                let _ = ioctl(fd, SPI_IOC_WR_MODE, &mode);
-                let _ = ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &bits);
-                let _ = ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed);
+                if ioctl(fd, SPI_IOC_WR_MODE, &mode) < 0 {
+                    return Err(format!(
+                        "SPI_IOC_WR_MODE({mode}) on {VIP_SPI_DEV} failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &bits) < 0 {
+                    return Err(format!(
+                        "SPI_IOC_WR_BITS_PER_WORD({bits}) on {VIP_SPI_DEV} failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed) < 0 {
+                    return Err(format!(
+                        "SPI_IOC_WR_MAX_SPEED_HZ({speed}) on {VIP_SPI_DEV} failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
             }
             Ok(Self { file })
         }

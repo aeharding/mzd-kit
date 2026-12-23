@@ -1202,9 +1202,9 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 14. Target BusyBox / POSIX `sh -n` & GNU-Flag Lint
+# 14. Target BusyBox / POSIX `sh -n`, GNU-Flag & BusyBox 1.19 Static Trap Lint
 # ---------------------------------------------------------------------------
-echo "[14/20] Target BusyBox POSIX sh -n & GNU-flag lint"
+echo "[14/20] Target BusyBox POSIX sh -n, GNU-flag & BusyBox 1.19 static trap lint"
 TARGET_SH_FILES=()
 if [[ -d "${BSP_BOARD_DIR}/init" ]]; then
   while IFS= read -r f; do
@@ -1263,8 +1263,12 @@ else
         if (code ~ /(^|[[:space:];|&()!])\[\[([[:space:]]|$)/) printf "%d:Bashism [[ ... ]]\n", NR
         if (code ~ /(^|[[:space:];|&()])(declare|typeset)[[:space:]]/) printf "%d:Bashism declare/typeset\n", NR
         if (code ~ /(^|[[:space:];|&()])function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/) printf "%d:Bashism function keyword\n", NR
+        if (code ~ /(^|[[:space:];|&()])set[[:space:]]+-[A-Za-z]*o[[:space:]]+pipefail([[:space:];|&()]|$)/) printf "%d:Bashism set -o pipefail\n", NR
+        if (code ~ /(^|[[:space:];|&()])[A-Za-z_][A-Za-z0-9_]*=\(/) printf "%d:Bashism array assignment\n", NR
         if (code ~ /<<</) printf "%d:Bashism here-string <<<\n", NR
         if (code ~ /(^|[^0-9])&>/) printf "%d:Bashism &> redirection\n", NR
+        if (no_comment ~ /(^|[[:space:];|&()\/])printf[[:space:]][^|;&]*[^0-9]1?>[[:space:]]*\/dev\/null([[:space:];|&()]|$)/) printf "%d:BusyBox 1.19 crash trap (printf stdout -> /dev/null)\n", NR
+        if (no_comment ~ /[^0-9]1?>[[:space:]]*\/dev\/null[[:space:]]+2>&1[[:space:]]*&([[:space:]]*([);]|"|$))/ || no_comment ~ /2>&1[[:space:]]+[^0-9]1?>[[:space:]]*\/dev\/null[[:space:]]*&([[:space:]]*([);]|"|$))/ || no_comment ~ /[^0-9]1?>[[:space:]]*\/dev\/null[[:space:]]+2>[[:space:]]*\/dev\/null[[:space:]]*&([[:space:]]*([);]|"|$))/) printf "%d:Dangerous detached >/dev/null 2>&1 & daemon launch (hides crash output / BusyBox 1.19 trap)\n", NR
         if (code ~ /(^|[[:space:];|&()\/])ps[[:space:]]+(aux|-ef|-eo)([[:space:]]|$)/) printf "%d:BusyBox-incompatible GNU ps flag\n", NR
         if (no_comment ~ /(^|[[:space:];|&()\/])date[[:space:]]+[^;|&]*%N/) printf "%d:BusyBox-incompatible GNU date %%N\n", NR
         if (code ~ /(^|[[:space:];|&()\/])grep[[:space:]]+-[A-Za-z]*P([[:space:]]|$)/) printf "%d:BusyBox-incompatible GNU grep -P\n", NR
@@ -1281,13 +1285,13 @@ else
       done <<< "${SH_HITS}"
     fi
   done
-  [[ ${SH_LINT_ISSUES} -eq 0 ]] && pass "All ${#TARGET_SH_FILES[@]} target POSIX script(s) pass ${SH_PARSER_LABEL} -n and BusyBox GNU-flag lint"
+  [[ ${SH_LINT_ISSUES} -eq 0 ]] && pass "All ${#TARGET_SH_FILES[@]} target POSIX script(s) pass ${SH_PARSER_LABEL} -n, BusyBox GNU-flag & 1.19 static trap lint"
 fi
 
 # ---------------------------------------------------------------------------
-# 15. MZD_* Producer<->Consumer Env Cross-Check & Legacy Monolith Purge Guard
+# 15. MZD_* / CPRX_* Seam Contract Parity Gate & Legacy Monolith Purge Guard
 # ---------------------------------------------------------------------------
-echo "[15/20] MZD_* producer<->consumer env cross-check & legacy monolith purge guard"
+echo "[15/20] MZD_* / CPRX_* seam contract parity gate & legacy monolith purge guard"
 INIT_DIR="${BSP_BOARD_DIR}/init"
 if [[ ! -d "${INIT_DIR}" ]]; then
   pass "No bsp/mazda-gen1/init directory present (skipped)"
@@ -1374,7 +1378,153 @@ else
       fail "Forbidden legacy stdin/standalone mode found in bsp/daemons/mzd-vpu/mzd_vpu.cpp"
       ENV_ISSUES=$((ENV_ISSUES + 1))
     fi
-    [[ ${ENV_ISSUES} -eq 0 ]] && pass "All ${ENV_EXPORTS_CHECKED} exported MZD_* contract(s) across ${#INIT_SCRIPTS[@]} init script(s) verified (0 unexported, 0 orphans, 0 legacy /run/greenlight or monolith aliases)"
+    if ! command -v python3 >/dev/null 2>&1; then
+      fail "python3 is required for cross-repo seam contract parity gate in [15/20]"
+      ENV_ISSUES=$((ENV_ISSUES + 1))
+    else
+      SEAM_OUT="" ; SEAM_RC=0
+      SEAM_OUT="$(python3 -B - "${ROOT_DIR}" << 'SEAM_PYEOF'
+import os, re, sys
+
+root = sys.argv[1]
+errs = []
+
+def read_req(rel):
+    p = os.path.join(root, rel)
+    if not os.path.isfile(p):
+        errs.append(f"missing required seam contract file: {rel}")
+        return ""
+    with open(p, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+vault_rs = read_req("bsp/daemons/mzd-persist/src/vault.rs")
+init_sh = read_req("bsp/mazda-gen1/init/init")
+lib_fast = read_req("bsp/mazda-gen1/init/lib-boot-fast.sh")
+lib_rt = read_req("bsp/mazda-gen1/init/lib-runtime.sh")
+cprxd_sh = read_req("bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh")
+stick_sh = read_req("scripts/verify-consumer-stick.sh")
+proto_rs = read_req("sdk/crates/mzd-protocol/src/lib.rs")
+mzdd_main = read_req("mzdd/crates/mzdd/src/main.rs")
+mzdd_srv = read_req("mzdd/crates/mzdd-core/src/server.rs")
+
+# 1. Canonical Persistent Vault Paths SSOT
+vault_consts = {
+    "DEFAULT_BLUEZ_RUNTIME_DIR": "/var/lib/bluetooth",
+    "DEFAULT_CARPLAY_RUNTIME_DIR": "/var/lib/greenlight/carplay",
+    "DEFAULT_GUEST_RUNTIME_ROOT": "/var/lib/mzd/guest",
+}
+for cname, expected in vault_consts.items():
+    m = re.search(rf'pub\s+const\s+{cname}\s*:\s*&str\s*=\s*"([^"]+)"', vault_rs)
+    if not m or m.group(1) != expected:
+        errs.append(f"vault.rs {cname} mismatch (expected {expected!r}, got {m.group(1) if m else None!r})")
+
+for vpath in ("/var/lib/bluetooth", "/var/lib/greenlight/carplay", "/var/lib/mzd/guest"):
+    if vpath not in init_sh:
+        errs.append(f"bsp/mazda-gen1/init/init missing canonical vault path {vpath}")
+for label, text in (("lib-boot-fast.sh", lib_fast), ("lib-runtime.sh", lib_rt)):
+    for vpath in ("/var/lib/bluetooth", "/var/lib/greenlight/carplay"):
+        if vpath not in text:
+            errs.append(f"bsp/mazda-gen1/init/{label} missing canonical vault path {vpath}")
+    if "/var/lib/mzd/cprxd" in text:
+        errs.append(f"bsp/mazda-gen1/init/{label} references retired unpersisted /var/lib/mzd/cprxd")
+if "/var/lib/mzd/cprxd" in init_sh:
+    errs.append("bsp/mazda-gen1/init/init references retired unpersisted /var/lib/mzd/cprxd")
+if "STATE_DIR=\"${CPRX_ROOT}/var/lib/greenlight/carplay\"" not in cprxd_sh:
+    errs.append("cprxd.sh STATE_DIR must point to canonical ${CPRX_ROOT}/var/lib/greenlight/carplay")
+if "BLUEZ_DIR=\"${CPRX_ROOT}/var/lib/bluetooth\"" not in cprxd_sh:
+    errs.append("cprxd.sh BLUEZ_DIR must point to canonical ${CPRX_ROOT}/var/lib/bluetooth")
+cprxd_active = "\n".join(ln for ln in cprxd_sh.splitlines() if not ln.lstrip().startswith("#"))
+if re.search(r"(?:^|[;\s])STATE_DIR\s*=[^\n]*/var/lib/mzd/cprxd\b|\bCPRX_(?:HOMEKIT|BT_CACHE)\s*=[^\n]*/var/lib/mzd/cprxd\b|\bmkdir\b[^\n]*/var/lib/mzd/cprxd\b", cprxd_active):
+    errs.append("cprxd.sh assigns STATE_DIR/CPRX_HOMEKIT/CPRX_BT_CACHE or mkdir into unpersisted /var/lib/mzd/cprxd")
+if "/var/lib/greenlight/carplay" not in stick_sh or "/var/lib/mzd/cprxd" not in stick_sh:
+    errs.append("scripts/verify-consumer-stick.sh missing canonical CarPlay vault enforcement")
+
+# 2. Canonical /run/mzd/* & /run/cprxd/* Socket & SHM Paths SSOT
+proto_consts = {
+    "DEFAULT_RUN_DIR": "/run/mzd",
+    "STATE_SHM_FILE": "state.shm",
+    "CAM_SHM_FILE": "camera.shm",
+    "INPUT_SOCK_FILE": "input.sock",
+    "HAL_SOCK_FILE": "hal.sock",
+    "CAMERA_SOCK_FILE": "camera.sock",
+    "VIDEO_SOCK_FILE": "video.sock",
+    "VPU_STREAM_SOCK_FILE": "vpu-stream.sock",
+    "HEALTHY_FILE": "healthy",
+}
+for cname, expected in proto_consts.items():
+    m = re.search(rf'pub\s+const\s+{cname}\s*:\s*&str\s*=\s*"([^"]+)"', proto_rs)
+    if not m or m.group(1) != expected:
+        errs.append(f"mzd-protocol {cname} mismatch (expected {expected!r}, got {m.group(1) if m else None!r})")
+
+for req_path in ("/run/mzd", "/run/mzd/video.sock", "/run/mzd/vpu-stream.sock", "/run/mzd/camera.sock", "/run/mzd/healthy"):
+    if req_path not in init_sh:
+        errs.append(f"bsp/mazda-gen1/init/init missing canonical runtime endpoint {req_path}")
+for sym in ("STATE_SHM_FILE", "INPUT_SOCK_FILE", "HAL_SOCK_FILE", "HEALTHY_FILE"):
+    if sym not in mzdd_srv:
+        errs.append(f"mzdd-core/src/server.rs missing mzd_protocol::{sym} endpoint constant")
+if "CAM_SHM_FILE" not in mzdd_main:
+    errs.append("mzdd/src/main.rs missing mzd_protocol::CAM_SHM_FILE endpoint constant")
+for req_cprx in ("export CPRX_RUN_DIR=/run/cprxd", "export CPRX_CONTROL_SOCK=/run/cprxd/control.sock", "export CPRX_HID_SOCK=/run/cprxd/hid.sock", "export CPRX_VPU_SOCK=/run/mzd/vpu-stream.sock"):
+    if req_cprx not in cprxd_sh:
+        errs.append(f"cprxd.sh missing canonical socket contract line: {req_cprx}")
+if re.search(r"export\s+CPRX_(?:RUN_DIR|CONTROL_SOCK|HID_SOCK)\s*=\s*[\"\x27]?/run/mzd\b", cprxd_active):
+    errs.append("cprxd.sh violates sidecar quarantine by placing CPRX_RUN_DIR/CONTROL_SOCK/HID_SOCK under /run/mzd")
+
+# 3. Sidecar CPRX_* Env Var Allowlist Parity (cprxd.sh <-> cprxd v0.4.1)
+exported_cprx = set(re.findall(r"\bexport\s+(CPRX_[A-Z0-9_]+)\s*=", cprxd_active))
+required_cprx = {
+    "CPRX_RUN_DIR",
+    "CPRX_CONTROL_SOCK",
+    "CPRX_HID_SOCK",
+    "CPRX_VPU_SOCK",
+    "CPRX_HOMEKIT",
+    "CPRX_BT_CACHE",
+    "CPRX_NAME",
+    "CPRX_BSSID",
+    "CPRX_BT_MAC",
+    "CPRX_CHANNEL",
+    "CPRX_IFACE",
+    "CPRX_SSID",
+    "CPRX_PASS",
+    "CPRX_PRIMARY_INPUT",
+    "CPRX_OEM_RETURN_TAKE_SCREEN",
+}
+allowed_cprx = required_cprx | {
+    "CPRX_BT_ALIAS",        # documented compat alias alongside CPRX_NAME
+    "CPRX_LOG",
+    "CPRX_AUDIO_DEV",
+    "CPRX_ALSA_DEV",
+    "CPRX_BOSE_SPLIT",
+    "CPRX_MIC_DEV",
+    "CPRX_AUDIO_BUF_MS",
+    "CPRX_SIM",
+    "CPRX_WIDTH",
+    "CPRX_HEIGHT",
+    "CPRX_FPS",
+}
+missing_cprx = sorted(required_cprx - exported_cprx)
+unknown_cprx = sorted(exported_cprx - allowed_cprx)
+if missing_cprx:
+    errs.append("cprxd.sh missing required cprxd v0.4.1 exports: " + ", ".join(missing_cprx))
+if unknown_cprx:
+    errs.append("cprxd.sh exports unknown/non-allowlisted CPRX_* env var(s): " + ", ".join(unknown_cprx))
+
+if errs:
+    for e in errs:
+        print("SEAM_ERR:" + e)
+    sys.exit(1)
+print(f"SEAM_OK:vaults=3,sockets=9,cprx_exports={len(exported_cprx)}")
+SEAM_PYEOF
+      )" || SEAM_RC=$?
+      if [[ ${SEAM_RC} -ne 0 ]]; then
+        while IFS= read -r srow; do
+          [[ -z "${srow}" ]] && continue
+          fail "Seam contract parity failure: ${srow#SEAM_ERR:}"
+          ENV_ISSUES=$((ENV_ISSUES + 1))
+        done <<< "${SEAM_OUT}"
+      fi
+    fi
+    [[ ${ENV_ISSUES} -eq 0 ]] && pass "All ${ENV_EXPORTS_CHECKED} MZD_* contract(s) & cross-repo seam parity (${SEAM_OUT#SEAM_OK:}) verified (0 unexported, 0 orphans, 0 vault/socket/CPRX_* drift)"
   fi
 fi
 

@@ -853,7 +853,9 @@ if [ "$MZD_LIVE_USB_BOOT" = "1" ]; then
     export MZD_LIVE_USB_BOOT
     : > /run/mzd-init/live-usb-zero-write 2>/dev/null || true
     init_log "MZD_LIVE_USB_ZERO_WRITE: RAM-only Try mode (skipping p4, boot1, and USB persistence)"
-    ensure_shared_wifi_psk >/dev/null 2>&1 || true
+    if ! ensure_shared_wifi_psk >/dev/null 2>&1; then
+        init_log "WIFI_PSK_WARN: ensure_shared_wifi_psk failed in Live-USB Try mode"
+    fi
     MZD_VAULT_PRESTAGED=1
     : > /run/mzd-init/persist-ready 2>/dev/null || true
 elif is_path_a_p3_booted /run/mzd-boot && [ -n "$MZD_PATH_A_DEV" ] && [ -b "$MZD_PATH_A_DEV" ] && [ ! -L "$MZD_PATH_A_DEV" ]; then
@@ -1127,8 +1129,9 @@ launch_alsa &
                 run_low_prio /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
                     --stock-toob "$MZD_STOCK_TOOB" >/tmp/mzd-boot-liveusb.log 2>&1 &
             else
+                init_log "MZD_BOOT_LIVEUSB_WARN: refusing unsafe /tmp/mzd-boot-liveusb.log; inheriting init stderr"
                 run_low_prio /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
-                    --stock-toob "$MZD_STOCK_TOOB" >/dev/null 2>&1 &
+                    --stock-toob "$MZD_STOCK_TOOB" 2>&1 &
             fi
         fi
 
@@ -1242,7 +1245,9 @@ launch_alsa &
             fi
         fi
         # Guarantee /run/mzd-init/wifi-psk exists atomically BEFORE unblocking wireless bring-up!
-        ensure_shared_wifi_psk >/dev/null 2>&1 || true
+        if ! ensure_shared_wifi_psk >/dev/null 2>&1; then
+            init_log "WIFI_PSK_WARN: ensure_shared_wifi_psk failed before persist-ready"
+        fi
         # Always signal persist-ready so non-vault wireless bring-up unblocks immediately!
         : > /run/mzd-init/persist-ready 2>/dev/null || true
 
@@ -1280,7 +1285,11 @@ launch_alsa &
             BENCH_IP_ONLY="${MZD_BENCH_IP%%/*}"
             if [ -d /sys/class/net/eth0 ] && [ -n "$BENCH_IP_ONLY" ] && validate_ipv4_cidr "$MZD_BENCH_IP" \
                 && /bin/telnetd --help 2>&1 | grep -Fq -- "-b"; then
-                /bin/telnetd -b "$BENCH_IP_ONLY" -l /bin/sh -p 2323 2>/dev/null &
+                if [ ! -L /tmp/telnetd.log ] && [ ! -d /tmp/telnetd.log ]; then
+                    /bin/telnetd -b "$BENCH_IP_ONLY" -l /bin/sh -p 2323 >/tmp/telnetd.log 2>&1 &
+                else
+                    /bin/telnetd -b "$BENCH_IP_ONLY" -l /bin/sh -p 2323 2>&1 &
+                fi
                 echo "BENCH_TELNETD_ONLINE: bind=${BENCH_IP_ONLY}:2323"
             else
                 echo "BENCH_TELNETD_SKIPPED: refusing wildcard bind (eth0, valid bench_ip, or telnetd -b unavailable)"

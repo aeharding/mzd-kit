@@ -195,6 +195,7 @@ fn classify_commander_input(ev: &MzdInputEvent) -> Option<FirstCommanderKind> {
     }
 }
 
+#[must_use = "EngineStepOutput carries bus_tx, hal_events, and lifecycle requests that must be dispatched"]
 #[derive(Debug, Default)]
 pub struct EngineStepOutput {
     /// True whenever runtime capabilities (`verified_bcm_mask`, `vehicle_settings`, `hud_support`,
@@ -257,6 +258,11 @@ pub struct EngineConfig {
     /// Set `true` when `/proc/cmdline` contains exact `mzd_boot.live_usb=1` (Live-USB `Try` mode).
     /// Publishes `MzdFlags::LIVE_USB` (`1 << 21`) and suppresses USB bundle detection/prompts.
     pub live_usb: bool,
+    /// When `Some(installed)`, explicitly reflects whether Two-Stage `/dev/mmcblk0p4` OS metadata
+    /// is present on this hardware so `CmdUninstall` and `CmdUsbUpdate(Install)` fail closed with
+    /// `AckStatus::Unsupported` instead of returning `AckStatus::Ok` on non-Two-Stage boots.
+    /// `None` defers to `stock_backup_verified` (simulator and unit-test default).
+    pub two_stage_installed: Option<bool>,
     /// Set `true` when `/run/mzd-boot/menu-ran` exists at startup so `mzdd` never double-runs
     /// `mzd-boot menu`.
     pub boot_menu_already_ran: bool,
@@ -287,6 +293,7 @@ impl Default for EngineConfig {
             stock_backup_verified: false,
             can_reboot_stock: false,
             live_usb: false,
+            two_stage_installed: None,
             boot_menu_already_ran: false,
             bus_tx_wire_fmt: None,
         }
@@ -338,6 +345,7 @@ pub struct MzdCoreEngine {
     bt_pairing_pending_deadline_ms: Option<u64>,
     bt_devices: Vec<BluetoothDevice>,
     bt_fault: Option<String>,
+    bt_worker_unavailable: bool,
     bt_ssp_active: Option<(String, String, u32)>,
 
     // Fork B: CarPlay-blind single-writer radio coex state (`wifi_priority=true` -> `bt_coex_state=0`)
@@ -492,6 +500,7 @@ impl MzdCoreEngine {
             bt_pairing_pending_deadline_ms: None,
             bt_devices: Vec::new(),
             bt_fault: None,
+            bt_worker_unavailable: false,
             bt_ssp_active: None,
             requested_wifi_priority: false,
             effective_wifi_priority: false,
@@ -742,9 +751,25 @@ impl MzdCoreEngine {
         self.usb_bundle.as_ref()
     }
 
+    /// Mark the background Bluetooth D-Bus worker unavailable (e.g. thread spawn failure) so
+    /// subsequent `CmdBt*` commands fail closed with `AckStatus::Unsupported` instead of `Ok`.
+    pub fn mark_bt_worker_unavailable(&mut self, reason: &str) {
+        self.bt_worker_unavailable = true;
+        self.bt_bluez_ready = false;
+        self.bt_fault = Some(reason.to_string());
+    }
+
+    /// True when Two-Stage `/dev/mmcblk0p4` flash actions (`CmdUninstall`, `CmdUsbUpdate(Install)`)
+    /// can actually execute on this boot (`!live_usb` and `two_stage_installed != Some(false)`).
+    fn can_two_stage_flash(&self) -> bool {
+        !self.cfg.live_usb && self.cfg.two_stage_installed.unwrap_or(true)
+    }
+
     /// True if `mzd-boot usb-prompt` may offer the Install Fast-Boot option for the active bundle.
     pub fn can_install_active_bundle(&self) -> bool {
-        self.cfg.stock_backup_verified && self.usb_bundle.as_ref().is_some_and(|b| b.can_install)
+        self.can_two_stage_flash()
+            && self.cfg.stock_backup_verified
+            && self.usb_bundle.as_ref().is_some_and(|b| b.can_install)
     }
 
     fn bundle_fingerprint(info: &UsbBundleInfo) -> String {
@@ -1234,7 +1259,7 @@ impl MzdCoreEngine {
             storage: self.cfg.guest_storage_backing,
             can_reboot_stock: self.can_reboot_stock_available()
                 && reboot_block == InterlockBlock::None,
-            can_uninstall: flash_block == InterlockBlock::None,
+            can_uninstall: self.can_two_stage_flash() && flash_block == InterlockBlock::None,
             usb_update_ready: self.usb_bundle.is_some(),
             first_boot_notice: false,
             interlock_block: block,
@@ -3658,6 +3683,17 @@ impl MzdCoreEngine {
                 }
             },
             HalCommand::BtStartPairing => {
+                if self.bt_worker_unavailable {
+                    self.flight.record(
+                        now_ms,
+                        "bt",
+                        "CmdBtStartPairing rejected (bluetooth worker unavailable)",
+                    );
+                    return (
+                        err_ack(AckStatus::Unsupported, "bluetooth worker unavailable"),
+                        out,
+                    );
+                }
                 let had_fault = self.bt_fault.take().is_some();
                 if self.cfg.allow_sim_inject {
                     // Simulator mode (mzdd-sim / mzd-conformance) has no live BlueZ daemon.
@@ -3689,6 +3725,12 @@ impl MzdCoreEngine {
                 ok_ack("bluetooth pairing started", false)
             }
             HalCommand::BtCancelPairing => {
+                if self.bt_worker_unavailable {
+                    return (
+                        err_ack(AckStatus::Unsupported, "bluetooth worker unavailable"),
+                        out,
+                    );
+                }
                 self.bt_pairing_pending_deadline_ms = None;
                 self.bt_discoverable = false;
                 self.bt_pairable = false;
@@ -3701,6 +3743,18 @@ impl MzdCoreEngine {
                 ok_ack("bluetooth pairing cancelled", false)
             }
             HalCommand::BtRespondSsp { address, accepted } => {
+                if self.bt_worker_unavailable {
+                    return (
+                        err_ack(AckStatus::Unsupported, "bluetooth worker unavailable"),
+                        out,
+                    );
+                }
+                if address.trim().is_empty() {
+                    return (
+                        err_ack(AckStatus::BadRequest, "bluetooth address must not be empty"),
+                        out,
+                    );
+                }
                 out.bt_commands.push(BtHwCommand::RespondSsp {
                     address: address.clone(),
                     accepted,
@@ -3726,6 +3780,18 @@ impl MzdCoreEngine {
                 ok_ack("ssp response handled", false)
             }
             HalCommand::BtConnect { address } => {
+                if self.bt_worker_unavailable {
+                    return (
+                        err_ack(AckStatus::Unsupported, "bluetooth worker unavailable"),
+                        out,
+                    );
+                }
+                if address.trim().is_empty() {
+                    return (
+                        err_ack(AckStatus::BadRequest, "bluetooth address must not be empty"),
+                        out,
+                    );
+                }
                 out.bt_commands.push(BtHwCommand::Connect {
                     address: address.clone(),
                 });
@@ -3745,6 +3811,18 @@ impl MzdCoreEngine {
                 ok_ack("bt connect requested", false)
             }
             HalCommand::BtDisconnect { address } => {
+                if self.bt_worker_unavailable {
+                    return (
+                        err_ack(AckStatus::Unsupported, "bluetooth worker unavailable"),
+                        out,
+                    );
+                }
+                if address.trim().is_empty() {
+                    return (
+                        err_ack(AckStatus::BadRequest, "bluetooth address must not be empty"),
+                        out,
+                    );
+                }
                 out.bt_commands.push(BtHwCommand::Disconnect {
                     address: address.clone(),
                 });
@@ -3758,6 +3836,18 @@ impl MzdCoreEngine {
                 ok_ack("bt disconnect requested", false)
             }
             HalCommand::BtForget { address } => {
+                if self.bt_worker_unavailable {
+                    return (
+                        err_ack(AckStatus::Unsupported, "bluetooth worker unavailable"),
+                        out,
+                    );
+                }
+                if address.trim().is_empty() {
+                    return (
+                        err_ack(AckStatus::BadRequest, "bluetooth address must not be empty"),
+                        out,
+                    );
+                }
                 out.bt_commands.push(BtHwCommand::Forget {
                     address: address.clone(),
                 });
@@ -3767,6 +3857,12 @@ impl MzdCoreEngine {
                 ok_ack("bt device forgotten", true)
             }
             HalCommand::BtClearAll => {
+                if self.bt_worker_unavailable {
+                    return (
+                        err_ack(AckStatus::Unsupported, "bluetooth worker unavailable"),
+                        out,
+                    );
+                }
                 self.bt_devices.clear();
                 self.bt_pairing_pending_deadline_ms = None;
                 self.bt_discoverable = false;
@@ -3936,6 +4032,19 @@ impl MzdCoreEngine {
                 }
             }
             HalCommand::Uninstall => {
+                if !self.can_two_stage_flash() {
+                    let detail = if self.cfg.live_usb {
+                        "uninstall unavailable in Live-USB Try mode"
+                    } else {
+                        "uninstall unavailable: Two-Stage /dev/mmcblk0p4 not installed"
+                    };
+                    self.flight.record(
+                        now_ms,
+                        "lifecycle",
+                        &format!("CmdUninstall unsupported ({detail})"),
+                    );
+                    return (err_ack(AckStatus::Unsupported, detail), out);
+                }
                 let block = evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), true);
                 if block == InterlockBlock::None {
                     self.flight.record(now_ms, "lifecycle", "CmdUninstall ok");
@@ -3946,12 +4055,45 @@ impl MzdCoreEngine {
                 }
             }
             HalCommand::UsbUpdate { mode } => {
-                let Some(bundle) = self.usb_bundle.clone() else {
+                let Some(bundle) = self
+                    .usb_bundle
+                    .clone()
+                    .filter(|b| b.present && !b.bundle_dir.is_empty())
+                else {
                     return (
                         err_ack(AckStatus::BadRequest, "no verified usb bundle present"),
                         out,
                     );
                 };
+                if mode == UsbUpdateMode::Install {
+                    if !self.can_two_stage_flash() {
+                        let detail = if self.cfg.live_usb {
+                            "usb install unavailable in Live-USB Try mode"
+                        } else {
+                            "usb install unavailable: Two-Stage /dev/mmcblk0p4 not installed"
+                        };
+                        self.flight.record(
+                            now_ms,
+                            "lifecycle",
+                            &format!("CmdUsbUpdate(Install) unsupported ({detail})"),
+                        );
+                        return (err_ack(AckStatus::Unsupported, detail), out);
+                    }
+                    if !bundle.can_install {
+                        self.flight.record(
+                            now_ms,
+                            "lifecycle",
+                            "CmdUsbUpdate(Install) unsupported (bundle can_install=false)",
+                        );
+                        return (
+                            err_ack(
+                                AckStatus::Unsupported,
+                                "usb bundle does not support install (try-only)",
+                            ),
+                            out,
+                        );
+                    }
+                }
                 let block = match mode {
                     UsbUpdateMode::Install => {
                         evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), true)
@@ -4243,7 +4385,7 @@ mod tests {
         };
         let mut eng = MzdCoreEngine::new(cfg, rev);
 
-        eng.on_guest_count_changed(1, 100);
+        let _ = eng.on_guest_count_changed(1, 100);
         let _ = eng.handle_command(HalCommand::GuestHeartbeat { seq: 1 }, 100);
         let _ = eng.handle_command(
             HalCommand::SimInject(SimInject::Reverse {
@@ -4259,7 +4401,7 @@ mod tests {
         assert_eq!(out.drm_failover_changed, Some(true));
         assert!(eng.snapshot(250).is_drm_failover());
 
-        eng.on_guest_count_changed(1, 400);
+        let _ = eng.on_guest_count_changed(1, 400);
         let (ack, claim_out) = eng.handle_command(HalCommand::ClaimDrmMaster, 405);
         assert_eq!(ack.status, AckStatus::Ok);
         assert_eq!(claim_out.drm_failover_changed, Some(false));
@@ -4437,7 +4579,7 @@ mod tests {
         // A. Cooperative CAP_REVERSE_RENDER=0 Guest yields DRM master in < 5 ms and recovers on exit
         let rev = Arc::new(DualSourceReverse::new());
         let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
-        eng.on_guest_count_changed(1, 50);
+        let _ = eng.on_guest_count_changed(1, 50);
         let peer_pid = unsafe { libc::getpid() } + 10_000;
         let (ack, _) = eng.handle_command_from_peer(
             HalCommand::GuestReady { caps: 0 },
@@ -4475,7 +4617,7 @@ mod tests {
         // B. Unresponsive CAP_REVERSE_RENDER=0 Guest evicted via SO_PEERCRED at 150 ms
         let rev2 = Arc::new(DualSourceReverse::new());
         let mut eng2 = MzdCoreEngine::new(EngineConfig::default(), rev2);
-        eng2.on_guest_count_changed(1, 50);
+        let _ = eng2.on_guest_count_changed(1, 50);
         let _ = eng2.handle_command_from_peer(
             HalCommand::GuestReady { caps: 0 },
             Some(peer_pid),
@@ -4494,7 +4636,7 @@ mod tests {
         for unsafe_pid in [1, own_pid] {
             let mut safe_eng =
                 MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
-            safe_eng.on_guest_count_changed(1, 10);
+            let _ = safe_eng.on_guest_count_changed(1, 10);
             let _ = safe_eng.handle_command_from_peer(
                 HalCommand::GuestReady { caps: 0 },
                 Some(unsafe_pid),
@@ -4515,7 +4657,7 @@ mod tests {
         let peer1 = unsafe { libc::getpid() } + 20_001;
         let peer2 = peer1 + 1;
 
-        eng.on_guest_count_changed(1, 50);
+        let _ = eng.on_guest_count_changed(1, 50);
         let _ = eng.handle_command_from_peer(
             HalCommand::GuestReady {
                 caps: GUEST_CAP_REVERSE_RENDER,
@@ -4553,7 +4695,7 @@ mod tests {
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
 
         // 3. Respawned Guest reconnects with CAP_REVERSE_RENDER=1 -> still zero interference!
-        eng.on_guest_count_changed(1, 23_000);
+        let _ = eng.on_guest_count_changed(1, 23_000);
         let (_, ready_out) = eng.handle_command_from_peer(
             HalCommand::GuestReady {
                 caps: GUEST_CAP_REVERSE_RENDER,
@@ -4644,7 +4786,7 @@ mod tests {
         let peer1 = unsafe { libc::getpid() } + 10_200;
         let peer2 = peer1 + 1;
 
-        eng.on_guest_count_changed(2, 50);
+        let _ = eng.on_guest_count_changed(2, 50);
         let (ack_ready, _) =
             eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(peer1), 1, 100);
         assert_eq!(ack_ready.status, AckStatus::Ok);
@@ -4695,14 +4837,14 @@ mod tests {
 
         // 2 crashes without CmdGuestReady -> still Off
         for cid in 1..=2u64 {
-            eng.on_guest_count_changed(1, cid * 100);
+            let _ = eng.on_guest_count_changed(1, cid * 100);
             let out = eng.on_peer_disconnected(cid, true, false, 0, cid * 100 + 20);
             assert_eq!(out.drm_failover_mode, None);
             assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
         }
 
         // 3rd crash without CmdGuestReady -> CrashLoopBanner(3) arms + unlocks LVDS PWM!
-        eng.on_guest_count_changed(1, 300);
+        let _ = eng.on_guest_count_changed(1, 300);
         let out3 = eng.on_peer_disconnected(3, false, false, 0, 320);
         assert_eq!(
             out3.drm_failover_mode,
@@ -4725,7 +4867,7 @@ mod tests {
         );
 
         // Recovered Guest sends CmdGuestReady -> clears CrashLoopBanner and resets crash counter!
-        eng.on_guest_count_changed(1, 600);
+        let _ = eng.on_guest_count_changed(1, 600);
         let (_, ready_out) =
             eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, None, 4, 620);
         assert_eq!(ready_out.drm_failover_mode, Some(DrmFailoverMode::Off));
@@ -4819,7 +4961,7 @@ mod tests {
             ..Default::default()
         };
         let mut eng = MzdCoreEngine::new(cfg, rev);
-        eng.on_guest_count_changed(1, 100);
+        let _ = eng.on_guest_count_changed(1, 100);
         let (ack, _) =
             eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(4242), 1, 100);
         assert_eq!(ack.status, AckStatus::Ok);
@@ -4905,7 +5047,7 @@ mod tests {
     fn usb_bundle_uncooperative_guest_timeout_is_strictly_non_lethal() {
         let rev = Arc::new(DualSourceReverse::new());
         let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
-        eng.on_guest_count_changed(1, 100);
+        let _ = eng.on_guest_count_changed(1, 100);
         let _ =
             eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(7777), 1, 100);
 
@@ -4949,7 +5091,7 @@ mod tests {
             ..Default::default()
         };
         let mut eng = MzdCoreEngine::new(cfg, rev);
-        eng.on_guest_count_changed(1, 100);
+        let _ = eng.on_guest_count_changed(1, 100);
         let _ = eng.handle_command_from_peer(
             HalCommand::GuestReady {
                 caps: GUEST_CAP_BOOT_UI,
@@ -5028,7 +5170,7 @@ mod tests {
         //    waits for CmdDrmYielded, sets DRM_FAILOVER=1 + request_boot_menu, and restores cleanly on finish.
         let mut eng =
             MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
-        eng.on_guest_count_changed(1, 100);
+        let _ = eng.on_guest_count_changed(1, 100);
         let _ =
             eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(4242), 1, 1_500);
         let mut out = EngineStepOutput::default();
@@ -5070,7 +5212,7 @@ mod tests {
         //    so mzd-boot menu gets DRM master even when the Guest hangs!
         let mut eng_frozen =
             MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
-        eng_frozen.on_guest_count_changed(1, 100);
+        let _ = eng_frozen.on_guest_count_changed(1, 100);
         let _ = eng_frozen.handle_command_from_peer(
             HalCommand::GuestReady { caps: 0 },
             Some(9876),
@@ -7869,7 +8011,7 @@ mod tests {
 
         // 5. SetHudNav from primary Guest (cid=1) emits 0x0132 + DE5E (Imperial from 0x0124!) + DE5F;
         //    secondary CLI (cid=2) disconnect MUST NOT clear primary Guest's HUD!
-        eng.on_guest_count_changed(1, 350);
+        let _ = eng.on_guest_count_changed(1, 350);
         let _ =
             eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(1001), 1, 360);
         let (ack_nav, nav_out) = eng.handle_command_from_peer(
@@ -8352,5 +8494,142 @@ mod tests {
             .any(|e| matches!(e, HalEvent::EnergyEconomy(v) if *v == snap2)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_loudly_lifecycle_and_bt_commands_never_return_ok_when_unexecutable() {
+        // 1. Uninstall & UsbUpdate(Install) fail closed with Unsupported when Two-Stage p4 is
+        //    not installed (even if stock_backup_verified=true and battery>=11V!).
+        let mut no_p4 = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                stock_backup_verified: true,
+                two_stage_installed: Some(false),
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let _ = no_p4.handle_command(
+            HalCommand::SimInject(SimInject::BatteryMv { mv: 13_200 }),
+            100,
+        );
+        assert!(matches!(
+            no_p4.lifecycle_event(100),
+            HalEvent::Lifecycle {
+                can_uninstall: false,
+                ..
+            }
+        ));
+        let (uninst_ack, uninst_out) = no_p4.handle_command(HalCommand::Uninstall, 110);
+        assert_eq!(uninst_ack.status, AckStatus::Unsupported);
+        assert!(!uninst_out.request_uninstall);
+
+        let _ = no_p4.on_usb_bundle_changed(Some(sample_usb_bundle()), 120);
+        assert!(!no_p4.can_install_active_bundle());
+        let (inst_ack, inst_out) = no_p4.handle_command(
+            HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Install,
+            },
+            130,
+        );
+        assert_eq!(inst_ack.status, AckStatus::Unsupported);
+        assert!(inst_out.request_usb_update.is_none());
+
+        // 2. Live-USB Try mode rejects Uninstall with Unsupported even if stock_backup_verified=true.
+        let mut live_usb = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                live_usb: true,
+                stock_backup_verified: true,
+                two_stage_installed: Some(true),
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let (live_uninst, live_out) = live_usb.handle_command(HalCommand::Uninstall, 100);
+        assert_eq!(live_uninst.status, AckStatus::Unsupported);
+        assert!(live_uninst.detail.contains("Live-USB"));
+        assert!(!live_out.request_uninstall);
+
+        // 3. Try-only USB bundle (`can_install=false`) rejects Install with Unsupported, and
+        //    empty `bundle_dir` rejects both Try & Install with BadRequest (never silent Ok).
+        let mut p4 = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                stock_backup_verified: true,
+                two_stage_installed: Some(true),
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let _ = p4.handle_command(
+            HalCommand::SimInject(SimInject::BatteryMv { mv: 13_400 }),
+            100,
+        );
+        let mut try_only = sample_usb_bundle();
+        try_only.can_install = false;
+        let _ = p4.on_usb_bundle_changed(Some(try_only), 110);
+        let (try_only_ack, try_only_out) = p4.handle_command(
+            HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Install,
+            },
+            120,
+        );
+        assert_eq!(try_only_ack.status, AckStatus::Unsupported);
+        assert!(try_only_out.request_usb_update.is_none());
+
+        let mut empty_dir = sample_usb_bundle();
+        empty_dir.bundle_dir.clear();
+        let _ = p4.on_usb_bundle_changed(Some(empty_dir), 130);
+        let (empty_ack, empty_out) = p4.handle_command(
+            HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Try,
+            },
+            140,
+        );
+        assert_eq!(empty_ack.status, AckStatus::BadRequest);
+        assert!(empty_out.request_usb_update.is_none());
+
+        // 4. Empty BT addresses fail closed with BadRequest; unavailable BT worker fails closed
+        //    with Unsupported across all CmdBt* commands.
+        let (empty_bt_ack, _) = p4.handle_command(
+            HalCommand::BtConnect {
+                address: "   ".to_string(),
+            },
+            150,
+        );
+        assert_eq!(empty_bt_ack.status, AckStatus::BadRequest);
+        let (empty_ssp_ack, _) = p4.handle_command(
+            HalCommand::BtRespondSsp {
+                address: String::new(),
+                accepted: true,
+            },
+            155,
+        );
+        assert_eq!(empty_ssp_ack.status, AckStatus::BadRequest);
+
+        p4.mark_bt_worker_unavailable("spawn failed");
+        for cmd in [
+            HalCommand::BtStartPairing,
+            HalCommand::BtCancelPairing,
+            HalCommand::BtRespondSsp {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+                accepted: true,
+            },
+            HalCommand::BtConnect {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+            },
+            HalCommand::BtDisconnect {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+            },
+            HalCommand::BtForget {
+                address: "AA:BB:CC:DD:EE:FF".to_string(),
+            },
+            HalCommand::BtClearAll,
+        ] {
+            let (ack, out) = p4.handle_command(cmd, 160);
+            assert_eq!(ack.status, AckStatus::Unsupported);
+            assert!(out.bt_commands.is_empty());
+        }
     }
 }

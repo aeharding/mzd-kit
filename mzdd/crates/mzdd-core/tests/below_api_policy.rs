@@ -31,6 +31,15 @@ use std::sync::Arc;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+struct DispatchedStep(EngineStepOutput);
+
+impl std::ops::Deref for DispatchedStep {
+    type Target = EngineStepOutput;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 struct FakeHwBench {
     dir: PathBuf,
     server: MzdRuntimeServer,
@@ -84,22 +93,24 @@ impl FakeHwBench {
         self.shm.read()
     }
 
-    fn send_bus(&mut self, events: &[HwBusEvent], now_ms: u64) -> EngineStepOutput {
+    /// Post-dispatch inspection wrapper: `FakeHwBench` has already forwarded `EngineStepOutput`
+    /// into `MzdRuntimeServer::dispatch_outputs_at`, so callers may inspect fields optionally.
+    fn send_bus(&mut self, events: &[HwBusEvent], now_ms: u64) -> DispatchedStep {
         let mut out = self.server.engine.on_bus_events(events, now_ms);
         self.server.dispatch_outputs_at(&mut out, now_ms);
-        out
+        DispatchedStep(out)
     }
 
-    fn gpio43(&mut self, engaged: bool, now_ms: u64) -> EngineStepOutput {
+    fn gpio43(&mut self, engaged: bool, now_ms: u64) -> DispatchedStep {
         let mut out = self.server.engine.on_gpio43_edge(engaged, now_ms);
         self.server.dispatch_outputs_at(&mut out, now_ms);
-        out
+        DispatchedStep(out)
     }
 
-    fn tick(&mut self, now_ms: u64) -> EngineStepOutput {
+    fn tick(&mut self, now_ms: u64) -> DispatchedStep {
         let mut out = self.server.engine.tick(now_ms);
         self.server.dispatch_outputs_at(&mut out, now_ms);
-        out
+        DispatchedStep(out)
     }
 
     fn send_cmd(&mut self, cmd: HalCommand, now_ms: u64) -> (HalAck, EngineStepOutput) {

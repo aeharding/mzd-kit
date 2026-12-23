@@ -1309,6 +1309,7 @@ impl AudioController {
         }
     }
 
+    #[must_use = "forward outbound TAU stream commands to VIP bus"]
     pub fn set_volume_hud_hold(&mut self, active: bool, now_ms: u64) -> Vec<HwBusCommand> {
         self.prune_expired_sticky(now_ms);
         self.volume_hud_hold = active;
@@ -1396,6 +1397,7 @@ impl AudioController {
         clamped
     }
 
+    #[must_use = "forward outbound volume commands to VIP bus"]
     pub fn set_volume(
         &mut self,
         level: u8,
@@ -1471,6 +1473,7 @@ impl AudioController {
     /// Restores `remembered_media_vol` when unmuting if hardware reported `0` while muted.
     /// If Bose TAU is currently switched to (or HUD-held on) Nav/Voice/Call, defers
     /// `TauMute(SOFT)` via `bose_soft_mute_pending` until `tau_router` returns to `Media`.
+    #[must_use = "forward outbound mute commands to VIP bus"]
     pub fn set_mute(&mut self, muted: bool) -> Vec<HwBusCommand> {
         self.music_muted = muted;
         let mut restored_vol = None;
@@ -1501,6 +1504,7 @@ impl AudioController {
     }
 
     /// Arbitrate audio focus (`Call > Voice > Nav|Chime > Media`) and auto-manage mic power bias.
+    #[must_use = "forward outbound audio focus commands to VIP bus"]
     pub fn set_focus(
         &mut self,
         stream: AudioStream,
@@ -1684,6 +1688,7 @@ impl AudioController {
         )
     }
 
+    #[must_use = "forward outbound EQ commands to VIP bus"]
     pub fn set_eq(
         &mut self,
         param: AudioEqParam,
@@ -1870,7 +1875,7 @@ mod tests {
         );
         assert!(std_audio.set_eq(AudioEqParam::Bass, 2, false, 100).is_ok());
 
-        std_audio.set_mute(true);
+        let _ = std_audio.set_mute(true);
         assert!(std_audio.is_muted_for_state());
         let tx = std_audio.set_focus(AudioStream::Voice, true, 100);
         assert!(!std_audio.is_muted_for_state());
@@ -1881,7 +1886,7 @@ mod tests {
         // Standard (non-Bose) TLV320 tracks `music_muted`; Bose TLV320 mutes ONLY for `stealth_muted`.
         assert!(std_audio.hw_target().muted);
         let mut bose_audio = AudioController::new(true, false);
-        bose_audio.set_mute(true);
+        let _ = bose_audio.set_mute(true);
         assert!(bose_audio.is_muted_for_state());
         assert!(!bose_audio.hw_target().muted);
         bose_audio.set_stealth_muted(true);

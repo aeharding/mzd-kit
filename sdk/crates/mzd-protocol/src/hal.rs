@@ -1182,6 +1182,7 @@ impl TryFrom<u16> for AckStatus {
     }
 }
 
+#[must_use = "inspect HalAck::status instead of ignoring command failure"]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalAck {
     pub status: AckStatus,

@@ -1316,6 +1316,33 @@ pub fn send_action(run_dir: &Path, action: &SimAction, timeout_ms: i32) -> Resul
     Ok(())
 }
 
+/// Execution summary returned by [`run_actions_cancelable_summary`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScriptRunSummary {
+    /// Elapsed milliseconds from scenario start until the first `wait-ready` action observed Guest
+    /// readiness (`CmdGuestReady` / `<run_dir>/healthy`), or `None` if no `wait-ready` ran.
+    pub ready_ms: Option<u64>,
+    /// Total number of scenario actions executed.
+    pub script_steps: usize,
+    /// Number of in-script `screenshot` actions captured.
+    pub screenshots: usize,
+}
+
+/// Format the canonical machine-parseable `MZD_VM_OK` completion line emitted on `stdout` by
+/// headless `mzd-vm run --script ... --exit-after-script` when exiting `0`.
+pub fn format_vm_ok_line(ready_ms: Option<u64>, script_steps: usize, screenshots: usize) -> String {
+    match ready_ms {
+        Some(ms) => format!(
+            "MZD_VM_OK: ready_ms={ms} script_steps={script_steps} screenshots={screenshots}"
+        ),
+        None => {
+            format!(
+                "MZD_VM_OK: ready_ms=none script_steps={script_steps} screenshots={screenshots}"
+            )
+        }
+    }
+}
+
 /// Execute a sequence of actions over a lazily opened persistent `hal.sock` connection.
 pub fn run_actions(
     run_dir: &Path,
@@ -1333,25 +1360,38 @@ pub fn run_actions_cancelable(
     timeout_ms: i32,
     abort: Option<&AtomicBool>,
 ) -> Result<usize, String> {
+    Ok(run_actions_cancelable_summary(run_dir, actions, timeout_ms, abort, None)?.script_steps)
+}
+
+/// Execute a sequence of actions over a lazily opened persistent `hal.sock` connection,
+/// returning structured readiness latency, executed step count, and in-script screenshot count.
+pub fn run_actions_cancelable_summary(
+    run_dir: &Path,
+    actions: &[SimAction],
+    timeout_ms: i32,
+    abort: Option<&AtomicBool>,
+    started_at: Option<Instant>,
+) -> Result<ScriptRunSummary, String> {
+    let mut summary = ScriptRunSummary::default();
     if actions.is_empty() {
-        return Ok(0);
+        return Ok(summary);
     }
+    let started = started_at.unwrap_or_else(Instant::now);
     let hal_path = endpoint_path(run_dir, HAL_SOCK_FILE);
     let mut client: Option<HalClient> = None;
     let timeout = Duration::from_millis(timeout_ms.max(100) as u64);
     let mut req_id = 1000u32;
-    let mut executed = 0usize;
 
     for action in actions {
         if abort.is_some_and(|a| a.load(Ordering::Acquire)) {
-            return Ok(executed);
+            return Ok(summary);
         }
         match action {
             SimAction::SleepMs(ms) => {
                 let end = Instant::now() + Duration::from_millis(*ms);
                 while Instant::now() < end {
                     if abort.is_some_and(|a| a.load(Ordering::Acquire)) {
-                        return Ok(executed);
+                        return Ok(summary);
                     }
                     let rem = end.saturating_duration_since(Instant::now());
                     thread::sleep(rem.min(Duration::from_millis(10)));
@@ -1359,9 +1399,12 @@ pub fn run_actions_cancelable(
             }
             SimAction::Screenshot(out_path) => {
                 let _ = capture_screenshot(run_dir, None, out_path)?;
+                summary.screenshots += 1;
             }
             SimAction::WaitReady { timeout_ms: wms } => {
                 wait_for_guest_ready_until(run_dir, *wms, abort)?;
+                let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                summary.ready_ms.get_or_insert(elapsed_ms);
             }
             _ => {
                 if client.is_none() {
@@ -1386,9 +1429,9 @@ pub fn run_actions_cancelable(
                 }
             }
         }
-        executed += 1;
+        summary.script_steps += 1;
     }
-    Ok(executed)
+    Ok(summary)
 }
 
 fn recv_ack_with_timeout(

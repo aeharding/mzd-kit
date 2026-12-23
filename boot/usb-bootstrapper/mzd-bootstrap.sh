@@ -299,9 +299,9 @@ insert_bootstrap_block() {
             print mb
             print "if [ -x /jci/scripts/mzd-bootstrap-hook.sh ]; then"
             print "    if command -v setsid >/dev/null 2>&1; then"
-            print "        setsid /jci/scripts/mzd-bootstrap-hook.sh </dev/null >/dev/null 2>&1 &"
+            print "        setsid /jci/scripts/mzd-bootstrap-hook.sh </dev/null >/tmp/mzd-bootstrap-hook.log 2>&1 &"
             print "    else"
-            print "        ( /jci/scripts/mzd-bootstrap-hook.sh </dev/null >/dev/null 2>&1 & )"
+            print "        ( /jci/scripts/mzd-bootstrap-hook.sh </dev/null >/tmp/mzd-bootstrap-hook.log 2>&1 & )"
             print "    fi"
             print "fi"
             print me

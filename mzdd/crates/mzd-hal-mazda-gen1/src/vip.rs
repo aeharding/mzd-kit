@@ -2312,6 +2312,7 @@ impl VipLinkState {
         self.input_seq
     }
 
+    #[must_use = "forward decoded VIP bus events into MzdCoreEngine::on_bus_events"]
     pub fn handle_rx(&mut self, msg: VipMessage, now_ms: u64) -> Vec<HwBusEvent> {
         let mut out = Vec::new();
         if let Some(rule) = self.door_rule {
@@ -3069,12 +3070,28 @@ pub mod linux {
     pub fn open_gpio_falling_irq(gpio: u32) -> Option<File> {
         let dir = PathBuf::from(format!("/sys/class/gpio/gpio{gpio}"));
         if !dir.exists() {
-            let _ = fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
+            if let Err(e) = fs::write("/sys/class/gpio/export", format!("{gpio}\n")) {
+                eprintln!("mzd-vip: GPIO{gpio} IRQ export failed: {e}");
+            }
         }
-        fs::write(dir.join("direction"), "in\n").ok()?;
-        let _ = fs::write(dir.join("active_low"), "0\n");
-        fs::write(dir.join("edge"), "falling\n").ok()?;
-        let file = File::open(dir.join("value")).ok()?;
+        if let Err(e) = fs::write(dir.join("direction"), "in\n") {
+            eprintln!("mzd-vip: GPIO{gpio} IRQ direction=in failed: {e}");
+            return None;
+        }
+        if let Err(e) = fs::write(dir.join("active_low"), "0\n") {
+            eprintln!("mzd-vip: GPIO{gpio} IRQ active_low=0 failed: {e}");
+        }
+        if let Err(e) = fs::write(dir.join("edge"), "falling\n") {
+            eprintln!("mzd-vip: GPIO{gpio} IRQ edge=falling failed: {e}");
+            return None;
+        }
+        let file = match File::open(dir.join("value")) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("mzd-vip: GPIO{gpio} IRQ value open failed: {e}");
+                return None;
+            }
+        };
         let _ = pread_gpio_bool(file.as_raw_fd()); // clear initial pending edge
         Some(file)
     }
@@ -3186,7 +3203,20 @@ pub mod linux {
             }
             let (irq_file, has_edge_irq) = match open_gpio_falling_irq(irq_gpio) {
                 Some(f) => (Some(f), true),
-                None => (open_gpio_input_file(irq_gpio), false),
+                None => match open_gpio_input_file(irq_gpio) {
+                    Some(f) => {
+                        eprintln!(
+                            "mzd-vip: WARNING: GPIO{irq_gpio} falling-edge IRQ unavailable; falling back to 4ms level polling"
+                        );
+                        (Some(f), false)
+                    }
+                    None => {
+                        eprintln!(
+                            "mzd-vip: WARNING: GPIO{irq_gpio} IRQ input unavailable; VIP slave IRQ wakeups degraded"
+                        );
+                        (None, false)
+                    }
+                },
             };
             Ok(Self {
                 file,
@@ -3940,7 +3970,7 @@ mod tests {
             },
             Arc::new(DualSourceReverse::new()),
         );
-        eng.on_guest_count_changed(1, 50);
+        let _ = eng.on_guest_count_changed(1, 50);
         let (ack_r, _) = eng.handle_command_from_peer(
             HalCommand::GuestReady {
                 caps: GUEST_CAP_REVERSE_RENDER,
@@ -4901,7 +4931,7 @@ mod tests {
             },
             Arc::new(DualSourceReverse::new()),
         );
-        eng.on_guest_count_changed(1, 50);
+        let _ = eng.on_guest_count_changed(1, 50);
         let (ack_r, _) =
             eng.handle_command_from_peer(HalCommand::GuestReady { caps: 1 }, Some(2001), 1, 100);
         assert_eq!(ack_r.status, mzd_protocol::AckStatus::Ok);

@@ -146,6 +146,7 @@ impl LvdsTouchTracker {
     }
 
     /// Process a valid decoded `TouchFrameBatch` (MUST be called for `batch.len == 0` too!).
+    #[must_use = "forward synthesized touch transitions to input reactor"]
     pub fn process_frame(
         &mut self,
         batch: &TouchFrameBatch,
@@ -214,6 +215,7 @@ impl LvdsTouchTracker {
 
     /// Failsafe lift release when `poll_touch_frame()` returns `None` for `>= 250 ms` since the
     /// last valid frame while any slot is still held.
+    #[must_use = "forward stale-contact release events to input reactor"]
     pub fn poll_timeout_release(
         &mut self,
         now_ms: u32,
@@ -489,6 +491,7 @@ pub mod linux {
         active_touch: bool,
         is_hw_uart: bool,
         last_slot: Instant,
+        tcsetattr_err_logged: bool,
     }
 
     impl LvdsUart {
@@ -605,6 +608,7 @@ pub mod linux {
                 active_touch: false,
                 is_hw_uart,
                 last_slot: Instant::now(),
+                tcsetattr_err_logged: false,
             };
             if !this.mmio.gpio5_page.is_null() {
                 let _ = this.detect_display_pulse(Duration::from_millis(24));
@@ -619,8 +623,14 @@ pub mod linux {
             } else {
                 &self.tio_rx_off
             };
-            unsafe {
-                let _ = libc::tcsetattr(self.file.as_raw_fd(), libc::TCSANOW, tio);
+            let rc = unsafe { libc::tcsetattr(self.file.as_raw_fd(), libc::TCSANOW, tio) };
+            if rc != 0 && !self.tcsetattr_err_logged {
+                self.tcsetattr_err_logged = true;
+                eprintln!(
+                    "mzd-lvds: WARNING: tcsetattr(CREAD={}) failed: {}",
+                    u8::from(enabled),
+                    std::io::Error::last_os_error()
+                );
             }
             self.rx_enabled = enabled;
         }
@@ -1564,6 +1574,135 @@ mod tests {
         assert_eq!(delayed_batch.events[0].phase, InputPhase::Up as u8);
 
         drop(check_slave);
+        drop(lvds);
+        unsafe {
+            libc::close(master);
+        }
+    }
+
+    /// Real Linux PTY end-to-end test proving `LvdsUart` + `LvdsTouchTracker` synthesize clean
+    /// `InputPhase::Up` lifts both on Mazda's 0-contact lift frame (`raw_id = 0`) AND on
+    /// stale-contact timeout (`LVDS_TOUCH_FAILSAFE_RELEASE_MS`) when Display MCU frames drop!
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pty_lvds_uart_end_to_end_zero_contact_lift_and_stale_timeout_release() {
+        use super::linux::LvdsUart;
+        use std::os::unix::io::RawFd;
+        use std::time::Instant;
+
+        let (master, slave_path) = open_linux_pty_pair();
+        // Keep master raw & non-blocking so we can drain poll queries and inject touch frames cleanly.
+        unsafe {
+            let mut mtio: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(master, &mut mtio), 0);
+            libc::cfmakeraw(&mut mtio);
+            assert_eq!(libc::tcsetattr(master, libc::TCSANOW, &mtio), 0);
+            let mflags = libc::fcntl(master, libc::F_GETFL);
+            assert!(mflags >= 0);
+            assert_eq!(
+                libc::fcntl(master, libc::F_SETFL, mflags | libc::O_NONBLOCK),
+                0
+            );
+        }
+
+        let mut lvds = LvdsUart::open(&slave_path).expect("LvdsUart::open on real PTY");
+        let mut tracker = LvdsTouchTracker::new();
+        let mut raw_seq = 0u32;
+        let mut seq = 0u32;
+
+        // Helper: reply with `reply` on PTY master as soon as `lvds.poll_touch_frame()` sends its
+        // 11-byte touch-poll query (after CREAD transitions 0 -> 1 inside `poll_touch_frame`).
+        let inject_after_poll_tx = |mfd: RawFd, reply: Vec<u8>| {
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(80);
+                let mut rx_seen = 0usize;
+                let mut tmp = [0u8; 64];
+                while rx_seen < 11 && Instant::now() < deadline {
+                    let n = unsafe {
+                        libc::read(mfd, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len())
+                    };
+                    if n > 0 {
+                        rx_seen += n as usize;
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                assert!(
+                    rx_seen >= 11,
+                    "expected 11-byte LVDS touch poll query on PTY master, got {rx_seen}"
+                );
+                // Allow LvdsUart to enable CREAD=1 right after TX completes before replying.
+                std::thread::sleep(Duration::from_millis(2));
+                if !reply.is_empty() {
+                    let written = unsafe {
+                        libc::write(mfd, reply.as_ptr() as *const libc::c_void, reply.len())
+                    };
+                    assert_eq!(written, reply.len() as isize, "PTY master write failed");
+                }
+            })
+        };
+
+        // Step 1: 1-contact touch down on slot 0 (raw_id=2) at (400, y_inv=239 -> y=240).
+        let pkt_down = build_wire_contacts(&[(2, 0x01, 400, 239)]);
+        let responder = inject_after_poll_tx(master, pkt_down);
+        let batch1 = lvds
+            .poll_touch_frame(100, &mut raw_seq)
+            .expect("expected decoded 1-contact frame from real PTY");
+        responder.join().unwrap();
+        let evs1 = tracker.process_frame(&batch1, 100, &mut seq);
+        assert_eq!(evs1.len, 1);
+        assert_eq!(evs1.events[0].code, 0);
+        assert_eq!(evs1.events[0].phase, InputPhase::Down as u8);
+        assert_eq!(evs1.events[0].x, 400);
+        assert_eq!(evs1.events[0].y, 240);
+
+        // Step 2: Mazda 0-contact lift frame (`raw_id = 0`) over real PTY -> tracker synthesizes Up!
+        let pkt_lift = build_wire_contacts(&[]);
+        let responder = inject_after_poll_tx(master, pkt_lift);
+        let batch2 = lvds
+            .poll_touch_frame(110, &mut raw_seq)
+            .expect("expected decoded 0-contact lift frame from real PTY");
+        responder.join().unwrap();
+        assert_eq!(batch2.len, 0, "0-contact lift batch must carry len=0");
+        let evs2 = tracker.process_frame(&batch2, 110, &mut seq);
+        assert_eq!(
+            evs2.len, 1,
+            "0-contact lift frame must synthesize release for slot 0"
+        );
+        assert_eq!(evs2.events[0].code, 0);
+        assert_eq!(evs2.events[0].phase, InputPhase::Up as u8);
+
+        // Step 3: Touch down on slot 1 (raw_id=3), then silent PTY (dropped Display MCU packets) ->
+        // `poll_touch_frame()` returns `None` and `poll_timeout_release()` fires failsafe Up!
+        let pkt_down2 = build_wire_contacts(&[(3, 0x01, 150, 179)]);
+        let responder = inject_after_poll_tx(master, pkt_down2);
+        let batch3 = lvds
+            .poll_touch_frame(200, &mut raw_seq)
+            .expect("expected second touch down frame from real PTY");
+        responder.join().unwrap();
+        let evs3 = tracker.process_frame(&batch3, 200, &mut seq);
+        assert_eq!(evs3.len, 1);
+        assert_eq!(evs3.events[0].code, 1);
+        assert_eq!(evs3.events[0].phase, InputPhase::Down as u8);
+        assert_eq!(evs3.events[0].x, 150);
+        assert_eq!(evs3.events[0].y, 300);
+
+        // Silent poll (no reply written to PTY master) -> poll_touch_frame returns None.
+        let responder = inject_after_poll_tx(master, Vec::new());
+        let batch_none = lvds.poll_touch_frame(250, &mut raw_seq);
+        responder.join().unwrap();
+        assert!(batch_none.is_none(), "silent PTY must yield None");
+
+        // Before LVDS_TOUCH_FAILSAFE_RELEASE_MS: still held.
+        let before =
+            tracker.poll_timeout_release(200 + LVDS_TOUCH_FAILSAFE_RELEASE_MS - 1, &mut seq);
+        assert_eq!(before.len, 0);
+        // At LVDS_TOUCH_FAILSAFE_RELEASE_MS: failsafe synthesizes Up for slot 1!
+        let stale = tracker.poll_timeout_release(200 + LVDS_TOUCH_FAILSAFE_RELEASE_MS, &mut seq);
+        assert_eq!(stale.len, 1, "stale timeout must synthesize release");
+        assert_eq!(stale.events[0].code, 1);
+        assert_eq!(stale.events[0].phase, InputPhase::Up as u8);
+
         drop(lvds);
         unsafe {
             libc::close(master);

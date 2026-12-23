@@ -839,6 +839,7 @@ fn main() {
         stock_backup_verified: stock_ok,
         can_reboot_stock,
         live_usb,
+        two_stage_installed: Some(path_a_installed),
         boot_menu_already_ran: menu_already_ran,
         bus_tx_wire_fmt: Some(format_hw_command_wire_hex),
     };
@@ -930,6 +931,9 @@ fn main() {
                     .engine
                     .flight
                     .record(0, "bt", &format!("spawn mzd-bt failed: {e}"));
+                server
+                    .engine
+                    .mark_bt_worker_unavailable(&format!("Bluetooth worker unavailable: {e}"));
                 (None, None)
             }
         }

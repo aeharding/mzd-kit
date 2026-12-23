@@ -1900,7 +1900,9 @@ trigger_udhcpd_lease_sync() {
         esac
     fi
     if [ -x "$_tu_sync" ] && [ ! -L "$_tu_sync" ]; then
-        "$_tu_sync" "$_tu_lease" "$_tu_dst" >/dev/null 2>&1 || true
+        if ! "$_tu_sync" "$_tu_lease" "$_tu_dst" >/dev/null 2>&1; then
+            echo "UDHCPD_LEASE_SYNC_WARN: $_tu_sync $_tu_lease -> $_tu_dst failed" >&2
+        fi
     fi
     return 0
 }

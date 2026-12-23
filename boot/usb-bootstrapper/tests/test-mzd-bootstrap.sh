@@ -308,7 +308,7 @@ if [ "$HOOK_LINE" -lt "$EXIT_LINE" ]; then
 else
     fail "Hook placed after exit 0 ($HOOK_LINE >= $EXIT_LINE)"
 fi
-if grep -Fq 'setsid /jci/scripts/mzd-bootstrap-hook.sh </dev/null >/dev/null 2>&1 &' "$ROOT_STOCK/jci/scripts/stage_1.sh"; then
+if grep -Fq 'setsid /jci/scripts/mzd-bootstrap-hook.sh </dev/null >/tmp/mzd-bootstrap-hook.log 2>&1 &' "$ROOT_STOCK/jci/scripts/stage_1.sh"; then
     pass "Catch #2: stage_1.sh launches bootstrap hook detached via setsid & (0 ms stock delay)"
 else
     fail "Catch #2: stage_1.sh hook is not detached async!"
@@ -337,7 +337,7 @@ cp -f "$HOOK" "$ROOT_SYNC_UP/jci/scripts/mzd-bootstrap-hook.sh"
 chmod 755 "$ROOT_SYNC_UP/jci/scripts/stage_1.sh" "$ROOT_SYNC_UP/jci/scripts/mzd-bootstrap-hook.sh"
 OUT_UP="$(sh "$CLI" install --root "$ROOT_SYNC_UP")"
 assert_contains "$OUT_UP" "MZD_BOOTSTRAP_UPGRADED" "Catch #2: older synchronous bootstrap block upgrades cleanly to async"
-if grep -Fq 'setsid /jci/scripts/mzd-bootstrap-hook.sh </dev/null >/dev/null 2>&1 &' "$ROOT_SYNC_UP/jci/scripts/stage_1.sh" \
+if grep -Fq 'setsid /jci/scripts/mzd-bootstrap-hook.sh </dev/null >/tmp/mzd-bootstrap-hook.log 2>&1 &' "$ROOT_SYNC_UP/jci/scripts/stage_1.sh" \
     && [ "$(grep -Fc '# BEGIN MZD-BOOT BOOTSTRAP' "$ROOT_SYNC_UP/jci/scripts/stage_1.sh")" -eq 1 ]; then
     pass "Catch #2: upgraded stage_1.sh has single async detached block"
 else

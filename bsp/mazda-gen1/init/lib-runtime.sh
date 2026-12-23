@@ -871,7 +871,7 @@ init_live_usb_persistence() {
 # Discover the most recently paired iPhone Bluetooth MAC for Warm Fast-Connect (#3 / #41).
 # Sources (highest priority first):
 #   1. ${MZD_INIT_RUN_DIR:-/run/mzd-init}/last-bt-mac (pre-staged RAM vault from mzd-carrier)
-#   2. ${CPRX_STATE_DIR:-/var/lib/mzd/cprxd}/bt-last.txt & /var/lib/greenlight/carplay/bt-last.txt
+#   2. ${CPRX_STATE_DIR:-/var/lib/greenlight/carplay}/bt-last.txt
 #   3. <data_dir>/greenlight-data/last_paired_iphone_mac (plain single MAC)
 #   4. <data_dir>/greenlight-data/carplay_pairings.glp (highest last_seen_epoch_s with bt_mac)
 #   5. <bluez_dir>/*/*/info (restored BlueZ bonded device with [LinkKey] or Paired=true)
@@ -879,7 +879,7 @@ find_last_paired_bt_mac() {
     data_dir="$1"
     bluez_dir="${2:-/var/lib/bluetooth}"
     run_dir="${MZD_INIT_RUN_DIR:-/run/mzd-init}"
-    carplay_dir="${CPRX_STATE_DIR:-/var/lib/mzd/cprxd}"
+    carplay_dir="${CPRX_STATE_DIR:-/var/lib/greenlight/carplay}"
 
     for mac_file in "$run_dir/last-bt-mac" "$carplay_dir/bt-last.txt" "/var/lib/greenlight/carplay/bt-last.txt"; do
         if [ -f "$mac_file" ] && [ ! -L "$mac_file" ] && [ -r "$mac_file" ]; then

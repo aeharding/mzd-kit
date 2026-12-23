@@ -805,13 +805,23 @@ fn drain_connect_burst(cli: &mut HalClient) -> (HalHello, Vec<HalEvent>) {
     (hello.expect("missing EvtHello in connect burst"), events)
 }
 
+/// Wrapper around a [`HalAck`] whose `status` has already been asserted by [`send_cmd_expect`].
+struct VerifiedAck(HalAck);
+
+impl std::ops::Deref for VerifiedAck {
+    type Target = HalAck;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 fn send_cmd_expect(
     cli: &mut HalClient,
     id: u32,
     cmd: HalCommand,
     expected: AckStatus,
     ctx: &str,
-) -> (HalAck, Vec<HalEvent>) {
+) -> (VerifiedAck, Vec<HalEvent>) {
     cli.send_cmd(id, true, cmd)
         .unwrap_or_else(|e| panic!("[{ctx}] send_cmd id={id} failed: {e}"));
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -823,7 +833,7 @@ fn send_cmd_expect(
                     ack.status, expected,
                     "[{ctx}] unexpected AckStatus for id={id}: {ack:?}"
                 );
-                return (ack, events);
+                return (VerifiedAck(ack), events);
             }
             Ok(Some(HalFrame::Event(ev))) => events.push(ev),
             Ok(Some(_)) => {}

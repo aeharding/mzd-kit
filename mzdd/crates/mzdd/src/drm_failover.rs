@@ -78,6 +78,11 @@ impl CamDemandMap {
             )
         };
         if ptr == libc::MAP_FAILED {
+            eprintln!(
+                "mzdd: WARNING: CamDemandMap mmap({}) failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
             return None;
         }
         let raw = ptr as *mut u8;
@@ -589,7 +594,7 @@ impl DrmFailoverController {
         let wake_gen = Arc::clone(&self.lvds_wake_gen);
         let mode_bg = Arc::clone(&self.mode_atomic);
         let shm_path = self.cam_shm_path.clone();
-        if let Ok(h) = thread::Builder::new()
+        match thread::Builder::new()
             .name("mzd-drm-failover".into())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
@@ -599,10 +604,14 @@ impl DrmFailoverController {
                     let _ = (&wake_gen, &mode_bg, &shm_path);
                     while !wait_stop(&bg, Duration::from_millis(25)) {}
                 }
-            })
-        {
-            self.stop_signal = Some(signal);
-            self.handle = Some(h);
+            }) {
+            Ok(h) => {
+                self.stop_signal = Some(signal);
+                self.handle = Some(h);
+            }
+            Err(e) => {
+                eprintln!("mzdd: ERROR: failed to spawn mzd-drm-failover thread: {e}");
+            }
         }
     }
 
@@ -1059,9 +1068,16 @@ mod linux_kms {
                 mode: self.mode,
                 ..Default::default()
             };
-            let ok = drm_ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETCRTC, &mut crtc).is_ok();
-            self.front = back;
-            ok
+            match drm_ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETCRTC, &mut crtc) {
+                Ok(()) => {
+                    self.front = back;
+                    true
+                }
+                Err(e) => {
+                    eprintln!("mzdd: WARNING: DRM failover MODE_SETCRTC failed: {e}");
+                    false
+                }
+            }
         }
     }
 
@@ -1109,6 +1125,11 @@ mod linux_kms {
                 )
             };
             if ptr == libc::MAP_FAILED {
+                eprintln!(
+                    "mzdd: WARNING: CamShmMap mmap({}) failed: {}",
+                    path.display(),
+                    io::Error::last_os_error()
+                );
                 return None;
             }
             Some(Self {
@@ -1153,6 +1174,7 @@ mod linux_kms {
         let mut cam_map: Option<CamShmMap> = None;
         let mut tick: u32 = 0;
         let mut woke_this_kms = false;
+        let mut open_fail_count: u64 = 0;
 
         while !super::is_stopped(signal) {
             let mode = decode_mode_byte(mode_atomic.load(Ordering::Acquire));
@@ -1163,11 +1185,18 @@ mod linux_kms {
                 kms = FailoverKms::open();
                 woke_this_kms = false;
                 if kms.is_none() {
+                    open_fail_count = open_fail_count.saturating_add(1);
+                    if open_fail_count == 1 || open_fail_count % 40 == 0 {
+                        eprintln!(
+                            "mzdd: WARNING: DRM failover KMS open failed (attempt={open_fail_count}, mode={mode:?}; retrying)"
+                        );
+                    }
                     if super::wait_stop(signal, Duration::from_millis(25)) {
                         break;
                     }
                     continue;
                 }
+                open_fail_count = 0;
             }
 
             let slice = if mode == DrmFailoverMode::ReverseCamera {
@@ -1352,7 +1381,7 @@ mod tests {
         //    demand MUST transition 0 -> 1 -> 0 strictly on fused REVERSE_ACTIVE!
         let rev = Arc::new(DualSourceReverse::new());
         let mut eng = MzdCoreEngine::new(EngineConfig::default(), Arc::clone(&rev));
-        eng.on_guest_count_changed(1, 50);
+        let _ = eng.on_guest_count_changed(1, 50);
         let (_, _) = eng.handle_command_from_peer(
             HalCommand::GuestReady {
                 caps: GUEST_CAP_REVERSE_RENDER,

@@ -2922,10 +2922,58 @@ pub(crate) mod tests {
         assert!(client.poll().unwrap_err().is_transport_fatal());
     }
 
+    fn check_real_dbus_daemon_requirement(
+        daemon_exists: bool,
+        require_env: Option<&str>,
+    ) -> Result<bool, &'static str> {
+        if daemon_exists {
+            return Ok(true);
+        }
+        if require_env.map(str::trim) == Some("1") {
+            return Err(
+                "MZD_REQUIRE_REAL_DBUS_TEST=1 is set, but /usr/bin/dbus-daemon is not installed",
+            );
+        }
+        Ok(false)
+    }
+
+    #[test]
+    fn real_dbus_test_requirement_fails_loud_when_env_enforced() {
+        assert_eq!(check_real_dbus_daemon_requirement(true, None), Ok(true));
+        assert_eq!(
+            check_real_dbus_daemon_requirement(true, Some("1")),
+            Ok(true)
+        );
+        assert_eq!(check_real_dbus_daemon_requirement(false, None), Ok(false));
+        assert_eq!(
+            check_real_dbus_daemon_requirement(false, Some("0")),
+            Ok(false)
+        );
+        assert!(check_real_dbus_daemon_requirement(false, Some("1")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn require_or_skip_real_dbus_daemon() -> bool {
+        let req = std::env::var("MZD_REQUIRE_REAL_DBUS_TEST").ok();
+        match check_real_dbus_daemon_requirement(
+            Path::new("/usr/bin/dbus-daemon").exists(),
+            req.as_deref(),
+        ) {
+            Ok(true) => true,
+            Ok(false) => {
+                eprintln!(
+                    "SKIP: /usr/bin/dbus-daemon not installed (set MZD_REQUIRE_REAL_DBUS_TEST=1 to fail loud)"
+                );
+                false
+            }
+            Err(msg) => panic!("{msg}"),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn dbus_live_daemon_wire_interop_when_installed() {
-        if !Path::new("/usr/bin/dbus-daemon").exists() {
+        if !require_or_skip_real_dbus_daemon() {
             return;
         }
         struct ChildGuard(Option<std::process::Child>, std::path::PathBuf);
@@ -3138,7 +3186,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dbus_two_client_boot_order_bonded_and_paired_handoff() {
-        if !Path::new("/usr/bin/dbus-daemon").exists() {
+        if !require_or_skip_real_dbus_daemon() {
             return;
         }
         struct ChildGuard(Option<std::process::Child>, std::path::PathBuf);

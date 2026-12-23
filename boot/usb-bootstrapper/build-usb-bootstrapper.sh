@@ -437,8 +437,13 @@ notify_cmu() {
     [ -n "$JCI_DIALOG_BIN" ] && [ -x "$JCI_DIALOG_BIN" ] && [ ! -L "$JCI_DIALOG_BIN" ] || return 0
     if [ "$USE_ROOT" -eq 0 ]; then
         killall jci-dialog >/dev/null 2>&1 || true
-        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
-            "$JCI_DIALOG_BIN" --info --title="mzd-boot" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 &
+        if [ ! -L /tmp/mzd-jci-dialog.log ] && [ ! -d /tmp/mzd-jci-dialog.log ]; then
+            XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
+                "$JCI_DIALOG_BIN" --info --title="mzd-boot" --text="$msg" --no-cancel </dev/null >/tmp/mzd-jci-dialog.log 2>&1 &
+        else
+            XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
+                "$JCI_DIALOG_BIN" --info --title="mzd-boot" --text="$msg" --no-cancel </dev/null >&2 &
+        fi
     else
         XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
             "$JCI_DIALOG_BIN" --info --title="mzd-boot" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 || true
@@ -906,8 +911,13 @@ notify_cmu() {
     msg="$1"
     if [ "$ROOT_DIR" = "/" ] && [ -x /jci/tools/jci-dialog ] && [ ! -L /jci/tools/jci-dialog ]; then
         killall jci-dialog >/dev/null 2>&1 || true
-        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
-            /jci/tools/jci-dialog --info --title="mzd-boot" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 &
+        if [ ! -L /tmp/mzd-jci-dialog.log ] && [ ! -d /tmp/mzd-jci-dialog.log ]; then
+            XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
+                /jci/tools/jci-dialog --info --title="mzd-boot" --text="$msg" --no-cancel </dev/null >/tmp/mzd-jci-dialog.log 2>&1 &
+        else
+            XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
+                /jci/tools/jci-dialog --info --title="mzd-boot" --text="$msg" --no-cancel </dev/null >&2 &
+        fi
     fi
 }
 

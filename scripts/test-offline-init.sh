@@ -7540,6 +7540,50 @@ else
     fail "Wave 27 atomic driver_state validation (21v-5): failed (rc=${W27_DS_RC} json=${W27_DS_JSON_OK})"
 fi
 
+# 21w: BusyBox 1.19 static trap linter self-test & fail-loud shell-glue verification
+W21W_DIR="${TMP_ROOT}/busybox-trap-linter"
+mkdir -p "${W21W_DIR}"
+W21W_AWK="${W21W_DIR}/lint.awk"
+awk '
+    /SH_HITS="\$\(awk / { cap = 1; next }
+    cap && /'\'' "\$\{tsf\}"\)"/ { cap = 0; exit }
+    cap { print }
+' "${REPO_ROOT}/scripts/check-safety-invariants.sh" > "${W21W_AWK}"
+
+cat > "${W21W_DIR}/bad.sh" << 'BAD_SH'
+#!/bin/sh
+set -euo pipefail
+arr=(a b)
+printf 'boom\n' >/dev/null
+/bin/daemon --foo </dev/null >/dev/null 2>&1 &
+BAD_SH
+
+cat > "${W21W_DIR}/good.sh" << 'GOOD_SH'
+#!/bin/sh
+set -eu
+printf '%s\n' "ok" > "/tmp/safe.txt" 2>/dev/null || true
+if command -v true >/dev/null 2>&1 && true; then
+    /bin/daemon --foo >/tmp/daemon.log 2>&1 &
+fi
+GOOD_SH
+
+W21W_BAD_HITS="$(awk -f "${W21W_AWK}" "${W21W_DIR}/bad.sh")"
+W21W_GOOD_HITS="$(awk -f "${W21W_AWK}" "${W21W_DIR}/good.sh")"
+
+if [ -s "${W21W_AWK}" ] \
+    && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'Bashism set -o pipefail' \
+    && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'Bashism array assignment' \
+    && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'BusyBox 1.19 crash trap' \
+    && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'Dangerous detached >/dev/null 2>&1 &' \
+    && [ -z "${W21W_GOOD_HITS}" ] \
+    && ! grep -Fq '/var/lib/mzd/cprxd' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq 'WIFI_PSK_WARN:' "${INIT_DIR}/init" \
+    && grep -Fq 'UDHCPD_LEASE_SYNC_WARN:' "${INIT_DIR}/lib-boot-fast.sh"; then
+    pass "BusyBox 1.19 static trap linter & shell-glue hardening (21w): catches pipefail/arrays/printf->/dev/null/detached >/dev/null 2>&1 &, zero false positives on safe redirects, zero /var/lib/mzd/cprxd in lib-runtime.sh"
+else
+    fail "BusyBox 1.19 static trap linter & shell-glue hardening (21w): failed (bad='${W21W_BAD_HITS}' good='${W21W_GOOD_HITS}')"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

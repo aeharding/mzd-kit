@@ -83,6 +83,7 @@ pub fn write_bt_coex_to_path(path: &Path, wifi_priority: bool) -> io::Result<()>
 }
 
 /// Cached `wl12xx/bt_coex_state` writer with automatic stale-path invalidation & re-discovery.
+#[must_use = "check whether bt_coex_state write succeeded and retry/log on failure"]
 pub fn write_wl12xx_bt_coex_cached(
     cache: &Mutex<Option<PathBuf>>,
     default_path: &Path,
@@ -137,6 +138,7 @@ pub fn write_wl12xx_bt_coex_cached(
 /// Single-writer Layer-1 `wl12xx/bt_coex_state` updater (Fork B).
 /// Caches the discovered `/sys/bus/platform/devices/wl12xx*.auto/bt_coex_state` node across
 /// toggles (zero repeated `read_dir` scans!) and re-probes transparently if the node rebinds.
+#[must_use = "check whether bt_coex_state write succeeded and retry/log on failure"]
 pub fn write_wl12xx_bt_coex(wifi_priority: bool) -> bool {
     write_wl12xx_bt_coex_cached(
         &WL12XX_BT_COEX_CACHE,
@@ -1311,13 +1313,21 @@ impl Rs485RdsPort {
     pub fn open_default_result() -> io::Result<Self> {
         let dir = PathBuf::from(format!("/sys/class/gpio/gpio{HW_RS485_BUF_EN_GPIO}"));
         if !dir.exists() {
-            let _ = fs::write(
+            if let Err(e) = fs::write(
                 "/sys/class/gpio/export",
                 format!("{HW_RS485_BUF_EN_GPIO}\n"),
+            ) {
+                eprintln!("mzd-rds: WARNING: GPIO{HW_RS485_BUF_EN_GPIO} export failed: {e}");
+            }
+        }
+        if let Err(e) = fs::write(dir.join("direction"), "out\n") {
+            eprintln!("mzd-rds: WARNING: GPIO{HW_RS485_BUF_EN_GPIO} direction=out failed: {e}");
+        }
+        if let Err(e) = fs::write(dir.join("value"), "0\n") {
+            eprintln!(
+                "mzd-rds: WARNING: GPIO{HW_RS485_BUF_EN_GPIO} value=0 (RX enable) failed: {e}"
             );
         }
-        let _ = fs::write(dir.join("direction"), "out\n");
-        let _ = fs::write(dir.join("value"), "0\n");
 
         // Strictly receive-only (`O_RDONLY | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC`), matching Stock
         // `svcjcitds.so` `openDevice()` plus symlink/exec safety.

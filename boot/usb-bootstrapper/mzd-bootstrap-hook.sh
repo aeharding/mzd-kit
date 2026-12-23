@@ -520,7 +520,8 @@ run_carrier_bin() {
             "$EXEC_BIN" boot --boot-dir "$BOOT_DIR" --quiesce-mount "$BOOT_DIR" >"$BOOT_LOG_FILE" 2>&1 || CARRIER_RC=$?
         fi
     else
-        "$EXEC_BIN" boot --boot-dir "$BOOT_DIR" --quiesce-mount "$BOOT_DIR" >/dev/null 2>&1 || CARRIER_RC=$?
+        echo "MZD_HOOK_WARN: unsafe BOOT_LOG_FILE='${BOOT_LOG_FILE}'; carrier output redirected to stderr" >&2
+        "$EXEC_BIN" boot --boot-dir "$BOOT_DIR" --quiesce-mount "$BOOT_DIR" >&2 || CARRIER_RC=$?
     fi
 }
 
@@ -806,15 +807,21 @@ fi
 cleanup
 
 # 7. Post-Reverse Deferred Boot Auto-Retry: ONLY on exact exit code 13 (defer_on_reverse)
-#    spawn a single detached background watcher (stdin/stdout/stderr -> /dev/null) so Stock UI &
-#    FMVSS 111 backup camera incur 0 ms delay while auto-booting once Reverse clears.
+#    spawn a single detached background watcher (redirected to $DEFER_LOG_FILE, never >/dev/null
+#    2>&1 &) so Stock UI & FMVSS 111 backup camera incur 0 ms delay while preserving diagnostics.
 if [ "$CARRIER_RC" -eq 13 ] && [ "$DEFER_MAX_S" -gt 0 ] \
     && [ -f "$SELF_SCRIPT" ] && [ ! -L "$SELF_SCRIPT" ] \
     && { [ -n "$watch_boot_dir" ] || [ -n "$watch_boot_dev" ]; }; then
     if [ -n "$REVERSE_GPIO_OVERRIDE" ] || [ -d /sys/class/gpio ] || [ -d /sys/devices/virtual/gpio ]; then
         if acquire_defer_lock; then
-            MZD_HOOK_DEFER_HANDED_OFF=1 \
-                sh "$SELF_SCRIPT" --defer-reverse-watch "$watch_boot_dir" "$watch_boot_dev" </dev/null >/dev/null 2>&1 &
+            if [ -n "$DEFER_LOG_FILE" ] && [ ! -L "$DEFER_LOG_FILE" ] && [ ! -d "$DEFER_LOG_FILE" ]; then
+                MZD_HOOK_DEFER_HANDED_OFF=1 \
+                    sh "$SELF_SCRIPT" --defer-reverse-watch "$watch_boot_dir" "$watch_boot_dev" </dev/null >>"$DEFER_LOG_FILE" 2>&1 &
+            else
+                echo "MZD_HOOK_WARN: unsafe DEFER_LOG_FILE='${DEFER_LOG_FILE}'; watcher inheriting stderr" >&2
+                MZD_HOOK_DEFER_HANDED_OFF=1 \
+                    sh "$SELF_SCRIPT" --defer-reverse-watch "$watch_boot_dir" "$watch_boot_dev" </dev/null >&2 &
+            fi
             w_pid=$!
             if [ -n "$w_pid" ]; then
                 ( umask 077 && printf '%s\n' "$w_pid" > "$DEFER_LOCK_DIR/pid" ) 2>/dev/null || true

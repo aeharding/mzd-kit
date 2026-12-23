@@ -108,10 +108,17 @@ mzd-vm run --gui --data-dir ./tmp-guest-data -- cargo run --bin <your-guest>
 # 5. Headless AI / CI visual verification (zero display server required — works on macOS, Linux CI & SSH)
 #    Use `wait-ready` in the script to synchronize on CmdGuestReady, and `--exit-after-script` so mzd-vm
 #    captures `--screenshot-on-end` BEFORE stopping the Guest (use in-script `screenshot <PNG>` for mid-run frames!).
+#    On exit 0, headless `--script --exit-after-script` prints a single machine-parseable stdout summary:
+#      MZD_VM_OK: ready_ms=<ms_or_none> script_steps=<n> screenshots=<n>
 mzd-vm run --script my-scenario.txt --exit-after-script --screenshot-on-end out.png \
   -- cargo run --bin <your-guest>
 # Or snapshot any running simulator session on demand (renders simulated Reverse camera test card during DRM failover!):
 mzd-vm screenshot --run-dir "$MZD_RUN_DIR" --out frame.png
+
+# 6. Optional local Wireless CarPlay testing alongside mzd-vm (zero Rust builds of cprxd required):
+#    Download prebuilt `cprxd-sim-macos-arm64` or `cprxd-sim-linux-x86_64` from
+#    https://github.com/aeharding/cprxd/releases/latest (v0.4.1+) and run `cprxd-sim --sim`
+#    against the same `$MZD_RUN_DIR` to stream live simulated CarPlay frames & control/HID sockets.
 ```
 
 #### `mzd-check elf` Enforced Rules
@@ -209,13 +216,13 @@ Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-ba
 mzd-pack lock \
   --base mzd-kit-base-0.4.0.tar.zst --kit-version 0.4.0 --profile fastboot-emmc-boot1 \
   --out mzd-kit.lock
-# Example with Wireless CarPlay sidecar layer:
+# Example with Wireless CarPlay sidecar layer (cprxd v0.4.1+):
 # mzd-pack lock --base mzd-kit-base-0.4.0.tar.zst --kit-version 0.4.0 \
-#   --layer cprxd=cprxd-layer-0.3.0.tar.zst --out mzd-kit.lock
+#   --layer cprxd=cprxd-layer-0.4.1.tar.zst --out mzd-kit.lock
 
 # 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB / Two-Stage Install folder (< 1 s; requires host `zstd`)
 #    Omit --binary if `[guest] binary = "..."` is already set in mzd-guest.toml.
-#    Add `--layer cprxd=cprxd-layer-0.3.0.tar.zst` when `mzd-guest.toml` declares `[[layers]] id = "cprxd"`.
+#    Add `--layer cprxd=cprxd-layer-0.4.1.tar.zst` when `mzd-guest.toml` declares `[[layers]] id = "cprxd"`.
 mzd-pack pack \
   --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.4.0.tar.zst \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \

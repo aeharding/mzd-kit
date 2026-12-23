@@ -39,11 +39,12 @@ jobs:
       - name: Cache Cargo Build Artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install BusyBox, zstd, Host/ARMv7 Toolchains & Zero-X11 Headless Wayland Stack
+      - name: Install BusyBox, D-Bus, zstd, Host/ARMv7 Toolchains & Zero-X11 Headless Wayland Stack
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             busybox-static \
+            dbus \
             zstd \
             gcc \
             g++ \
@@ -55,6 +56,7 @@ jobs:
             libxkbcommon0 \
             fonts-dejavu-core \
             fontconfig
+          test -x /usr/bin/dbus-daemon
 
       - name: Verify Target POSIX Scripts with BusyBox ash
         run: |
@@ -67,6 +69,8 @@ jobs:
           done
 
       - name: Run 20-Check Safety Gate (SD-Only & Fast-Boot Profiles)
+        env:
+          MZD_REQUIRE_REAL_DBUS_TEST: "1"
         run: |
           ./scripts/check-safety-invariants.sh --strict
           ./scripts/check-safety-invariants.sh --strict --fastboot-emmc-boot1 --skip-cargo
@@ -81,6 +85,9 @@ jobs:
 
       - name: Run Offline Init, Settle, Supervisor & Base Bundle Harness
         run: ./scripts/test-offline-init.sh
+
+      - name: Run Offline Consumer USB Stick Verifier Test Suite
+        run: ./scripts/test-verify-consumer-stick.sh
 
       - name: Run Offline Automated HIL Bench Suite Tests & POSIX Lint
         run: ./scripts/test-hil-suite.sh

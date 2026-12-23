@@ -1061,13 +1061,16 @@ else
     fi
 
     # Start bounded localhost-only BusyBox tcpsvd callback server (never binds 0.0.0.0).
+    # Redirect stdout/stderr to a private regular file inside $WORK_DIR (never >/dev/null 2>&1 &)
+    # so Stock BusyBox 1.19 never crashes on stdout and any bind/handler errors stay inspectable.
+    TCPSVD_LOG="$WORK_DIR/tcpsvd.log"
     if [ "$TCPSVD_IS_BB" -eq 1 ] && [ -x "$TCPSVD_BIN" ]; then
         "$TCPSVD_BIN" tcpsvd -E -c 4 127.0.0.1 "$PORT" \
-            /bin/sh "$SELF_SCRIPT" --http-handler-only "$WORK_DIR" </dev/null >/dev/null 2>&1 &
+            /bin/sh "$SELF_SCRIPT" --http-handler-only "$WORK_DIR" </dev/null >>"$TCPSVD_LOG" 2>&1 &
         TCPSVD_PID=$!
     elif [ -n "$TCPSVD_BIN" ] && [ -x "$TCPSVD_BIN" ]; then
         "$TCPSVD_BIN" -E -c 4 127.0.0.1 "$PORT" \
-            /bin/sh "$SELF_SCRIPT" --http-handler-only "$WORK_DIR" </dev/null >/dev/null 2>&1 &
+            /bin/sh "$SELF_SCRIPT" --http-handler-only "$WORK_DIR" </dev/null >>"$TCPSVD_LOG" 2>&1 &
         TCPSVD_PID=$!
     else
         log_msg "OEM_PROMPT_ABORT: tcpsvd_unavailable"

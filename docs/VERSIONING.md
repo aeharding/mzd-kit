@@ -31,7 +31,7 @@
 
 ### Optional Sidecar Layers (`[[layers]]`, e.g., `cprxd`)
 
-Optional sidecars live strictly outside `/run/mzd/*` (for example `cprxd` under `/run/cprxd/*`) and connect only to documented ingress endpoints (`/run/mzd/vpu-stream.sock`). Sidecars carry their own independent SemVer (e.g., `cprxd v0.3.0`) and are pinned by exact SHA-256 in `mzd-kit.lock` `[[layers]]`.
+Optional sidecars live strictly outside `/run/mzd/*` (for example `cprxd` under `/run/cprxd/*`) and connect only to documented ingress endpoints (`/run/mzd/vpu-stream.sock`). Sidecars carry their own independent SemVer (e.g., `cprxd v0.4.1`, shipping `cprxd-layer-0.4.1.tar.zst` for on-car packing plus prebuilt `cprxd-sim-macos-arm64` / `cprxd-sim-linux-x86_64` host binaries for instant local `--sim` testing alongside `mzd-vm`) and are pinned by exact SHA-256 in `mzd-kit.lock` `[[layers]]`.
 
 ---
 
