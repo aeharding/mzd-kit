@@ -1263,7 +1263,7 @@ else
         if (code ~ /(^|[[:space:];|&()!])\[\[([[:space:]]|$)/) printf "%d:Bashism [[ ... ]]\n", NR
         if (code ~ /(^|[[:space:];|&()])(declare|typeset)[[:space:]]/) printf "%d:Bashism declare/typeset\n", NR
         if (code ~ /(^|[[:space:];|&()])function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/) printf "%d:Bashism function keyword\n", NR
-        if (code ~ /(^|[[:space:];|&()])set[[:space:]]+-[A-Za-z]*o[[:space:]]+pipefail([[:space:];|&()]|$)/) printf "%d:Bashism set -o pipefail\n", NR
+        if (code ~ /(^|[[:space:];|&()])set[[:space:]]+([^|;&]*[[:space:]])?-[A-Za-z]*o[[:space:]]+pipefail([[:space:];|&()]|$)/) printf "%d:Bashism set -o pipefail\n", NR
         if (code ~ /(^|[[:space:];|&()])[A-Za-z_][A-Za-z0-9_]*=\(/) printf "%d:Bashism array assignment\n", NR
         if (code ~ /<<</) printf "%d:Bashism here-string <<<\n", NR
         if (code ~ /(^|[^0-9])&>/) printf "%d:Bashism &> redirection\n", NR
@@ -1384,7 +1384,7 @@ else
     else
       SEAM_OUT="" ; SEAM_RC=0
       SEAM_OUT="$(python3 -B - "${ROOT_DIR}" << 'SEAM_PYEOF'
-import os, re, sys
+import os, re, shlex, sys
 
 root = sys.argv[1]
 errs = []
@@ -1471,7 +1471,42 @@ if re.search(r"export\s+CPRX_(?:RUN_DIR|CONTROL_SOCK|HID_SOCK)\s*=\s*[\"\x27]?/r
     errs.append("cprxd.sh violates sidecar quarantine by placing CPRX_RUN_DIR/CONTROL_SOCK/HID_SOCK under /run/mzd")
 
 # 3. Sidecar CPRX_* Env Var Allowlist Parity (cprxd.sh <-> cprxd v0.4.1)
-exported_cprx = set(re.findall(r"\bexport\s+(CPRX_[A-Z0-9_]+)\s*=", cprxd_active))
+# Parse POSIX `export` statements via shlex so inline (`export CPRX_FOO=1`),
+# two-step (`CPRX_FOO=1; export CPRX_FOO`), bare (`export CPRX_FOO`), and
+# multi-var (`export A=1 CPRX_FOO=2`) exports are all caught without false
+# positives on comments, RHS expansions, or string literals.
+exported_cprx = set()
+shell_prefix_words = {"then", "else", "do", "!", "{", "elif"}
+lex = shlex.shlex(cprxd_sh, posix=True, punctuation_chars=";&|()\n")
+lex.whitespace = " \t\r"
+lex.commenters = "#"
+in_export = False
+cmd_start = True
+for tok in lex:
+    if not tok:
+        cmd_start = False
+        continue
+    if tok[0] in ";&|()\n":
+        in_export = False
+        cmd_start = True
+        continue
+    if cmd_start:
+        if tok in shell_prefix_words:
+            continue
+        if tok == "export":
+            in_export = True
+            cmd_start = False
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            continue
+        cmd_start = False
+        continue
+    if in_export:
+        if tok.startswith("-"):
+            continue
+        name = tok.split("=", 1)[0]
+        if re.match(r"^CPRX_[A-Z0-9_]+$", name):
+            exported_cprx.add(name)
 required_cprx = {
     "CPRX_RUN_DIR",
     "CPRX_CONTROL_SOCK",

@@ -7553,6 +7553,7 @@ awk '
 cat > "${W21W_DIR}/bad.sh" << 'BAD_SH'
 #!/bin/sh
 set -euo pipefail
+set -e -o pipefail
 arr=(a b)
 printf 'boom\n' >/dev/null
 /bin/daemon --foo </dev/null >/dev/null 2>&1 &
@@ -7571,7 +7572,7 @@ W21W_BAD_HITS="$(awk -f "${W21W_AWK}" "${W21W_DIR}/bad.sh")"
 W21W_GOOD_HITS="$(awk -f "${W21W_AWK}" "${W21W_DIR}/good.sh")"
 
 if [ -s "${W21W_AWK}" ] \
-    && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'Bashism set -o pipefail' \
+    && [ "$(printf '%s\n' "${W21W_BAD_HITS}" | grep -Fc 'Bashism set -o pipefail')" -eq 2 ] \
     && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'Bashism array assignment' \
     && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'BusyBox 1.19 crash trap' \
     && printf '%s\n' "${W21W_BAD_HITS}" | grep -Fq 'Dangerous detached >/dev/null 2>&1 &' \

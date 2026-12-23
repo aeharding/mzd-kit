@@ -1108,4 +1108,80 @@ fn headless_exit_after_script_emits_structured_mzd_vm_ok_stdout_line() {
         "non-zero exit must never emit MZD_VM_OK, got:\n{stdout3}"
     );
     let _ = fs::remove_dir_all(&dir3);
+
+    // 4. Premature Guest `exit 0` mid-script MUST fail closed (non-zero exit, zero MZD_VM_OK,
+    //    and unexecuted screenshot action never created).
+    let dir4 = temp_dir("vm-premature-exit0");
+    let shot_never = dir4.join("never-taken.png");
+    let script4 = dir4.join("s4.txt");
+    fs::write(
+        &script4,
+        format!(
+            "sleep 500\nnight on 40\nscreenshot {}\n",
+            shot_never.display()
+        ),
+    )
+    .expect("write script4");
+    let out4 = Command::new(bin)
+        .args([
+            "run",
+            "--run-dir",
+            dir4.to_str().unwrap(),
+            "--script",
+            script4.to_str().unwrap(),
+            "--exit-after-script",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 0",
+        ])
+        .output()
+        .expect("run mzd-vm with premature exit 0 guest");
+    assert!(
+        !out4.status.success(),
+        "premature Guest exit 0 mid-script must fail closed (non-zero), got {:?}\nstdout: {}\nstderr: {}",
+        out4.status,
+        String::from_utf8_lossy(&out4.stdout),
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    let stdout4 = String::from_utf8_lossy(&out4.stdout);
+    assert!(
+        !stdout4.contains("MZD_VM_OK:"),
+        "premature Guest exit 0 must never emit MZD_VM_OK, got:\n{stdout4}"
+    );
+    assert!(
+        !shot_never.exists(),
+        "aborted script must not create unexecuted screenshot"
+    );
+    let _ = fs::remove_dir_all(&dir4);
+
+    // 5. Premature Guest `exit 0` during `wait-ready` MUST fail closed (non-zero exit, zero MZD_VM_OK).
+    let dir5 = temp_dir("vm-premature-wait-ready");
+    let script5 = dir5.join("s5.txt");
+    fs::write(&script5, "wait-ready 5000\n").expect("write script5");
+    let out5 = Command::new(bin)
+        .args([
+            "run",
+            "--run-dir",
+            dir5.to_str().unwrap(),
+            "--script",
+            script5.to_str().unwrap(),
+            "--exit-after-script",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 0",
+        ])
+        .output()
+        .expect("run mzd-vm with premature exit 0 during wait-ready");
+    assert!(
+        !out5.status.success(),
+        "premature Guest exit 0 during wait-ready must fail closed, got {:?}",
+        out5.status
+    );
+    assert!(
+        !String::from_utf8_lossy(&out5.stdout).contains("MZD_VM_OK:"),
+        "premature Guest exit 0 during wait-ready must never emit MZD_VM_OK"
+    );
+    let _ = fs::remove_dir_all(&dir5);
 }

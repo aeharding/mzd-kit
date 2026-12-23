@@ -490,6 +490,7 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             let mut guard = ChildGuard::new(child);
 
             let rd = cfg.run_dir.clone();
+            let expected_steps = actions.len();
             let abort = Arc::new(AtomicBool::new(false));
             let abort_bg = Arc::clone(&abort);
             let script_thread = thread::spawn(move || {
@@ -514,30 +515,10 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             }
             drop(guard);
             let end_shots = shot_res?;
-            let exit_code = early_exit.unwrap_or(0);
-            if early_exit.is_none() {
-                let summary = script_res?;
-                println!(
-                    "{}",
-                    format_vm_ok_line(
-                        summary.ready_ms,
-                        summary.script_steps,
-                        summary.screenshots + end_shots,
-                    )
-                );
-                return Ok(0);
-            }
-            if exit_code == 0
-                && let Ok(summary) = script_res
-            {
-                println!(
-                    "{}",
-                    format_vm_ok_line(
-                        summary.ready_ms,
-                        summary.script_steps,
-                        summary.screenshots + end_shots,
-                    )
-                );
+            let (exit_code, ok_line) =
+                finalize_exit_after_script(early_exit, script_res, expected_steps, end_shots)?;
+            if let Some(line) = ok_line {
+                println!("{line}");
             }
             return Ok(exit_code);
         }
@@ -577,6 +558,7 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             && let Some(actions) = script_actions
         {
             let rd = cfg.run_dir.clone();
+            let expected_steps = actions.len();
             let abort = Arc::new(AtomicBool::new(false));
             let abort_bg = Arc::clone(&abort);
             let script_thread = thread::spawn(move || {
@@ -598,30 +580,10 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             let shot_res = capture_end_shot(&display_host);
             drop(guard);
             let end_shots = shot_res?;
-            let exit_code = early_exit.unwrap_or(0);
-            if early_exit.is_none() {
-                let summary = script_res?;
-                println!(
-                    "{}",
-                    format_vm_ok_line(
-                        summary.ready_ms,
-                        summary.script_steps,
-                        summary.screenshots + end_shots,
-                    )
-                );
-                return Ok(0);
-            }
-            if exit_code == 0
-                && let Ok(summary) = script_res
-            {
-                println!(
-                    "{}",
-                    format_vm_ok_line(
-                        summary.ready_ms,
-                        summary.script_steps,
-                        summary.screenshots + end_shots,
-                    )
-                );
+            let (exit_code, ok_line) =
+                finalize_exit_after_script(early_exit, script_res, expected_steps, end_shots)?;
+            if let Some(line) = ok_line {
+                println!("{line}");
             }
             return Ok(exit_code);
         }
@@ -999,6 +961,54 @@ pub fn dump_diagnostic_log(
     Ok(out_path)
 }
 
+/// Fail-closed completion check for headless `--script --exit-after-script` runs.
+/// Emits `MZD_VM_OK:` strictly when the Guest exited `0` (or stayed alive until teardown)
+/// AND all `expected_steps` completed without error or premature abort.
+fn finalize_exit_after_script(
+    early_exit: Option<i32>,
+    script_res: Result<inject::ScriptRunSummary, String>,
+    expected_steps: usize,
+    end_shots: usize,
+) -> Result<(i32, Option<String>), String> {
+    match early_exit {
+        None => {
+            let summary = script_res?;
+            if summary.script_steps < expected_steps {
+                return Err(format!(
+                    "script aborted after {}/{} step(s)",
+                    summary.script_steps, expected_steps
+                ));
+            }
+            Ok((
+                0,
+                Some(format_vm_ok_line(
+                    summary.ready_ms,
+                    summary.script_steps,
+                    summary.screenshots + end_shots,
+                )),
+            ))
+        }
+        Some(0) => {
+            let summary = script_res?;
+            if summary.script_steps < expected_steps {
+                return Err(format!(
+                    "guest exited prematurely with status 0 after {}/{} script step(s)",
+                    summary.script_steps, expected_steps
+                ));
+            }
+            Ok((
+                0,
+                Some(format_vm_ok_line(
+                    summary.ready_ms,
+                    summary.script_steps,
+                    summary.screenshots + end_shots,
+                )),
+            ))
+        }
+        Some(rc) => Ok((rc, None)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1101,5 +1111,88 @@ mod tests {
             "diagnostic log must include live hal.sock flight recorder entries:\n{content}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_exit_after_script_fails_closed_on_premature_zero_exit() {
+        use crate::inject::ScriptRunSummary;
+
+        // 1. Normal full script completion while Guest stays alive -> Ok(0) + MZD_VM_OK.
+        let ok = finalize_exit_after_script(
+            None,
+            Ok(ScriptRunSummary {
+                ready_ms: Some(15),
+                script_steps: 3,
+                screenshots: 1,
+            }),
+            3,
+            1,
+        )
+        .expect("full script completion should succeed");
+        assert_eq!(
+            ok,
+            (
+                0,
+                Some("MZD_VM_OK: ready_ms=15 script_steps=3 screenshots=2".to_string())
+            )
+        );
+
+        // 2. Premature Guest exit 0 mid-script -> Err (never emits MZD_VM_OK or Ok(0)).
+        let premature = finalize_exit_after_script(
+            Some(0),
+            Ok(ScriptRunSummary {
+                ready_ms: None,
+                script_steps: 0,
+                screenshots: 0,
+            }),
+            3,
+            0,
+        );
+        assert!(
+            premature.is_err(),
+            "premature exit 0 with 0/3 steps must fail closed: {premature:?}"
+        );
+
+        // 3. Premature Guest exit 0 racing with script error (e.g. wait-ready aborted) -> Err.
+        let aborted_err = finalize_exit_after_script(
+            Some(0),
+            Err("aborted while waiting for guest readiness".to_string()),
+            1,
+            0,
+        );
+        assert!(
+            aborted_err.is_err(),
+            "premature exit 0 with script error must propagate Err: {aborted_err:?}"
+        );
+
+        // 4. Guest exits 0 strictly after ALL expected script steps completed -> Ok(0) + MZD_VM_OK.
+        let clean_shutdown = finalize_exit_after_script(
+            Some(0),
+            Ok(ScriptRunSummary {
+                ready_ms: Some(10),
+                script_steps: 2,
+                screenshots: 0,
+            }),
+            2,
+            1,
+        )
+        .expect("complete script followed by clean exit 0 should succeed");
+        assert_eq!(
+            clean_shutdown,
+            (
+                0,
+                Some("MZD_VM_OK: ready_ms=10 script_steps=2 screenshots=1".to_string())
+            )
+        );
+
+        // 5. Non-zero Guest exit propagates its exact exit code with zero MZD_VM_OK.
+        let nonzero = finalize_exit_after_script(
+            Some(42),
+            Err("aborted while waiting for guest readiness".to_string()),
+            1,
+            0,
+        )
+        .expect("non-zero guest exit returns Ok(42)");
+        assert_eq!(nonzero, (42, None));
     }
 }
