@@ -5004,6 +5004,7 @@ impl MzdCoreEngine {
                 }
             }
             SimInject::HudStatus(ev) => {
+                let prev_hud_caps = (self.oem.policy.hud_support, self.oem.policy.hud_live_tx);
                 if ev.valid_mask == 0 {
                     self.hud_status = HudStatusEvent::default();
                     self.hud_equipped = None;
@@ -5014,29 +5015,21 @@ impl MzdCoreEngine {
                     self.hud_tsr_status = None;
                     self.oem.release_hud_owner();
                     self.hud_nav_owner_client_id = None;
+                    self.oem.policy.hud_support = self.cfg.oem_policy.hud_support;
+                    self.oem.policy.hud_live_tx = self.cfg.oem_policy.hud_live_tx;
+                    let hud_effective = self.oem.policy.hud_support == CapabilitySupport::Verified;
+                    let vs_hud = self.oem.sync_hud_settings(hud_effective, None, now_ms);
+                    if vs_hud.hello_changed
+                        || (self.oem.policy.hud_support, self.oem.policy.hud_live_tx)
+                            != prev_hud_caps
+                    {
+                        out.broadcast_hello = true;
+                    }
                 } else {
                     let mut probe = HudStatusEvent::default();
                     probe.merge_from(&ev);
                     if !probe.is_empty() {
                         self.hud_status.merge_from(&ev);
-                        if (probe.valid_mask & HUD_VALID_EQUIPPED) != 0 {
-                            let eq = probe.equipped != 0;
-                            self.hud_equipped = Some(eq);
-                            if eq {
-                                self.oem.policy.hud_support = CapabilitySupport::Verified;
-                                self.oem.policy.hud_live_tx = true;
-                            } else if !self.cfg.hud_live_tx_forced {
-                                self.oem.policy.hud_support = CapabilitySupport::Unsupported;
-                                self.oem.policy.hud_live_tx = false;
-                                if (probe.valid_mask & HUD_VALID_OWNER) == 0 {
-                                    self.oem.release_hud_owner();
-                                    self.hud_nav_owner_client_id = None;
-                                    if (self.hud_status.valid_mask & HUD_VALID_OWNER) != 0 {
-                                        self.hud_status.owner = HUD_OWNER_NONE;
-                                    }
-                                }
-                            }
-                        }
                         if (probe.valid_mask & HUD_VALID_ACTIVE) != 0 {
                             self.hud_active = Some(probe.active != 0);
                         }
@@ -5050,6 +5043,38 @@ impl MzdCoreEngine {
                                 _ => None,
                             };
                         }
+                        if (probe.valid_mask & HUD_VALID_EQUIPPED) != 0 {
+                            let eq = probe.equipped != 0;
+                            self.hud_equipped = Some(eq);
+                            if eq {
+                                self.oem.policy.hud_support = CapabilitySupport::Verified;
+                                self.oem.policy.hud_live_tx = true;
+                                if (probe.valid_mask & HUD_VALID_TYPE) == 0
+                                    && self.hud_type_sim_override == Some(HUD_TYPE_NONE)
+                                {
+                                    self.hud_type_sim_override = None;
+                                    self.hud_status.valid_mask &= !HUD_VALID_TYPE;
+                                }
+                            } else {
+                                if (probe.valid_mask & HUD_VALID_TYPE) == 0 {
+                                    self.hud_type = None;
+                                    self.hud_type_sim_override = Some(HUD_TYPE_NONE);
+                                    self.hud_status.valid_mask |= HUD_VALID_TYPE;
+                                    self.hud_status.hud_type = HUD_TYPE_NONE;
+                                }
+                                if !self.cfg.hud_live_tx_forced {
+                                    self.oem.policy.hud_support = CapabilitySupport::Unsupported;
+                                    self.oem.policy.hud_live_tx = false;
+                                    if (probe.valid_mask & HUD_VALID_OWNER) == 0 {
+                                        self.oem.release_hud_owner();
+                                        self.hud_nav_owner_client_id = None;
+                                        if (self.hud_status.valid_mask & HUD_VALID_OWNER) != 0 {
+                                            self.hud_status.owner = HUD_OWNER_NONE;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (probe.valid_mask & HUD_VALID_TSR) != 0 {
                             self.hud_tsr_mode = Some(probe.tsr_mode);
                             self.hud_tsr_status = Some(probe.tsr_status);
@@ -5058,6 +5083,21 @@ impl MzdCoreEngine {
                             self.oem
                                 .set_hud_owner_for_sim(self.hud_status.guidance_owner());
                             self.hud_nav_owner_client_id = None;
+                        }
+                        if (probe.valid_mask & (HUD_VALID_EQUIPPED | HUD_VALID_TYPE)) != 0 {
+                            let hud_effective = self.hud_equipped == Some(true)
+                                || (self.cfg.hud_live_tx_forced
+                                    && self.oem.policy.hud_support == CapabilitySupport::Verified);
+                            let vs_hud =
+                                self.oem
+                                    .sync_hud_settings(hud_effective, self.hud_type, now_ms);
+                            if vs_hud.hello_changed
+                                || (self.oem.policy.hud_support, self.oem.policy.hud_live_tx)
+                                    != prev_hud_caps
+                            {
+                                out.broadcast_hello = true;
+                            }
+                            out.hal_events.extend(vs_hud.events);
                         }
                         out.hal_events.push(HalEvent::HudStatus(self.hud_status));
                     }
@@ -10869,6 +10909,44 @@ mod tests {
         );
         assert!(warn_bad.hal_events.is_empty());
 
+        // Injecting --equipped off without --type normalizes hud_type to HUD_TYPE_NONE,
+        // demotes policy + triggers broadcast_hello, and stays HUD_TYPE_NONE across follow-up TSR.
+        let (_, hud_off) = eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_EQUIPPED,
+                equipped: 0,
+                ..HudStatusEvent::default()
+            })),
+            422,
+        );
+        assert!(hud_off.broadcast_hello);
+        assert_eq!(eng.hud_status().is_equipped(), Some(false));
+        assert_eq!(eng.hud_status().hud_type(), Some(HUD_TYPE_NONE));
+        assert_eq!(eng.hud_status().owner, HUD_OWNER_NONE);
+        assert!(!eng.build_hello().has_hud);
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::TsrStatus {
+                tsr_mode: 2,
+                tsr_status: 2,
+            }],
+            424,
+        );
+        assert_eq!(eng.hud_status().hud_type(), Some(HUD_TYPE_NONE));
+
+        // Re-enable equipped=on -> hello flips back on, clears stale HUD_TYPE_NONE override,
+        // then --reset restores cfg.oem_policy (Unsupported in default EngineConfig) and requests
+        // broadcast_hello with zero hal_events!
+        let (_, hud_re_on) = eng.handle_command(
+            HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent {
+                valid_mask: HUD_VALID_EQUIPPED,
+                equipped: 1,
+                ..HudStatusEvent::default()
+            })),
+            426,
+        );
+        assert!(hud_re_on.broadcast_hello && eng.build_hello().has_hud);
+        assert_eq!(eng.hud_status().hud_type(), None);
+
         let (_, hud_rst) = eng.handle_command(
             HalCommand::SimInject(SimInject::HudStatus(HudStatusEvent::default())),
             430,
@@ -10878,6 +10956,7 @@ mod tests {
             440,
         );
         assert!(hud_rst.hal_events.is_empty() && eng.hud_status().is_empty());
+        assert!(hud_rst.broadcast_hello && !eng.build_hello().has_hud);
         assert!(warn_rst.hal_events.is_empty() && eng.vehicle_warnings().is_empty());
         // Follow-up HwBusEvent::TsrStatus after --reset MUST NOT resurrect cleared equipped/active/type/owner!
         let _ = eng.on_bus_events(
