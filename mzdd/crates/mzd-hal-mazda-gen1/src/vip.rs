@@ -1071,7 +1071,7 @@ pub const fn decode_hec_ignition_ctrl(raw: u8) -> Option<IgnitionState> {
 /// `4=IG_ON/KOEO`, `5=Engine Running`, `6=Start/Cranking`). Slots 1 (`0x02`, 10 s) and 2 (`0x04`,
 /// 6 s) return `None` cleanly; SNA (`0xFF`) and unrecognized values fail closed.
 pub fn decode_ignition_timer_5sec(payload: &[u8]) -> Option<u8> {
-    if payload.len() < 2 || (payload[0] & 0x01) == 0 {
+    if !validate_slot0_1b_mask(payload, 2) {
         return None;
     }
     let raw = payload[1];
@@ -2418,8 +2418,8 @@ impl PcmWarningStatus2Frame {
 }
 
 /// Validates a single-byte PID mask (`payload[0]`) with slot 0 (`bit 0`) set and the 2-byte
-/// continuation bit (`0x80`) clear, used by bulk single-slot Public CAN frames (`0x0101` `0x0F`,
-/// `0x0151` `0x7F`).
+/// continuation bit (`0x80`) clear, used by single-byte PID-mask Public CAN frames (`0x0101`
+/// `0x0F`, `0x0151` `0x7F`, `0x0167`).
 #[inline]
 fn validate_slot0_1b_mask(payload: &[u8], min_len: usize) -> bool {
     payload.len() >= min_len && (payload[0] & 0x80) == 0 && (payload[0] & 0x01) != 0
@@ -10265,6 +10265,9 @@ mod tests {
         assert_eq!(decode_ignition_timer_5sec(&[0x04, 5]), None);
         assert_eq!(decode_ignition_timer_5sec(&[0x00, 5]), None);
         assert_eq!(decode_ignition_timer_5sec(&[0x01]), None);
+        // 2-byte continuation bit (0x80) means payload[1] is a mask byte, not slot 0: fail closed.
+        assert_eq!(decode_ignition_timer_5sec(&[0x81, 5]), None);
+        assert_eq!(decode_ignition_timer_5sec(&[0x81, 5, 0]), None);
         for invalid in [1u8, 3, 7, 0xff] {
             assert_eq!(decode_ignition_timer_5sec(&[0x01, invalid]), None);
         }
