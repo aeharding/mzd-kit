@@ -12,7 +12,7 @@ use crate::hud::HudTxController;
 use crate::power::{
     evaluate_lifecycle_interlock, evaluate_usb_try_interlock, CameraPowerPolicy,
     EarlyBootBackTrigger, InterlockInputs, PowerAction, PowerConfig, PowerSupervisor,
-    VIP_ALIVE_MAX_AGE_MS,
+    ACC_OFF_DEBOUNCE_MS, VIP_ALIVE_MAX_AGE_MS,
 };
 use crate::prefs::HwPrefs;
 use crate::reverse::{DualSourceReverse, VipReverseDebouncer};
@@ -124,6 +124,7 @@ const _: () = assert!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WarningAllowableState {
     acc_on: bool,
+    acc_off_since_ms: Option<u64>,
     ig_raw: Option<u8>,
     allowable_ig_on_5s: bool,
     allowable_engine_run_5s: bool,
@@ -141,6 +142,7 @@ impl WarningAllowableState {
     fn new(acc_on: bool) -> Self {
         Self {
             acc_on,
+            acc_off_since_ms: None,
             ig_raw: None,
             allowable_ig_on_5s: false,
             allowable_engine_run_5s: false,
@@ -165,10 +167,33 @@ impl WarningAllowableState {
         self.fuel_type_primary.or(self.fuel_type_fallback)
     }
 
+    fn expire_stale_ig_if_acc_off(&mut self, now_ms: u64) {
+        if !self.acc_on {
+            if let Some(since) = self.acc_off_since_ms {
+                if now_ms.saturating_sub(since) >= ACC_OFF_DEBOUNCE_MS {
+                    self.ig_raw = None;
+                    self.acc_off_since_ms = None;
+                }
+            }
+        }
+    }
+
+    fn on_shutdown_requested(&mut self) {
+        self.ig_raw = None;
+        self.acc_off_since_ms = None;
+        self.allowable_ig_on_5s = false;
+        self.allowable_engine_run_5s = false;
+        self.sustained_ig_on_since_ms = None;
+        self.sustained_eng_run_since_ms = None;
+    }
+
     fn on_acc_changed(&mut self, acc_on: bool, now_ms: u64) -> bool {
         let was_acc = self.acc_on;
         self.acc_on = acc_on;
         if !acc_on {
+            if was_acc {
+                self.acc_off_since_ms = Some(now_ms);
+            }
             let cleared = self.allowable_ig_on_5s
                 || self.allowable_engine_run_5s
                 || self.sustained_ig_on_since_ms.is_some()
@@ -177,12 +202,19 @@ impl WarningAllowableState {
             self.allowable_engine_run_5s = false;
             self.sustained_ig_on_since_ms = None;
             self.sustained_eng_run_since_ms = None;
-            // Preserve `self.ig_raw` across brief ACC dips / starter crank sags so recovery
-            // re-arms the 5 s fallback and accepts `0x0167` without waiting for a change-driven
-            // `0x0118` frame.
+            // Preserve `self.ig_raw` strictly across brief `< ACC_OFF_DEBOUNCE_MS` crank sags /
+            // ACC dips so recovery re-arms the 5 s fallback and accepts `0x0167` without waiting
+            // for a change-driven `0x0118` frame; expire stale `ig_raw` once sustained ACC-OFF
+            // reaches `ACC_OFF_DEBOUNCE_MS`.
+            self.expire_stale_ig_if_acc_off(now_ms);
             return was_acc || cleared;
         }
         if !was_acc {
+            if let Some(since) = self.acc_off_since_ms.take() {
+                if now_ms.saturating_sub(since) >= ACC_OFF_DEBOUNCE_MS {
+                    self.ig_raw = None;
+                }
+            }
             if !self.allowable_ig_on_5s
                 && matches!(self.ig_raw, Some(4 | 5))
                 && self.sustained_ig_on_since_ms.is_none()
@@ -197,6 +229,7 @@ impl WarningAllowableState {
             }
             return true;
         }
+        self.acc_off_since_ms = None;
         false
     }
 
@@ -204,6 +237,7 @@ impl WarningAllowableState {
         match ign {
             IgnitionState::Off => {
                 self.ig_raw = Some(0);
+                self.acc_off_since_ms = None;
                 self.allowable_ig_on_5s = false;
                 self.allowable_engine_run_5s = false;
                 self.sustained_ig_on_since_ms = None;
@@ -211,6 +245,7 @@ impl WarningAllowableState {
             }
             IgnitionState::Acc => {
                 self.ig_raw = Some(2);
+                self.acc_off_since_ms = None;
                 self.allowable_ig_on_5s = false;
                 self.allowable_engine_run_5s = false;
                 self.sustained_ig_on_since_ms = None;
@@ -235,12 +270,21 @@ impl WarningAllowableState {
         }
         self.ig_raw = Some(raw);
         if !self.acc_on {
+            // While ACC is off, keep `4 | 5 | 6` only for the brief `< ACC_OFF_DEBOUNCE_MS`
+            // VIP-SPI vs `GPIO106` race window so a stray frame during `CmdPowerHold` or
+            // Stealth Pre-Wake cannot persist indefinitely.
+            self.acc_off_since_ms = if matches!(raw, 4..=6) {
+                Some(now_ms)
+            } else {
+                None
+            };
             self.allowable_ig_on_5s = false;
             self.allowable_engine_run_5s = false;
             self.sustained_ig_on_since_ms = None;
             self.sustained_eng_run_since_ms = None;
             return;
         }
+        self.acc_off_since_ms = None;
         match raw {
             0 | 2 => {
                 self.allowable_ig_on_5s = false;
@@ -316,6 +360,7 @@ impl WarningAllowableState {
 
     fn poll_timers(&mut self, now_ms: u64) -> bool {
         if !self.acc_on {
+            self.expire_stale_ig_if_acc_off(now_ms);
             return false;
         }
         let mut changed = false;
@@ -2547,6 +2592,8 @@ impl MzdCoreEngine {
                         reason,
                         deadline_ms,
                     });
+                    self.vwm_allow.on_shutdown_requested();
+                    self.recompute_all_warning_gates(now_ms, out);
                 }
                 PowerAction::SignalPowerdownReady => {
                     out.sync_guest_storage = true;
@@ -12984,8 +13031,9 @@ mod tests {
                 if s.is_tpms_warning() && s.tpms_lamp == 1 && s.tpms_display == 2 && s.tpms_buzzer == 1
         )));
 
-        // 3. Stealth Pre-Wake (`init_acc_on = false`): stays strictly fail-closed even if `0x0118=5`
-        //    and `0x0167=5` arrive before `GPIO106` rises, then unlocks cleanly once ACC rises!
+        // 3. Stealth Pre-Wake (`init_acc_on = false`):
+        //    (a) Stale `0x0118=5` + `0x0167=5` arriving while ACC stays off for `>= ACC_OFF_DEBOUNCE_MS`
+        //        MUST remain suppressed and expire so entering ACC-only 20 s later stays fail-closed.
         let mut prewake_cfg = EngineConfig::default();
         prewake_cfg.power.init_acc_on = false;
         prewake_cfg.power.prewake_enabled = true;
@@ -13012,12 +13060,73 @@ mod tests {
         let _ = pw.tick(20_000);
         assert_eq!(pw.vehicle_warnings().active_warning_bits(), 0);
         assert!(!pw.safety_adas.is_tpms_warning());
-
         let _ = pw.on_gpio106_acc(true, 21_000);
-        let _ = pw.tick(26_000); // 5 s sustained fallback unlocks allowable
+        let _ = pw.tick(30_000);
         assert_eq!(pw.vehicle_warnings().active_warning_bits(), 0);
-        let _ = pw.tick(27_000); // +1 s Set debounce emits both MIL & 0x0120 TPMS!
+        assert!(!pw.safety_adas.is_tpms_warning());
+
+        //    (b) Genuine pre-wake race where `0x0118=5` arrives `< ACC_OFF_DEBOUNCE_MS` (100 ms)
+        //        before `GPIO106` rises stays suppressed while ACC is off, then unlocks cleanly!
+        let _ = pw.on_gpio106_acc(false, 31_000);
+        let _ = pw.tick(32_000);
+        let _ = pw.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(5)], 33_000);
+        assert_eq!(pw.vehicle_warnings().active_warning_bits(), 0);
+        let _ = pw.on_gpio106_acc(true, 33_100);
+        let _ = pw.tick(38_100); // 5 s sustained fallback unlocks allowable
+        assert_eq!(pw.vehicle_warnings().active_warning_bits(), 0);
+        let _ = pw.tick(39_100); // +1 s Set debounce emits both MIL & 0x0120 TPMS!
         assert!(pw.vehicle_warnings().has_warning(WARN_MIL));
         assert!(pw.safety_adas.is_tpms_warning());
+
+        // 4. Sustained ACC-OFF (`>= ACC_OFF_DEBOUNCE_MS`) under post-drive `CmdPowerHold` (even
+        //    with a stray `0x0118=5` echoed shortly after ACC-OFF) or cancelled `Quiescing`
+        //    (`EmitShutdown`) MUST expire stale `ig_raw` from the previous drive so re-entering
+        //    ACC-only without a fresh `0x0118` stays fail-closed!
+        let mut hold_eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let _ = hold_eng.on_bus_events(
+            &[
+                HwBusEvent::IgnitionCtrlRaw(5),
+                HwBusEvent::IgnitionTimer5SecRaw(5),
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0157,
+                    warning_bits_lo: WARN_MIL | WARN_BATTERY_CHARGING,
+                    ..VehicleWarningsEvent::default()
+                }),
+            ],
+            1_000,
+        );
+        let _ = hold_eng.tick(2_000);
+        assert!(hold_eng.vehicle_warnings().has_warning(WARN_MIL));
+        // Hold ACC-OFF for 30 s (`>> ACC_OFF_DEBOUNCE_MS`) under CmdPowerHold with a stray 0x0118:
+        let _ = hold_eng.handle_command(HalCommand::PowerHold { hold: true }, 2_500);
+        let _ = hold_eng.on_gpio106_acc(false, 10_000);
+        assert_eq!(hold_eng.vehicle_warnings().active_warning_bits(), 0);
+        let _ = hold_eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(5)], 10_100);
+        let _ = hold_eng.tick(10_100 + ACC_OFF_DEBOUNCE_MS);
+        // Driver returns to ACC-only at 40 s (zero 0x0118, zero 0x0167): stale `ig_raw=5` MUST
+        // NOT resurrect engine-running allowable!
+        let _ = hold_eng.on_gpio106_acc(true, 40_000);
+        let _ = hold_eng.tick(55_000);
+        assert_eq!(
+            hold_eng.vehicle_warnings().active_warning_bits(),
+            0,
+            "stale ig_raw=5 from prior drive must expire after >= ACC_OFF_DEBOUNCE_MS ACC-OFF"
+        );
+        // Fresh 0x0118[9]=5 + 5 s fallback + 1 s Set debounce re-enables warnings cleanly.
+        let _ = hold_eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(5)], 56_000);
+        let _ = hold_eng.tick(61_000);
+        let _ = hold_eng.tick(62_000);
+        assert!(hold_eng.vehicle_warnings().has_warning(WARN_MIL));
+        // PowerAction::EmitShutdown (e.g. SafeShutdown) also clears `ig_raw` & warnings at 0 ms!
+        let _ = hold_eng.on_bus_events(&[HwBusEvent::SafeShutdown], 63_000);
+        assert_eq!(hold_eng.vehicle_warnings().active_warning_bits(), 0);
+        let _ = hold_eng.on_gpio106_acc(true, 63_100);
+        let _ = hold_eng.tick(75_000);
+        assert_eq!(
+            hold_eng.vehicle_warnings().active_warning_bits(),
+            0,
+            "EmitShutdown must clear stale ig_raw so cancelled quiesce stays fail-closed"
+        );
     }
 }

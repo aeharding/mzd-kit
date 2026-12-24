@@ -2549,8 +2549,16 @@ pub fn decode_wiper_lights_turn_status(payload: &[u8]) -> Option<BodyLightingWip
         rls_headlight_req: payload[10],
         front_wiper_state: payload[12],
         rls_wiper_req: payload[13],
-        washer_fluid_level: if payload[11] == 0xff { 0 } else { payload[11] },
-        brake_fluid_level: if payload[14] == 0xff { 0 } else { payload[14] },
+        washer_fluid_level: if matches!(payload[11], 1 | 2) {
+            payload[11]
+        } else {
+            0
+        },
+        brake_fluid_level: if matches!(payload[14], 1 | 2) {
+            payload[14]
+        } else {
+            0
+        },
         ..BodyLightingWipersEvent::default()
     })
 }
@@ -2578,8 +2586,16 @@ pub fn decode_tpms_lamp_control(
     let safety = SafetyAdasEvent {
         valid_mask: SAFETY_VALID_TPMS,
         tpms_buzzer: u8::from(payload[1] == 1),
-        tpms_display: if payload[2] == 0xff { 0 } else { payload[2] },
-        tpms_lamp: if payload[3] == 0xff { 0 } else { payload[3] },
+        tpms_display: if matches!(payload[2], 1 | 2) {
+            payload[2]
+        } else {
+            0
+        },
+        tpms_lamp: if matches!(payload[3], 1 | 2) {
+            payload[3]
+        } else {
+            0
+        },
         ..SafetyAdasEvent::default()
     };
     Some((body, safety))
@@ -2598,7 +2614,11 @@ pub fn decode_fbcm_info_group(payload: &[u8]) -> Option<BodyLightingWipersEvent>
             0
         },
         rear_wiper_active: u8::from(payload[1] != 0),
-        oil_pressure_warn: if payload[7] == 0xff { 0 } else { payload[7] },
+        oil_pressure_warn: if matches!(payload[7], 1 | 2) {
+            payload[7]
+        } else {
+            0
+        },
         ..BodyLightingWipersEvent::default()
     })
 }
@@ -10303,6 +10323,16 @@ mod tests {
         let fbcm_sna = decode_fbcm_info_group(&[0x01, 0, 0, 0, 0, 0, 0, 0xff, 0xff]).unwrap();
         assert_eq!(fbcm_sna.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT, 0);
         assert_eq!(fbcm_sna.oil_pressure_warn, 0);
+        for oor in [3u8, 4, 0xfe] {
+            let fbcm_oor = decode_fbcm_info_group(&[0x01, 0, 0, 0, 0, 0, 0, oor, oor]).unwrap();
+            assert_eq!(fbcm_oor.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT, 0);
+            assert_eq!(fbcm_oor.oil_pressure_warn, 0);
+        }
+        for ok in [1u8, 2] {
+            let fbcm_ok = decode_fbcm_info_group(&[0x01, 0, 0, 0, 0, 0, 0, ok, 1]).unwrap();
+            assert_eq!(fbcm_ok.oil_pressure_warn, ok);
+            assert_ne!(fbcm_ok.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT, 0);
+        }
 
         let wiper_sna = decode_wiper_lights_turn_status(&[
             0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0xff,
@@ -10310,12 +10340,42 @@ mod tests {
         .unwrap();
         assert_eq!(wiper_sna.washer_fluid_level, 0);
         assert_eq!(wiper_sna.brake_fluid_level, 0);
+        for oor in [3u8, 4, 0xfe] {
+            let wiper_oor = decode_wiper_lights_turn_status(&[
+                0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, oor, 0, 0, oor,
+            ])
+            .unwrap();
+            assert_eq!(wiper_oor.washer_fluid_level, 0);
+            assert_eq!(wiper_oor.brake_fluid_level, 0);
+        }
+        for ok in [1u8, 2] {
+            let wiper_ok = decode_wiper_lights_turn_status(&[
+                0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ok, 0, 0, ok,
+            ])
+            .unwrap();
+            assert_eq!(wiper_ok.washer_fluid_level, ok);
+            assert_eq!(wiper_ok.brake_fluid_level, ok);
+        }
 
         let (_, tpms_sna) = decode_tpms_lamp_control(&[0x01, 0xff, 0xff, 0xff, 0, 0, 0]).unwrap();
         assert!(!tpms_sna.is_tpms_warning());
         assert_eq!(tpms_sna.tpms_buzzer, 0);
         assert_eq!(tpms_sna.tpms_display, 0);
         assert_eq!(tpms_sna.tpms_lamp, 0);
+        for oor in [3u8, 4, 0xfe] {
+            let (_, tpms_oor) = decode_tpms_lamp_control(&[0x01, oor, oor, oor, 0, 0, 0]).unwrap();
+            assert!(!tpms_oor.is_tpms_warning());
+            assert_eq!(tpms_oor.tpms_buzzer, 0);
+            assert_eq!(tpms_oor.tpms_display, 0);
+            assert_eq!(tpms_oor.tpms_lamp, 0);
+        }
+        for ok in [1u8, 2] {
+            let (_, tpms_ok) = decode_tpms_lamp_control(&[0x01, 1, ok, ok, 0, 0, 0]).unwrap();
+            assert!(tpms_ok.is_tpms_warning());
+            assert_eq!(tpms_ok.tpms_buzzer, 1);
+            assert_eq!(tpms_ok.tpms_display, ok);
+            assert_eq!(tpms_ok.tpms_lamp, ok);
+        }
 
         // 4. VipLinkState::handle_rx emits IgnitionCtrlRaw, IgnitionTimer5SecRaw, WasherLevelEquipped.
         let mut link = VipLinkState::new();
