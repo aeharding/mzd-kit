@@ -42,17 +42,17 @@ Every entry in this document and [`vip_catalog.rs`](../mzdd/crates/mzd-hal-mazda
 - **Observed unknown (`ObservedUnknown`)** — **`0` entries remain** across all `116` live-vehicle RX MsgIDs in the baseline corpus (`0x0039`, `0x0153`, and `0x01AF` are all resolved below; the enum variant is retained for future unknown observations).
 
 <!-- generated:vip-catalog-summary:start -->
-**Machine-readable catalog totals (`VIP_MSG_CATALOG`, synced via `cargo xtask docs`):** `310` entries — Direction: `Rx` `217`, `Tx` `80`, `BiDi` `13` (`230` `Rx+BiDi`, `93` `Tx+BiDi`) · Provenance: `VerifiedOnCar` `84`, `ObservedOnCarUnverified` `62`, `DecodedStaticUnverified` `164`, `ObservedUnknown` `0` · `car_observed`: `129`.
+**Machine-readable catalog totals (`VIP_MSG_CATALOG`, synced via `cargo xtask docs`):** `310` entries — Direction: `Rx` `217`, `Tx` `80`, `BiDi` `13` (`230` `Rx+BiDi`, `93` `Tx+BiDi`) · Provenance: `VerifiedOnCar` `85`, `ObservedOnCarUnverified` `61`, `DecodedStaticUnverified` `164`, `ObservedUnknown` `0` · `car_observed`: `129`.
 
 | Domain (`VipDomain`) | Total | Rx | Tx | BiDi | Verified | Observed | Static | Unknown | Car Observed |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `System` | `35` | `13` | `17` | `5` | `17` | `0` | `18` | `0` | `15` |
 | `Input` | `30` | `30` | `0` | `0` | `24` | `0` | `6` | `0` | `10` |
-| `PublicCan` | `124` | `104` | `15` | `5` | `32` | `42` | `50` | `0` | `74` |
+| `PublicCan` | `124` | `104` | `15` | `5` | `33` | `41` | `50` | `0` | `74` |
 | `PrivateCan` | `78` | `50` | `26` | `2` | `0` | `18` | `60` | `0` | `18` |
 | `Audio` | `16` | `8` | `8` | `0` | `11` | `1` | `4` | `0` | `11` |
 | `Diagnostics` | `27` | `12` | `14` | `1` | `0` | `1` | `26` | `0` | `1` |
-| **Total** | **`310`** | **`217`** | **`80`** | **`13`** | **`84`** | **`62`** | **`164`** | **`0`** | **`129`** |
+| **Total** | **`310`** | **`217`** | **`80`** | **`13`** | **`85`** | **`61`** | **`164`** | **`0`** | **`129`** |
 <!-- generated:vip-catalog-summary:end -->
 
 ### 1.4 Critical Wire-Level Quirks & Hardware Footguns
@@ -100,6 +100,7 @@ Every entry in this document and [`vip_catalog.rs`](../mzdd/crates/mzd-hal-mazda
 | `0x00E0` | Rx | `1` | Authoritative `CAN_Day_Mode` (`0x01 = Day`, `0x00 = Night`). | Verified on car |
 | `0x00E1` | Rx | `0` | **`Safe_Shutdown` (`0 B`):** VIP emergency voltage out-of-bounds cutoff (deferred while Reverse is active). | Verified on car |
 | `0x00E2` | Rx | `1` | `CAN_Ignition_Status` (`bit 0`: `0 = Off`, `1 = Run`; distinct from `GPIO106` ACC sense). | Verified on car |
+| **`0x0167`** | Rx | `2` | **Settled Ignition Timers (`1 B` PID mask):** `p[0] & 0x01` = 5 s settled (`0xFE74`), `p[0] & 0x04` = 6 s (`0xFEAE`), `p[0] & 0x02` = 10 s (`0xFEA7`); `p[1]` = raw 4-bit ignition status (`0=Off, 2=Acc, 4=KOEO, 5=Engine Running, 6=Start`). Strictly one-shot per `ig_raw >= 4` entry (not replayed by `0x0144`); drives Layer-1 warning allowable gating alongside a `5,000 ms` sustained `0x0118[9]` monotonic fallback. | **Verified on car** |
 | `0x0144` | BiDi | `1` | `[0x01]` `VBS_Ready`: host TX unlocks vehicle CAN/TAU broadcasts and VIP echoes `0x0144` back. | Verified on car |
 | `0x01D5` | Tx | `2` | `[id_lo, id_hi]` generic read-only on-demand VIP snapshot poll (e.g. `0x0121` EngineConf, `0x0195` TAU status). | Verified on car |
 
@@ -202,7 +203,8 @@ Wired in `PROTOCOL_V1` via `EvtMaintenance` (`0x0021`), `EvtVehicleWarnings` (`0
 - **`0x0121` (`1 B` mask, polled via `0x01D5 [0x21, 0x01]`):** Gen-1 VIP emits `2 B` per frame (`[0x01, fuel_type]` or `[0x02, ols_variant]` separately; a standard `PidMask1B` parser also tolerates a `3 B` `mask=0x03` frame). Bit 0 (`0xDC25`) = `FuelType_Delivery`; bit 1 (`0xCB14`) = `OLS_Monitor_Variants`.
 - **`0x0157` (`16 B`, `mask=0x01`, `PID 0xDA0A` — PCM Warning Status 2, wired to `EvtVehicleWarnings` + `EvtMaintenance`):** `p[1]` MIL (`W=32`, `1|2`), `p[2]` Glowplug (`W=83`), `p[3]` BattCharging (`W=3`), `p[4]` FuelCap (`W=29`), `p[5]` OilPressure (`W=18`), `p[6]` FuelFilter (`W=75`), **`p[7]` `Oil_deteriorate_warning`** (Flexible oil due), **`p[8]` `OilDtrWrn_Init_B_Eco`** (Flexible oil reset ACK), `p[9]` DPF (`W=26,46`), `p[10]` Sediment (`W=74`), **`p[11]` `OilDtrWrn_Stat_B_Actl`** (Flexible mode active), `p[12]` OilLevel (`W=90,91`, `1|2`), `p[13]` ETC (`W=95`, `1|2`), `p[14]` AfterRunCool (`W=93`), `p[15]` ColdStartDisable (`W=94`, platform-specific — toggles benignly on healthy Gen-1 vehicles and intentionally omitted from `EvtVehicleWarnings`).
 - **`0x0106` (`14 B`, `mask=0x01`, `PID 0xD916` — PCM Warning Status 1, wired to `EvtVehicleWarnings`):** `p[4]` GlobalConfg (`W=76`), `p[5]` OilPSol (`W=77,78`), `p[8]` BrakeSwFail (`W=49`), `p[10]` BmsWarn (`W=48`), `p[11]` `RegenBrkFailWarning` (`W=19`; also carried on `0x014E` `PID 0xDF14`). Non-warning status bytes (`p[1]`, `p[7]`, `p[12]`) are ignored.
-- **`0x0143` (`13 B`, `mask=[0xFF, 0x0F]`, `PID 0xFE57`, wired to `EvtMaintenance` + `EvtVehicleWarnings`):** **`p[3]` `MntSwtch_B_Actl`** (cluster maintenance wrench), `p[4]` Coolant temp (`W=6,24,82`: `1|2` = red overheat, `3` = blue cold-coolant indicator, exposed separately via `coolant_warn_raw`), `p[5]` Ambient freeze/ice (`W=27`), `p[6]` Low fuel (`W=28`), `p[8]` TPMS (`W=23,43`, `1..=5`), `p[10]` AWD 4x4 (`W=25,45`), `p[11]` i-DM avg score.
+- **`0x0143` (`13 B`, `mask=[0xFF, 0x0F]`, `PID 0xFE57`, wired to `EvtMaintenance` + `EvtVehicleWarnings`):** **`p[3]` `MntSwtch_B_Actl`** (cluster maintenance wrench), `p[4]` Coolant temp (`W=6,24,82`: `1|2` = red overheat, `3` = blue cold-coolant indicator, exposed separately via `coolant_warn_raw`), `p[5]` Ambient freeze/ice (`W=27`), `p[6]` Low fuel (`W=28`), **`p[7]` (slot 5) `WshrLvl_Cnfg_B_Stat`** (`0`=unequipped, `1`=equipped; gates `0x0101 p[11]` washer-fluid low alert), `p[8]` TPMS (`W=23,43`, `1..=5`; HEV cluster TPMS — non-HEV vehicles emit TPMS alerts via `0x0120 p[2]`), `p[10]` AWD 4x4 (`W=25,45`), `p[11]` i-DM avg score.
+- **`0x0167` (`2 B`, `mask=0x01|0x02|0x04` — Settled Ignition Timers, wired to Layer-1 warning allowable gate):** `p[0] & 0x01` fires one-shot 5 s after ignition enters `>= 4` (`p[1] ∈ {0,2,4,5,6}`); pairs with `0x0118[9]` (`5,000 ms` sustained fallback on mid-drive reboot), vehicle trim config (`0x0121`, `0x0123 BF01/BF05/BF10/C103`, `0x0143` slot 5), and per-warning live-CAN Set/Reset debounce timers (`5.0 s`/`1.0 s` charging, `300 ms`/`6.0 s` active bonnet, `1.0 s`/`1.0 s` default; `0 ms` immediate clear on ignition/trim loss) to suppress pre-5 s bulb-check, KOEO (`4`) engine-off false alarms (`MIL`, charging, oil pressure, fuel cap), and transient glitches across `EvtVehicleWarnings`, `EvtSafetyAndAdas`, and `EvtBodyLightingWipers`.
 
 ### 6.2 Maintenance TX Commands & Critical Safety Warnings
 

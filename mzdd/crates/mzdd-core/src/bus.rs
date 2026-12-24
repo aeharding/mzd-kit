@@ -551,6 +551,16 @@ pub enum HwBusEvent {
         tsr_mode: u8,
         tsr_status: u8,
     },
+    /// Raw multi-state cluster ignition control byte (`0x0118[9]`): `0=Off`, `2=Acc`,
+    /// `4=IG_ON (KOEO)`, `5=Engine Running`, `6=Start/Cranking`.
+    ///
+    /// Drives warning allowable gating independently of the 1-bit `0x00E2` ignition line so
+    /// KOEO (`4`) suppresses engine-running warnings (`MIL`, charging, oil pressure, fuel cap).
+    IgnitionCtrlRaw(u8),
+    /// Settled 5-second ignition timer status (`0x0167` slot 0, `mask & 0x01`): `0/2/4/5/6`.
+    IgnitionTimer5SecRaw(u8),
+    /// Vehicle washer-fluid level sensor equipment flag (`0x0143` slot 5: `0=unequipped`, `1=equipped`).
+    WasherLevelEquipped(bool),
     /// Normalized per-source vehicle warning delta for `EvtVehicleWarnings` (`0x0022`:
     /// `0x0157` / `0x0106` / `0x0143` / `0x0102` / `0x0158`).
     VehicleWarningsUpdate(VehicleWarningsEvent),

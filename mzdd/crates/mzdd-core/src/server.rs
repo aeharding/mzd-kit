@@ -2113,6 +2113,7 @@ mod tests {
                     tsr_mode: 1,
                     tsr_status: 2,
                 },
+                crate::bus::HwBusEvent::IgnitionTimer5SecRaw(5),
                 crate::bus::HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
                     valid_mask: WARN_SRC_0157,
                     warning_bits_lo: WARN_MIL,
@@ -2131,6 +2132,10 @@ mod tests {
             1_000,
         );
         srv.dispatch_outputs(&mut seed_kbs);
+        let mut settle_warn = srv
+            .engine
+            .tick(1_000 + crate::engine::WARNING_SET_DEBOUNCE_DEFAULT_MS);
+        srv.dispatch_outputs(&mut settle_warn);
         // Drain non-extended VehicleSetting/Hello frames on w27/w28 caused by HudEquipment while
         // proving ZERO extended telemetry frames (0x0018..=0x0025) leaked before opt-in.
         for cli in [&mut w27, &mut w28] {

@@ -17,13 +17,13 @@ use mzd_hal_mazda_gen1::vip::{
     MSG_AMP_STATUS_1, MSG_BSM_BLIND_SPOT_STATUS, MSG_CAN_DAY_MODE, MSG_CLUSTER_WARNINGS,
     MSG_COMMANDER_ROTARY_CCW, MSG_COMMANDER_ROTARY_CW, MSG_ENGINE_VEHICLE_THROTTLE,
     MSG_EPAS_CONTROL, MSG_GATEWAY_INFORMATION_1, MSG_GCC_TELEMETRY, MSG_HEC_DISP_CONFIG,
-    MSG_HEC_DISP_STATUS, MSG_HEC_MULTI_SWITCH_FUEL, MSG_KEYLESS_CONTROL_STATUS,
-    MSG_PARKING_ASSISTANCE, MSG_PARKING_SENSOR_INFO, MSG_PCM_WARNING_STATUS_1,
-    MSG_PCM_WARNING_STATUS_2, MSG_POWERTRAIN_DATA, MSG_POWERTRAIN_WARNINGS, MSG_POWER_MODE,
-    MSG_PT_BMS_INFO, MSG_RCM_AIRBAG_SEATBELT_STATUS, MSG_SMART_KEYLESS_KEY_ID, MSG_SYS_HELLO,
-    MSG_SYS_POWER_STATE, MSG_TPMS_LAMP_CONTROL, MSG_TSR_CONTROL, MSG_VOLUME_ROTARY_CCW,
-    MSG_VOLUME_ROTARY_CW, MSG_WIPER_LIGHTS_TURN_STATUS, MSG_YAW_RATE_BRAKE_CONTROL,
-    STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
+    MSG_HEC_DISP_STATUS, MSG_HEC_MULTI_SWITCH_FUEL, MSG_IGNITION_STATUS_5SEC,
+    MSG_KEYLESS_CONTROL_STATUS, MSG_PARKING_ASSISTANCE, MSG_PARKING_SENSOR_INFO,
+    MSG_PCM_WARNING_STATUS_1, MSG_PCM_WARNING_STATUS_2, MSG_POWERTRAIN_DATA,
+    MSG_POWERTRAIN_WARNINGS, MSG_POWER_MODE, MSG_PT_BMS_INFO, MSG_RCM_AIRBAG_SEATBELT_STATUS,
+    MSG_SMART_KEYLESS_KEY_ID, MSG_SYS_HELLO, MSG_SYS_POWER_STATE, MSG_TPMS_LAMP_CONTROL,
+    MSG_TSR_CONTROL, MSG_VOLUME_ROTARY_CCW, MSG_VOLUME_ROTARY_CW, MSG_WIPER_LIGHTS_TURN_STATUS,
+    MSG_YAW_RATE_BRAKE_CONTROL, STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
 };
 use mzd_protocol::{
     endpoint_path, AckStatus, AudioEqParam, AudioStream, BodyLightingWipersEvent, CarKey,
@@ -54,7 +54,7 @@ use mzd_protocol::{
 };
 use mzd_vm::sim_server::SimServerHandle;
 use mzdd_core::bus::HwBusEvent;
-use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+use mzdd_core::engine::{EngineConfig, MzdCoreEngine, WARNING_SET_DEBOUNCE_DEFAULT_MS};
 use mzdd_core::gnss::GnssNmeaParser;
 use mzdd_core::power::{PowerConfig, ACC_OFF_DEBOUNCE_MS};
 use mzdd_core::reverse::DualSourceReverse;
@@ -726,10 +726,12 @@ impl ConformanceBackend for RealMzddBackend {
                 }
             }
             CarStimulus::VehicleWarningsMultiSource => {
-                // All 5 VIP warning sources: 0x0157 (MIL + p[15]=1 suppressed), 0x0106 (BMS),
+                // Settle engine-running 5 s allowable gate (`0x0167 [01 05]`), then inject all
+                // 5 VIP warning sources: 0x0157 (MIL + p[15]=1 suppressed), 0x0106 (BMS),
                 // 0x0143 (blue cold coolant p[4]=3 + low fuel + TPMS=2), 0x0102 (EPB fault),
-                // 0x0158 (over-rev + healthy p[4]=0x03 ignored).
+                // 0x0158 (over-rev + healthy p[4]=0x03 ignored), and advance past the 1 s set debounce.
                 for (msg_id, payload) in [
+                    (MSG_IGNITION_STATUS_5SEC, &[0x01, 0x05][..]),
                     (
                         MSG_PCM_WARNING_STATUS_2,
                         &[0x01, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][..],
@@ -755,6 +757,7 @@ impl ConformanceBackend for RealMzddBackend {
                         VipMessage::new(msg_id, payload).encode(),
                     ));
                 }
+                self.push_stim(TraceHwStim::AdvanceAndTick(WARNING_SET_DEBOUNCE_DEFAULT_MS));
             }
         }
     }

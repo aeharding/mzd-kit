@@ -26,18 +26,24 @@ use mzd_protocol::{
     MzdInputEvent, ParkingSensorsEvent, PowertrainTelemetry, ReverseSource, RotaryId,
     SafetyAdasEvent, SimInject, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo,
     UsbUpdateMode, VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent, VehicleGear,
-    VehicleRegion, VehicleWarningsEvent, VideoStandard, VolumeEventOrigin, ADAS_FAULT_CAM_OVERTEMP,
-    BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS,
-    BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS, BRIGHTNESS_STEP_MAX,
-    BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
-    DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, EXT_LAMP_REAR_FOG, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HUD_OWNER_NONE,
+    VehicleRegion, VehicleWarningsEvent, VideoStandard, VolumeEventOrigin, ADAS_FAULT_ACC_FAIL,
+    ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED,
+    ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_DOORS, BODY_VALID_FBCM,
+    BODY_VALID_LIGHTS_WIPERS, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
+    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
+    DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_REAR_FOG,
+    GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HUD_OWNER_NONE,
     HUD_TYPE_COLOR_COMBINER, HUD_TYPE_J78_WINDSHIELD, HUD_TYPE_MONO_COMBINER, HUD_TYPE_NONE,
     HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE,
     INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
-    SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, VEHICLE_CLOCK_FLAG_HAS_GRT,
-    VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF10,
-    VEH_CAP_FEAT_BOSE,
+    SAFETY_VALID_CCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS,
+    VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+    VEH_CAP_BLK_BF01, VEH_CAP_BLK_BF05, VEH_CAP_BLK_BF10, VEH_CAP_BLK_C103, VEH_CAP_FEAT_BOSE,
+    WARN_ACTIVE_BONNET, WARN_AWD_4X4, WARN_BATTERY_CHARGING, WARN_BITS_MASK_0102,
+    WARN_BITS_MASK_0106, WARN_BITS_MASK_0143, WARN_BITS_MASK_0157, WARN_BITS_MASK_0158,
+    WARN_COOLANT_TEMP_HIGH, WARN_DPF, WARN_EPB_MALFUNCTION, WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER,
+    WARN_GLOWPLUG, WARN_MIL, WARN_OIL_LEVEL, WARN_OIL_PRESSURE, WARN_REGEN_BRK_FAIL, WARN_SEDIMENT,
+    WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157, WARN_SRC_0158, WARN_TPMS,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,6 +74,444 @@ pub const VEHICLE_DYNAMICS_MIN_CADENCE_MS: u64 = 50;
 /// `CmdBtStartPairing` before failing loud with an explicit Bluetooth fault instead of faking a
 /// 120 s countdown.
 pub const BT_PAIRING_CONFIRM_TIMEOUT_MS: u64 = 3_000;
+/// Settled ignition dwell duration (`5.0 s`) matching the VIP MCU `0x0167` (`mask & 0x01`)
+/// 5-second warning-allowable timer, used as a monotonic fallback on mid-drive reboots where the
+/// one-shot `0x0167` pulse fired before `mzdd` booted.
+pub const WARNING_IGNITION_SETTLE_MS: u64 = 5_000;
+/// Default live-CAN warning assertion debounce (`1.0 s`) matching factory warning management
+/// (absorbs single-frame bus glitches and post-crank transition spikes).
+pub const WARNING_SET_DEBOUNCE_DEFAULT_MS: u64 = 1_000;
+/// Live-CAN charging-system (`WARN_BATTERY_CHARGING`) assertion debounce (`5.0 s`), absorbing
+/// transient alternator/belt/start-stop voltage dips even after engine-running ignition settles.
+pub const WARNING_SET_DEBOUNCE_CHARGING_MS: u64 = 5_000;
+/// Live-CAN active bonnet (`WARN_ACTIVE_BONNET`) assertion debounce (`300 ms`).
+pub const WARNING_SET_DEBOUNCE_ACTIVE_BONNET_MS: u64 = 300;
+/// Default live-CAN warning clear debounce (`1.0 s`) while ignition/trim preconditions remain
+/// allowable; ignition or trim loss always clears immediately (`0 ms`).
+pub const WARNING_RESET_DEBOUNCE_DEFAULT_MS: u64 = 1_000;
+/// Live-CAN active bonnet (`WARN_ACTIVE_BONNET`) clear debounce (`6.0 s`) while ignition remains
+/// allowable; ignition loss still clears immediately (`0 ms`).
+pub const WARNING_RESET_DEBOUNCE_ACTIVE_BONNET_MS: u64 = 6_000;
+
+const WARN_ENGINE_RUN_NON_HEV_MASK: u64 =
+    WARN_MIL | WARN_BATTERY_CHARGING | WARN_FUEL_CAP_OFF | WARN_OIL_PRESSURE;
+const WARN_DIESEL_ONLY_MASK: u64 = WARN_GLOWPLUG | WARN_FUEL_FILTER | WARN_DPF | WARN_SEDIMENT;
+const WARN_ALL_KNOWN_BITS: u64 = WARN_BITS_MASK_0157
+    | WARN_BITS_MASK_0106
+    | WARN_BITS_MASK_0143
+    | WARN_BITS_MASK_0102
+    | WARN_BITS_MASK_0158;
+const SAFETY_SCBS_FAULT_BITS: u8 =
+    ADAS_FAULT_SCBS_UNAVAIL | ADAS_FAULT_SCBS_BLOCKED | ADAS_FAULT_CAM_OVERTEMP;
+const SAFETY_SMARTBRAKE_FAULT_BITS: u8 = ADAS_FAULT_ACC_FAIL | ADAS_FAULT_PCS_FAIL;
+const SAFETY_CCM_FAULT_BITS: u8 = ADAS_FAULT_RADAR_BLOCKED | ADAS_FAULT_DRSS_FAIL;
+
+const _: () = assert!((WARN_ALL_KNOWN_BITS >> 29) == 0);
+const _: () = assert!(
+    (SAFETY_SCBS_FAULT_BITS | SAFETY_SMARTBRAKE_FAULT_BITS | SAFETY_CCM_FAULT_BITS) == 0x7f
+);
+
+/// Factory-parity ignition-settle and vehicle-trim allowable state machine for live CAN warnings
+/// across `EvtVehicleWarnings` (`0x0022`), `EvtSafetyAndAdas` (`0x001B`), and
+/// `EvtBodyLightingWipers` (`0x001A`).
+///
+/// Starts strictly fail-closed at boot (`allowable_ig_on_5s = false`,
+/// `allowable_engine_run_5s = false`) so pre-5 s bulb-check frames and KOEO (`0x0118[9] == 4`)
+/// engine-off telltales (`MIL`, charging, oil pressure, fuel cap) never trigger false alerts.
+/// Trim/equipment gates (`fuel_type`, `regen_type`, `drive_type`, `pcs_mrcc_type`,
+/// `washer_lvl_equipped`) fail open while unobserved (`None`) and enforce exact factory trim
+/// preconditions once observed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WarningAllowableState {
+    ig_raw: Option<u8>,
+    allowable_ig_on_5s: bool,
+    allowable_engine_run_5s: bool,
+    sustained_ig_on_since_ms: Option<u64>,
+    sustained_eng_run_since_ms: Option<u64>,
+    fuel_type_primary: Option<u8>,
+    fuel_type_fallback: Option<u8>,
+    regen_type: Option<u8>,
+    drive_type: Option<u8>,
+    pcs_mrcc_type: Option<u8>,
+    washer_lvl_equipped: Option<bool>,
+}
+
+impl WarningAllowableState {
+    #[inline]
+    fn is_valid_ig_raw(raw: u8) -> bool {
+        matches!(raw, 0 | 2 | 4 | 5 | 6)
+    }
+
+    #[inline]
+    fn fuel_type(&self) -> Option<u8> {
+        self.fuel_type_primary.or(self.fuel_type_fallback)
+    }
+
+    fn on_ignition_state(&mut self, ign: IgnitionState) {
+        match ign {
+            IgnitionState::Off => {
+                self.ig_raw = Some(0);
+                self.allowable_ig_on_5s = false;
+                self.allowable_engine_run_5s = false;
+                self.sustained_ig_on_since_ms = None;
+                self.sustained_eng_run_since_ms = None;
+            }
+            IgnitionState::Acc => {
+                self.ig_raw = Some(2);
+                self.allowable_ig_on_5s = false;
+                self.allowable_engine_run_5s = false;
+                self.sustained_ig_on_since_ms = None;
+                self.sustained_eng_run_since_ms = None;
+            }
+            IgnitionState::Start => {
+                self.ig_raw = Some(6);
+                self.allowable_engine_run_5s = false;
+                self.sustained_ig_on_since_ms = None;
+                self.sustained_eng_run_since_ms = None;
+            }
+            IgnitionState::Run => {
+                // 1-bit `0x00E2` maps both KOEO (`4`) and Engine Running (`5`) to `Run`;
+                // leave multi-state ignition discrimination strictly to `0x0118[9]` & `0x0167`.
+            }
+        }
+    }
+
+    fn on_ignition_ctrl_raw(&mut self, raw: u8, now_ms: u64) {
+        if !Self::is_valid_ig_raw(raw) {
+            return;
+        }
+        self.ig_raw = Some(raw);
+        match raw {
+            0 | 2 => {
+                self.allowable_ig_on_5s = false;
+                self.allowable_engine_run_5s = false;
+                self.sustained_ig_on_since_ms = None;
+                self.sustained_eng_run_since_ms = None;
+            }
+            4 => {
+                self.allowable_engine_run_5s = false;
+                self.sustained_eng_run_since_ms = None;
+                if !self.allowable_ig_on_5s && self.sustained_ig_on_since_ms.is_none() {
+                    self.sustained_ig_on_since_ms = Some(now_ms);
+                }
+            }
+            5 => {
+                if !self.allowable_ig_on_5s && self.sustained_ig_on_since_ms.is_none() {
+                    self.sustained_ig_on_since_ms = Some(now_ms);
+                }
+                if !self.allowable_engine_run_5s && self.sustained_eng_run_since_ms.is_none() {
+                    self.sustained_eng_run_since_ms = Some(now_ms);
+                }
+            }
+            6 => {
+                self.allowable_engine_run_5s = false;
+                self.sustained_ig_on_since_ms = None;
+                self.sustained_eng_run_since_ms = None;
+            }
+            _ => {}
+        }
+        let _ = self.poll_timers(now_ms);
+    }
+
+    fn on_ignition_timer_5sec(&mut self, raw: u8, now_ms: u64) {
+        if !Self::is_valid_ig_raw(raw) {
+            return;
+        }
+        if matches!(self.ig_raw, Some(0 | 2)) {
+            // Current ignition is already Off/Acc; ignore any stale late-arriving `0x0167` pulse.
+            return;
+        }
+        match raw {
+            0 | 2 => {
+                self.allowable_ig_on_5s = false;
+                self.allowable_engine_run_5s = false;
+                self.sustained_ig_on_since_ms =
+                    matches!(self.ig_raw, Some(4 | 5)).then_some(now_ms);
+                self.sustained_eng_run_since_ms = (self.ig_raw == Some(5)).then_some(now_ms);
+            }
+            4 | 6 => {
+                self.allowable_ig_on_5s = true;
+                self.sustained_ig_on_since_ms = None;
+                if self.ig_raw != Some(5) {
+                    self.allowable_engine_run_5s = false;
+                    self.sustained_eng_run_since_ms = None;
+                }
+                // If `ig_raw` already advanced to `5` (KOEO -> crank -> running), preserve
+                // `sustained_eng_run_since_ms` so the 5 s running fallback still unlocks cleanly.
+            }
+            5 => {
+                self.allowable_ig_on_5s = true;
+                self.sustained_ig_on_since_ms = None;
+                if matches!(self.ig_raw, None | Some(5)) {
+                    self.allowable_engine_run_5s = true;
+                    self.sustained_eng_run_since_ms = None;
+                } else {
+                    self.allowable_engine_run_5s = false;
+                    self.sustained_eng_run_since_ms = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn poll_timers(&mut self, now_ms: u64) -> bool {
+        let mut changed = false;
+        if !self.allowable_ig_on_5s {
+            if let Some(since) = self.sustained_ig_on_since_ms {
+                if matches!(self.ig_raw, Some(4 | 5))
+                    && now_ms.saturating_sub(since) >= WARNING_IGNITION_SETTLE_MS
+                {
+                    self.allowable_ig_on_5s = true;
+                    self.sustained_ig_on_since_ms = None;
+                    changed = true;
+                }
+            }
+        }
+        if !self.allowable_engine_run_5s {
+            if let Some(since) = self.sustained_eng_run_since_ms {
+                if self.ig_raw == Some(5)
+                    && now_ms.saturating_sub(since) >= WARNING_IGNITION_SETTLE_MS
+                {
+                    self.allowable_ig_on_5s = true;
+                    self.allowable_engine_run_5s = true;
+                    self.sustained_ig_on_since_ms = None;
+                    self.sustained_eng_run_since_ms = None;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn allowed_vehicle_warning_bits(&self) -> u64 {
+        if !self.allowable_ig_on_5s {
+            return 0;
+        }
+        let fuel = self.fuel_type();
+        let is_hev = fuel == Some(5);
+        let diesel_allowed = fuel.map_or(true, |f| matches!(f, 3 | 4 | 11));
+        let ieloop_allowed = self.regen_type.map_or(true, |r| r == 2);
+        let awd_allowed = self.drive_type.map_or(true, |d| d == 4);
+
+        let mut allowed = WARN_BITS_MASK_0157
+            | WARN_BITS_MASK_0106
+            | WARN_BITS_MASK_0143
+            | WARN_BITS_MASK_0102
+            | WARN_BITS_MASK_0158;
+
+        if !self.allowable_engine_run_5s || is_hev {
+            allowed &= !WARN_ENGINE_RUN_NON_HEV_MASK;
+        }
+        if is_hev {
+            allowed &= !WARN_OIL_LEVEL;
+        } else if fuel.is_some() {
+            // Cluster-mediated `0x0143 p[8]` (`WARN_TPMS`) is strictly HEV (`fuel_type == 5`);
+            // non-HEV vehicles emit TPMS alerts on `0x0120 p[2]` (`EvtSafetyAndAdas.tpms_display`).
+            allowed &= !WARN_TPMS;
+        }
+        if !diesel_allowed {
+            allowed &= !WARN_DIESEL_ONLY_MASK;
+        }
+        if !ieloop_allowed {
+            allowed &= !WARN_REGEN_BRK_FAIL;
+        }
+        if !awd_allowed {
+            allowed &= !WARN_AWD_4X4;
+        }
+        allowed
+    }
+
+    #[inline]
+    fn allows_engine_run_non_hev(&self) -> bool {
+        self.allowable_ig_on_5s && self.allowable_engine_run_5s && self.fuel_type() != Some(5)
+    }
+
+    #[inline]
+    fn allows_tpms_0120(&self) -> bool {
+        self.allowable_ig_on_5s && self.fuel_type() != Some(5)
+    }
+
+    fn allowed_smartbrake_fault_bits(&self) -> u8 {
+        if !self.allowable_ig_on_5s {
+            return 0;
+        }
+        let mut allowed = 0u8;
+        if self
+            .pcs_mrcc_type
+            .map_or(true, |p| matches!(p, 2 | 7 | 8 | 9))
+        {
+            allowed |= ADAS_FAULT_ACC_FAIL;
+        }
+        if self
+            .pcs_mrcc_type
+            .map_or(true, |p| matches!(p, 2 | 4 | 5 | 7 | 8 | 9 | 11 | 12))
+        {
+            allowed |= ADAS_FAULT_PCS_FAIL;
+        }
+        allowed
+    }
+
+    fn allowed_ccm_fault_bits(&self) -> u8 {
+        if !self.allowable_ig_on_5s {
+            return 0;
+        }
+        let mut allowed = 0u8;
+        if self
+            .pcs_mrcc_type
+            .map_or(true, |p| matches!(p, 7 | 8 | 11 | 12))
+        {
+            allowed |= ADAS_FAULT_DRSS_FAIL;
+        }
+        if self
+            .pcs_mrcc_type
+            .map_or(true, |p| matches!(p, 2 | 4 | 5 | 7 | 8 | 9 | 11 | 12))
+        {
+            allowed |= ADAS_FAULT_RADAR_BLOCKED;
+        }
+        allowed
+    }
+
+    #[inline]
+    fn allows_washer_fluid_warn(&self) -> bool {
+        self.allowable_ig_on_5s && self.washer_lvl_equipped != Some(false)
+    }
+}
+
+/// Per-warning live-CAN Set/Reset debounce timer slot.
+///
+/// While `allowable` is `true`, assertions must persist continuously for `set_ms` before setting
+/// `active = true`, and live-CAN clears must persist continuously for `reset_ms` before clearing
+/// `active = false`. Whenever `allowable` drops to `false` (ignition off/ACC, engine stall, or
+/// trim mismatch), `active` clears immediately (`0 ms`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WarningDebounceSlot {
+    active: bool,
+    pending_set_since_ms: Option<u64>,
+    pending_reset_since_ms: Option<u64>,
+    latched_value: u8,
+}
+
+impl WarningDebounceSlot {
+    fn update(
+        &mut self,
+        raw_asserted: bool,
+        raw_value: u8,
+        allowable: bool,
+        set_ms: u64,
+        reset_ms: u64,
+        now_ms: u64,
+    ) {
+        if !allowable {
+            self.active = false;
+            self.pending_set_since_ms = None;
+            self.pending_reset_since_ms = None;
+            self.latched_value = 0;
+            return;
+        }
+        if raw_asserted {
+            self.pending_reset_since_ms = None;
+            self.latched_value = raw_value;
+            if !self.active {
+                let since = *self.pending_set_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= set_ms {
+                    self.active = true;
+                    self.pending_set_since_ms = None;
+                }
+            }
+        } else {
+            self.pending_set_since_ms = None;
+            if !self.active {
+                self.pending_reset_since_ms = None;
+                self.latched_value = 0;
+            } else {
+                let since = *self.pending_reset_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= reset_ms {
+                    self.active = false;
+                    self.pending_reset_since_ms = None;
+                    self.latched_value = 0;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn effective_value(&self, raw_asserted: bool, raw_value: u8) -> u8 {
+        if !self.active {
+            0
+        } else if raw_asserted {
+            raw_value
+        } else {
+            self.latched_value
+        }
+    }
+
+    #[inline]
+    fn is_pending(&self) -> bool {
+        self.pending_set_since_ms.is_some() || self.pending_reset_since_ms.is_some()
+    }
+}
+
+/// Complete bank of per-warning Set/Reset debounce timers across `EvtVehicleWarnings` (`0x0022`),
+/// `EvtSafetyAndAdas` (`0x001B`), and `EvtBodyLightingWipers` (`0x001A`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WarningDebounceBank {
+    vehicle_warnings: [WarningDebounceSlot; 29],
+    safety_adas_faults: [WarningDebounceSlot; 7],
+    safety_tpms_display: WarningDebounceSlot,
+    body_washer_fluid: WarningDebounceSlot,
+    body_brake_fluid: WarningDebounceSlot,
+    body_headlight_fault: WarningDebounceSlot,
+    body_oil_pressure: WarningDebounceSlot,
+}
+
+impl WarningDebounceBank {
+    #[inline]
+    const fn vehicle_warning_durations(bit_idx: usize) -> (u64, u64) {
+        let bit = 1u64 << bit_idx;
+        if bit == WARN_BATTERY_CHARGING {
+            (
+                WARNING_SET_DEBOUNCE_CHARGING_MS,
+                WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+            )
+        } else if bit == WARN_ACTIVE_BONNET {
+            (
+                WARNING_SET_DEBOUNCE_ACTIVE_BONNET_MS,
+                WARNING_RESET_DEBOUNCE_ACTIVE_BONNET_MS,
+            )
+        } else {
+            (
+                WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+            )
+        }
+    }
+
+    fn has_pending_timers(&self) -> bool {
+        self.vehicle_warnings.iter().any(|s| s.is_pending())
+            || self.safety_adas_faults.iter().any(|s| s.is_pending())
+            || self.safety_tpms_display.is_pending()
+            || self.body_washer_fluid.is_pending()
+            || self.body_brake_fluid.is_pending()
+            || self.body_headlight_fault.is_pending()
+            || self.body_oil_pressure.is_pending()
+    }
+
+    fn clear_vehicle_warnings(&mut self) {
+        self.vehicle_warnings = [WarningDebounceSlot::default(); 29];
+    }
+
+    fn clear_safety_adas(&mut self) {
+        self.safety_adas_faults = [WarningDebounceSlot::default(); 7];
+        self.safety_tpms_display = WarningDebounceSlot::default();
+    }
+
+    fn clear_body_faults(&mut self) {
+        self.body_washer_fluid = WarningDebounceSlot::default();
+        self.body_brake_fluid = WarningDebounceSlot::default();
+        self.body_headlight_fault = WarningDebounceSlot::default();
+        self.body_oil_pressure = WarningDebounceSlot::default();
+    }
+}
 
 /// Active rendering mode for `mzdd`'s DRM-master failover / hosted prompt ownership.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -348,13 +792,25 @@ pub struct MzdCoreEngine {
     powertrain: PowertrainTelemetry,
     keyless_driver: KeylessDriverEvent,
     body_lighting_wipers: BodyLightingWipersEvent,
+    body_washer_fluid_raw: u8,
+    body_brake_fluid_raw: u8,
+    body_headlight_fault_raw: bool,
+    body_oil_pressure_raw: u8,
+    body_washer_fluid_sim: u8,
+    body_brake_fluid_sim: u8,
+    body_headlight_fault_sim: bool,
+    body_oil_pressure_sim: u8,
+    body_sim_source_mask: u32,
     rear_fog_0101: bool,
     rear_fog_0122: bool,
     safety_adas: SafetyAdasEvent,
-    safety_cam_overtemp_raw: bool,
+    safety_adas_raw_faults: u8,
+    safety_adas_sim_faults: u8,
+    safety_adas_sim_source_mask: u32,
+    safety_tpms_display_raw: u8,
+    safety_tpms_display_sim: u8,
     safety_scbs_on_off: Option<bool>,
     safety_ica_type: Option<u8>,
-    safety_cam_overtemp_sim_override: Option<bool>,
     vehicle_clock: VehicleClockEvent,
     last_emitted_vehicle_clock: Option<VehicleClockEvent>,
     last_vehicle_clock_emit_ms: Option<u64>,
@@ -371,6 +827,11 @@ pub struct MzdCoreEngine {
     hud_tsr_mode: Option<u8>,
     hud_tsr_status: Option<u8>,
     vehicle_warnings: VehicleWarningsEvent,
+    vehicle_warnings_raw: VehicleWarningsEvent,
+    vehicle_warnings_sim: VehicleWarningsEvent,
+    vehicle_warnings_sim_override_mask: u32,
+    vwm_allow: WarningAllowableState,
+    vwm_debounce: WarningDebounceBank,
     last_global_real_time_ds: Option<(u32, u64)>,
     last_gnss_fix: Option<GnssFixObservation>,
     cam_signal: CameraSignalState,
@@ -518,6 +979,10 @@ impl MzdCoreEngine {
                 hud_status.hud_type = HUD_TYPE_NONE;
             }
         }
+        let mut vwm_allow = WarningAllowableState::default();
+        if ieloop_equipped == Some(true) {
+            vwm_allow.regen_type = Some(2);
+        }
         let bt_bluez_ready = cfg.allow_sim_inject;
         Self {
             cfg,
@@ -542,13 +1007,25 @@ impl MzdCoreEngine {
             powertrain: PowertrainTelemetry::default(),
             keyless_driver: KeylessDriverEvent::default(),
             body_lighting_wipers: BodyLightingWipersEvent::default(),
+            body_washer_fluid_raw: 0,
+            body_brake_fluid_raw: 0,
+            body_headlight_fault_raw: false,
+            body_oil_pressure_raw: 0,
+            body_washer_fluid_sim: 0,
+            body_brake_fluid_sim: 0,
+            body_headlight_fault_sim: false,
+            body_oil_pressure_sim: 0,
+            body_sim_source_mask: 0,
             rear_fog_0101: false,
             rear_fog_0122: false,
             safety_adas: SafetyAdasEvent::default(),
-            safety_cam_overtemp_raw: false,
+            safety_adas_raw_faults: 0,
+            safety_adas_sim_faults: 0,
+            safety_adas_sim_source_mask: 0,
+            safety_tpms_display_raw: 0,
+            safety_tpms_display_sim: 0,
             safety_scbs_on_off: None,
             safety_ica_type: None,
-            safety_cam_overtemp_sim_override: None,
             vehicle_clock: VehicleClockEvent::default(),
             last_emitted_vehicle_clock: None,
             last_vehicle_clock_emit_ms: None,
@@ -565,6 +1042,11 @@ impl MzdCoreEngine {
             hud_tsr_mode: None,
             hud_tsr_status: None,
             vehicle_warnings: VehicleWarningsEvent::default(),
+            vehicle_warnings_raw: VehicleWarningsEvent::default(),
+            vehicle_warnings_sim: VehicleWarningsEvent::default(),
+            vehicle_warnings_sim_override_mask: 0,
+            vwm_allow,
+            vwm_debounce: WarningDebounceBank::default(),
             last_global_real_time_ds: None,
             last_gnss_fix: None,
             cam_signal: CameraSignalState::Unknown,
@@ -839,33 +1321,322 @@ impl MzdCoreEngine {
         }
     }
 
-    /// Recompute `ADAS_FAULT_CAM_OVERTEMP` (`0x010C p[10]`) strictly under Stock VWM corroboration:
-    /// - `LDW_Status_Lamp == 3` (`0x010E p[2] == 3`), OR
-    /// - `HBC_Status_Lamp == 3` (`0x010E p[3] == 3`), OR
-    /// - `LowSpeedCMbBOnOff == 1` (`0x0118 p[6] != 0`) AND `ICA_Types in {4, 5}` (`0x0123 0xBF09 p[7]`,
-    ///   Gen-2 camera-based SCBS).
-    ///
-    /// Suppresses the continuous 5 Hz `0x010C p[10]` toggle observed on healthy 2014–2016 Gen-1
-    /// IR-laser SCBS vehicles (`ICA_Types == 2`) while preserving genuine corroborated overtemp alerts.
-    fn recompute_safety_cam_overtemp(&mut self) {
-        if (self.safety_adas.valid_mask & SAFETY_VALID_SCBS) == 0 {
-            return;
+    /// Build the effective `EvtVehicleWarnings` (`0x0022`) snapshot by merging any simulator
+    /// overrides (ungated, 0 ms instant) with cached live-CAN hardware deltas gated by
+    /// [`WarningAllowableState`] and [`WarningDebounceBank`].
+    fn build_effective_vehicle_warnings(&mut self, now_ms: u64) -> VehicleWarningsEvent {
+        let mut out = VehicleWarningsEvent::default();
+        let allowed_bits = self.vwm_allow.allowed_vehicle_warning_bits();
+        const SOURCES: [(u32, u64); 5] = [
+            (WARN_SRC_0157, WARN_BITS_MASK_0157),
+            (WARN_SRC_0106, WARN_BITS_MASK_0106),
+            (WARN_SRC_0143, WARN_BITS_MASK_0143),
+            (WARN_SRC_0102, WARN_BITS_MASK_0102),
+            (WARN_SRC_0158, WARN_BITS_MASK_0158),
+        ];
+        for (src, mask) in SOURCES {
+            if (self.vehicle_warnings_raw.valid_mask & src) != 0 {
+                let mut rem = mask;
+                while rem != 0 {
+                    let idx = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let bit = 1u64 << idx;
+                    let raw_asserted = (self.vehicle_warnings_raw.warning_bits_lo & bit) != 0;
+                    let raw_val = if bit == WARN_TPMS {
+                        self.vehicle_warnings_raw.tpms_state_raw
+                    } else if bit == WARN_COOLANT_TEMP_HIGH {
+                        if matches!(self.vehicle_warnings_raw.coolant_warn_raw, 1 | 2) {
+                            self.vehicle_warnings_raw.coolant_warn_raw
+                        } else {
+                            0
+                        }
+                    } else if bit == WARN_EPB_MALFUNCTION {
+                        self.vehicle_warnings_raw.epb_disp_raw
+                    } else {
+                        u8::from(raw_asserted)
+                    };
+                    let (set_ms, reset_ms) = WarningDebounceBank::vehicle_warning_durations(idx);
+                    self.vwm_debounce.vehicle_warnings[idx].update(
+                        raw_asserted,
+                        raw_val,
+                        (allowed_bits & bit) != 0,
+                        set_ms,
+                        reset_ms,
+                        now_ms,
+                    );
+                }
+            }
+            if (self.vehicle_warnings_sim_override_mask & src) != 0 {
+                out.valid_mask |= src;
+                out.warning_bits_lo |= self.vehicle_warnings_sim.warning_bits_lo & mask;
+                if src == WARN_SRC_0143 {
+                    out.tpms_state_raw = self.vehicle_warnings_sim.tpms_state_raw;
+                    out.coolant_warn_raw = self.vehicle_warnings_sim.coolant_warn_raw;
+                } else if src == WARN_SRC_0102 {
+                    out.epb_disp_raw = self.vehicle_warnings_sim.epb_disp_raw;
+                }
+            } else if (self.vehicle_warnings_raw.valid_mask & src) != 0 {
+                out.valid_mask |= src;
+                let mut rem = mask;
+                while rem != 0 {
+                    let idx = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    if self.vwm_debounce.vehicle_warnings[idx].active {
+                        out.warning_bits_lo |= 1u64 << idx;
+                    }
+                }
+                if src == WARN_SRC_0143 {
+                    let tpms_idx = WARN_TPMS.trailing_zeros() as usize;
+                    out.tpms_state_raw = self.vwm_debounce.vehicle_warnings[tpms_idx]
+                        .effective_value(
+                            (self.vehicle_warnings_raw.warning_bits_lo & WARN_TPMS) != 0,
+                            self.vehicle_warnings_raw.tpms_state_raw,
+                        );
+                    let cool_idx = WARN_COOLANT_TEMP_HIGH.trailing_zeros() as usize;
+                    let cool_slot = self.vwm_debounce.vehicle_warnings[cool_idx];
+                    out.coolant_warn_raw = if cool_slot.active {
+                        cool_slot.effective_value(
+                            matches!(self.vehicle_warnings_raw.coolant_warn_raw, 1 | 2),
+                            self.vehicle_warnings_raw.coolant_warn_raw,
+                        )
+                    } else if self.vehicle_warnings_raw.coolant_warn_raw == 3 {
+                        3
+                    } else {
+                        0
+                    };
+                } else if src == WARN_SRC_0102 {
+                    let epb_idx = WARN_EPB_MALFUNCTION.trailing_zeros() as usize;
+                    out.epb_disp_raw = self.vwm_debounce.vehicle_warnings[epb_idx].effective_value(
+                        (self.vehicle_warnings_raw.warning_bits_lo & WARN_EPB_MALFUNCTION) != 0,
+                        self.vehicle_warnings_raw.epb_disp_raw,
+                    );
+                }
+            }
         }
-        let active = if let Some(sim_val) = self.safety_cam_overtemp_sim_override {
-            sim_val
-        } else {
+        out
+    }
+
+    /// Recompute gated fault bits and TPMS display on `self.safety_adas` from cached raw wire
+    /// values, simulator overrides (0 ms instant), ignition-settle + trim allowable state,
+    /// `1,000 ms` Set/Reset debounce timers, and `CAM_OVERTEMP` corroboration (`LDW==3`, `HBC==3`,
+    /// or `SCBS_OnOff==1 && ICA_Types in {4, 5}`).
+    fn recompute_safety_adas_gated(&mut self, now_ms: u64) {
+        let mut faults = self.safety_adas.adas_fault_flags;
+        if (self.safety_adas.valid_mask & SAFETY_VALID_SCBS) != 0 {
             let ldw_overtemp = (self.safety_adas.valid_mask & SAFETY_VALID_SMARTBRAKE) != 0
                 && self.safety_adas.adas_lamps_acc_ldw_hbc[1] == 3;
             let hbc_overtemp = (self.safety_adas.valid_mask & SAFETY_VALID_SMARTBRAKE) != 0
                 && self.safety_adas.adas_lamps_acc_ldw_hbc[2] == 3;
             let scbs_cam_overtemp = self.safety_scbs_on_off == Some(true)
                 && matches!(self.safety_ica_type, Some(4 | 5));
-            self.safety_cam_overtemp_raw && (ldw_overtemp || hbc_overtemp || scbs_cam_overtemp)
-        };
-        if active {
-            self.safety_adas.adas_fault_flags |= ADAS_FAULT_CAM_OVERTEMP;
-        } else {
-            self.safety_adas.adas_fault_flags &= !ADAS_FAULT_CAM_OVERTEMP;
+            let cam_corroborated = ldw_overtemp || hbc_overtemp || scbs_cam_overtemp;
+            for bit in [
+                ADAS_FAULT_SCBS_UNAVAIL,
+                ADAS_FAULT_SCBS_BLOCKED,
+                ADAS_FAULT_CAM_OVERTEMP,
+            ] {
+                let idx = bit.trailing_zeros() as usize;
+                let raw_asserted = (self.safety_adas_raw_faults & bit) != 0;
+                let allowable = if bit == ADAS_FAULT_CAM_OVERTEMP {
+                    self.vwm_allow.allowable_ig_on_5s && cam_corroborated
+                } else {
+                    self.vwm_allow.allowable_ig_on_5s
+                };
+                self.vwm_debounce.safety_adas_faults[idx].update(
+                    raw_asserted,
+                    u8::from(raw_asserted),
+                    allowable,
+                    WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                    WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+                    now_ms,
+                );
+            }
+            faults &= !SAFETY_SCBS_FAULT_BITS;
+            if (self.safety_adas_sim_source_mask & SAFETY_VALID_SCBS) != 0 {
+                faults |= self.safety_adas_sim_faults & SAFETY_SCBS_FAULT_BITS;
+            } else {
+                for bit in [
+                    ADAS_FAULT_SCBS_UNAVAIL,
+                    ADAS_FAULT_SCBS_BLOCKED,
+                    ADAS_FAULT_CAM_OVERTEMP,
+                ] {
+                    if self.vwm_debounce.safety_adas_faults[bit.trailing_zeros() as usize].active {
+                        faults |= bit;
+                    }
+                }
+            }
+        }
+        if (self.safety_adas.valid_mask & SAFETY_VALID_SMARTBRAKE) != 0 {
+            let allowed_sb = self.vwm_allow.allowed_smartbrake_fault_bits();
+            for bit in [ADAS_FAULT_ACC_FAIL, ADAS_FAULT_PCS_FAIL] {
+                let idx = bit.trailing_zeros() as usize;
+                let raw_asserted = (self.safety_adas_raw_faults & bit) != 0;
+                self.vwm_debounce.safety_adas_faults[idx].update(
+                    raw_asserted,
+                    u8::from(raw_asserted),
+                    (allowed_sb & bit) != 0,
+                    WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                    WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+                    now_ms,
+                );
+            }
+            faults &= !SAFETY_SMARTBRAKE_FAULT_BITS;
+            if (self.safety_adas_sim_source_mask & SAFETY_VALID_SMARTBRAKE) != 0 {
+                faults |= self.safety_adas_sim_faults & SAFETY_SMARTBRAKE_FAULT_BITS;
+            } else {
+                for bit in [ADAS_FAULT_ACC_FAIL, ADAS_FAULT_PCS_FAIL] {
+                    if self.vwm_debounce.safety_adas_faults[bit.trailing_zeros() as usize].active {
+                        faults |= bit;
+                    }
+                }
+            }
+        }
+        if (self.safety_adas.valid_mask & SAFETY_VALID_CCM) != 0 {
+            let allowed_ccm = self.vwm_allow.allowed_ccm_fault_bits();
+            for bit in [ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_DRSS_FAIL] {
+                let idx = bit.trailing_zeros() as usize;
+                let raw_asserted = (self.safety_adas_raw_faults & bit) != 0;
+                self.vwm_debounce.safety_adas_faults[idx].update(
+                    raw_asserted,
+                    u8::from(raw_asserted),
+                    (allowed_ccm & bit) != 0,
+                    WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                    WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+                    now_ms,
+                );
+            }
+            faults &= !SAFETY_CCM_FAULT_BITS;
+            if (self.safety_adas_sim_source_mask & SAFETY_VALID_CCM) != 0 {
+                faults |= self.safety_adas_sim_faults & SAFETY_CCM_FAULT_BITS;
+            } else {
+                for bit in [ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_DRSS_FAIL] {
+                    if self.vwm_debounce.safety_adas_faults[bit.trailing_zeros() as usize].active {
+                        faults |= bit;
+                    }
+                }
+            }
+        }
+        self.safety_adas.adas_fault_flags = faults;
+
+        if (self.safety_adas.valid_mask & SAFETY_VALID_TPMS) != 0 {
+            let raw_tpms = self.safety_tpms_display_raw;
+            self.vwm_debounce.safety_tpms_display.update(
+                raw_tpms != 0,
+                raw_tpms,
+                self.vwm_allow.allows_tpms_0120(),
+                WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+                now_ms,
+            );
+            self.safety_adas.tpms_display =
+                if (self.safety_adas_sim_source_mask & SAFETY_VALID_TPMS) != 0 {
+                    self.safety_tpms_display_sim
+                } else {
+                    self.vwm_debounce
+                        .safety_tpms_display
+                        .effective_value(raw_tpms != 0, raw_tpms)
+                };
+        }
+    }
+
+    /// Recompute gated warning/fluid fields on `self.body_lighting_wipers` (`washer_fluid_level`,
+    /// `brake_fluid_level`, `EXT_LAMP_HEADLIGHT_FAULT`, `oil_pressure_warn`) while keeping instant
+    /// non-fault status fields (doors, turn signals, lamps, wipers) untouched.
+    fn recompute_body_faults_gated(&mut self, now_ms: u64) {
+        if (self.body_lighting_wipers.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0 {
+            let raw_washer = self.body_washer_fluid_raw;
+            let raw_brake = self.body_brake_fluid_raw;
+            self.vwm_debounce.body_washer_fluid.update(
+                raw_washer != 0,
+                raw_washer,
+                self.vwm_allow.allows_washer_fluid_warn(),
+                WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+                now_ms,
+            );
+            self.vwm_debounce.body_brake_fluid.update(
+                raw_brake != 0,
+                raw_brake,
+                self.vwm_allow.allowable_ig_on_5s,
+                WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+                now_ms,
+            );
+            if (self.body_sim_source_mask & BODY_VALID_LIGHTS_WIPERS) != 0 {
+                self.body_lighting_wipers.washer_fluid_level = self.body_washer_fluid_sim;
+                self.body_lighting_wipers.brake_fluid_level = self.body_brake_fluid_sim;
+            } else {
+                self.body_lighting_wipers.washer_fluid_level = self
+                    .vwm_debounce
+                    .body_washer_fluid
+                    .effective_value(raw_washer != 0, raw_washer);
+                self.body_lighting_wipers.brake_fluid_level = self
+                    .vwm_debounce
+                    .body_brake_fluid
+                    .effective_value(raw_brake != 0, raw_brake);
+            }
+        }
+        if (self.body_lighting_wipers.valid_mask & BODY_VALID_FBCM) != 0 {
+            let raw_hl = self.body_headlight_fault_raw;
+            let raw_oil = self.body_oil_pressure_raw;
+            self.vwm_debounce.body_headlight_fault.update(
+                raw_hl,
+                u8::from(raw_hl),
+                self.vwm_allow.allowable_ig_on_5s,
+                WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+                now_ms,
+            );
+            self.vwm_debounce.body_oil_pressure.update(
+                raw_oil != 0,
+                raw_oil,
+                self.vwm_allow.allows_engine_run_non_hev(),
+                WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+                now_ms,
+            );
+            let (hl_fault, oil_warn) = if (self.body_sim_source_mask & BODY_VALID_FBCM) != 0 {
+                (self.body_headlight_fault_sim, self.body_oil_pressure_sim)
+            } else {
+                (
+                    self.vwm_debounce.body_headlight_fault.active,
+                    self.vwm_debounce
+                        .body_oil_pressure
+                        .effective_value(raw_oil != 0, raw_oil),
+                )
+            };
+            if hl_fault {
+                self.body_lighting_wipers.exterior_lamp_mask |= EXT_LAMP_HEADLIGHT_FAULT;
+            } else {
+                self.body_lighting_wipers.exterior_lamp_mask &= !EXT_LAMP_HEADLIGHT_FAULT;
+            }
+            self.body_lighting_wipers.oil_pressure_warn = oil_warn;
+        }
+    }
+
+    /// Re-evaluate all three warning channels (`0x0022`, `0x001B`, `0x001A`) after any ignition,
+    /// 5-second timer, debounce tick, or trim/equipment transition and emit events strictly for
+    /// changed channels.
+    fn recompute_all_warning_gates(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
+        let next_warn = self.build_effective_vehicle_warnings(now_ms);
+        if next_warn != self.vehicle_warnings {
+            self.vehicle_warnings = next_warn;
+            out.hal_events
+                .push(HalEvent::VehicleWarnings(self.vehicle_warnings));
+        }
+
+        let prev_safety = self.safety_adas;
+        self.recompute_safety_adas_gated(now_ms);
+        if self.safety_adas != prev_safety {
+            out.hal_events
+                .push(HalEvent::SafetyAndAdas(self.safety_adas));
+        }
+
+        let prev_body = self.body_lighting_wipers;
+        self.recompute_body_faults_gated(now_ms);
+        if self.body_lighting_wipers != prev_body {
+            out.hal_events
+                .push(HalEvent::BodyLightingWipers(self.body_lighting_wipers));
         }
     }
 
@@ -2403,6 +3174,18 @@ impl MzdCoreEngine {
         self.bus_last_rx_ms = Some(now_ms);
         let mut out = EngineStepOutput::default();
         let mut need_lifecycle = !was_alive;
+        let batch_has_ign_change = events.iter().any(|e| {
+            matches!(
+                e,
+                HwBusEvent::IgnitionChanged(_)
+                    | HwBusEvent::IgnitionCtrlRaw(_)
+                    | HwBusEvent::IgnitionTimer5SecRaw(_)
+                    | HwBusEvent::AccChanged(false)
+            )
+        });
+        if !batch_has_ign_change && self.vwm_allow.poll_timers(now_ms) {
+            self.recompute_all_warning_gates(now_ms, &mut out);
+        }
         for ev in events {
             match ev {
                 HwBusEvent::BusHello => {
@@ -2469,6 +3252,22 @@ impl MzdCoreEngine {
                         self.sync_camera_power(now_ms, &mut out);
                         need_lifecycle = true;
                         self.evaluate_drm_failover(now_ms, &mut out);
+                    }
+                    self.vwm_allow.on_ignition_state(*ign);
+                    self.recompute_all_warning_gates(now_ms, &mut out);
+                }
+                HwBusEvent::IgnitionCtrlRaw(raw) => {
+                    self.vwm_allow.on_ignition_ctrl_raw(*raw, now_ms);
+                    self.recompute_all_warning_gates(now_ms, &mut out);
+                }
+                HwBusEvent::IgnitionTimer5SecRaw(raw) => {
+                    self.vwm_allow.on_ignition_timer_5sec(*raw, now_ms);
+                    self.recompute_all_warning_gates(now_ms, &mut out);
+                }
+                HwBusEvent::WasherLevelEquipped(eq) => {
+                    if self.vwm_allow.washer_lvl_equipped != Some(*eq) {
+                        self.vwm_allow.washer_lvl_equipped = Some(*eq);
+                        self.recompute_all_warning_gates(now_ms, &mut out);
                     }
                 }
                 HwBusEvent::SafeShutdown => {
@@ -2874,12 +3673,28 @@ impl MzdCoreEngine {
                     self.apply_eco_step(eco_step, now_ms, &mut out);
                 }
                 HwBusEvent::EcoUpdate(delta) => {
+                    if let Some(v) = delta.fuel_type_primary.filter(|&v| v != 0 && v != 0xff) {
+                        self.vwm_allow.fuel_type_primary = Some(v);
+                    }
+                    if let Some(v) = delta.fuel_type_fallback.filter(|&v| v != 0 && v != 0xff) {
+                        self.vwm_allow.fuel_type_fallback = Some(v);
+                    }
+                    if let Some(v) = delta.regen_type.filter(|&v| v != 0xff) {
+                        if self.ieloop_equipped != Some(true) || v == 2 {
+                            self.vwm_allow.regen_type = Some(v);
+                        }
+                    }
                     let eco_step = self.eco.on_eco_delta(delta, now_ms);
                     self.apply_eco_step(eco_step, now_ms, &mut out);
+                    self.recompute_all_warning_gates(now_ms, &mut out);
                 }
                 HwBusEvent::MaintUpdate(delta) => {
+                    if let Some(v) = delta.fuel_type.filter(|&v| v != 0 && v != 0xff) {
+                        self.vwm_allow.fuel_type_primary = Some(v);
+                    }
                     let eco_step = self.eco.on_maint_delta(delta);
                     self.apply_eco_step(eco_step, now_ms, &mut out);
+                    self.recompute_all_warning_gates(now_ms, &mut out);
                 }
                 HwBusEvent::KeylessDriverUpdate(delta) => {
                     if !delta.is_empty() {
@@ -2894,6 +3709,7 @@ impl MzdCoreEngine {
                 HwBusEvent::BodyLightingWipersUpdate(delta) => {
                     if !delta.is_empty() {
                         let prev = self.body_lighting_wipers;
+                        self.body_sim_source_mask &= !delta.valid_mask;
                         if (delta.valid_mask & BODY_VALID_DOORS) != 0 {
                             self.rear_fog_0122 =
                                 (delta.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
@@ -2901,6 +3717,13 @@ impl MzdCoreEngine {
                         if (delta.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0 {
                             self.rear_fog_0101 =
                                 (delta.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
+                            self.body_washer_fluid_raw = delta.washer_fluid_level;
+                            self.body_brake_fluid_raw = delta.brake_fluid_level;
+                        }
+                        if (delta.valid_mask & BODY_VALID_FBCM) != 0 {
+                            self.body_headlight_fault_raw =
+                                (delta.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT) != 0;
+                            self.body_oil_pressure_raw = delta.oil_pressure_warn;
                         }
                         self.body_lighting_wipers.merge_from(delta);
                         if (self.body_lighting_wipers.valid_mask
@@ -2913,6 +3736,7 @@ impl MzdCoreEngine {
                                 self.body_lighting_wipers.exterior_lamp_mask &= !EXT_LAMP_REAR_FOG;
                             }
                         }
+                        self.recompute_body_faults_gated(now_ms);
                         if self.body_lighting_wipers != prev {
                             out.hal_events
                                 .push(HalEvent::BodyLightingWipers(self.body_lighting_wipers));
@@ -2922,13 +3746,27 @@ impl MzdCoreEngine {
                 HwBusEvent::SafetyAdasUpdate(delta) => {
                     if !delta.is_empty() {
                         let prev = self.safety_adas;
+                        self.safety_adas_sim_source_mask &= !delta.valid_mask;
                         if (delta.valid_mask & SAFETY_VALID_SCBS) != 0 {
-                            self.safety_cam_overtemp_sim_override = None;
-                            self.safety_cam_overtemp_raw =
-                                (delta.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP) != 0;
+                            self.safety_adas_raw_faults = (self.safety_adas_raw_faults
+                                & !SAFETY_SCBS_FAULT_BITS)
+                                | (delta.adas_fault_flags & SAFETY_SCBS_FAULT_BITS);
+                        }
+                        if (delta.valid_mask & SAFETY_VALID_SMARTBRAKE) != 0 {
+                            self.safety_adas_raw_faults = (self.safety_adas_raw_faults
+                                & !SAFETY_SMARTBRAKE_FAULT_BITS)
+                                | (delta.adas_fault_flags & SAFETY_SMARTBRAKE_FAULT_BITS);
+                        }
+                        if (delta.valid_mask & SAFETY_VALID_CCM) != 0 {
+                            self.safety_adas_raw_faults = (self.safety_adas_raw_faults
+                                & !SAFETY_CCM_FAULT_BITS)
+                                | (delta.adas_fault_flags & SAFETY_CCM_FAULT_BITS);
+                        }
+                        if (delta.valid_mask & SAFETY_VALID_TPMS) != 0 {
+                            self.safety_tpms_display_raw = delta.tpms_display;
                         }
                         self.safety_adas.merge_from(delta);
-                        self.recompute_safety_cam_overtemp();
+                        self.recompute_safety_adas_gated(now_ms);
                         if self.safety_adas != prev {
                             out.hal_events
                                 .push(HalEvent::SafetyAndAdas(self.safety_adas));
@@ -2941,10 +3779,16 @@ impl MzdCoreEngine {
                 } => {
                     if !safety.is_empty() {
                         let prev = self.safety_adas;
-                        self.safety_cam_overtemp_sim_override = None;
-                        self.safety_cam_overtemp_raw = *cam_overtemp_raw;
+                        self.safety_adas_sim_source_mask &= !SAFETY_VALID_SCBS;
+                        let mut scbs_raw = safety.adas_fault_flags
+                            & (ADAS_FAULT_SCBS_UNAVAIL | ADAS_FAULT_SCBS_BLOCKED);
+                        if *cam_overtemp_raw {
+                            scbs_raw |= ADAS_FAULT_CAM_OVERTEMP;
+                        }
+                        self.safety_adas_raw_faults =
+                            (self.safety_adas_raw_faults & !SAFETY_SCBS_FAULT_BITS) | scbs_raw;
                         self.safety_adas.merge_from(safety);
-                        self.recompute_safety_cam_overtemp();
+                        self.recompute_safety_adas_gated(now_ms);
                         if self.safety_adas != prev {
                             out.hal_events
                                 .push(HalEvent::SafetyAndAdas(self.safety_adas));
@@ -2955,7 +3799,7 @@ impl MzdCoreEngine {
                     if self.safety_scbs_on_off != Some(*on) {
                         self.safety_scbs_on_off = Some(*on);
                         let prev = self.safety_adas;
-                        self.recompute_safety_cam_overtemp();
+                        self.recompute_safety_adas_gated(now_ms);
                         if self.safety_adas != prev {
                             out.hal_events
                                 .push(HalEvent::SafetyAndAdas(self.safety_adas));
@@ -2966,7 +3810,7 @@ impl MzdCoreEngine {
                     if self.safety_ica_type != Some(*ica) {
                         self.safety_ica_type = Some(*ica);
                         let prev = self.safety_adas;
-                        self.recompute_safety_cam_overtemp();
+                        self.recompute_safety_adas_gated(now_ms);
                         if self.safety_adas != prev {
                             out.hal_events
                                 .push(HalEvent::SafetyAndAdas(self.safety_adas));
@@ -2984,6 +3828,25 @@ impl MzdCoreEngine {
                             out.hal_events
                                 .push(HalEvent::VehicleCapabilities(self.vehicle_capabilities));
                         }
+                        if delta.has_block(VEH_CAP_BLK_BF01) && delta.drive_type != 0xff {
+                            self.vwm_allow.drive_type = Some(delta.drive_type);
+                        }
+                        if delta.has_block(VEH_CAP_BLK_BF05) && delta.pcs_mrcc_type != 0xff {
+                            self.vwm_allow.pcs_mrcc_type = Some(delta.pcs_mrcc_type);
+                        }
+                        if delta.has_block(VEH_CAP_BLK_BF10)
+                            && delta.regen_type != 0xff
+                            && (self.ieloop_equipped != Some(true) || delta.regen_type == 2)
+                        {
+                            self.vwm_allow.regen_type = Some(delta.regen_type);
+                        }
+                        if delta.has_block(VEH_CAP_BLK_C103)
+                            && delta.fuel_capability != 0
+                            && delta.fuel_capability != 0xff
+                        {
+                            self.vwm_allow.fuel_type_fallback = Some(delta.fuel_capability);
+                        }
+                        self.recompute_all_warning_gates(now_ms, &mut out);
                     }
                 }
                 HwBusEvent::ParkingSensorsUpdate(delta) => {
@@ -3009,11 +3872,17 @@ impl MzdCoreEngine {
                 }
                 HwBusEvent::VehicleWarningsUpdate(delta) => {
                     if !delta.is_empty() {
-                        let prev = self.vehicle_warnings;
-                        self.vehicle_warnings.merge_from(delta);
-                        if self.vehicle_warnings != prev {
-                            out.hal_events
-                                .push(HalEvent::VehicleWarnings(self.vehicle_warnings));
+                        let mut probe = VehicleWarningsEvent::default();
+                        probe.merge_from(delta);
+                        if !probe.is_empty() {
+                            self.vehicle_warnings_sim_override_mask &= !probe.valid_mask;
+                            self.vehicle_warnings_raw.merge_from(delta);
+                            let next = self.build_effective_vehicle_warnings(now_ms);
+                            if next != self.vehicle_warnings {
+                                self.vehicle_warnings = next;
+                                out.hal_events
+                                    .push(HalEvent::VehicleWarnings(self.vehicle_warnings));
+                            }
                         }
                     }
                 }
@@ -3048,6 +3917,9 @@ impl MzdCoreEngine {
                 }
             }
         }
+        if self.vwm_debounce.has_pending_timers() {
+            self.recompute_all_warning_gates(now_ms, &mut out);
+        }
         if need_lifecycle {
             out.hal_events.push(self.lifecycle_event(now_ms));
         }
@@ -3056,6 +3928,9 @@ impl MzdCoreEngine {
 
     fn apply_eco_step(&mut self, eco_step: EcoStepOutput, now_ms: u64, out: &mut EngineStepOutput) {
         if let Some(eq) = eco_step.persist_ieloop_equipped {
+            if eq {
+                self.vwm_allow.regen_type = Some(2);
+            }
             if self.ieloop_equipped != Some(eq) {
                 self.ieloop_equipped = Some(eq);
                 out.persist_hw_prefs = true;
@@ -3311,6 +4186,10 @@ impl MzdCoreEngine {
         self.sync_camera_power(now_ms, out);
         out.hal_events.push(self.power.to_hal_event(now_ms));
         self.evaluate_drm_failover(now_ms, out);
+        if !self.power.acc_on {
+            self.vwm_allow.on_ignition_state(IgnitionState::Off);
+            self.recompute_all_warning_gates(now_ms, out);
+        }
     }
 
     /// Apply a debounced edge from Mazda Gen-1 `GPIO106` (`DI_ACC_SENSE`, active-low).
@@ -3535,6 +4414,10 @@ impl MzdCoreEngine {
         let eco_step = self.eco.tick(now_ms);
         self.apply_eco_step(eco_step, now_ms, &mut out);
         self.flush_pending_vehicle_dynamics(now_ms, &mut out);
+        let allow_changed = self.vwm_allow.poll_timers(now_ms);
+        if allow_changed || self.vwm_debounce.has_pending_timers() {
+            self.recompute_all_warning_gates(now_ms, &mut out);
+        }
 
         self.evaluate_drm_failover(now_ms, &mut out);
         out
@@ -4897,6 +5780,16 @@ impl MzdCoreEngine {
             SimInject::BodyLightingWipers(ev) => {
                 if ev.is_empty() {
                     self.body_lighting_wipers = BodyLightingWipersEvent::default();
+                    self.body_washer_fluid_raw = 0;
+                    self.body_brake_fluid_raw = 0;
+                    self.body_headlight_fault_raw = false;
+                    self.body_oil_pressure_raw = 0;
+                    self.body_washer_fluid_sim = 0;
+                    self.body_brake_fluid_sim = 0;
+                    self.body_headlight_fault_sim = false;
+                    self.body_oil_pressure_sim = 0;
+                    self.body_sim_source_mask = 0;
+                    self.vwm_debounce.clear_body_faults();
                     self.rear_fog_0101 = false;
                     self.rear_fog_0122 = false;
                 } else {
@@ -4909,7 +5802,15 @@ impl MzdCoreEngine {
                         if (ev.valid_mask & BODY_VALID_DOORS) == 0 && !rear_fog_in {
                             self.rear_fog_0122 = false;
                         }
+                        self.body_washer_fluid_sim = ev.washer_fluid_level;
+                        self.body_brake_fluid_sim = ev.brake_fluid_level;
                     }
+                    if (ev.valid_mask & BODY_VALID_FBCM) != 0 {
+                        self.body_headlight_fault_sim =
+                            (ev.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT) != 0;
+                        self.body_oil_pressure_sim = ev.oil_pressure_warn;
+                    }
+                    self.body_sim_source_mask |= ev.valid_mask;
                     self.body_lighting_wipers.merge_from(&ev);
                     if (self.body_lighting_wipers.valid_mask
                         & (BODY_VALID_DOORS | BODY_VALID_LIGHTS_WIPERS))
@@ -4921,6 +5822,7 @@ impl MzdCoreEngine {
                             self.body_lighting_wipers.exterior_lamp_mask &= !EXT_LAMP_REAR_FOG;
                         }
                     }
+                    self.recompute_body_faults_gated(now_ms);
                     out.hal_events
                         .push(HalEvent::BodyLightingWipers(self.body_lighting_wipers));
                 }
@@ -4928,17 +5830,36 @@ impl MzdCoreEngine {
             SimInject::SafetyAndAdas(ev) => {
                 if ev.is_empty() {
                     self.safety_adas = SafetyAdasEvent::default();
-                    self.safety_cam_overtemp_raw = false;
+                    self.safety_adas_raw_faults = 0;
+                    self.safety_adas_sim_faults = 0;
+                    self.safety_adas_sim_source_mask = 0;
+                    self.safety_tpms_display_raw = 0;
+                    self.safety_tpms_display_sim = 0;
                     self.safety_scbs_on_off = None;
                     self.safety_ica_type = None;
-                    self.safety_cam_overtemp_sim_override = None;
+                    self.vwm_debounce.clear_safety_adas();
                 } else {
+                    self.safety_adas_sim_source_mask |= ev.valid_mask;
                     if (ev.valid_mask & SAFETY_VALID_SCBS) != 0 {
-                        self.safety_cam_overtemp_sim_override =
-                            Some((ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP) != 0);
+                        self.safety_adas_sim_faults = (self.safety_adas_sim_faults
+                            & !SAFETY_SCBS_FAULT_BITS)
+                            | (ev.adas_fault_flags & SAFETY_SCBS_FAULT_BITS);
+                    }
+                    if (ev.valid_mask & SAFETY_VALID_SMARTBRAKE) != 0 {
+                        self.safety_adas_sim_faults = (self.safety_adas_sim_faults
+                            & !SAFETY_SMARTBRAKE_FAULT_BITS)
+                            | (ev.adas_fault_flags & SAFETY_SMARTBRAKE_FAULT_BITS);
+                    }
+                    if (ev.valid_mask & SAFETY_VALID_CCM) != 0 {
+                        self.safety_adas_sim_faults = (self.safety_adas_sim_faults
+                            & !SAFETY_CCM_FAULT_BITS)
+                            | (ev.adas_fault_flags & SAFETY_CCM_FAULT_BITS);
+                    }
+                    if (ev.valid_mask & SAFETY_VALID_TPMS) != 0 {
+                        self.safety_tpms_display_sim = ev.tpms_display;
                     }
                     self.safety_adas.merge_from(&ev);
-                    self.recompute_safety_cam_overtemp();
+                    self.recompute_safety_adas_gated(now_ms);
                     out.hal_events
                         .push(HalEvent::SafetyAndAdas(self.safety_adas));
                 }
@@ -5138,11 +6059,17 @@ impl MzdCoreEngine {
             SimInject::VehicleWarnings(ev) => {
                 if ev.valid_mask == 0 {
                     self.vehicle_warnings = VehicleWarningsEvent::default();
+                    self.vehicle_warnings_raw = VehicleWarningsEvent::default();
+                    self.vehicle_warnings_sim = VehicleWarningsEvent::default();
+                    self.vehicle_warnings_sim_override_mask = 0;
+                    self.vwm_debounce.clear_vehicle_warnings();
                 } else {
                     let mut probe = VehicleWarningsEvent::default();
                     probe.merge_from(&ev);
                     if !probe.is_empty() {
-                        self.vehicle_warnings.merge_from(&ev);
+                        self.vehicle_warnings_sim_override_mask |= probe.valid_mask;
+                        self.vehicle_warnings_sim.merge_from(&ev);
+                        self.vehicle_warnings = self.build_effective_vehicle_warnings(now_ms);
                         out.hal_events
                             .push(HalEvent::VehicleWarnings(self.vehicle_warnings));
                     }
@@ -9578,6 +10505,7 @@ mod tests {
         let _ = eng.on_bus_events(&[HwBusEvent::BodyLightingWipersUpdate(b_120)], 230);
 
         // 3. Safety change-only suppression (simulating 4,895x repeated 0x010C ticks!).
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionTimer5SecRaw(5)], 290);
         let s_scbs = SafetyAdasEvent {
             valid_mask: SAFETY_VALID_SCBS,
             scbs_status: 1,
@@ -9626,8 +10554,9 @@ mod tests {
                 .any(|e| matches!(e, HalEvent::SafetyAndAdas(_))),
             "uncorroborated 0x010C p[10]=1 must emit ZERO spurious EvtSafetyAndAdas"
         );
-        // Once corroborated by 0x010E LDW_Status_Lamp == 3, ADAS_FAULT_CAM_OVERTEMP latches immediately!
-        let out_hot = eng.on_bus_events(
+        // Once corroborated by 0x010E LDW_Status_Lamp == 3, ADAS_FAULT_CAM_OVERTEMP latches after
+        // the 1,000 ms live-CAN warning Set debounce!
+        let _ = eng.on_bus_events(
             &[HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
                 valid_mask: SAFETY_VALID_SMARTBRAKE,
                 adas_lamps_acc_ldw_hbc: [0, 3, 0],
@@ -9635,6 +10564,7 @@ mod tests {
             })],
             340,
         );
+        let out_hot = eng.tick(340 + WARNING_SET_DEBOUNCE_DEFAULT_MS);
         let hot = out_hot
             .hal_events
             .iter()
@@ -9861,10 +10791,12 @@ mod tests {
             Arc::new(DualSourceReverse::new()),
         );
 
-        // 1. Healthy 2016 Mazda3 BM state: 0x0118 LowSpeedCMbBOnOff=true, 0x0123 BF09 ICA_Types=2
-        //    (Gen-1 IR-laser SCBS), 0x010E LDW=0/HBC=1, and 0x010C p[10] toggling at 5 Hz (100 ms).
+        // 1. Healthy 2016 Mazda3 BM state: settled engine-running ignition (0x0167=5),
+        //    0x0118 LowSpeedCMbBOnOff=true, 0x0123 BF09 ICA_Types=2 (Gen-1 IR-laser SCBS),
+        //    0x010E LDW=0/HBC=1, and 0x010C p[10] toggling at 5 Hz (100 ms).
         let _ = eng.on_bus_events(
             &[
+                HwBusEvent::IgnitionTimer5SecRaw(5),
                 HwBusEvent::ScbsOnOff(true),
                 HwBusEvent::IcaType(2),
                 HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
@@ -9907,8 +10839,9 @@ mod tests {
         );
 
         // 2. Corroboration Path A: 0x010E LDW_Status_Lamp == 3 sets ADAS_FAULT_CAM_OVERTEMP
-        //    when cam_overtemp_raw == true, and clearing p[10] -> false clears it immediately.
-        let out_ldw = eng.on_bus_events(
+        //    after the 1 s Set debounce when cam_overtemp_raw == true; clearing p[10] -> false
+        //    holds for the 1 s Reset debounce then clears.
+        let _ = eng.on_bus_events(
             &[HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
                 valid_mask: SAFETY_VALID_SMARTBRAKE,
                 adas_lamps_acc_ldw_hbc: [0, 3, 0],
@@ -9916,6 +10849,13 @@ mod tests {
             })],
             11_000,
         );
+        // Before 1,000 ms Set debounce: still suppressed!
+        let _ = eng.tick(11_999);
+        assert_eq!(
+            eng.safety_adas.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP,
+            0
+        );
+        let out_ldw = eng.tick(12_000);
         let ldw_ev = out_ldw
             .hal_events
             .iter()
@@ -9923,10 +10863,10 @@ mod tests {
                 HalEvent::SafetyAndAdas(s) => Some(*s),
                 _ => None,
             })
-            .expect("LDW==3 with cam_overtemp_raw=true must emit");
+            .expect("LDW==3 with cam_overtemp_raw=true must emit at 1,000 ms Set debounce");
         assert_ne!(ldw_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
 
-        let out_clr = eng.on_bus_events(
+        let _ = eng.on_bus_events(
             &[HwBusEvent::ScbsControlUpdate {
                 safety: SafetyAdasEvent {
                     valid_mask: SAFETY_VALID_SCBS,
@@ -9935,8 +10875,14 @@ mod tests {
                 },
                 cam_overtemp_raw: false,
             }],
-            11_100,
+            12_100,
         );
+        let _ = eng.tick(13_099);
+        assert_ne!(
+            eng.safety_adas.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP,
+            0
+        );
+        let out_clr = eng.tick(13_100);
         let clr_ev = out_clr
             .hal_events
             .iter()
@@ -9944,7 +10890,7 @@ mod tests {
                 HalEvent::SafetyAndAdas(s) => Some(*s),
                 _ => None,
             })
-            .expect("clearing cam_overtemp_raw must clear ADAS_FAULT_CAM_OVERTEMP");
+            .expect("clearing cam_overtemp_raw must clear ADAS_FAULT_CAM_OVERTEMP after 1 s Reset debounce");
         assert_eq!(clr_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
 
         // 3. Corroboration Path B: 0x010E HBC_Status_Lamp == 3.
@@ -9954,9 +10900,9 @@ mod tests {
                 adas_lamps_acc_ldw_hbc: [0, 0, 3],
                 ..SafetyAdasEvent::default()
             })],
-            11_200,
+            13_200,
         );
-        let out_hbc = eng.on_bus_events(
+        let _ = eng.on_bus_events(
             &[HwBusEvent::ScbsControlUpdate {
                 safety: SafetyAdasEvent {
                     valid_mask: SAFETY_VALID_SCBS,
@@ -9965,8 +10911,9 @@ mod tests {
                 },
                 cam_overtemp_raw: true,
             }],
-            11_300,
+            13_300,
         );
+        let out_hbc = eng.tick(14_300);
         let hbc_ev = out_hbc
             .hal_events
             .iter()
@@ -9974,17 +10921,17 @@ mod tests {
                 HalEvent::SafetyAndAdas(s) => Some(*s),
                 _ => None,
             })
-            .expect("HBC==3 + cam_overtemp_raw=true must emit");
+            .expect("HBC==3 + cam_overtemp_raw=true must emit at 1,000 ms");
         assert_ne!(hbc_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
 
-        // Clear HBC lamp -> ADAS_FAULT_CAM_OVERTEMP clears while cam_overtemp_raw stays true.
+        // Clear HBC lamp (allowable corroboration lost) -> ADAS_FAULT_CAM_OVERTEMP clears immediately (0 ms).
         let out_hbc_clr = eng.on_bus_events(
             &[HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
                 valid_mask: SAFETY_VALID_SMARTBRAKE,
                 adas_lamps_acc_ldw_hbc: [0, 0, 0],
                 ..SafetyAdasEvent::default()
             })],
-            11_400,
+            14_400,
         );
         let hbc_clr = out_hbc_clr
             .hal_events
@@ -9997,7 +10944,8 @@ mod tests {
         assert_eq!(hbc_clr.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
 
         // 4. Corroboration Path C (W=96 Gen-2 camera SCBS): ICA_Types == 4|5 AND SCBS_OnOff == true.
-        let out_ica4 = eng.on_bus_events(&[HwBusEvent::IcaType(4)], 11_500);
+        let _ = eng.on_bus_events(&[HwBusEvent::IcaType(4)], 14_500);
+        let out_ica4 = eng.tick(15_500);
         let ica4_ev = out_ica4
             .hal_events
             .iter()
@@ -10005,11 +10953,11 @@ mod tests {
                 HalEvent::SafetyAndAdas(s) => Some(*s),
                 _ => None,
             })
-            .expect("ICA_Types=4 + SCBS_OnOff=true + cam_overtemp_raw=true must emit");
+            .expect("ICA_Types=4 + SCBS_OnOff=true + cam_overtemp_raw=true must emit at 1,000 ms");
         assert_ne!(ica4_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
 
-        // Turning SCBS off clears W=96 corroboration immediately.
-        let out_scbs_off = eng.on_bus_events(&[HwBusEvent::ScbsOnOff(false)], 11_600);
+        // Turning SCBS off clears W=96 corroboration immediately (0 ms).
+        let out_scbs_off = eng.on_bus_events(&[HwBusEvent::ScbsOnOff(false)], 15_600);
         let scbs_off_ev = out_scbs_off
             .hal_events
             .iter()
@@ -10017,11 +10965,11 @@ mod tests {
                 HalEvent::SafetyAndAdas(s) => Some(*s),
                 _ => None,
             })
-            .expect("SCBS_OnOff=false must clear Gen-2 camera overtemp");
+            .expect("SCBS_OnOff=false must clear Gen-2 camera overtemp immediately");
         assert_eq!(scbs_off_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
 
         // 5. SimInject::SafetyAndAdas still lets simulator/tests inject ADAS_FAULT_CAM_OVERTEMP
-        //    directly, and --reset clears all latches cleanly.
+        //    directly (0 ms instant), and --reset clears all latches cleanly.
         let (_, sim_out) = eng.handle_command(
             HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
                 valid_mask: SAFETY_VALID_SCBS,
@@ -10029,7 +10977,7 @@ mod tests {
                 adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP,
                 ..SafetyAdasEvent::default()
             })),
-            12_000,
+            16_000,
         );
         let sim_ev = sim_out
             .hal_events
@@ -10817,7 +11765,9 @@ mod tests {
             HalEvent::HudStatus(h) if h.owner == HUD_OWNER_NONE && h.guidance_owner().is_none()
         )));
 
-        // 2. VehicleWarnings per-source merge, change-only dedup, and selective source clearing.
+        // 2. VehicleWarnings per-source merge, change-only dedup, 1 s Set/Reset debounce, and
+        //    selective source clearing (after 5 s settled engine-running allowable gate).
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionTimer5SecRaw(5)], 290);
         let w1 = eng.on_bus_events(
             &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
                 valid_mask: WARN_SRC_0157,
@@ -10826,7 +11776,12 @@ mod tests {
             })],
             300,
         );
+        // First observation records valid_mask while WARN_MIL debounces for 1,000 ms.
         assert_eq!(w1.hal_events.len(), 1);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+        let w1_set = eng.tick(1_300);
+        assert_eq!(w1_set.hal_events.len(), 1);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), WARN_MIL);
         // Identical repeat emits zero chatter.
         let w1_dup = eng.on_bus_events(
             &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
@@ -10834,7 +11789,7 @@ mod tests {
                 warning_bits_lo: WARN_MIL,
                 ..VehicleWarningsEvent::default()
             })],
-            310,
+            1_310,
         );
         assert!(w1_dup.hal_events.is_empty());
         // Adding 0x0143 + 0x0158 preserves 0x0157 MIL; clearing 0x0157 keeps 0x0143/0x0158!
@@ -10852,8 +11807,9 @@ mod tests {
                     ..VehicleWarningsEvent::default()
                 }),
             ],
-            320,
+            1_320,
         );
+        let _ = eng.tick(2_320);
         assert_eq!(
             eng.vehicle_warnings().active_warning_bits(),
             WARN_MIL | WARN_COOLANT_TEMP_HIGH | WARN_OVER_REV
@@ -10864,8 +11820,9 @@ mod tests {
                 warning_bits_lo: 0,
                 ..VehicleWarningsEvent::default()
             })],
-            330,
+            2_330,
         );
+        let _ = eng.tick(3_330);
         assert_eq!(
             eng.vehicle_warnings().active_warning_bits(),
             WARN_COOLANT_TEMP_HIGH | WARN_OVER_REV
@@ -11167,5 +12124,603 @@ mod tests {
         assert_eq!(hydrated.hud_status().is_equipped(), Some(false));
         assert_eq!(hydrated.hud_status().hud_type, HUD_TYPE_NONE);
         assert_eq!(hydrated.hud_status().owner, HUD_OWNER_NONE);
+    }
+
+    #[test]
+    fn warning_allowable_gating_boot_koeo_5s_fallback_shutdown_trim_and_sim_isolation() {
+        use mzd_protocol::{
+            DOOR_AJAR_DRIVER, EXT_LAMP_HIGH_BEAM, OCCUPANT_BUCKLE_DRIVER, SAFETY_VALID_RCM,
+            WARN_LOW_FUEL, WARN_OIL_LEVEL,
+        };
+
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // 1. Boot fail-closed: pre-5 s bulb-check and KOEO frames across 0x0022, 0x001B, 0x001A
+        //    must suppress all warning bits/fields while preserving blue cold-coolant (raw=3) and
+        //    instant non-fault telemetry (doors, high beam, driver seatbelt).
+        let out_boot = eng.on_bus_events(
+            &[
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0157,
+                    warning_bits_lo: WARN_MIL
+                        | WARN_BATTERY_CHARGING
+                        | WARN_FUEL_CAP_OFF
+                        | WARN_OIL_PRESSURE
+                        | WARN_DPF
+                        | WARN_GLOWPLUG
+                        | WARN_FUEL_FILTER
+                        | WARN_SEDIMENT
+                        | WARN_OIL_LEVEL,
+                    ..VehicleWarningsEvent::default()
+                }),
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0106,
+                    warning_bits_lo: WARN_REGEN_BRK_FAIL,
+                    ..VehicleWarningsEvent::default()
+                }),
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0143,
+                    warning_bits_lo: WARN_LOW_FUEL | WARN_TPMS | WARN_AWD_4X4,
+                    coolant_warn_raw: 3, // blue cold-coolant indicator must remain visible!
+                    tpms_state_raw: 4,
+                    ..VehicleWarningsEvent::default()
+                }),
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0102,
+                    warning_bits_lo: WARN_EPB_MALFUNCTION,
+                    epb_disp_raw: 1,
+                    ..VehicleWarningsEvent::default()
+                }),
+                HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                    valid_mask: SAFETY_VALID_RCM
+                        | SAFETY_VALID_SCBS
+                        | SAFETY_VALID_SMARTBRAKE
+                        | SAFETY_VALID_CCM
+                        | SAFETY_VALID_TPMS,
+                    occupant_flags: OCCUPANT_BUCKLE_DRIVER,
+                    scbs_status: 1,
+                    tpms_display: 2,
+                    adas_lamps_acc_ldw_hbc: [0, 3, 0],
+                    adas_fault_flags: ADAS_FAULT_SCBS_UNAVAIL
+                        | ADAS_FAULT_CAM_OVERTEMP
+                        | ADAS_FAULT_ACC_FAIL
+                        | ADAS_FAULT_PCS_FAIL
+                        | ADAS_FAULT_DRSS_FAIL
+                        | ADAS_FAULT_RADAR_BLOCKED,
+                    ..SafetyAdasEvent::default()
+                }),
+                HwBusEvent::BodyLightingWipersUpdate(BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_DOORS | BODY_VALID_LIGHTS_WIPERS | BODY_VALID_FBCM,
+                    doors_ajar_mask: DOOR_AJAR_DRIVER,
+                    exterior_lamp_mask: EXT_LAMP_HIGH_BEAM | EXT_LAMP_HEADLIGHT_FAULT,
+                    washer_fluid_level: 1,
+                    brake_fluid_level: 1,
+                    oil_pressure_warn: 1,
+                    ..BodyLightingWipersEvent::default()
+                }),
+            ],
+            100,
+        );
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+        assert!(eng.vehicle_warnings().is_coolant_cold());
+        assert_eq!(eng.vehicle_warnings().tpms_state_raw, 0);
+        assert_eq!(eng.vehicle_warnings().epb_disp_raw, 0);
+        let safety_boot = out_boot
+            .hal_events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(s) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(safety_boot.driver_seatbelt_buckled(), Some(true));
+        assert_eq!(safety_boot.adas_fault_flags, 0);
+        assert_eq!(safety_boot.tpms_display, 0);
+        let body_boot = out_boot
+            .hal_events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap();
+        assert!(body_boot.driver_door_ajar());
+        assert!(body_boot.is_high_beam());
+        assert_eq!(body_boot.washer_fluid_level, 0);
+        assert_eq!(body_boot.brake_fluid_level, 0);
+        assert_eq!(body_boot.oil_pressure_warn, 0);
+        assert_eq!(body_boot.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT, 0);
+
+        // Also confirm red overheat coolant_warn_raw (2) is suppressed before 5 s, then restored.
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0143,
+                warning_bits_lo: WARN_COOLANT_TEMP_HIGH | WARN_LOW_FUEL | WARN_TPMS | WARN_AWD_4X4,
+                coolant_warn_raw: 2,
+                tpms_state_raw: 4,
+                ..VehicleWarningsEvent::default()
+            })],
+            150,
+        );
+        assert_eq!(eng.vehicle_warnings().coolant_warn_raw, 0);
+        assert!(!eng.vehicle_warnings().is_coolant_overheat());
+
+        // 2. KOEO (`0x0118[9] = 4`, then `0x0167 [01 04]` at 5 s):
+        //    - Arms 1,000 ms Set debounce on IG-ON warnings across 0x0022, 0x001B, 0x001A
+        //      (suppressed at 999 ms, active at 1,000 ms).
+        //    - Keeps all 4 engine-running 0x0157 telltales + Body.oil_pressure_warn suppressed!
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(4)], 200);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionTimer5SecRaw(4)], 5_200);
+        // Still inside 1,000 ms Set debounce at 5,200 + 999 = 6,199 ms!
+        let _ = eng.tick(6_199);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+        assert_eq!(eng.safety_adas.adas_fault_flags, 0);
+        assert_eq!(eng.safety_adas.tpms_display, 0);
+        assert_eq!(eng.body_lighting_wipers.washer_fluid_level, 0);
+        let out_koeo_5s = eng.tick(6_200);
+        let vw_koeo = eng.vehicle_warnings();
+        assert_eq!(
+            vw_koeo.active_warning_bits()
+                & (WARN_MIL | WARN_BATTERY_CHARGING | WARN_FUEL_CAP_OFF | WARN_OIL_PRESSURE),
+            0,
+            "KOEO must keep engine-running 0x0157 warnings suppressed even past 5 s"
+        );
+        assert!(vw_koeo.has_warning(
+            WARN_COOLANT_TEMP_HIGH
+                | WARN_LOW_FUEL
+                | WARN_TPMS
+                | WARN_AWD_4X4
+                | WARN_EPB_MALFUNCTION
+                | WARN_REGEN_BRK_FAIL
+                | WARN_DPF
+                | WARN_OIL_LEVEL
+        ));
+        assert_eq!(vw_koeo.coolant_warn_raw, 2);
+        assert_eq!(vw_koeo.tpms_state_raw, 4);
+        assert_eq!(vw_koeo.epb_disp_raw, 1);
+        let safety_koeo = out_koeo_5s
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(s) => Some(*s),
+                _ => None,
+            })
+            .expect("KOEO 5 s + 1 s Set debounce must unlock cached SafetyAndAdas faults");
+        assert_eq!(
+            safety_koeo.adas_fault_flags,
+            ADAS_FAULT_SCBS_UNAVAIL
+                | ADAS_FAULT_CAM_OVERTEMP
+                | ADAS_FAULT_ACC_FAIL
+                | ADAS_FAULT_PCS_FAIL
+                | ADAS_FAULT_DRSS_FAIL
+                | ADAS_FAULT_RADAR_BLOCKED
+        );
+        assert_eq!(safety_koeo.tpms_display, 2);
+        let body_koeo = out_koeo_5s
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::BodyLightingWipers(b) => Some(*b),
+                _ => None,
+            })
+            .expect("KOEO 5 s + 1 s Set debounce must unlock cached Body faults");
+        assert_eq!(body_koeo.washer_fluid_level, 1);
+        assert_eq!(body_koeo.brake_fluid_level, 1);
+        assert_ne!(body_koeo.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT, 0);
+        assert_eq!(
+            body_koeo.oil_pressure_warn, 0,
+            "KOEO must keep FBCM oil_pressure_warn suppressed"
+        );
+
+        // Stale 0x0167=5 arriving while current ig_raw is KOEO (4) must NOT unlock engine-running!
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionTimer5SecRaw(5)], 6_300);
+        let _ = eng.tick(12_000);
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits() & WARN_BATTERY_CHARGING,
+            0
+        );
+
+        // 3. Transition KOEO (4) -> Start (6) -> Running (5) without a second 0x0167:
+        //    monotonic 5,000 ms fallback unlocks engine-running allowable gate cleanly, and any
+        //    interruption (`5 -> 4 -> 5`) resets the 5,000 ms dwell timer. Once allowable,
+        //    MIL/FuelCap/OilPressure debounce for 1,000 ms while WARN_BATTERY_CHARGING requires
+        //    a full 5,000 ms continuous assertion!
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(6)], 13_000);
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(5)], 14_000);
+        let _ = eng.tick(17_000); // 3 s in Running -> still suppressed
+        assert_eq!(eng.vehicle_warnings().active_warning_bits() & WARN_MIL, 0);
+        // Brief dip to 4 resets the 5 s engine-running dwell timer.
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(4)], 17_100);
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(5)], 17_500);
+        let _ = eng.tick(22_499); // 4,999 ms -> still suppressed
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits()
+                & (WARN_MIL | WARN_BATTERY_CHARGING | WARN_FUEL_CAP_OFF | WARN_OIL_PRESSURE),
+            0
+        );
+        // Exact 5,000 ms (22_500 ms) unlocks allowable_engine_run_5s and arms per-warning Set debounce:
+        let _ = eng.tick(22_500);
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits()
+                & (WARN_MIL | WARN_BATTERY_CHARGING | WARN_FUEL_CAP_OFF | WARN_OIL_PRESSURE),
+            0
+        );
+        // At +1,000 ms (23_500 ms): MIL, FuelCap, OilPressure, Body.oil_pressure_warn fire,
+        // while WARN_BATTERY_CHARGING (5,000 ms Set debounce) is STILL suppressed!
+        let out_run_1s = eng.tick(23_500);
+        assert!(eng
+            .vehicle_warnings()
+            .has_warning(WARN_MIL | WARN_FUEL_CAP_OFF | WARN_OIL_PRESSURE));
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits() & WARN_BATTERY_CHARGING,
+            0,
+            "WARN_BATTERY_CHARGING requires full 5,000 ms Set debounce"
+        );
+        assert!(out_run_1s.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::BodyLightingWipers(b) if b.oil_pressure_warn == 1
+        )));
+        let _ = eng.tick(27_499); // 4,999 ms -> charging STILL suppressed
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits() & WARN_BATTERY_CHARGING,
+            0
+        );
+        let _ = eng.tick(27_500); // exact 5,000 ms -> charging fires!
+        assert!(eng.vehicle_warnings().has_warning(WARN_BATTERY_CHARGING));
+
+        // 4. Trim & equipment gates: live re-evaluation as vehicle config frames arrive.
+        //    (a) Gasoline (`fuel_type = 1`) immediately (0 ms) suppresses all 4 diesel-only
+        //        warnings + HEV-only `WARN_TPMS` (`0x0143`), while preserving `0x0120 tpms_display`!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::EcoUpdate(crate::bus::EcoBusDelta {
+                fuel_type_primary: Some(1),
+                ..crate::bus::EcoBusDelta::default()
+            })],
+            28_000,
+        );
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits()
+                & (WARN_GLOWPLUG | WARN_FUEL_FILTER | WARN_DPF | WARN_SEDIMENT | WARN_TPMS),
+            0
+        );
+        assert_eq!(eng.vehicle_warnings().tpms_state_raw, 0);
+        assert_eq!(eng.safety_adas.tpms_display, 2);
+        assert!(eng
+            .vehicle_warnings()
+            .has_warning(WARN_MIL | WARN_OIL_LEVEL));
+
+        //    (b) FWD (`drive_type = 1`), non-i-ELOOP (`regen_type = 0`), non-MRCC (`pcs_mrcc = 0`).
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::VehicleCapabilitiesUpdate(VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF01 | VEH_CAP_BLK_BF05 | VEH_CAP_BLK_BF10,
+                    drive_type: 1,
+                    pcs_mrcc_type: 0,
+                    regen_type: 0,
+                    ..VehicleCapabilitiesEvent::default()
+                }),
+                HwBusEvent::WasherLevelEquipped(false),
+            ],
+            28_100,
+        );
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits() & (WARN_AWD_4X4 | WARN_REGEN_BRK_FAIL),
+            0
+        );
+        assert_eq!(
+            eng.safety_adas.adas_fault_flags
+                & (ADAS_FAULT_ACC_FAIL
+                    | ADAS_FAULT_PCS_FAIL
+                    | ADAS_FAULT_DRSS_FAIL
+                    | ADAS_FAULT_RADAR_BLOCKED),
+            0
+        );
+        assert_ne!(
+            eng.safety_adas.adas_fault_flags & (ADAS_FAULT_SCBS_UNAVAIL | ADAS_FAULT_CAM_OVERTEMP),
+            0
+        );
+        assert_eq!(eng.body_lighting_wipers.washer_fluid_level, 0);
+        assert_eq!(eng.body_lighting_wipers.brake_fluid_level, 1);
+
+        //    (c) PCS-only trim (`pcs_mrcc_type = 4`): unlocks PCS + RADAR_BLOCKED after 1 s Set debounce,
+        //        keeps ACC + DRSS suppressed.
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleCapabilitiesUpdate(
+                VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF05,
+                    pcs_mrcc_type: 4,
+                    ..VehicleCapabilitiesEvent::default()
+                },
+            )],
+            28_150,
+        );
+        let _ = eng.tick(29_150);
+        assert_eq!(
+            eng.safety_adas.adas_fault_flags
+                & (ADAS_FAULT_ACC_FAIL
+                    | ADAS_FAULT_PCS_FAIL
+                    | ADAS_FAULT_DRSS_FAIL
+                    | ADAS_FAULT_RADAR_BLOCKED),
+            ADAS_FAULT_PCS_FAIL | ADAS_FAULT_RADAR_BLOCKED
+        );
+
+        //    (d) Matching trims restore suppressed warnings after 1 s Set debounce (AWD=4,
+        //        i-ELOOP=2, Diesel=3, WasherLevelEquipped=true, MRCC=7).
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::EcoUpdate(crate::bus::EcoBusDelta {
+                    fuel_type_primary: Some(3),
+                    ..crate::bus::EcoBusDelta::default()
+                }),
+                HwBusEvent::VehicleCapabilitiesUpdate(VehicleCapabilitiesEvent {
+                    observed_blocks_mask: VEH_CAP_BLK_BF01 | VEH_CAP_BLK_BF05 | VEH_CAP_BLK_BF10,
+                    drive_type: 4,
+                    pcs_mrcc_type: 7,
+                    regen_type: 2,
+                    ..VehicleCapabilitiesEvent::default()
+                }),
+                HwBusEvent::WasherLevelEquipped(true),
+            ],
+            29_200,
+        );
+        let _ = eng.tick(30_200);
+        assert!(eng
+            .vehicle_warnings()
+            .has_warning(WARN_DPF | WARN_GLOWPLUG | WARN_AWD_4X4 | WARN_REGEN_BRK_FAIL));
+        assert_eq!(
+            eng.safety_adas.adas_fault_flags
+                & (ADAS_FAULT_ACC_FAIL
+                    | ADAS_FAULT_PCS_FAIL
+                    | ADAS_FAULT_DRSS_FAIL
+                    | ADAS_FAULT_RADAR_BLOCKED),
+            ADAS_FAULT_ACC_FAIL
+                | ADAS_FAULT_PCS_FAIL
+                | ADAS_FAULT_DRSS_FAIL
+                | ADAS_FAULT_RADAR_BLOCKED
+        );
+        assert_eq!(eng.body_lighting_wipers.washer_fluid_level, 1);
+
+        //    (e) HEV (`fuel_type = 5`) immediately suppresses non-HEV 0x0157 powertrain warnings,
+        //        oil level, Body.oil_pressure_warn, and 0x0120 tpms_display, while unlocking
+        //        HEV-only `WARN_TPMS` (`0x0143 p[8]`) after 1 s Set debounce!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::EcoUpdate(crate::bus::EcoBusDelta {
+                fuel_type_primary: Some(5),
+                ..crate::bus::EcoBusDelta::default()
+            })],
+            30_250,
+        );
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits()
+                & (WARN_MIL
+                    | WARN_BATTERY_CHARGING
+                    | WARN_FUEL_CAP_OFF
+                    | WARN_OIL_PRESSURE
+                    | WARN_OIL_LEVEL),
+            0
+        );
+        assert_eq!(eng.body_lighting_wipers.oil_pressure_warn, 0);
+        assert_eq!(eng.safety_adas.tpms_display, 0);
+        let _ = eng.tick(31_250);
+        assert!(eng.vehicle_warnings().has_warning(WARN_TPMS));
+        assert_eq!(eng.vehicle_warnings().tpms_state_raw, 4);
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::EcoUpdate(crate::bus::EcoBusDelta {
+                fuel_type_primary: Some(1),
+                ..crate::bus::EcoBusDelta::default()
+            })],
+            31_260,
+        );
+        let _ = eng.tick(32_260); // settle MIL / oil pressure / 0x0120 tpms_display
+
+        // 5. Immediate (0 ms) clearing on stall (`5 -> 4`) and key-off (`4 -> 2` / `0` / `AccChanged(false)`),
+        //    plus stale `0x0167` rejection when Off/Acc.
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(4)], 33_000);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits() & WARN_MIL, 0);
+        assert!(eng.vehicle_warnings().has_warning(WARN_LOW_FUEL));
+        assert_eq!(eng.body_lighting_wipers.oil_pressure_warn, 0);
+
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(2)], 33_100);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+        assert_eq!(eng.safety_adas.adas_fault_flags, 0);
+        assert_eq!(eng.safety_adas.tpms_display, 0);
+        assert_eq!(eng.body_lighting_wipers.washer_fluid_level, 0);
+        assert_eq!(eng.body_lighting_wipers.brake_fluid_level, 0);
+        assert_eq!(
+            eng.body_lighting_wipers.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT,
+            0
+        );
+        // Stale 0x0167=5 while Acc(2) must be ignored!
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionTimer5SecRaw(5)], 33_200);
+        let _ = eng.tick(40_000);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+
+        // Immediate 0x0167=5 unlock after re-entering Running (5) + 1 s Set debounce, then
+        // AccChanged(false) clears all immediately (0 ms)!
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(5)], 41_000);
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionTimer5SecRaw(5)], 41_100);
+        let _ = eng.tick(42_100);
+        assert!(eng.vehicle_warnings().has_warning(WARN_MIL | WARN_LOW_FUEL));
+        let _ = eng.on_bus_events(&[HwBusEvent::AccChanged(false)], 42_200);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+
+        // 5b. Per-warning Set/Reset debounce edge cases:
+        //     - Transient < 1 s MIL glitch and < 5 s charging dip are completely absorbed.
+        //     - WARN_ACTIVE_BONNET sets in 300 ms, holds live-CAN clear through 5,999 ms, clears
+        //       at 6,000 ms, and clears immediately (0 ms) on ignition drop.
+        //     - Paired raw enum values (coolant_warn_raw=2 -> blue 3) stay consistent across
+        //       the 1,000 ms Reset debounce hold.
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::AccChanged(true),
+                HwBusEvent::IgnitionCtrlRaw(5),
+                HwBusEvent::IgnitionTimer5SecRaw(5),
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0157,
+                    warning_bits_lo: 0,
+                    ..VehicleWarningsEvent::default()
+                }),
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0102,
+                    warning_bits_lo: WARN_ACTIVE_BONNET,
+                    ..VehicleWarningsEvent::default()
+                }),
+            ],
+            50_000,
+        );
+        // Active bonnet: suppressed at 299 ms, active at 300 ms!
+        let _ = eng.tick(50_299);
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits() & WARN_ACTIVE_BONNET,
+            0
+        );
+        let _ = eng.tick(50_300);
+        assert!(eng.vehicle_warnings().has_warning(WARN_ACTIVE_BONNET));
+        // Clear active bonnet on bus: holds through 5,999 ms, clears at 6,000 ms!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0102,
+                warning_bits_lo: 0,
+                ..VehicleWarningsEvent::default()
+            })],
+            50_400,
+        );
+        let _ = eng.tick(56_399);
+        assert!(eng.vehicle_warnings().has_warning(WARN_ACTIVE_BONNET));
+        let _ = eng.tick(56_400);
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits() & WARN_ACTIVE_BONNET,
+            0
+        );
+        // Transient glitches (< 1 s MIL, < 5 s Charging) are 100% absorbed!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_MIL | WARN_BATTERY_CHARGING,
+                ..VehicleWarningsEvent::default()
+            })],
+            57_000,
+        );
+        let _ = eng.tick(57_800); // 800 ms -> MIL clears before 1,000 ms
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_BATTERY_CHARGING,
+                ..VehicleWarningsEvent::default()
+            })],
+            57_800,
+        );
+        let _ = eng.tick(61_500); // 4,500 ms -> Charging clears before 5,000 ms
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: 0,
+                ..VehicleWarningsEvent::default()
+            })],
+            61_500,
+        );
+        let _ = eng.tick(65_000);
+        assert_eq!(
+            eng.vehicle_warnings().active_warning_bits() & (WARN_MIL | WARN_BATTERY_CHARGING),
+            0
+        );
+        // Coolant red overheat (2) -> blue cold (3): holds red (2) during 1 s Reset debounce,
+        // then cleanly exposes blue cold (3) with WARN_COOLANT_TEMP_HIGH == 0 at 1,000 ms!
+        assert!(eng.vehicle_warnings().has_warning(WARN_COOLANT_TEMP_HIGH));
+        assert_eq!(eng.vehicle_warnings().coolant_warn_raw, 2);
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0143,
+                warning_bits_lo: WARN_LOW_FUEL,
+                coolant_warn_raw: 3,
+                ..VehicleWarningsEvent::default()
+            })],
+            66_000,
+        );
+        let _ = eng.tick(66_999);
+        assert!(eng.vehicle_warnings().has_warning(WARN_COOLANT_TEMP_HIGH));
+        assert_eq!(eng.vehicle_warnings().coolant_warn_raw, 2);
+        let _ = eng.tick(67_000);
+        assert!(!eng.vehicle_warnings().has_warning(WARN_COOLANT_TEMP_HIGH));
+        assert!(eng.vehicle_warnings().is_coolant_cold());
+        // Drop ignition -> clears all remaining live-CAN warnings immediately (0 ms).
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(0)], 68_000);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+
+        // 6. SimInject bypasses live-CAN allowable & debounce gates deterministically (0 ms) across
+        //    all 3 channels and survives subsequent IgnitionCtrlRaw(0) / tick(), while fresh
+        //    HwBusEvent reclaims its source cleanly!
+        let (_, sim_w) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleWarnings(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_BATTERY_CHARGING,
+                ..VehicleWarningsEvent::default()
+            })),
+            69_000,
+        );
+        assert!(sim_w.hal_events.iter().any(
+            |e| matches!(e, HalEvent::VehicleWarnings(w) if w.has_warning(WARN_BATTERY_CHARGING))
+        ));
+        let (_, sim_s) = eng.handle_command(
+            HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_SMARTBRAKE | SAFETY_VALID_TPMS,
+                tpms_display: 1,
+                adas_fault_flags: ADAS_FAULT_ACC_FAIL,
+                ..SafetyAdasEvent::default()
+            })),
+            69_010,
+        );
+        assert!(sim_s.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::SafetyAndAdas(s)
+                if s.tpms_display == 1 && (s.adas_fault_flags & ADAS_FAULT_ACC_FAIL) != 0
+        )));
+        let (_, sim_b) = eng.handle_command(
+            HalCommand::SimInject(SimInject::BodyLightingWipers(BodyLightingWipersEvent {
+                valid_mask: BODY_VALID_LIGHTS_WIPERS | BODY_VALID_FBCM,
+                washer_fluid_level: 1,
+                brake_fluid_level: 1,
+                oil_pressure_warn: 1,
+                exterior_lamp_mask: EXT_LAMP_HEADLIGHT_FAULT,
+                ..BodyLightingWipersEvent::default()
+            })),
+            69_020,
+        );
+        assert!(sim_b.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::BodyLightingWipers(b)
+                if b.washer_fluid_level == 1
+                    && b.brake_fluid_level == 1
+                    && b.oil_pressure_warn == 1
+                    && (b.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT) != 0
+        )));
+        // Ignition OFF + tick must NOT wipe SimInject overrides.
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionCtrlRaw(0)], 69_030);
+        let _ = eng.tick(75_000);
+        assert!(eng.vehicle_warnings().has_warning(WARN_BATTERY_CHARGING));
+        assert_eq!(eng.safety_adas.tpms_display, 1);
+        assert_ne!(eng.safety_adas.adas_fault_flags & ADAS_FAULT_ACC_FAIL, 0);
+        assert_eq!(eng.body_lighting_wipers.washer_fluid_level, 1);
+        assert_eq!(eng.body_lighting_wipers.oil_pressure_warn, 1);
+        // Live HwBusEvent for WARN_SRC_0157 reclaims hardware gating cleanly.
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_BATTERY_CHARGING,
+                ..VehicleWarningsEvent::default()
+            })],
+            75_100,
+        );
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
     }
 }

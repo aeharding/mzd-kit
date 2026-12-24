@@ -150,6 +150,7 @@ pub const MSG_ENGINE_VEHICLE_THROTTLE: u16 = 0x015b;
 pub const MSG_SPI_COMM_READY: u16 = 0x0160;
 pub const MSG_HUD_BRIGHTNESS_STATUS: u16 = 0x0161;
 pub const MSG_FBCM_INFO_GROUP: u16 = 0x0162;
+pub const MSG_IGNITION_STATUS_5SEC: u16 = 0x0167;
 pub const MSG_PT_BMS_INFO: u16 = 0x0169;
 pub const MSG_HEC_CUSTOMISED_2: u16 = 0x016e;
 pub const MSG_IDM_CYL_STATE: u16 = 0x0175;
@@ -1062,6 +1063,19 @@ pub const fn decode_hec_ignition_ctrl(raw: u8) -> Option<IgnitionState> {
         6 => Some(IgnitionState::Start),
         _ => None,
     }
+}
+
+/// Decode Mazda Gen-1 Public CAN `0x0167` (`MSG_IGNITION_STATUS_5SEC`, `2 B`, 1-byte PID mask).
+///
+/// Slot 0 (`payload[0] & 0x01`) carries the 5-second settled ignition status (`0=Off`, `2=Acc`,
+/// `4=IG_ON/KOEO`, `5=Engine Running`, `6=Start/Cranking`). Slots 1 (`0x02`, 10 s) and 2 (`0x04`,
+/// 6 s) return `None` cleanly; SNA (`0xFF`) and unrecognized values fail closed.
+pub fn decode_ignition_timer_5sec(payload: &[u8]) -> Option<u8> {
+    if payload.len() < 2 || (payload[0] & 0x01) == 0 {
+        return None;
+    }
+    let raw = payload[1];
+    decode_hec_ignition_ctrl(raw).map(|_| raw)
 }
 
 /// Decoded Mazda Gen-1 Public CAN `0x0118` (`MSG_HEC_ILLUMINATION_STATUS`, 11 bytes).
@@ -2535,8 +2549,8 @@ pub fn decode_wiper_lights_turn_status(payload: &[u8]) -> Option<BodyLightingWip
         rls_headlight_req: payload[10],
         front_wiper_state: payload[12],
         rls_wiper_req: payload[13],
-        washer_fluid_level: payload[11],
-        brake_fluid_level: payload[14],
+        washer_fluid_level: if payload[11] == 0xff { 0 } else { payload[11] },
+        brake_fluid_level: if payload[14] == 0xff { 0 } else { payload[14] },
         ..BodyLightingWipersEvent::default()
     })
 }
@@ -2563,9 +2577,9 @@ pub fn decode_tpms_lamp_control(
     };
     let safety = SafetyAdasEvent {
         valid_mask: SAFETY_VALID_TPMS,
-        tpms_buzzer: u8::from(payload[1] != 0),
-        tpms_display: payload[2],
-        tpms_lamp: payload[3],
+        tpms_buzzer: u8::from(payload[1] == 1),
+        tpms_display: if payload[2] == 0xff { 0 } else { payload[2] },
+        tpms_lamp: if payload[3] == 0xff { 0 } else { payload[3] },
         ..SafetyAdasEvent::default()
     };
     Some((body, safety))
@@ -2578,13 +2592,13 @@ pub fn decode_fbcm_info_group(payload: &[u8]) -> Option<BodyLightingWipersEvent>
     }
     Some(BodyLightingWipersEvent {
         valid_mask: BODY_VALID_FBCM,
-        exterior_lamp_mask: if payload[8] != 0 {
+        exterior_lamp_mask: if payload[8] == 1 {
             EXT_LAMP_HEADLIGHT_FAULT
         } else {
             0
         },
         rear_wiper_active: u8::from(payload[1] != 0),
-        oil_pressure_warn: payload[7],
+        oil_pressure_warn: if payload[7] == 0xff { 0 } else { payload[7] },
         ..BodyLightingWipersEvent::default()
     })
 }
@@ -2704,16 +2718,16 @@ pub struct ScbsControlFrame {
 }
 
 /// Decode Mazda Gen-1 Public CAN `0x010C` (`SCBS_Control`, `12 B`, `p[0] == 0x01`) with raw
-/// `Camera_high_temperature` (`p[10]`) separated for Stock VWM corroboration.
+/// `Camera_high_temperature` (`p[10]`) separated for corroboration.
 pub fn decode_scbs_control_frame(payload: &[u8]) -> Option<ScbsControlFrame> {
     if payload.len() < 12 || payload[0] != 0x01 {
         return None;
     }
     let mut faults = 0u8;
-    if payload[3] != 0 {
+    if payload[3] == 1 {
         faults |= ADAS_FAULT_SCBS_UNAVAIL;
     }
-    if payload[2] != 0 {
+    if payload[2] == 1 {
         faults |= ADAS_FAULT_SCBS_BLOCKED;
     }
     Some(ScbsControlFrame {
@@ -2723,7 +2737,7 @@ pub fn decode_scbs_control_frame(payload: &[u8]) -> Option<ScbsControlFrame> {
             adas_fault_flags: faults,
             ..SafetyAdasEvent::default()
         },
-        cam_overtemp_raw: payload[10] != 0,
+        cam_overtemp_raw: payload[10] == 1,
     })
 }
 
@@ -2741,10 +2755,10 @@ pub fn decode_smart_brake_system_status(payload: &[u8]) -> Option<SafetyAdasEven
         return None;
     }
     let mut faults = 0u8;
-    if payload[13] != 0 {
+    if payload[13] == 1 {
         faults |= ADAS_FAULT_ACC_FAIL;
     }
-    if payload[14] != 0 {
+    if payload[14] == 1 {
         faults |= ADAS_FAULT_PCS_FAIL;
     }
     Some(SafetyAdasEvent {
@@ -2761,10 +2775,10 @@ pub fn decode_ccm_information(payload: &[u8]) -> Option<SafetyAdasEvent> {
         return None;
     }
     let mut faults = 0u8;
-    if payload[5] != 0 {
+    if (1..=7).contains(&payload[5]) {
         faults |= ADAS_FAULT_RADAR_BLOCKED;
     }
-    if payload[2] != 0 {
+    if payload[2] == 1 {
         faults |= ADAS_FAULT_DRSS_FAIL;
     }
     Some(SafetyAdasEvent {
@@ -2929,6 +2943,45 @@ impl ClusterWarningsFrame {
             }
         }
         None
+    }
+}
+
+/// Extract the washer-fluid level sensor equipment flag from Mazda Gen-1 Public CAN `0x0143`
+/// (`MSG_CLUSTER_WARNINGS`, slot 5 = `p[7]` on `ff 0f` mask or `idx + 5` on bulk `0x0001`).
+///
+/// Returns `Some(false)` (`0` = unequipped), `Some(true)` (`1` = equipped), or `None` on SNA /
+/// out-of-range (`>= 2`) or when slot 5 is absent from the PID mask.
+pub fn decode_cluster_washer_level_equipped(payload: &[u8]) -> Option<bool> {
+    let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+    if mask == 0 {
+        return None;
+    }
+    let raw = if mask == 0x0001 {
+        if payload.len() < idx + 11 {
+            return None;
+        }
+        payload[idx + 5]
+    } else {
+        if (mask & (1u16 << 5)) == 0 {
+            return None;
+        }
+        let mut found = None;
+        for bit in 0u16..11 {
+            if (mask & (1u16 << bit)) != 0 {
+                let v = *payload.get(idx)?;
+                idx += 1;
+                if bit == 5 {
+                    found = Some(v);
+                    break;
+                }
+            }
+        }
+        found?
+    };
+    match raw {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
     }
 }
 
@@ -3605,8 +3658,14 @@ impl VipLinkState {
                     });
                     if let Some(ign) = decode_hec_ignition_ctrl(hec.ignition_ctrl_raw) {
                         out.push(HwBusEvent::IgnitionChanged(ign));
+                        out.push(HwBusEvent::IgnitionCtrlRaw(hec.ignition_ctrl_raw));
                     }
                     out.push(HwBusEvent::ScbsOnOff(hec.scbs_enabled));
+                }
+            }
+            MSG_IGNITION_STATUS_5SEC => {
+                if let Some(raw) = decode_ignition_timer_5sec(p) {
+                    out.push(HwBusEvent::IgnitionTimer5SecRaw(raw));
                 }
             }
             MSG_GPIO_STATUS => {
@@ -3978,6 +4037,9 @@ impl VipLinkState {
                         maint_wrench_active: Some(cw.maint_wrench_active),
                         ..MaintBusDelta::default()
                     }));
+                }
+                if let Some(eq) = decode_cluster_washer_level_equipped(p) {
+                    out.push(HwBusEvent::WasherLevelEquipped(eq));
                 }
                 if let Some(warn) = decode_cluster_warnings_telltales(p) {
                     out.push(HwBusEvent::VehicleWarningsUpdate(warn));
@@ -9430,13 +9492,20 @@ mod tests {
         );
         assert_eq!(final_safety.adas_lamps_acc_ldw_hbc, [0, 0, 1]);
 
-        // Corroborating with 0x010E HBC_Status_Lamp == 3 sets ADAS_FAULT_CAM_OVERTEMP cleanly.
+        // Corroborating with 0x010E HBC_Status_Lamp == 3 sets ADAS_FAULT_CAM_OVERTEMP cleanly
+        // once ignition has settled past the 5 s allowable gate (`0x0167`).
+        let evs_5s = link.handle_rx(
+            VipMessage::new(MSG_IGNITION_STATUS_5SEC, &[0x01, 0x05]),
+            345,
+        );
+        let _ = eng.on_bus_events(&evs_5s, 345);
         let f_010e_hbc_overtemp: [u8; 15] = [0x01, 0, 0, 3, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0];
         let evs_corr = link.handle_rx(
             VipMessage::new(MSG_SMART_BRAKE_SYSTEM_STATUS, &f_010e_hbc_overtemp),
             350,
         );
-        let out_corr = eng.on_bus_events(&evs_corr, 350);
+        let _ = eng.on_bus_events(&evs_corr, 350);
+        let out_corr = eng.tick(350 + mzdd_core::engine::WARNING_SET_DEBOUNCE_DEFAULT_MS);
         let corr_safety = out_corr
             .hal_events
             .iter()
@@ -9444,7 +9513,7 @@ mod tests {
                 HalEvent::SafetyAndAdas(v) => Some(*v),
                 _ => None,
             })
-            .expect("corroborated HBC==3 + 0x010C p[10]=1 must emit ADAS_FAULT_CAM_OVERTEMP");
+            .expect("corroborated HBC==3 + 0x010C p[10]=1 must emit ADAS_FAULT_CAM_OVERTEMP after 1 s debounce");
         assert_ne!(
             corr_safety.adas_fault_flags & mzd_protocol::ADAS_FAULT_CAM_OVERTEMP,
             0
@@ -10088,6 +10157,7 @@ mod tests {
             0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01,
         ];
         for (id, bytes) in [
+            (MSG_IGNITION_STATUS_5SEC, &[0x01, 0x05][..]),
             (MSG_HEC_DISP_CONFIG, p_0124_eq.as_slice()),
             (MSG_HEC_DISP_STATUS, p_0134_mono.as_slice()),
             (MSG_TSR_CONTROL, &[0x01, 0x01, 0x02]),
@@ -10100,6 +10170,8 @@ mod tests {
             let evs = link.handle_rx(VipMessage::new(id, bytes), 100);
             let _ = eng.on_bus_events(&evs, 100);
         }
+        // Advance past default 1,000 ms live-CAN warning set debounce (Active Bonnet is 300 ms).
+        let _ = eng.tick(100 + mzdd_core::engine::WARNING_SET_DEBOUNCE_DEFAULT_MS);
         let hs = eng.hud_status();
         assert_eq!(
             hs.valid_mask,
@@ -10159,5 +10231,120 @@ mod tests {
         assert_eq!(eng_no_hud.hud_status().is_active(), Some(false));
         assert_eq!(eng_no_hud.hud_status().hud_type, HUD_TYPE_NONE);
         assert_eq!(eng_no_hud.hud_status().hud_type(), Some(HUD_TYPE_NONE));
+    }
+
+    #[test]
+    fn ignition_5sec_0167_washer_equip_0143_and_sna_rejection_decoders() {
+        // 1. 0x0167 (`MSG_IGNITION_STATUS_5SEC`): slot 0 (`mask & 0x01`) decodes 0/2/4/5/6 only;
+        //    slots 1 (`0x02`, 10 s) and 2 (`0x04`, 6 s), truncated frames, and SNA/invalid values
+        //    fail closed.
+        for valid in [0u8, 2, 4, 5, 6] {
+            assert_eq!(decode_ignition_timer_5sec(&[0x01, valid]), Some(valid));
+        }
+        assert_eq!(decode_ignition_timer_5sec(&[0x02, 5]), None);
+        assert_eq!(decode_ignition_timer_5sec(&[0x04, 5]), None);
+        assert_eq!(decode_ignition_timer_5sec(&[0x00, 5]), None);
+        assert_eq!(decode_ignition_timer_5sec(&[0x01]), None);
+        for invalid in [1u8, 3, 7, 0xff] {
+            assert_eq!(decode_ignition_timer_5sec(&[0x01, invalid]), None);
+        }
+
+        // 2. 0x0143 slot 5 washer-fluid level equipment flag (`ff 0f` and bulk `0x0001`).
+        let mut p143 = [0xff, 0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(decode_cluster_washer_level_equipped(&p143), Some(false));
+        p143[7] = 1;
+        assert_eq!(decode_cluster_washer_level_equipped(&p143), Some(true));
+        p143[7] = 2;
+        assert_eq!(decode_cluster_washer_level_equipped(&p143), None);
+        p143[7] = 0xff;
+        assert_eq!(decode_cluster_washer_level_equipped(&p143), None);
+
+        let mut p143_bulk = [0x01, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        assert_eq!(decode_cluster_washer_level_equipped(&p143_bulk), Some(true));
+        p143_bulk[6] = 0;
+        assert_eq!(
+            decode_cluster_washer_level_equipped(&p143_bulk),
+            Some(false)
+        );
+        p143_bulk[6] = 0xff;
+        assert_eq!(decode_cluster_washer_level_equipped(&p143_bulk), None);
+        // Sparse mask omitting bit 5 returns None cleanly.
+        assert_eq!(decode_cluster_washer_level_equipped(&[0x04, 1]), None);
+
+        // 3. SNA (`0xFF`) and out-of-range guards across 0x010C, 0x010E, 0x0151, 0x0162, 0x0101, 0x0120.
+        let scbs_sna =
+            decode_scbs_control_frame(&[0x01, 0, 0xff, 0xff, 0, 1, 0, 0, 0, 0, 0xff, 1]).unwrap();
+        assert_eq!(scbs_sna.safety.adas_fault_flags, 0);
+        assert!(!scbs_sna.cam_overtemp_raw);
+        let scbs_oor = decode_scbs_control_frame(&[0x01, 0, 2, 3, 0, 1, 0, 0, 0, 0, 2, 1]).unwrap();
+        assert_eq!(scbs_oor.safety.adas_fault_flags, 0);
+        assert!(!scbs_oor.cam_overtemp_raw);
+
+        let sb_sna = decode_smart_brake_system_status(&[
+            0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff,
+        ])
+        .unwrap();
+        assert_eq!(sb_sna.adas_fault_flags, 0);
+        let sb_oor =
+            decode_smart_brake_system_status(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2])
+                .unwrap();
+        assert_eq!(sb_oor.adas_fault_flags, 0);
+
+        let ccm_sna = decode_ccm_information(&[0x7f, 0, 0xff, 0, 0, 0xff, 0, 0, 0]).unwrap();
+        assert_eq!(ccm_sna.adas_fault_flags, 0);
+        let ccm_oor = decode_ccm_information(&[0x7f, 0, 2, 0, 0, 8, 0, 0, 0]).unwrap();
+        assert_eq!(ccm_oor.adas_fault_flags, 0);
+        let ccm_max_valid = decode_ccm_information(&[0x7f, 0, 1, 0, 0, 7, 0, 0, 0]).unwrap();
+        assert_eq!(
+            ccm_max_valid.adas_fault_flags,
+            ADAS_FAULT_DRSS_FAIL | ADAS_FAULT_RADAR_BLOCKED
+        );
+
+        let fbcm_sna = decode_fbcm_info_group(&[0x01, 0, 0, 0, 0, 0, 0, 0xff, 0xff]).unwrap();
+        assert_eq!(fbcm_sna.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT, 0);
+        assert_eq!(fbcm_sna.oil_pressure_warn, 0);
+
+        let wiper_sna = decode_wiper_lights_turn_status(&[
+            0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0xff,
+        ])
+        .unwrap();
+        assert_eq!(wiper_sna.washer_fluid_level, 0);
+        assert_eq!(wiper_sna.brake_fluid_level, 0);
+
+        let (_, tpms_sna) = decode_tpms_lamp_control(&[0x01, 0xff, 0xff, 0xff, 0, 0, 0]).unwrap();
+        assert!(!tpms_sna.is_tpms_warning());
+        assert_eq!(tpms_sna.tpms_buzzer, 0);
+        assert_eq!(tpms_sna.tpms_display, 0);
+        assert_eq!(tpms_sna.tpms_lamp, 0);
+
+        // 4. VipLinkState::handle_rx emits IgnitionCtrlRaw, IgnitionTimer5SecRaw, WasherLevelEquipped.
+        let mut link = VipLinkState::new();
+        let evs_118 = link.handle_rx(
+            VipMessage::new(
+                MSG_HEC_ILLUMINATION_STATUS,
+                &[0x01, 0, 0, 0, 0x05, 0, 1, 0, 0, 0x04, 0],
+            ),
+            100,
+        );
+        assert!(evs_118
+            .iter()
+            .any(|e| matches!(e, HwBusEvent::IgnitionCtrlRaw(4))));
+        let evs_167 = link.handle_rx(
+            VipMessage::new(MSG_IGNITION_STATUS_5SEC, &[0x01, 0x05]),
+            200,
+        );
+        assert!(evs_167
+            .iter()
+            .any(|e| matches!(e, HwBusEvent::IgnitionTimer5SecRaw(5))));
+        let evs_167_6s = link.handle_rx(
+            VipMessage::new(MSG_IGNITION_STATUS_5SEC, &[0x04, 0x05]),
+            210,
+        );
+        assert!(evs_167_6s.is_empty());
+        p143[7] = 1;
+        let evs_143 = link.handle_rx(VipMessage::new(MSG_CLUSTER_WARNINGS, &p143), 300);
+        assert!(evs_143
+            .iter()
+            .any(|e| matches!(e, HwBusEvent::WasherLevelEquipped(true))));
     }
 }
