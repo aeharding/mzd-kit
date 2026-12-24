@@ -592,7 +592,12 @@ impl ConformanceBackend for RealMzddBackend {
                 ));
             }
             CarStimulus::SafetyBuckledBsmLeftTpms => {
-                // Real 0x010D (driver buckled p[9]=1) + 0x0110 (left BSM p[4]=1) + 0x0120 (TPMS lamp p[3]=1).
+                // Settle IG-ON 5 s allowable gate (`0x0167 [01 05]`), then inject real 0x010D
+                // (driver buckled p[9]=1) + 0x0110 (left BSM p[4]=1) + 0x0120 (TPMS display/lamp
+                // p[2]=1, p[3]=1), and advance past the 1 s live-CAN warning Set debounce.
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_IGNITION_STATUS_5SEC, &[0x01, 0x05]).encode(),
+                ));
                 self.push_stim(TraceHwStim::VipWire(
                     VipMessage::new(
                         MSG_RCM_AIRBAG_SEATBELT_STATUS,
@@ -610,6 +615,7 @@ impl ConformanceBackend for RealMzddBackend {
                 self.push_stim(TraceHwStim::VipWire(
                     VipMessage::new(MSG_TPMS_LAMP_CONTROL, &[0x01, 0, 1, 1, 0, 0, 1]).encode(),
                 ));
+                self.push_stim(TraceHwStim::AdvanceAndTick(WARNING_SET_DEBOUNCE_DEFAULT_MS));
             }
             CarStimulus::VehicleClock {
                 global_real_time_ds,

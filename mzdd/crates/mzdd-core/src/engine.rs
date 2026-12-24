@@ -121,8 +121,9 @@ const _: () = assert!(
 /// Trim/equipment gates (`fuel_type`, `regen_type`, `drive_type`, `pcs_mrcc_type`,
 /// `washer_lvl_equipped`) fail open while unobserved (`None`) and enforce exact factory trim
 /// preconditions once observed.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WarningAllowableState {
+    acc_on: bool,
     ig_raw: Option<u8>,
     allowable_ig_on_5s: bool,
     allowable_engine_run_5s: bool,
@@ -137,6 +138,23 @@ struct WarningAllowableState {
 }
 
 impl WarningAllowableState {
+    fn new(acc_on: bool) -> Self {
+        Self {
+            acc_on,
+            ig_raw: None,
+            allowable_ig_on_5s: false,
+            allowable_engine_run_5s: false,
+            sustained_ig_on_since_ms: None,
+            sustained_eng_run_since_ms: None,
+            fuel_type_primary: None,
+            fuel_type_fallback: None,
+            regen_type: None,
+            drive_type: None,
+            pcs_mrcc_type: None,
+            washer_lvl_equipped: None,
+        }
+    }
+
     #[inline]
     fn is_valid_ig_raw(raw: u8) -> bool {
         matches!(raw, 0 | 2 | 4 | 5 | 6)
@@ -145,6 +163,41 @@ impl WarningAllowableState {
     #[inline]
     fn fuel_type(&self) -> Option<u8> {
         self.fuel_type_primary.or(self.fuel_type_fallback)
+    }
+
+    fn on_acc_changed(&mut self, acc_on: bool, now_ms: u64) -> bool {
+        let was_acc = self.acc_on;
+        self.acc_on = acc_on;
+        if !acc_on {
+            let cleared = self.allowable_ig_on_5s
+                || self.allowable_engine_run_5s
+                || self.sustained_ig_on_since_ms.is_some()
+                || self.sustained_eng_run_since_ms.is_some();
+            self.allowable_ig_on_5s = false;
+            self.allowable_engine_run_5s = false;
+            self.sustained_ig_on_since_ms = None;
+            self.sustained_eng_run_since_ms = None;
+            // Preserve `self.ig_raw` across brief ACC dips / starter crank sags so recovery
+            // re-arms the 5 s fallback and accepts `0x0167` without waiting for a change-driven
+            // `0x0118` frame.
+            return was_acc || cleared;
+        }
+        if !was_acc {
+            if !self.allowable_ig_on_5s
+                && matches!(self.ig_raw, Some(4 | 5))
+                && self.sustained_ig_on_since_ms.is_none()
+            {
+                self.sustained_ig_on_since_ms = Some(now_ms);
+            }
+            if !self.allowable_engine_run_5s
+                && self.ig_raw == Some(5)
+                && self.sustained_eng_run_since_ms.is_none()
+            {
+                self.sustained_eng_run_since_ms = Some(now_ms);
+            }
+            return true;
+        }
+        false
     }
 
     fn on_ignition_state(&mut self, ign: IgnitionState) {
@@ -181,6 +234,13 @@ impl WarningAllowableState {
             return;
         }
         self.ig_raw = Some(raw);
+        if !self.acc_on {
+            self.allowable_ig_on_5s = false;
+            self.allowable_engine_run_5s = false;
+            self.sustained_ig_on_since_ms = None;
+            self.sustained_eng_run_since_ms = None;
+            return;
+        }
         match raw {
             0 | 2 => {
                 self.allowable_ig_on_5s = false;
@@ -217,8 +277,8 @@ impl WarningAllowableState {
         if !Self::is_valid_ig_raw(raw) {
             return;
         }
-        if matches!(self.ig_raw, Some(0 | 2)) {
-            // Current ignition is already Off/Acc; ignore any stale late-arriving `0x0167` pulse.
+        if !self.acc_on || matches!(self.ig_raw, Some(0 | 2)) {
+            // ACC is off or current ignition is already Off/Acc; ignore stale `0x0167` pulse.
             return;
         }
         match raw {
@@ -255,6 +315,9 @@ impl WarningAllowableState {
     }
 
     fn poll_timers(&mut self, now_ms: u64) -> bool {
+        if !self.acc_on {
+            return false;
+        }
         let mut changed = false;
         if !self.allowable_ig_on_5s {
             if let Some(since) = self.sustained_ig_on_since_ms {
@@ -458,6 +521,8 @@ struct WarningDebounceBank {
     vehicle_warnings: [WarningDebounceSlot; 29],
     safety_adas_faults: [WarningDebounceSlot; 7],
     safety_tpms_display: WarningDebounceSlot,
+    safety_tpms_lamp: WarningDebounceSlot,
+    safety_tpms_buzzer: WarningDebounceSlot,
     body_washer_fluid: WarningDebounceSlot,
     body_brake_fluid: WarningDebounceSlot,
     body_headlight_fault: WarningDebounceSlot,
@@ -490,6 +555,8 @@ impl WarningDebounceBank {
         self.vehicle_warnings.iter().any(|s| s.is_pending())
             || self.safety_adas_faults.iter().any(|s| s.is_pending())
             || self.safety_tpms_display.is_pending()
+            || self.safety_tpms_lamp.is_pending()
+            || self.safety_tpms_buzzer.is_pending()
             || self.body_washer_fluid.is_pending()
             || self.body_brake_fluid.is_pending()
             || self.body_headlight_fault.is_pending()
@@ -503,6 +570,8 @@ impl WarningDebounceBank {
     fn clear_safety_adas(&mut self) {
         self.safety_adas_faults = [WarningDebounceSlot::default(); 7];
         self.safety_tpms_display = WarningDebounceSlot::default();
+        self.safety_tpms_lamp = WarningDebounceSlot::default();
+        self.safety_tpms_buzzer = WarningDebounceSlot::default();
     }
 
     fn clear_body_faults(&mut self) {
@@ -809,6 +878,10 @@ pub struct MzdCoreEngine {
     safety_adas_sim_source_mask: u32,
     safety_tpms_display_raw: u8,
     safety_tpms_display_sim: u8,
+    safety_tpms_lamp_raw: u8,
+    safety_tpms_lamp_sim: u8,
+    safety_tpms_buzzer_raw: u8,
+    safety_tpms_buzzer_sim: u8,
     safety_scbs_on_off: Option<bool>,
     safety_ica_type: Option<u8>,
     vehicle_clock: VehicleClockEvent,
@@ -979,7 +1052,7 @@ impl MzdCoreEngine {
                 hud_status.hud_type = HUD_TYPE_NONE;
             }
         }
-        let mut vwm_allow = WarningAllowableState::default();
+        let mut vwm_allow = WarningAllowableState::new(power.acc_on);
         if ieloop_equipped == Some(true) {
             vwm_allow.regen_type = Some(2);
         }
@@ -1024,6 +1097,10 @@ impl MzdCoreEngine {
             safety_adas_sim_source_mask: 0,
             safety_tpms_display_raw: 0,
             safety_tpms_display_sim: 0,
+            safety_tpms_lamp_raw: 0,
+            safety_tpms_lamp_sim: 0,
+            safety_tpms_buzzer_raw: 0,
+            safety_tpms_buzzer_sim: 0,
             safety_scbs_on_off: None,
             safety_ica_type: None,
             vehicle_clock: VehicleClockEvent::default(),
@@ -1519,23 +1596,52 @@ impl MzdCoreEngine {
         self.safety_adas.adas_fault_flags = faults;
 
         if (self.safety_adas.valid_mask & SAFETY_VALID_TPMS) != 0 {
-            let raw_tpms = self.safety_tpms_display_raw;
+            let allow_tpms = self.vwm_allow.allows_tpms_0120();
+            let raw_disp = self.safety_tpms_display_raw;
+            let raw_lamp = self.safety_tpms_lamp_raw;
+            let raw_buzz = self.safety_tpms_buzzer_raw;
             self.vwm_debounce.safety_tpms_display.update(
-                raw_tpms != 0,
-                raw_tpms,
-                self.vwm_allow.allows_tpms_0120(),
+                raw_disp != 0,
+                raw_disp,
+                allow_tpms,
                 WARNING_SET_DEBOUNCE_DEFAULT_MS,
                 WARNING_RESET_DEBOUNCE_DEFAULT_MS,
                 now_ms,
             );
-            self.safety_adas.tpms_display =
-                if (self.safety_adas_sim_source_mask & SAFETY_VALID_TPMS) != 0 {
-                    self.safety_tpms_display_sim
-                } else {
-                    self.vwm_debounce
-                        .safety_tpms_display
-                        .effective_value(raw_tpms != 0, raw_tpms)
-                };
+            self.vwm_debounce.safety_tpms_lamp.update(
+                raw_lamp != 0,
+                raw_lamp,
+                allow_tpms,
+                WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+                now_ms,
+            );
+            self.vwm_debounce.safety_tpms_buzzer.update(
+                raw_buzz != 0,
+                raw_buzz,
+                allow_tpms,
+                WARNING_SET_DEBOUNCE_DEFAULT_MS,
+                WARNING_RESET_DEBOUNCE_DEFAULT_MS,
+                now_ms,
+            );
+            if (self.safety_adas_sim_source_mask & SAFETY_VALID_TPMS) != 0 {
+                self.safety_adas.tpms_display = self.safety_tpms_display_sim;
+                self.safety_adas.tpms_lamp = self.safety_tpms_lamp_sim;
+                self.safety_adas.tpms_buzzer = self.safety_tpms_buzzer_sim;
+            } else {
+                self.safety_adas.tpms_display = self
+                    .vwm_debounce
+                    .safety_tpms_display
+                    .effective_value(raw_disp != 0, raw_disp);
+                self.safety_adas.tpms_lamp = self
+                    .vwm_debounce
+                    .safety_tpms_lamp
+                    .effective_value(raw_lamp != 0, raw_lamp);
+                self.safety_adas.tpms_buzzer = self
+                    .vwm_debounce
+                    .safety_tpms_buzzer
+                    .effective_value(raw_buzz != 0, raw_buzz);
+            }
         }
     }
 
@@ -3180,7 +3286,7 @@ impl MzdCoreEngine {
                 HwBusEvent::IgnitionChanged(_)
                     | HwBusEvent::IgnitionCtrlRaw(_)
                     | HwBusEvent::IgnitionTimer5SecRaw(_)
-                    | HwBusEvent::AccChanged(false)
+                    | HwBusEvent::AccChanged(_)
             )
         });
         if !batch_has_ign_change && self.vwm_allow.poll_timers(now_ms) {
@@ -3253,6 +3359,7 @@ impl MzdCoreEngine {
                         need_lifecycle = true;
                         self.evaluate_drm_failover(now_ms, &mut out);
                     }
+                    self.vwm_allow.on_acc_changed(self.power.acc_on, now_ms);
                     self.vwm_allow.on_ignition_state(*ign);
                     self.recompute_all_warning_gates(now_ms, &mut out);
                 }
@@ -3764,6 +3871,8 @@ impl MzdCoreEngine {
                         }
                         if (delta.valid_mask & SAFETY_VALID_TPMS) != 0 {
                             self.safety_tpms_display_raw = delta.tpms_display;
+                            self.safety_tpms_lamp_raw = delta.tpms_lamp;
+                            self.safety_tpms_buzzer_raw = delta.tpms_buzzer;
                         }
                         self.safety_adas.merge_from(delta);
                         self.recompute_safety_adas_gated(now_ms);
@@ -4186,8 +4295,7 @@ impl MzdCoreEngine {
         self.sync_camera_power(now_ms, out);
         out.hal_events.push(self.power.to_hal_event(now_ms));
         self.evaluate_drm_failover(now_ms, out);
-        if !self.power.acc_on {
-            self.vwm_allow.on_ignition_state(IgnitionState::Off);
+        if self.vwm_allow.on_acc_changed(self.power.acc_on, now_ms) {
             self.recompute_all_warning_gates(now_ms, out);
         }
     }
@@ -5625,6 +5733,9 @@ impl MzdCoreEngine {
                 out.hal_events.push(self.power.to_hal_event(now_ms));
                 out.hal_events.push(self.lifecycle_event(now_ms));
                 self.evaluate_drm_failover(now_ms, out);
+                self.vwm_allow.on_ignition_state(ignition);
+                self.vwm_allow.on_acc_changed(self.power.acc_on, now_ms);
+                self.recompute_all_warning_gates(now_ms, out);
             }
             SimInject::DoorUnlockWake => {
                 let acts = self.power.on_door_unlock(now_ms);
@@ -5835,6 +5946,10 @@ impl MzdCoreEngine {
                     self.safety_adas_sim_source_mask = 0;
                     self.safety_tpms_display_raw = 0;
                     self.safety_tpms_display_sim = 0;
+                    self.safety_tpms_lamp_raw = 0;
+                    self.safety_tpms_lamp_sim = 0;
+                    self.safety_tpms_buzzer_raw = 0;
+                    self.safety_tpms_buzzer_sim = 0;
                     self.safety_scbs_on_off = None;
                     self.safety_ica_type = None;
                     self.vwm_debounce.clear_safety_adas();
@@ -5857,6 +5972,8 @@ impl MzdCoreEngine {
                     }
                     if (ev.valid_mask & SAFETY_VALID_TPMS) != 0 {
                         self.safety_tpms_display_sim = ev.tpms_display;
+                        self.safety_tpms_lamp_sim = ev.tpms_lamp;
+                        self.safety_tpms_buzzer_sim = ev.tpms_buzzer;
                     }
                     self.safety_adas.merge_from(&ev);
                     self.recompute_safety_adas_gated(now_ms);
@@ -12722,5 +12839,185 @@ mod tests {
             75_100,
         );
         assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+    }
+
+    #[test]
+    fn warning_allowable_recovers_from_brief_gpio106_acc_sag_prewake_and_gates_all_0120_tpms_fields(
+    ) {
+        // 1. Brief GPIO106 crank sag / ACC dip (< 1 s) with ZERO subsequent 0x0118 frame:
+        //    - Falling edge clears active warnings immediately (0 ms) without wiping `ig_raw = 5`.
+        //    - Recovery (`on_gpio106_acc(true)`) re-arms the 5 s fallback AND accepts `0x0167 [01 05]`.
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::IgnitionCtrlRaw(5),
+                HwBusEvent::IgnitionTimer5SecRaw(5),
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0157,
+                    warning_bits_lo: WARN_MIL,
+                    ..VehicleWarningsEvent::default()
+                }),
+                HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                    valid_mask: SAFETY_VALID_TPMS,
+                    tpms_lamp: 1,
+                    tpms_display: 2,
+                    tpms_buzzer: 1,
+                    ..SafetyAdasEvent::default()
+                }),
+            ],
+            1_000,
+        );
+        // Pre-1 s Set debounce: all 3 0x0120 TPMS fields + MIL must be suppressed!
+        let _ = eng.tick(1_999);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+        assert!(!eng.safety_adas.is_tpms_warning());
+        assert_eq!(eng.safety_adas.tpms_lamp, 0);
+        assert_eq!(eng.safety_adas.tpms_display, 0);
+        assert_eq!(eng.safety_adas.tpms_buzzer, 0);
+
+        let _ = eng.tick(2_000);
+        assert!(eng.vehicle_warnings().has_warning(WARN_MIL));
+        assert!(eng.safety_adas.is_tpms_warning());
+        assert_eq!(eng.safety_adas.tpms_lamp, 1);
+        assert_eq!(eng.safety_adas.tpms_display, 2);
+        assert_eq!(eng.safety_adas.tpms_buzzer, 1);
+
+        // Path A: GPIO106 sag (300 ms) -> recovery with ZERO 0x0118 -> 5 s sustained fallback unlocks!
+        let _ = eng.on_gpio106_acc(false, 3_000);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+        assert!(!eng.safety_adas.is_tpms_warning());
+        // Stale 0x0167 while ACC is off must be ignored.
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionTimer5SecRaw(5)], 3_150);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+
+        let _ = eng.on_gpio106_acc(true, 3_300);
+        // Still settling through 3_300 + 4_999 = 8_299 ms.
+        let _ = eng.tick(8_299);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+        assert!(!eng.safety_adas.is_tpms_warning());
+        // Exact 5,000 ms (8_300 ms) unlocks allowable -> 1,000 ms Set debounce fires at 9_300 ms!
+        let _ = eng.tick(8_300);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+        let _ = eng.tick(9_300);
+        assert!(eng.vehicle_warnings().has_warning(WARN_MIL));
+        assert!(eng.safety_adas.is_tpms_warning());
+        assert_eq!(eng.safety_adas.tpms_lamp, 1);
+        assert_eq!(eng.safety_adas.tpms_display, 2);
+        assert_eq!(eng.safety_adas.tpms_buzzer, 1);
+
+        // Path B: Second GPIO106 sag -> recovery with ZERO 0x0118 -> `0x0167 [01 05]` accepted immediately!
+        let _ = eng.on_gpio106_acc(false, 10_000);
+        assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
+        let _ = eng.on_gpio106_acc(true, 10_300);
+        let _ = eng.on_bus_events(&[HwBusEvent::IgnitionTimer5SecRaw(5)], 10_400);
+        let _ = eng.tick(11_400);
+        assert!(eng.vehicle_warnings().has_warning(WARN_MIL));
+        assert!(eng.safety_adas.is_tpms_warning());
+
+        // 2. 0x0120 TPMS (`tpms_lamp`, `tpms_display`, `tpms_buzzer`): HEV (`fuel_type = 5`)
+        //    clears all 3 immediately (0 ms), transient < 1 s glitches are absorbed, and SimInject
+        //    bypasses all 3 instantaneously (0 ms)!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::EcoUpdate(crate::bus::EcoBusDelta {
+                fuel_type_primary: Some(5),
+                ..crate::bus::EcoBusDelta::default()
+            })],
+            12_000,
+        );
+        assert!(!eng.safety_adas.is_tpms_warning());
+        assert_eq!(eng.safety_adas.tpms_lamp, 0);
+        assert_eq!(eng.safety_adas.tpms_display, 0);
+        assert_eq!(eng.safety_adas.tpms_buzzer, 0);
+
+        // Switch back to Gasoline (`fuel_type = 1`) and verify transient 500 ms glitch is absorbed.
+        let _ = eng.on_bus_events(
+            &[
+                HwBusEvent::EcoUpdate(crate::bus::EcoBusDelta {
+                    fuel_type_primary: Some(1),
+                    ..crate::bus::EcoBusDelta::default()
+                }),
+                HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                    valid_mask: SAFETY_VALID_TPMS,
+                    tpms_lamp: 1,
+                    tpms_display: 0,
+                    tpms_buzzer: 1,
+                    ..SafetyAdasEvent::default()
+                }),
+            ],
+            13_000,
+        );
+        let _ = eng.tick(13_500);
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_TPMS,
+                tpms_lamp: 0,
+                tpms_display: 0,
+                tpms_buzzer: 0,
+                ..SafetyAdasEvent::default()
+            })],
+            13_500,
+        );
+        let _ = eng.tick(15_000);
+        assert!(!eng.safety_adas.is_tpms_warning());
+
+        // SimInject::SafetyAndAdas sets all 3 0x0120 TPMS fields instantaneously even with ACC off!
+        let _ = eng.on_gpio106_acc(false, 16_000);
+        let (_, sim_tpms) = eng.handle_command(
+            HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_TPMS,
+                tpms_lamp: 1,
+                tpms_display: 2,
+                tpms_buzzer: 1,
+                ..SafetyAdasEvent::default()
+            })),
+            16_010,
+        );
+        assert!(sim_tpms.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::SafetyAndAdas(s)
+                if s.is_tpms_warning() && s.tpms_lamp == 1 && s.tpms_display == 2 && s.tpms_buzzer == 1
+        )));
+
+        // 3. Stealth Pre-Wake (`init_acc_on = false`): stays strictly fail-closed even if `0x0118=5`
+        //    and `0x0167=5` arrive before `GPIO106` rises, then unlocks cleanly once ACC rises!
+        let mut prewake_cfg = EngineConfig::default();
+        prewake_cfg.power.init_acc_on = false;
+        prewake_cfg.power.prewake_enabled = true;
+        let mut pw = MzdCoreEngine::new(prewake_cfg, Arc::new(DualSourceReverse::new()));
+        let _ = pw.on_bus_events(
+            &[
+                HwBusEvent::IgnitionCtrlRaw(5),
+                HwBusEvent::IgnitionTimer5SecRaw(5),
+                HwBusEvent::VehicleWarningsUpdate(VehicleWarningsEvent {
+                    valid_mask: WARN_SRC_0157,
+                    warning_bits_lo: WARN_MIL,
+                    ..VehicleWarningsEvent::default()
+                }),
+                HwBusEvent::SafetyAdasUpdate(SafetyAdasEvent {
+                    valid_mask: SAFETY_VALID_TPMS,
+                    tpms_lamp: 1,
+                    tpms_display: 1,
+                    tpms_buzzer: 1,
+                    ..SafetyAdasEvent::default()
+                }),
+            ],
+            100,
+        );
+        let _ = pw.tick(20_000);
+        assert_eq!(pw.vehicle_warnings().active_warning_bits(), 0);
+        assert!(!pw.safety_adas.is_tpms_warning());
+
+        let _ = pw.on_gpio106_acc(true, 21_000);
+        let _ = pw.tick(26_000); // 5 s sustained fallback unlocks allowable
+        assert_eq!(pw.vehicle_warnings().active_warning_bits(), 0);
+        let _ = pw.tick(27_000); // +1 s Set debounce emits both MIL & 0x0120 TPMS!
+        assert!(pw.vehicle_warnings().has_warning(WARN_MIL));
+        assert!(pw.safety_adas.is_tpms_warning());
     }
 }
