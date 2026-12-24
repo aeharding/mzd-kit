@@ -1698,16 +1698,16 @@ impl MzdCoreEngine {
             let raw_washer = self.body_washer_fluid_raw;
             let raw_brake = self.body_brake_fluid_raw;
             self.vwm_debounce.body_washer_fluid.update(
-                raw_washer != 0,
-                raw_washer,
+                raw_washer == 1,
+                1,
                 self.vwm_allow.allows_washer_fluid_warn(),
                 WARNING_SET_DEBOUNCE_DEFAULT_MS,
                 WARNING_RESET_DEBOUNCE_DEFAULT_MS,
                 now_ms,
             );
             self.vwm_debounce.body_brake_fluid.update(
-                raw_brake != 0,
-                raw_brake,
+                raw_brake == 1,
+                1,
                 self.vwm_allow.allowable_ig_on_5s,
                 WARNING_SET_DEBOUNCE_DEFAULT_MS,
                 WARNING_RESET_DEBOUNCE_DEFAULT_MS,
@@ -1720,11 +1720,11 @@ impl MzdCoreEngine {
                 self.body_lighting_wipers.washer_fluid_level = self
                     .vwm_debounce
                     .body_washer_fluid
-                    .effective_value(raw_washer != 0, raw_washer);
+                    .effective_value(raw_washer == 1, 1);
                 self.body_lighting_wipers.brake_fluid_level = self
                     .vwm_debounce
                     .body_brake_fluid
-                    .effective_value(raw_brake != 0, raw_brake);
+                    .effective_value(raw_brake == 1, 1);
             }
         }
         if (self.body_lighting_wipers.valid_mask & BODY_VALID_FBCM) != 0 {
@@ -13128,5 +13128,59 @@ mod tests {
             0,
             "EmitShutdown must clear stale ig_raw so cancelled quiesce stays fail-closed"
         );
+
+        // 5. Defense-in-depth on `0x0101` fluid signals: raw `2` (unused/not-equipped) MUST NOT
+        //    raise low-fluid warnings, and an active `1 -> 2` transition MUST arm the 1 s Reset
+        //    debounce and clear cleanly.
+        let mut fluid_eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let _ = fluid_eng.on_bus_events(
+            &[
+                HwBusEvent::IgnitionCtrlRaw(4),
+                HwBusEvent::IgnitionTimer5SecRaw(4),
+                HwBusEvent::WasherLevelEquipped(true),
+                HwBusEvent::BodyLightingWipersUpdate(BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_LIGHTS_WIPERS,
+                    washer_fluid_level: 2,
+                    brake_fluid_level: 2,
+                    ..BodyLightingWipersEvent::default()
+                }),
+            ],
+            1_000,
+        );
+        let _ = fluid_eng.tick(3_000);
+        assert_eq!(fluid_eng.body_lighting_wipers.washer_fluid_level, 0);
+        assert_eq!(fluid_eng.body_lighting_wipers.brake_fluid_level, 0);
+        let _ = fluid_eng.on_bus_events(
+            &[HwBusEvent::BodyLightingWipersUpdate(
+                BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_LIGHTS_WIPERS,
+                    washer_fluid_level: 1,
+                    brake_fluid_level: 1,
+                    ..BodyLightingWipersEvent::default()
+                },
+            )],
+            3_100,
+        );
+        let _ = fluid_eng.tick(4_100);
+        assert_eq!(fluid_eng.body_lighting_wipers.washer_fluid_level, 1);
+        assert_eq!(fluid_eng.body_lighting_wipers.brake_fluid_level, 1);
+        let _ = fluid_eng.on_bus_events(
+            &[HwBusEvent::BodyLightingWipersUpdate(
+                BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_LIGHTS_WIPERS,
+                    washer_fluid_level: 2,
+                    brake_fluid_level: 2,
+                    ..BodyLightingWipersEvent::default()
+                },
+            )],
+            4_200,
+        );
+        let _ = fluid_eng.tick(5_100); // 900 ms < 1,000 ms Reset debounce: still latched
+        assert_eq!(fluid_eng.body_lighting_wipers.washer_fluid_level, 1);
+        assert_eq!(fluid_eng.body_lighting_wipers.brake_fluid_level, 1);
+        let _ = fluid_eng.tick(5_200); // 1,000 ms Reset debounce expires -> both clear!
+        assert_eq!(fluid_eng.body_lighting_wipers.washer_fluid_level, 0);
+        assert_eq!(fluid_eng.body_lighting_wipers.brake_fluid_level, 0);
     }
 }

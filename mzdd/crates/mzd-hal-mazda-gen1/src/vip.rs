@@ -2549,16 +2549,10 @@ pub fn decode_wiper_lights_turn_status(payload: &[u8]) -> Option<BodyLightingWip
         rls_headlight_req: payload[10],
         front_wiper_state: payload[12],
         rls_wiper_req: payload[13],
-        washer_fluid_level: if matches!(payload[11], 1 | 2) {
-            payload[11]
-        } else {
-            0
-        },
-        brake_fluid_level: if matches!(payload[14], 1 | 2) {
-            payload[14]
-        } else {
-            0
-        },
+        // On 0x0101 fluid-level signals (`0=Normal`, `1=Low`, `2=Unused/Not-Equipped`, `3=SNA`),
+        // only `== 1` asserts an active low-fluid warning.
+        washer_fluid_level: u8::from(payload[11] == 1),
+        brake_fluid_level: u8::from(payload[14] == 1),
         ..BodyLightingWipersEvent::default()
     })
 }
@@ -10343,7 +10337,7 @@ mod tests {
         .unwrap();
         assert_eq!(wiper_sna.washer_fluid_level, 0);
         assert_eq!(wiper_sna.brake_fluid_level, 0);
-        for oor in [3u8, 4, 0xfe] {
+        for oor in [2u8, 3, 4, 0xfe] {
             let wiper_oor = decode_wiper_lights_turn_status(&[
                 0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, oor, 0, 0, oor,
             ])
@@ -10351,14 +10345,11 @@ mod tests {
             assert_eq!(wiper_oor.washer_fluid_level, 0);
             assert_eq!(wiper_oor.brake_fluid_level, 0);
         }
-        for ok in [1u8, 2] {
-            let wiper_ok = decode_wiper_lights_turn_status(&[
-                0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ok, 0, 0, ok,
-            ])
-            .unwrap();
-            assert_eq!(wiper_ok.washer_fluid_level, ok);
-            assert_eq!(wiper_ok.brake_fluid_level, ok);
-        }
+        let wiper_low =
+            decode_wiper_lights_turn_status(&[0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1])
+                .unwrap();
+        assert_eq!(wiper_low.washer_fluid_level, 1);
+        assert_eq!(wiper_low.brake_fluid_level, 1);
 
         let (_, tpms_sna) = decode_tpms_lamp_control(&[0x01, 0xff, 0xff, 0xff, 0, 0, 0]).unwrap();
         assert!(!tpms_sna.is_tpms_warning());
