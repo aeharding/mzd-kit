@@ -786,9 +786,11 @@ if [ "$MZD_WIFI_AUTO_CHANNEL" != "1" ]; then
         && mv -f /run/mzd-init/wifi-auto-channel.tmp /run/mzd-init/wifi-auto-channel 2>/dev/null || true
 fi
 
-# Cold Direct-IBC GPIO safety net: fix DI_ACC_SENSE (gpio106) direction=in and immediate
-# DO_WDI (gpio84) pulse at T=0. Background kicker spawns right AFTER Path A `switch_root`
-# dispatch so no orphaned child holds initramfs fds across `exec switch_root` (P0-1).
+# Cold Direct-IBC GPIO safety net: fix DI_ACC_SENSE (gpio106) direction=in, release MFi reset
+# (gpio16), emit immediate DO_WDI (gpio84) pulse, and run strap-aware GNSS GPIO init
+# (gpio115/gpio135 -> gpio83/gpio161 for Legacy Teseo II vs WCP u-blox NEO-M8L) at T=0.
+# Background WDI kicker spawns right AFTER Path A `switch_root` dispatch so no orphaned child
+# holds initramfs fds across `exec switch_root` (P0-1).
 init_cold_gpio_safety /sys/class/gpio 500
 
 # Initial POSIX TZ (cmdline -> UTC0; updated from boot1/vault/Live-USB if persisted, NEVER hardcoded CST6CDT)

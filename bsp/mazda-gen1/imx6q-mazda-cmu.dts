@@ -198,9 +198,9 @@
 		fsl,pins = <
 			/* CSI0_DAT14 = GPIO6_IO00 = GPIO 160 (DO_LVDS_MS, held LOW) */
 			MX6QDL_PAD_CSI0_DAT14__GPIO6_IO00	0x40000060
-			/* EIM_D19 = GPIO3_IO19 = GPIO 83 (DO_GPS_WAKEUP, held HIGH for ST Teseo II STA8088) */
+			/* EIM_D19 = GPIO3_IO19 = GPIO 83 (DO_GPS_WAKEUP: Legacy Teseo II Power / WCP u-blox NEO-M8L Reset; driven at T=0 by /init after strap detect) */
 			MX6QDL_PAD_EIM_D19__GPIO3_IO19		0x40000050
-			/* CSI0_DAT15 = GPIO6_IO01 = GPIO 161 (DO_GPS_RESET, held LOW to release STA8088 reset) */
+			/* CSI0_DAT15 = GPIO6_IO01 = GPIO 161 (DO_GPS_RESET: Legacy Teseo II Reset / WCP u-blox NEO-M8L Power; driven at T=0 by /init after strap detect) */
 			MX6QDL_PAD_CSI0_DAT15__GPIO6_IO01	0x40000060
 		>;
 	};
@@ -234,33 +234,20 @@
 	};
 };
 
-/* ST Teseo II STA8088 onboard GNSS wakeup (GPIO3_IO19 = GPIO 83, DO_GPS_WAKEUP):
- * Cold 12V IBC boots OUT-LOW (asleep); drive HIGH at kernel boot so GNSS wakes at T=0.2s. */
-&gpio3 {
-	gps-wakeup-hog {
-		gpio-hog;
-		gpios = <19 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "DO_GPS_WAKEUP";
-	};
-};
-
 /* Maxim MAX9259 LVDS serializer MS strap (GPIO6_IO00 = GPIO 160, DO_LVDS_MS): keep LOW.
- * ST Teseo II STA8088 onboard GNSS reset (GPIO6_IO01 = GPIO 161, DO_GPS_RESET):
- * Cold 12V IBC boots OUT-HIGH (held in reset); drive LOW at kernel boot. */
+ * Onboard GNSS power/reset lines (GPIO3_IO19 = gpio-83 & GPIO6_IO01 = gpio-161) are deliberately
+ * NOT static DTS gpio-hogs: Legacy ST Teseo II (tp1056=0 & tp1029=0) and WCP u-blox NEO-M8L
+ * (tp1056=1 | tp1029=1) swap their power/reset roles, and static hogs would claim them exclusively
+ * (-EBUSY to sysfs) while holding WCP NEO-M8L powered OFF and asserted in RESET. IBC 1.68.21 leaves
+ * board straps DI_TP1056 (DI0_PIN3 = GPIO4_IO19 = gpio-115, mux 0x15 / pad 0x3060) and DI_TP1029
+ * (DISP0_DAT13 = GPIO5_IO07 = gpio-135, mux 0x15 / pad 0x3060) muxed as ALT5 GPIO inputs; /init
+ * (`init_gnss_board_gpio`) reads both straps at T=0 and drives gpio-83 / gpio-161 accordingly. */
 &gpio6 {
 	lvds-ms-hog {
 		gpio-hog;
 		gpios = <0 GPIO_ACTIVE_HIGH>;
 		output-low;
 		line-name = "DO_LVDS_MS";
-	};
-
-	gps-reset-hog {
-		gpio-hog;
-		gpios = <1 GPIO_ACTIVE_HIGH>;
-		output-low;
-		line-name = "DO_GPS_RESET";
 	};
 };
 
@@ -276,7 +263,9 @@
 	status = "okay";
 };
 
-/* UART3 (0x021ec000, GIC IRQ 60): ST Teseo II STA8088 onboard GNSS (/dev/ttymxc2, 115200 8N1 NMEA-0183).
+/* UART3 (0x021ec000, GIC IRQ 60): Onboard GNSS — Legacy ST Teseo II STA8088 or WCP u-blox NEO-M8L
+ * (/dev/ttymxc2, 115200 8N1 NMEA-0183; power/reset GPIOs 83 & 161 driven at T=0 by /init after
+ * reading board-revision straps gpio-115 & gpio-135).
  * IBC 1.68.21 leaves PAD_EIM_D24/D25 muxed ALT2 (UART3_TX/RX) and UART3_RX_DATA_SELECT_INPUT = 1
  * (EIM_D25_ALT2) identically on Stock and cold Linux 7; omit pinctrl-0 to preserve stock IOMUXC,
  * and delete dmas/dma-names for deterministic 1 Hz PIO RX. */
