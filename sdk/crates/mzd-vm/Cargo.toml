@@ -26,7 +26,7 @@ gui = ["dep:iced"]
 [dependencies]
 ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
 libc.workspace = true
-mzd-protocol = { path = "../mzd-protocol", version = "0.4.2" }
+mzd-protocol = { path = "../mzd-protocol", version = "0.4.3" }
 # Strictly greenfield zero-X11, zero-wgpu HiDPI native desktop UI:
 # Cocoa (macOS), Wayland-only (Linux / COSMIC / WSLg).
 iced = { version = "0.14", default-features = false, features = ["advanced", "tiny-skia", "wayland", "canvas", "image-without-codecs", "crisp", "linux-theme-detection", "thread-pool"], optional = true }

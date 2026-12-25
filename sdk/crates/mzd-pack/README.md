@@ -16,17 +16,17 @@ cargo install --path sdk/crates/mzd-pack
 
 ```bash
 # 1. Pin mzd-kit-base (and any [[layers]] sidecar tarballs) in mzd-kit.lock
-mzd-pack lock --base mzd-kit-base-0.4.2.tar.zst --kit-version 0.4.2 \
+mzd-pack lock --base mzd-kit-base-0.4.3.tar.zst --kit-version 0.4.3 \
   --profile fastboot-emmc-boot1 --out mzd-kit.lock
 # When using [[layers]] (e.g. cprxd v0.4.1+), pass --layer <id>=<PATH> to BOTH `lock` and `pack`:
-# mzd-pack lock --base mzd-kit-base-0.4.2.tar.zst --kit-version 0.4.2 \
+# mzd-pack lock --base mzd-kit-base-0.4.3.tar.zst --kit-version 0.4.3 \
 #   --layer cprxd=cprxd-layer-0.4.1.tar.zst --out mzd-kit.lock
 # (Prebuilt `cprxd-sim-macos-arm64` and `cprxd-sim-linux-x86_64` host binaries are also published on
 # aeharding/cprxd Releases for instant local `--sim` Wireless CarPlay testing alongside `mzd-vm`.)
 
 # 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB / Two-Stage Install folder (< 1 s)
 mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock \
-  --base mzd-kit-base-0.4.2.tar.zst \
+  --base mzd-kit-base-0.4.3.tar.zst \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --format live-usb --out dist/live-usb
 
