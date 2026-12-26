@@ -360,11 +360,14 @@ pub mod linux {
     // is ambiguous, so preserve the current validated period rather than resetting
     // a converged non-default display back to DEFAULT_DISPLAY_PERIOD_US.
     fn recovery_period_us(elapsed_us: u64, period_us: u64) -> u64 {
-        let cycles = (elapsed_us + period_us / 2) / period_us;
+        if period_us == 0 {
+            return DEFAULT_DISPLAY_PERIOD_US;
+        }
+        let cycles = elapsed_us.saturating_add(period_us / 2) / period_us;
         if !(20..=40).contains(&cycles) {
             return period_us;
         }
-        let measured_us = (elapsed_us + cycles / 2) / cycles;
+        let measured_us = elapsed_us.saturating_add(cycles / 2) / cycles;
         if (19_800..=20_250).contains(&measured_us) {
             measured_us
         } else {
@@ -407,7 +410,7 @@ pub mod linux {
         while got < rx.len() {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                stats.timeouts += 1;
+                stats.timeouts = stats.timeouts.saturating_add(1);
                 break;
             }
             // Round up to whole milliseconds (min 1 ms, bounded by max_wait ceiling) for libc::poll().
@@ -428,7 +431,7 @@ pub mod linux {
                 break;
             }
             if rc == 0 {
-                stats.timeouts += 1;
+                stats.timeouts = stats.timeouts.saturating_add(1);
                 break;
             }
             if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
@@ -449,7 +452,7 @@ pub mod linux {
             if n > 0 {
                 got += n as usize;
                 if let Some(batch) = decode_touch_frame(&rx[..got], ts_ms, seq_counter) {
-                    stats.valid += 1;
+                    stats.valid = stats.valid.saturating_add(1);
                     return (Some(batch), poll_calls);
                 }
             } else if n == 0 {
@@ -463,6 +466,7 @@ pub mod linux {
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_micros(200));
                 if nap.is_zero() {
+                    stats.timeouts = stats.timeouts.saturating_add(1);
                     break;
                 }
                 thread::sleep(nap);
@@ -481,7 +485,7 @@ pub mod linux {
         // Every successful read above already attempted a decode. A partial
         // or corrupt reply can also time out while waiting for a valid frame.
         if got > 0 {
-            stats.invalid += 1;
+            stats.invalid = stats.invalid.saturating_add(1);
         }
         (None, poll_calls)
     }
@@ -742,6 +746,7 @@ pub mod linux {
             self.set_rx_enable(false);
             self.set_rx_mux(5);
             let deadline = Instant::now() + timeout;
+            let mut required_high_us = min_high_us;
             let mut high_start: Option<Instant> = None;
             let mut armed = false;
             let mut low_start: Option<Instant> = None;
@@ -763,16 +768,20 @@ pub mod linux {
                                 }
                             }
                             self.last_measured_pulse = Some(ls);
-                            self.stats.sync_hits += 1;
+                            self.stats.sync_hits = self.stats.sync_hits.saturating_add(1);
                             self.missed_windows = 0;
                             self.pulse_anchor = Some(ls);
                             self.next_slot_b = false;
                             self.resync_countdown = RESYNC_COUNTDOWN;
                             return true;
                         }
+                        // Rejecting a short/clipped LOW must re-require the quiet lead-in
+                        // so pulse 2 of a doublet cannot slip through after a clipped pulse 1.
+                        armed = false;
                     }
                     let hs = *high_start.get_or_insert(now);
-                    if !armed && now.saturating_duration_since(hs).as_micros() as u64 >= min_high_us
+                    if !armed
+                        && now.saturating_duration_since(hs).as_micros() as u64 >= required_high_us
                     {
                         armed = true;
                     }
@@ -780,11 +789,15 @@ pub mod linux {
                     high_start = None;
                     if armed {
                         low_start.get_or_insert(now);
+                    } else {
+                        // Entered mid-pulse (pin already LOW before arming): require quiet lead-in
+                        // so pulse 2 (~1.4 ms later) cannot alias pulse 1 on a late normal resync.
+                        required_high_us = required_high_us.max(PULSE1_MIN_HIGH_US);
                     }
                 }
                 thread::sleep(Duration::from_micros(30));
             }
-            self.stats.sync_misses += 1;
+            self.stats.sync_misses = self.stats.sync_misses.saturating_add(1);
             false
         }
 
@@ -1040,7 +1053,7 @@ pub mod linux {
             self.set_rx_enable(false);
             self.set_rx_mux(5);
             if !self.read_rx_pin() {
-                self.stats.bus_busy += 1;
+                self.stats.bus_busy = self.stats.bus_busy.saturating_add(1);
                 return None;
             }
             let tx_start = Instant::now();
@@ -1048,7 +1061,7 @@ pub mod linux {
                 if self.stats.tx_errors == 0 {
                     eprintln!("mzd-lvds: touch poll write failed: {e}");
                 }
-                self.stats.tx_errors += 1;
+                self.stats.tx_errors = self.stats.tx_errors.saturating_add(1);
                 return None;
             }
 
