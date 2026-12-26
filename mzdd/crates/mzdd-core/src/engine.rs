@@ -3522,7 +3522,9 @@ impl MzdCoreEngine {
                         if new_hw != prev_hw || cur_mute != prev_mute {
                             out.audio_hw = Some(new_hw);
                         }
-                        if !outcome.in_boot_burst && !self.audio.tau_gate.in_post_acc_settle(now_ms)
+                        if !st.volume_feedback_only
+                            && !outcome.in_boot_burst
+                            && !self.audio.tau_gate.in_post_acc_settle(now_ms)
                         {
                             self.sync_prompt_volumes_to_bus(now_ms, &mut out);
                         }
