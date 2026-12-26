@@ -13,8 +13,8 @@ use mzd_protocol::{
 ///
 /// Verified against 411/411 real-car Bose frames across Drives 7/8/9a & Wave 18A:
 /// bits 5/6/7 (`bthf_vol_active`, `ringtone_vol_active`, `navi_vol_active`) are 1-byte
-/// boolean active-group flags (`0 = inactive`, `1 = active`), while bit 11 (`volume`)
-/// carries the single shared `0..=63` volume of whichever group is active
+/// boolean active-group flags (`0 = inactive`, `1 = active`), while `volume`
+/// carries the single shared `0..=63` level of whichever group is active
 /// (`Nav > Call > Voice > Media`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AmpStatus2Snapshot {
@@ -25,6 +25,9 @@ pub struct AmpStatus2Snapshot {
     pub ringtone_vol_active: Option<bool>,
     pub navi_vol_active: Option<bool>,
     pub volume: Option<u8>,
+    /// External amp level observation only. It cannot acknowledge a route,
+    /// drive a standard mixer, or trigger a prompt volume writeback.
+    pub volume_feedback_only: bool,
     /// Raw wire payload byte length (`0..=16`) captured for flight-recorder observability.
     pub raw_len: u8,
     /// Raw wire payload bytes (`raw_payload[..raw_len]`) from the board HAL frame.

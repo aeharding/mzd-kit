@@ -623,6 +623,7 @@ impl AmpStatus2 {
             ringtone_vol_active: self.ringtone_vol_active,
             navi_vol_active: self.navi_vol_active,
             volume: self.volume,
+            volume_feedback_only: false,
             raw_len: 0,
             raw_payload: [0u8; 16],
         }
@@ -3532,6 +3533,7 @@ impl VipSpiFramer {
 #[derive(Debug)]
 pub struct VipLinkState {
     pub tx_queue: VecDeque<VipMessage>,
+    slot10_amp_volume: bool,
     pressed_buttons: Vec<CarKey>,
     atod_cal: AtodCalibration,
     door_rule: Option<DoorUnlockRule>,
@@ -3554,6 +3556,7 @@ impl VipLinkState {
     pub fn new() -> Self {
         Self {
             tx_queue: VecDeque::with_capacity(32),
+            slot10_amp_volume: false,
             pressed_buttons: Vec::with_capacity(8),
             atod_cal: AtodCalibration::default(),
             door_rule: None,
@@ -3563,6 +3566,32 @@ impl VipLinkState {
             last_0134_hud_type: None,
             unmapped_switch_logged_mask: 0,
         }
+    }
+
+    /// Opt in at startup for a known 11-PID Bose amp. A 12-PID amp can
+    /// send the same mask as a partial update with a different slot 10.
+    pub fn enable_slot10_amp_volume(&mut self) {
+        self.slot10_amp_volume = true;
+    }
+
+    fn amp_status2_snapshot(&mut self, payload: &[u8]) -> Option<AmpStatus2Snapshot> {
+        let mut snap = AmpStatus2::decode(payload)?.to_snapshot().with_raw(payload);
+        if self.slot10_amp_volume {
+            let (mask, _) = parse_continuation_pid_mask(payload)?;
+            if mask & (1 << 11) != 0 {
+                // Even a sparse slot 11 report contradicts the selected layout.
+                self.slot10_amp_volume = false;
+                eprintln!("mzd-vip: amp slot 11 present, disabling slot 10 volume feedback");
+            } else if mask == 0x07ff && payload.len() == 13 {
+                // 2018 Mazda6 Bose: ten flags followed by the active group level.
+                // Never assign a level to a stale stream when flags are SNA.
+                if payload[2..12].iter().all(|&b| b <= 1) && payload[12] <= AMP_MAX_VOLUME {
+                    snap.volume = Some(payload[12]);
+                    snap.volume_feedback_only = true;
+                }
+            }
+        }
+        Some(snap)
     }
 
     /// Bitmask of unrecognized/fault VIP switch MsgIDs (`0x008b..=0x00bb`) already logged
@@ -4283,8 +4312,7 @@ impl VipLinkState {
                 }
             }
             MSG_AMP_STATUS_2 => {
-                if let Some(st) = AmpStatus2::decode(p) {
-                    let snap = st.to_snapshot().with_raw(p);
+                if let Some(snap) = self.amp_status2_snapshot(p) {
                     if snap.has_any_field() {
                         out.push(HwBusEvent::AmpStatus2(snap));
                     }

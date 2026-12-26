@@ -979,6 +979,24 @@ fn main() {
     let mut drm_failover = DrmFailoverController::new(Arc::clone(&lvds_wake_gen), cam_shm_path);
     let mut boot_prompt = BootPromptHost::default();
 
+    // The first amp level can arrive before trim discovery. Use the configured
+    // Bose setting at startup, then honor the controller's live trim.
+    match std::env::var("MZD_AMP_VOLUME_SLOT") {
+        Ok(raw) => match raw.trim() {
+            "" | "11" => {}
+            "10" if live_usb && cli.bose_amp => {
+                vip_link.enable_slot10_amp_volume();
+                eprintln!("mzdd: Live USB Try enabled Bose slot 10 volume feedback");
+            }
+            "10" => eprintln!("mzdd: ignoring MZD_AMP_VOLUME_SLOT=10 outside Bose Live USB Try"),
+            _ => eprintln!("mzdd: invalid MZD_AMP_VOLUME_SLOT, using slot 11"),
+        },
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("mzdd: invalid MZD_AMP_VOLUME_SLOT, using slot 11");
+        }
+    }
+
     // Elevate the main epoll/poll reactor thread after spawning background workers so 100 Hz
     // LVDS touch & Commander frames never stall behind CPU0 background tasks while low-priority
     // threads (`mzd-rds`, `mzd-gnss`, `mzd-usb-probe`, `mzd-bt`) remain at nice 0.

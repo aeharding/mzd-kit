@@ -321,7 +321,8 @@ impl TauRouteGate {
     /// volume frame (`volume > 0 && event_mute != Some(true)`).
     /// Returns `true` iff `route_confirmed` just transitioned `false -> true`.
     pub fn on_amp_status2_ack(&mut self, st: AmpStatus2Snapshot) -> bool {
-        if self.source_select_sent
+        if !st.volume_feedback_only
+            && self.source_select_sent
             && !self.route_confirmed
             && st.volume.is_some_and(|v| v > 0)
             && st.event_mute != Some(true)
@@ -1565,7 +1566,15 @@ impl AudioController {
         if let Some(a) = st.navi_vol_active {
             self.amp_navi_vol_active = a;
         }
-        if !st.has_audio_state() {
+        let effective_volume = st
+            .volume
+            .filter(|_| !st.volume_feedback_only || self.bose_amp);
+        let has_effective_audio_state = st.sw_mute.is_some()
+            || st.bthf_vol_active.is_some()
+            || st.ringtone_vol_active.is_some()
+            || st.navi_vol_active.is_some()
+            || effective_volume.is_some();
+        if !has_effective_audio_state {
             return None;
         }
 
@@ -1585,7 +1594,7 @@ impl AudioController {
                 self.bose_soft_mute_pending = false;
             }
         }
-        if let Some(v) = st.volume {
+        if let Some(v) = effective_volume {
             // Never let a booting placeholder `0x019b` (`vol == 0`) during boot burst / post-ACC
             // settle clobber a prompt volume already hydrated from VIP VolMgr (`0x0245`).
             if !(stream != AudioStream::Media && v == 0 && in_boot_burst && self.vol_mgr_hydrated) {
