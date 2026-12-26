@@ -136,14 +136,20 @@ pub const MBR_SIG_OFFSET: usize = 510;
 pub const MBR_SIGNATURE: [u8; 2] = [0x55, 0xAA];
 
 /// Verified read-only SHA-256 of 64 KiB `0xFF`-padded `mtd0` (`bootstrap`, IBS `1.68.10`).
-/// Verified bit-identical across NA `74.00.324A` and 4A ADR `74.00.333A`.
+/// Verified bit-identical across NA `74.00.324A`, 4A ADR `74.00.333A`, EU `74.00.324A`, and EU `70.00.367A`.
 pub const ALLOWLIST_MTD0_IBS_1_68_10_SHA256: &str =
     "0357368a245908440cdb509d4500bfaac4d3557a7df401ed35b0fbbe4a44304e";
 
 /// Verified read-only SHA-256 of 128 KiB `0xFF`-padded `mtd2`/`mtd3` (`ibc1`/`ibc2`, IBC `1.68.21`).
-/// Verified bit-identical across NA `74.00.324A` and 4A ADR `74.00.333A`.
+/// Verified bit-identical across NA `74.00.324A`, 4A ADR `74.00.333A`, and EU `74.00.324A`.
 pub const ALLOWLIST_MTD2_IBC_1_68_21_SHA256: &str =
     "ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc";
+
+/// Verified read-only SHA-256 of 128 KiB `0xFF`-padded `mtd2`/`mtd3` (`ibc1`/`ibc2`, IBC `1.68.17`).
+/// Verified from Stock EU `70.00.367A` (instruction-identical FlashFX reader, TOOB parser, ATAGS
+/// builder, and `0x10008000` Linux jump to IBC `1.68.21`).
+pub const ALLOWLIST_MTD2_IBC_1_68_17_SHA256: &str =
+    "9e0e81da300587ea151f7e445d6bc7f3b582bd8179fbe545c1fcfa44f9b61c22";
 
 /// SPI-NOR partition identifier used solely for read-only preflight allowlist checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,13 +161,15 @@ pub enum BootloaderPartition {
 
 /// Check whether a read-only SPI-NOR SHA-256 digest matches the verified multi-region allowlist.
 pub fn is_allowlisted_bootloader_sha256(part: BootloaderPartition, sha256_hex: &str) -> bool {
-    let expected = match part {
-        BootloaderPartition::Mtd0Bootstrap => ALLOWLIST_MTD0_IBS_1_68_10_SHA256,
-        BootloaderPartition::Mtd2Ibc1 | BootloaderPartition::Mtd3Ibc2 => {
-            ALLOWLIST_MTD2_IBC_1_68_21_SHA256
+    match part {
+        BootloaderPartition::Mtd0Bootstrap => {
+            sha256_hex.eq_ignore_ascii_case(ALLOWLIST_MTD0_IBS_1_68_10_SHA256)
         }
-    };
-    sha256_hex.eq_ignore_ascii_case(expected)
+        BootloaderPartition::Mtd2Ibc1 | BootloaderPartition::Mtd3Ibc2 => {
+            sha256_hex.eq_ignore_ascii_case(ALLOWLIST_MTD2_IBC_1_68_21_SHA256)
+                || sha256_hex.eq_ignore_ascii_case(ALLOWLIST_MTD2_IBC_1_68_17_SHA256)
+        }
+    }
 }
 
 /// Regional firmware reference profiles measured from factory units and `.up` packages.
@@ -821,6 +829,14 @@ mod tests {
         assert!(is_allowlisted_bootloader_sha256(
             BootloaderPartition::Mtd3Ibc2,
             "ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc"
+        ));
+        assert!(is_allowlisted_bootloader_sha256(
+            BootloaderPartition::Mtd2Ibc1,
+            "9E0E81DA300587EA151F7E445D6BC7F3B582BD8179FBE545C1FCFA44F9B61C22"
+        ));
+        assert!(is_allowlisted_bootloader_sha256(
+            BootloaderPartition::Mtd3Ibc2,
+            "9e0e81da300587ea151f7e445d6bc7f3b582bd8179fbe545c1fcfa44f9b61c22"
         ));
         assert!(!is_allowlisted_bootloader_sha256(
             BootloaderPartition::Mtd0Bootstrap,
