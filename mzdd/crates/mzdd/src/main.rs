@@ -981,14 +981,20 @@ fn main() {
 
     // The first amp level can arrive before trim discovery. Use the configured
     // Bose setting at startup, then honor the controller's live trim.
-    match std::env::var("MZD_AMP_VOLUME_SLOT").as_deref() {
-        Ok("10") if live_usb && cli.bose_amp => {
-            vip_link.enable_slot10_amp_volume();
-            eprintln!("mzdd: Live USB Try enabled Bose slot 10 volume feedback");
+    match std::env::var("MZD_AMP_VOLUME_SLOT") {
+        Ok(raw) => match raw.trim() {
+            "" | "11" => {}
+            "10" if live_usb && cli.bose_amp => {
+                vip_link.enable_slot10_amp_volume();
+                eprintln!("mzdd: Live USB Try enabled Bose slot 10 volume feedback");
+            }
+            "10" => eprintln!("mzdd: ignoring MZD_AMP_VOLUME_SLOT=10 outside Bose Live USB Try"),
+            _ => eprintln!("mzdd: invalid MZD_AMP_VOLUME_SLOT, using slot 11"),
+        },
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("mzdd: invalid MZD_AMP_VOLUME_SLOT, using slot 11");
         }
-        Ok("10") => eprintln!("mzdd: ignoring MZD_AMP_VOLUME_SLOT=10 outside Bose Live USB Try"),
-        Ok("11") | Err(std::env::VarError::NotPresent) => {}
-        _ => eprintln!("mzdd: invalid MZD_AMP_VOLUME_SLOT, using slot 11"),
     }
 
     // Elevate the main epoll/poll reactor thread after spawning background workers so 100 Hz
