@@ -2131,7 +2131,15 @@ fn scenario_acc_off_shutdown_request_powerdown_ready_and_reverse_power_inhibit(
 
 fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
     let ctx = b.name();
-    let (mut hal, _, _) = connect_hal(b.run_dir());
+    let (mut hal, hello, _) = connect_hal(b.run_dir());
+    // The real trace backend has no active tuner. Only the simulator can
+    // acknowledge and report a channel without actual TAU readback.
+    let supported = hello.has_tuner;
+    let valid_status = if supported {
+        AckStatus::Ok
+    } else {
+        AckStatus::DisabledByPolicy
+    };
 
     send_cmd_expect(
         &mut hal,
@@ -2140,25 +2148,27 @@ fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
             band: RadioBand::Fm,
             freq_khz: 97_500,
         },
-        AckStatus::Ok,
+        valid_status,
         ctx,
     );
-    let freq = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
-        HalEvent::Tuner {
-            band: RadioBand::Fm,
-            freq_khz,
-            station,
-            ..
-        } => {
-            assert!(
-                station.is_none(),
-                "[{ctx}] direct tune must clear stale RDS"
-            );
-            Some(*freq_khz)
-        }
-        _ => None,
-    });
-    assert_eq!(freq, 97_500, "[{ctx}]");
+    if supported {
+        let freq = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+            HalEvent::Tuner {
+                band: RadioBand::Fm,
+                freq_khz,
+                station,
+                ..
+            } => {
+                assert!(
+                    station.is_none(),
+                    "[{ctx}] direct tune must clear stale RDS"
+                );
+                Some(*freq_khz)
+            }
+            _ => None,
+        });
+        assert_eq!(freq, 97_500, "[{ctx}]");
+    }
 
     // Off-grid NA FM (even 100 kHz) rejected.
     send_cmd_expect(
@@ -2180,7 +2190,7 @@ fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
             band: RadioBand::Am,
             freq_khz: 1_000,
         },
-        AckStatus::Ok,
+        valid_status,
         ctx,
     );
     send_cmd_expect(
@@ -2197,18 +2207,20 @@ fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
         &mut hal,
         5,
         HalCommand::SeekRadio { up: true },
-        AckStatus::Ok,
+        valid_status,
         ctx,
     );
-    let sought = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
-        HalEvent::Tuner {
-            band: RadioBand::Am,
-            freq_khz: 1_010,
-            ..
-        } => Some(1_010u32),
-        _ => None,
-    });
-    assert_eq!(sought, 1_010, "[{ctx}]");
+    if supported {
+        let sought = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+            HalEvent::Tuner {
+                band: RadioBand::Am,
+                freq_khz: 1_010,
+                ..
+            } => Some(1_010u32),
+            _ => None,
+        });
+        assert_eq!(sought, 1_010, "[{ctx}]");
+    }
 }
 
 fn scenario_bluetooth_pairing_coex_override_and_unicast_flight_recorder(

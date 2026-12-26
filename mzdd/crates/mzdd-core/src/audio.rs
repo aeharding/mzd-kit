@@ -18,6 +18,7 @@ pub const MUTE_TYPE_SOFT: u8 = 0x01;
 pub const MUTE_TYPE_EVENT: u8 = 0x02;
 
 pub const AUDIO_SRC_NONE: u8 = 0x00;
+pub const AUDIO_SRC_FM: u8 = 0x03;
 pub const AUDIO_SRC_CMUMEDIA: u8 = 0x10;
 pub const AUDIO_SRC_BTHF: u8 = 0x13;
 pub const AUDIO_SRC_RINGTONE_PROMPT: u8 = 0x18;
@@ -97,11 +98,37 @@ pub enum AmpTrimDecision {
     DeferredPrewakeBoot { first_deferred: bool },
 }
 
-/// Reason why [`TauRouteGate::poll_route_detailed`] emitted `CMUMEDIA` routing commands.
+/// Underlying entertainment input, independent of temporary call/voice/navigation focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MediaInput {
+    #[default]
+    Cmu,
+    Fm,
+}
+
+impl MediaInput {
+    pub(crate) fn source(self) -> u8 {
+        match self {
+            Self::Cmu => AUDIO_SRC_CMUMEDIA,
+            Self::Fm => AUDIO_SRC_FM,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Cmu => Self::Fm,
+            Self::Fm => Self::Cmu,
+        }
+    }
+}
+
+/// Reason why [`TauRouteGate::poll_route_detailed`] emitted routing commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TauRouteReason {
     /// Normal `acc=true` cold boot (`MSG_VBS_READY + LastMode` or `600 ms` fallback).
     ColdBoot,
+    /// Explicit guest request to switch between CMU media and the tuner.
+    MediaChange,
     /// Post-PreWake / Post-Quiesce ACC-ON wake window satisfied (`AmpTrim { bose_amp: true }` +
     /// `100 ms` settle, `0x0195` `Connected` + `100 ms` settle, `1,200 ms` Bose fallback, or
     /// `900 ms` non-Bose settle).
@@ -216,6 +243,9 @@ pub struct TauRouteGate {
     last_sound_select: Option<SoundSelectStatusSnapshot>,
     route_confirmed: bool,
     source_select_sent: bool,
+    // None retains the original boot and post-wake CMU routing policy.
+    media_change: Option<MediaInput>,
+    media_select_ms: Option<u64>,
     first_attempt_started_ms: Option<u64>,
     active_meta: Option<ActiveRouteMeta>,
     pending_tx: VecDeque<ScheduledTauTx>,
@@ -297,6 +327,14 @@ impl TauRouteGate {
     ///   marks `route_confirmed = true` and cancels all future retries (while preserving any
     ///   in-flight `EventMute OFF` step so TAU can never remain event-muted).
     pub fn on_sound_select_status(&mut self, snap: SoundSelectStatusSnapshot) -> (bool, bool) {
+        self.on_sound_select_status_at(snap, 0)
+    }
+
+    pub(crate) fn on_sound_select_status_at(
+        &mut self,
+        snap: SoundSelectStatusSnapshot,
+        now_ms: u64,
+    ) -> (bool, bool) {
         let changed = self.last_sound_select.map_or(true, |prev| {
             prev.active_src != snap.active_src
                 || prev.interrupt_idx != snap.interrupt_idx
@@ -304,17 +342,38 @@ impl TauRouteGate {
         });
         self.last_sound_select = Some(snap);
 
-        let newly_confirmed = if self.source_select_sent
+        let newly_confirmed = self.confirm_source(snap.active_src, now_ms);
+        (changed, newly_confirmed)
+    }
+
+    pub(crate) fn media_input(&self) -> MediaInput {
+        self.media_change.unwrap_or_default()
+    }
+
+    pub(crate) fn changing_input(&self) -> bool {
+        self.media_change.is_some() && self.has_pending_tx()
+    }
+
+    /// During an explicit switch, only a new source reply can confirm the input.
+    /// A cached snapshot, amplifier volume, or source-change ACK is insufficient.
+    pub(crate) fn confirm_source(&mut self, src: u8, now_ms: u64) -> bool {
+        if self.media_change.is_some() && src != self.media_input().source() {
+            self.route_confirmed = false;
+            return false;
+        }
+        if self.source_select_sent
             && !self.route_confirmed
-            && snap.active_src == AUDIO_SRC_CMUMEDIA
+            && src == self.media_input().source()
+            && self
+                .media_change
+                .map_or(true, |_| self.media_select_ms.is_some_and(|t| t < now_ms))
         {
             self.route_confirmed = true;
             self.next_retry_at_ms = None;
             true
         } else {
             false
-        };
-        (changed, newly_confirmed)
+        }
     }
 
     /// Confirm closed-loop routing from a post-`SourceSelect` non-zero `0x019B` (`AmpStatus2`)
@@ -325,6 +384,7 @@ impl TauRouteGate {
             && !self.route_confirmed
             && st.volume.is_some_and(|v| v > 0)
             && st.event_mute != Some(true)
+            && self.media_change.is_none()
         {
             self.route_confirmed = true;
             self.next_retry_at_ms = None;
@@ -340,6 +400,8 @@ impl TauRouteGate {
     /// during Pre-Wake), resets `routed = false` and closed-loop confirmation state so `CMUMEDIA`
     /// is NOT fired at `T_acc + 0 ms`, and arms bounded wait/settle timers until TAU/Bose are awake.
     pub fn on_acc_wake(&mut self, now_ms: u64, bose_expected: bool) {
+        self.media_change = None;
+        self.media_select_ms = None;
         self.routed = false;
         self.routed_at_ms = None;
         self.reroute_at_ms = None;
@@ -367,6 +429,9 @@ impl TauRouteGate {
     /// late-Bose re-route when ACC drops OFF / SafeShutdown begins so an aborted ACC-ON pulse
     /// cannot mutate amp profile or emit stale routing while ACC is OFF.
     pub fn on_acc_off(&mut self) {
+        self.source_select_sent = false;
+        self.media_change = None;
+        self.media_select_ms = None;
         self.reroute_at_ms = None;
         self.pending_tx.clear();
         self.active_meta = None;
@@ -575,7 +640,11 @@ impl TauRouteGate {
         include_last_mode: bool,
         include_status_query: bool,
     ) -> TauRouteEmission {
-        let (off_src, ent_muted, set_last_mode) = self.resolve_route_params();
+        let (off_src, ent_muted, set_last_mode) = match self.media_change {
+            // A source switch must never clear the driver's soft mute or rewrite LastMode.
+            Some(input) => (input.other().source(), false, None),
+            None => self.resolve_route_params(),
+        };
         self.pending_tx.clear();
         if include_status_query {
             // `0x01D5 [0x95, 0x01]` is a VIP-internal read-only snapshot query (zero CAN0 TX).
@@ -592,12 +661,12 @@ impl TauRouteGate {
                 mute_type: MUTE_TYPE_EVENT,
             },
         });
-        // Step 1 (`t + 60 ms`): SourceSelect CMUMEDIA (`0x01B4 [A0,68,10,off_src]`)
+        // Step 1 (`t + 60 ms`): SourceSelect (`0x01B4 [A0,68,on_src,off_src]`)
         let t_src = now_ms.saturating_add(TAU_ROUTE_CMD_SPACING_MS);
         self.pending_tx.push_back(ScheduledTauTx {
             due_ms: t_src,
             cmd: HwBusCommand::TauSourceSelect {
-                new_src: AUDIO_SRC_CMUMEDIA,
+                new_src: self.media_input().source(),
                 old_src: off_src,
             },
         });
@@ -656,16 +725,19 @@ impl TauRouteGate {
                 break;
             }
             let item = self.pending_tx.pop_front().unwrap();
-            if matches!(
-                item.cmd,
-                HwBusCommand::TauSourceSelect {
-                    new_src: AUDIO_SRC_CMUMEDIA,
-                    ..
-                }
-            ) {
+            if matches!(item.cmd, HwBusCommand::TauSourceSelect { .. }) {
                 self.source_select_sent = true;
+                self.media_select_ms = Some(now_ms);
             }
             cmds.push(item.cmd);
+            // Never collapse a delayed explicit source switch and its EventMute OFF
+            // into one batch after a reactor stall.
+            if self.media_change.is_some() {
+                if let Some(next) = self.pending_tx.front_mut() {
+                    next.due_ms = now_ms.saturating_add(TAU_ROUTE_CMD_SPACING_MS);
+                }
+                break;
+            }
         }
         if cmds.is_empty() {
             return None;
@@ -705,6 +777,122 @@ impl TauRouteGate {
             off_src: meta.off_src,
             soft_unmute: meta.soft_unmute,
         })
+    }
+
+    pub(crate) fn cmu_already_selected(&self) -> bool {
+        match self.media_change {
+            // No FM switch has been requested since startup, or the guest
+            // cancelled the initial mute bracket before any mux command.
+            None => true,
+            Some(MediaInput::Fm) => !self.source_select_sent && self.has_pending_tx(),
+            Some(MediaInput::Cmu) => self.route_confirmed && !self.has_pending_tx(),
+        }
+    }
+
+    /// A new request may retry an explicit source whose previous reply was lost.
+    pub(crate) fn retry_unconfirmed_input(&mut self, input: MediaInput, now_ms: u64) {
+        if self.media_change == Some(input)
+            && !self.route_confirmed
+            && !self.has_pending_tx()
+            && self.next_retry_at_ms.is_none()
+        {
+            self.first_attempt_started_ms = Some(now_ms);
+            self.next_retry_idx = 0;
+            self.next_retry_at_ms = Some(now_ms.saturating_add(TAU_ROUTE_CMD_SPACING_MS));
+        }
+    }
+
+    pub(crate) fn fm_confirmation_lost(&self, now_ms: u64) -> bool {
+        self.media_input() == MediaInput::Fm
+            && !self.route_confirmed
+            && !self.has_pending_tx()
+            && self.next_retry_at_ms.is_none()
+            && self
+                .media_select_ms
+                .is_some_and(|sent| now_ms.saturating_sub(sent) >= 1_000)
+    }
+
+    /// Calls and voice prompts replace the underlying mux input. Only a
+    /// subsequent source report after the return command may re-confirm it.
+    fn track_prompt_switch(&mut self, commands: &[HwBusCommand], now_ms: u64) {
+        if let Some(input) = self.media_change {
+            for command in commands {
+                if let HwBusCommand::TauSourceSelect { new_src, .. } = command {
+                    self.route_confirmed = false;
+                    self.next_retry_at_ms = None;
+                    self.source_select_sent = *new_src == input.source();
+                    self.media_select_ms = self.source_select_sent.then_some(now_ms);
+                    self.last_route_tx_ms = Some(now_ms);
+                    if self.source_select_sent {
+                        self.first_attempt_started_ms = Some(now_ms);
+                        self.next_retry_idx = 0;
+                        self.next_retry_at_ms =
+                            Some(now_ms.saturating_add(TAU_ROUTE_RETRY_OFFSETS_MS[0]));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reuse the boot scheduler so a late boot retry cannot steal a live tuner,
+    /// and a newer intent can cancel a pending selection without stranding EventMute.
+    pub(crate) fn poll_media_route(
+        &mut self,
+        now_ms: u64,
+        audio_allowed: bool,
+        can_switch: bool,
+        target: MediaInput,
+    ) -> Option<TauRouteEmission> {
+        if self.media_change.is_some() && (!can_switch || target != self.media_input()) {
+            self.next_retry_at_ms = None;
+            self.reroute_at_ms = None;
+            if self
+                .pending_tx
+                .front()
+                .is_some_and(|item| matches!(item.cmd, HwBusCommand::TauSourceSelect { .. }))
+            {
+                self.pending_tx.pop_front();
+                if !self.source_select_sent {
+                    self.media_change = Some(self.media_input().other());
+                }
+            }
+            // Keep the closing mute release, even in Reverse or during a prompt.
+            let step = self.poll_route_detailed(now_ms, audio_allowed);
+            self.next_retry_at_ms = None;
+            if self.has_pending_tx() || step.is_some() || !can_switch {
+                return step;
+            }
+        }
+        if can_switch
+            && audio_allowed
+            && self.routed
+            && !self.has_pending_tx()
+            && target != self.media_input()
+        {
+            if self
+                .last_route_tx_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < TAU_ROUTE_CMD_SPACING_MS)
+            {
+                return None;
+            }
+            self.media_change = Some(target);
+            self.reroute_at_ms = None;
+            self.late_bose_reroute_used = true;
+            self.route_confirmed = false;
+            self.source_select_sent = false;
+            self.media_select_ms = None;
+            self.first_attempt_started_ms = Some(now_ms);
+            self.next_retry_idx = 0;
+            self.next_retry_at_ms = None;
+            return Some(self.start_spaced_sequence(
+                now_ms,
+                TauRouteReason::MediaChange,
+                1,
+                false,
+                false,
+            ));
+        }
+        self.poll_route_detailed(now_ms, audio_allowed)
     }
 
     pub fn poll_route(&mut self, now_ms: u64, audio_allowed: bool) -> Vec<HwBusCommand> {
@@ -804,6 +992,7 @@ enum TauActiveMode {
 #[derive(Debug, Default, Clone)]
 pub struct TauAudioStreamRouter {
     current: TauActiveMode,
+    media_input: MediaInput,
 }
 
 impl TauAudioStreamRouter {
@@ -861,24 +1050,24 @@ impl TauAudioStreamRouter {
             (TauActiveMode::Media, TauActiveMode::Voice) => {
                 out.push(HwBusCommand::TauSourceSelect {
                     new_src: AUDIO_SRC_RINGTONE_PROMPT,
-                    old_src: AUDIO_SRC_CMUMEDIA,
+                    old_src: self.media_input.source(),
                 });
             }
             (TauActiveMode::Voice, TauActiveMode::Media) => {
                 out.push(HwBusCommand::TauSourceSelect {
-                    new_src: AUDIO_SRC_CMUMEDIA,
+                    new_src: self.media_input.source(),
                     old_src: AUDIO_SRC_RINGTONE_PROMPT,
                 });
             }
             (TauActiveMode::Media, TauActiveMode::Call) => {
                 out.push(HwBusCommand::TauSourceSelect {
                     new_src: AUDIO_SRC_BTHF,
-                    old_src: AUDIO_SRC_CMUMEDIA,
+                    old_src: self.media_input.source(),
                 });
             }
             (TauActiveMode::Call, TauActiveMode::Media) => {
                 out.push(HwBusCommand::TauSourceSelect {
-                    new_src: AUDIO_SRC_CMUMEDIA,
+                    new_src: self.media_input.source(),
                     old_src: AUDIO_SRC_BTHF,
                 });
             }
@@ -886,26 +1075,26 @@ impl TauAudioStreamRouter {
                 out.push(HwBusCommand::TauNaviInterrupt(false));
                 out.push(HwBusCommand::TauSourceSelect {
                     new_src: AUDIO_SRC_RINGTONE_PROMPT,
-                    old_src: AUDIO_SRC_CMUMEDIA,
+                    old_src: self.media_input.source(),
                 });
             }
             (TauActiveMode::Nav, TauActiveMode::Call) => {
                 out.push(HwBusCommand::TauNaviInterrupt(false));
                 out.push(HwBusCommand::TauSourceSelect {
                     new_src: AUDIO_SRC_BTHF,
-                    old_src: AUDIO_SRC_CMUMEDIA,
+                    old_src: self.media_input.source(),
                 });
             }
             (TauActiveMode::Voice, TauActiveMode::Nav) => {
                 out.push(HwBusCommand::TauSourceSelect {
-                    new_src: AUDIO_SRC_CMUMEDIA,
+                    new_src: self.media_input.source(),
                     old_src: AUDIO_SRC_RINGTONE_PROMPT,
                 });
                 out.push(HwBusCommand::TauNaviInterrupt(true));
             }
             (TauActiveMode::Call, TauActiveMode::Nav) => {
                 out.push(HwBusCommand::TauSourceSelect {
-                    new_src: AUDIO_SRC_CMUMEDIA,
+                    new_src: self.media_input.source(),
                     old_src: AUDIO_SRC_BTHF,
                 });
                 out.push(HwBusCommand::TauNaviInterrupt(true));
@@ -1275,16 +1464,35 @@ impl AudioController {
         self.sync_tau_router_and_flush_mute(now_ms)
     }
 
+    /// If media ownership changes during a voice/call interruption, the
+    /// existing return command can go directly to CMU instead of flashing FM.
+    pub(crate) fn return_prompt_to_cmu(&mut self) {
+        if matches!(
+            self.tau_router.current,
+            TauActiveMode::Call | TauActiveMode::Voice
+        ) && self.tau_gate.media_input() == MediaInput::Fm
+        {
+            self.tau_gate.media_change = Some(MediaInput::Cmu);
+        }
+    }
+
     fn sync_tau_router_and_flush_mute(&mut self, now_ms: u64) -> Vec<HwBusCommand> {
-        if !self.bose_amp || self.stealth_muted {
+        if self.stealth_muted
+            || self.tau_gate.changing_input()
+            || (!self.bose_amp
+                && self.tau_gate.media_input() != MediaInput::Fm
+                && self.tau_router.matches_stream(AudioStream::Media))
+        {
             return Vec::new();
         }
+        self.tau_router.media_input = self.tau_gate.media_input();
         let mut tx = self.tau_router.sync(
             self.tau_gate.routed,
             self.active_stream(),
             self.volume_hud_hold,
         );
         if !tx.is_empty() {
+            self.tau_gate.track_prompt_switch(&tx, now_ms);
             self.last_focus_switch_ms = Some(now_ms);
             if self.bose_soft_mute_pending && self.tau_router.matches_stream(AudioStream::Media) {
                 self.bose_soft_mute_pending = false;

@@ -861,6 +861,13 @@ fn main() {
     // Step 2 (< 5 ms): map state.shm (0640) + bind input.sock + hal.sock BEFORE VIP/LVDS settle!
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut engine = MzdCoreEngine::new(cfg, Arc::clone(&dual_rev));
+    if std::env::var("MZD_FM_LIVE_TX").as_deref() == Ok("1") {
+        if engine.enable_live_fm() {
+            eprintln!("mzdd: experimental FM transmission enabled (Live USB, NA grid)");
+        } else {
+            eprintln!("mzdd: FM transmission disabled: requires Live USB Try and MZD_REGION=NA");
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(rtc_obs) = mzd_hal_mazda_gen1::linux_hw::read_rtc0_observation(0) {
         engine.flight.record(
@@ -984,6 +991,11 @@ fn main() {
     // threads (`mzd-rds`, `mzd-gnss`, `mzd-usb-probe`, `mzd-bt`) remain at nice 0.
     #[cfg(target_os = "linux")]
     workers::set_current_thread_nice("mzdd-reactor", -10);
+
+    if live_usb && std::env::var("MZD_TAU_SHORT_STATUS").as_deref() == Ok("1") {
+        vip_link.short_sound_select = true;
+        eprintln!("mzdd: short TAU source reports enabled (Live USB)");
+    }
 
     // Step 4: zero-polling-sleep persistent epoll/poll main reactor loop
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {

@@ -2840,17 +2840,17 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.6 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="bench" data-search="audio &amp; radio fm &amp; am radio tuning verified on bench verified on bench tune the car's built-in fm and am tuner directly to any station frequency or seek to the next strong station, with automatic north america, europe, and japan channel spacing. vip `0x01a1`/`0x0192` (`cmdtuneradio`/`cmdseekradio`) using `radioband::region_grid` keyed by `evthello.region`; live bus tx currently opt-in (`bus_tx_enabled`). os → car">
+            <article class="cap-card" data-status="bench" data-search="audio &amp; radio fm &amp; am radio tuning verified on bench verified on bench the simulator supports regional fm and am grids. experimental hardware tuning is opt-in for north american fm in live usb try mode. in-car station reception still needs verification. vip `0x01a1`/`0x0192` codecs are bench-verified. check `evthello.has_tuner` before requesting a station. hardware confirmation requires both source and channel feedback. see protocol_v1 §6.5. os → car">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
                 <span class="cap-dir-chip" title="Control or output sent from your OS to the car">OS → Car</span>
               </div>
               <h3 class="cap-card-title">FM &amp; AM radio tuning</h3>
-              <p class="cap-card-desc">Tune the car's built-in FM and AM tuner directly to any station frequency or seek to the next strong station, with automatic North America, Europe, and Japan channel spacing.</p>
+              <p class="cap-card-desc">The simulator supports regional FM and AM grids. Experimental hardware tuning is opt-in for North American FM in Live USB Try mode. In-car station reception still needs verification.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">VIP <code>0x01A1</code>/<code>0x0192</code> (<code>CmdTuneRadio</code>/<code>CmdSeekRadio</code>) using <code>RadioBand::region_grid</code> keyed by <code>EvtHello.region</code>; live bus TX currently opt-in (<code>bus_tx_enabled</code>).</p>
+                  <p class="cap-tech-body">VIP <code>0x01A1</code>/<code>0x0192</code> codecs are bench-verified. Check <code>EvtHello.has_tuner</code> before requesting a station. Hardware confirmation requires both source and channel feedback. See PROTOCOL_V1 §6.5.</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.5 in API Reference">Wire spec &rarr;</a>
               </div>

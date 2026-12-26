@@ -162,6 +162,8 @@ pub const MSG_AM_VOLUME_MUTE: u16 = 0x0187;
 pub const MSG_AM_AUDIO_SETTINGS: u16 = 0x0189;
 pub const MSG_RADIO_TUNE_SEEK: u16 = 0x0192;
 pub const MSG_TAU_STATUS: u16 = 0x0195;
+pub const MSG_RADIO_STATUS: u16 = 0x0196;
+pub const MSG_RADIO_CHANNEL: u16 = 0x0198;
 pub const MSG_AMP_STATUS_2: u16 = 0x019b;
 pub const MSG_AMP_STATUS_1: u16 = 0x019c;
 pub const MSG_SOUND_SELECT_STATUS: u16 = 0x019d;
@@ -3534,6 +3536,8 @@ pub struct VipLinkState {
     pub tx_queue: VecDeque<VipMessage>,
     pressed_buttons: Vec<CarKey>,
     atod_cal: AtodCalibration,
+    /// Explicit board opt-in only. A 3-byte payload is otherwise a truncated status.
+    pub short_sound_select: bool,
     door_rule: Option<DoorUnlockRule>,
     input_seq: u32,
     last_dimmer_level: u8,
@@ -3556,6 +3560,7 @@ impl VipLinkState {
             tx_queue: VecDeque::with_capacity(32),
             pressed_buttons: Vec::with_capacity(8),
             atod_cal: AtodCalibration::default(),
+            short_sound_select: false,
             door_rule: None,
             input_seq: 0,
             last_dimmer_level: 0,
@@ -4301,6 +4306,27 @@ impl VipLinkState {
             MSG_SOUND_SELECT_STATUS => {
                 if let Some(snap) = decode_sound_select_status(p) {
                     out.push(HwBusEvent::SoundSelectStatus(snap));
+                } else if self.short_sound_select {
+                    // Preserve the strict 4-byte decoder above. Short reports only
+                    // establish a source, never a synthesized ducking state.
+                    if let [0x01, src @ (0x03 | 0x10 | 0x13 | 0x18), 0x00] = p {
+                        out.push(HwBusEvent::SoundSource(*src));
+                    }
+                }
+            }
+            MSG_RADIO_STATUS => {
+                if let [0x03, 0..=3, stereo @ 0..=1] = p {
+                    out.push(HwBusEvent::RadioStereo(*stereo == 1));
+                }
+            }
+            MSG_RADIO_CHANNEL => {
+                // Full 0x0198 only. A zero step (seen while playing CMU media),
+                // transient seek/scan modes and other bands cannot resolve a tune.
+                if p.len() == 13 && p[0] == 0x07 && matches!(p[1], 0x00 | 0x80) && p[2] == 0 {
+                    let step = u16::from_le_bytes([p[3], p[4]]);
+                    if step != 0 {
+                        out.push(HwBusEvent::FmChannel(step));
+                    }
                 }
             }
             MSG_ENTERTAINMENT_MUTE_STATUS => {
