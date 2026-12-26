@@ -25,7 +25,7 @@ Mode B: Two-Stage Daily-Driver Install (4-Partition eMMC + Bare-Metal Stage 1)
 *(Legacy 3-partition Split-TOOB, `mzd_boot_initramfs`, `GLC1`, `boot-state.toml`, and dual A/B `slots/{a,b}` directories are retired.)*
 
 - **Invisible Bundling:** `mzd-boot` is packaged inside a third-party OS's own verified USB installer rather than distributed as a separate prerequisite step.
-- **Zero-SPI-NOR-Brick Foundation:** Factory SPI-NOR (`mtd0..mtd8`, `IBS 1.68.10` + `IBC 1.68.21`) and `OCOTP` eFuses are **never modified**. Even a catastrophic OS bug or `rm -rf /` can always fall back to kernel-RO `p3` Stage 2 (`Hold Back`) or preserved Stock Mazda Connect.
+- **Zero-SPI-NOR-Brick Foundation:** Factory SPI-NOR (`mtd0..mtd8`, `IBS 1.68.10` + `IBC 1.68.17`/`1.68.21`) and `OCOTP` eFuses are **never modified**. Even a catastrophic OS bug or `rm -rf /` can always fall back to kernel-RO `p3` Stage 2 (`Hold Back`) or preserved Stock Mazda Connect.
 
 ---
 
