@@ -659,7 +659,7 @@ HEOF
             # interface type alone can survive a failed wlcore firmware boot.
             i=0
             while [ "$i" -lt 100 ]; do
-                if read -r _wap_carrier < /sys/class/net/wlan0/carrier 2>/dev/null && [ "$_wap_carrier" = 1 ]; then
+                if read -r _wap_carrier 2>/dev/null < /sys/class/net/wlan0/carrier && [ "$_wap_carrier" = 1 ]; then
                     boot_stage "wifi_ap_ready"
                     return 0
                 fi

@@ -2923,7 +2923,7 @@ fi
 # multi-role (-mr) firmware is only requested for concurrent multi-VIF (> 1) and is omitted to save 361 KiB.
 cp -f /scratch/wl128x-fw5/wl128x-fw-5-sr.bin "$STAGE/lib/firmware/ti-connectivity/"
 ti_fw="$STAGE/lib/firmware/ti-connectivity"
-cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/{wl1271,wl128x}-nvs.bin "$ti_fw/"
+cp --remove-destination /scratch/cmu-bins/lib/firmware/ti-connectivity/{wl1271,wl128x}-nvs.bin "$ti_fw/"
 ln -sf wl1271-nvs.bin "$ti_fw/wl127x-nvs.bin"
 # wlcore rejects the 912-byte WL127x layout even if it is named wl128x-nvs.bin.
 nvs_bytes=$(wc -c < "$ti_fw/wl128x-nvs.bin")

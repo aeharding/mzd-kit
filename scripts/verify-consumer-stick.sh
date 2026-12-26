@@ -1547,7 +1547,7 @@ def inspect_rootfs_tar(tar_path, rel_label):
         scan_tar()
         # Only re-scan if a canonical cprxd path was a symlink/hardlink to another archive path.
         tried = set()
-        for _hop in range(4):
+        for _hop in range(8):
             needed = set()
             for sp, raw_tgt in symlinks_map.items():
                 if sp == CPRXD_HOOK_PATH or sp in MESA_PROFILE_PATH_SET:
@@ -1598,7 +1598,7 @@ def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, allow_missing_zstd, *, 
             raw, files_map, symlinks_map, rel_label, zstd_cmd, state, 0, mesa_drivers=mesa_drivers
         )
         tried = set()
-        for _hop in range(4):
+        for _hop in range(8):
             needed = set()
             for sp, raw_tgt in symlinks_map.items():
                 if sp == CPRXD_HOOK_PATH or sp in MESA_PROFILE_PATH_SET:
