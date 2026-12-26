@@ -9,13 +9,13 @@
 //!
 //! Half-duplex MAX9259/MAX9264 UART1 safety (`bsp/mazda-gen1/patches/0002-imx-uart-honor-cread-rxen-for-half-duplex.patch`):
 //! - `CREAD` stays CLEARED (`UCR2_RXEN=0`, `UCR1_RRDYEN=0`) at idle, during `send_cold_wake()`,
-//!   during `set_brightness()`, and across `LVDS_TOUCH_POLL_CMD` TX so periodic 49.94 Hz display
-//!   reverse-channel sync pulses never trigger the i.MX6 UART1 0xFF-flood soft reset.
+//!   during `set_brightness()`, and across `LVDS_TOUCH_POLL_CMD` TX to avoid exposing the
+//!   i.MX6 receiver to display sync pulses that can trigger a UART1 0xFF-flood soft reset.
 //! - `CREAD=1` is enabled strictly for the bounded `4.5 ms` reply window after TX shift finishes,
 //!   and immediately cleared back to `CREAD=0` as soon as the reply frame decodes or times out.
 //! - On ARMv7 i.MX6Q `/dev/ttymxc0`, optional `/dev/mem` MMIO additionally parks `CSI0_DATA11`
 //!   at `ALT5` (`GPIO5_IO29`) outside RX, phase-locks 100 Hz polls into the quiet `[+4.5 ms, +13.0 ms]`
-//!   slots between the 49.94 Hz double `262 us` display pulses, and gates RX turnaround on hardware
+//!   slots between display pulses (nominally 49.94 Hz), and gates RX turnaround on hardware
 //!   `UART1_USR2.TXDC == 1`.
 //! - `VMIN=1, VTIME=0` ensures Linux `n_tty_poll()` truly blocks until `>= 1` byte arrives instead
 //!   of returning spurious `POLLIN` + `read() == 0`.
@@ -340,6 +340,40 @@ pub mod linux {
     const DEFAULT_DISPLAY_PERIOD_US: u64 = 20_025;
     const SLOT_A_OFFSET_US: u64 = 4_500;
     const SLOT_B_OFFSET_US: u64 = 13_000;
+    const RESYNC_COUNTDOWN: u32 = 25;
+    const PULSE1_MIN_HIGH_US: u64 = 2_000;
+
+    #[derive(Default)]
+    struct PollStats {
+        since_ms: Option<u32>,
+        sync_hits: u32,
+        sync_misses: u32,
+        valid: u32,
+        timeouts: u32,
+        invalid: u32,
+        bus_busy: u32,
+        tx_errors: u32,
+    }
+
+    // Measure across roughly one resync interval (26 cycles). A short sample is
+    // dominated by GPIO sampling jitter. After a long touch the number of cycles
+    // is ambiguous, so preserve the current validated period rather than resetting
+    // a converged non-default display back to DEFAULT_DISPLAY_PERIOD_US.
+    fn recovery_period_us(elapsed_us: u64, period_us: u64) -> u64 {
+        if period_us == 0 {
+            return DEFAULT_DISPLAY_PERIOD_US;
+        }
+        let cycles = elapsed_us.saturating_add(period_us / 2) / period_us;
+        if !(20..=40).contains(&cycles) {
+            return period_us;
+        }
+        let measured_us = elapsed_us.saturating_add(cycles / 2) / cycles;
+        if (19_800..=20_250).contains(&measured_us) {
+            measured_us
+        } else {
+            period_us
+        }
+    }
 
     /// Read an LVDS touch reply frame from a non-blocking Unix FD using event-driven `libc::poll()`
     /// bounded strictly by `max_wait` (zero `250 us` busy-sleep loops!).
@@ -357,6 +391,16 @@ pub mod linux {
         seq_counter: &mut u32,
         max_wait: Duration,
     ) -> (Option<TouchFrameBatch>, u32) {
+        read_touch_reply(fd, ts_ms, seq_counter, max_wait, &mut PollStats::default())
+    }
+
+    fn read_touch_reply(
+        fd: RawFd,
+        ts_ms: u32,
+        seq_counter: &mut u32,
+        max_wait: Duration,
+        stats: &mut PollStats,
+    ) -> (Option<TouchFrameBatch>, u32) {
         let mut rx = [0u8; 64];
         let mut got = 0usize;
         let mut poll_calls = 0u32;
@@ -366,6 +410,7 @@ pub mod linux {
         while got < rx.len() {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
+                stats.timeouts = stats.timeouts.saturating_add(1);
                 break;
             }
             // Round up to whole milliseconds (min 1 ms, bounded by max_wait ceiling) for libc::poll().
@@ -386,6 +431,7 @@ pub mod linux {
                 break;
             }
             if rc == 0 {
+                stats.timeouts = stats.timeouts.saturating_add(1);
                 break;
             }
             if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
@@ -406,6 +452,7 @@ pub mod linux {
             if n > 0 {
                 got += n as usize;
                 if let Some(batch) = decode_touch_frame(&rx[..got], ts_ms, seq_counter) {
+                    stats.valid = stats.valid.saturating_add(1);
                     return (Some(batch), poll_calls);
                 }
             } else if n == 0 {
@@ -419,6 +466,7 @@ pub mod linux {
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_micros(200));
                 if nap.is_zero() {
+                    stats.timeouts = stats.timeouts.saturating_add(1);
                     break;
                 }
                 thread::sleep(nap);
@@ -434,10 +482,12 @@ pub mod linux {
             }
         }
 
-        (
-            decode_touch_frame(&rx[..got], ts_ms, seq_counter),
-            poll_calls,
-        )
+        // Every successful read above already attempted a decode. A partial
+        // or corrupt reply can also time out while waiting for a valid frame.
+        if got > 0 {
+            stats.invalid = stats.invalid.saturating_add(1);
+        }
+        (None, poll_calls)
     }
 
     /// RAII guard for optional i.MX6Q `/dev/mem` mappings (`IOMUXC`, `GPIO5`, `UART1`) so early
@@ -484,10 +534,14 @@ pub mod linux {
         tio_rx_on: libc::termios,
         rx_enabled: bool,
         mmio: LvdsMmio,
+        // The scheduler advances pulse_anchor even when it did not see an edge.
         pulse_anchor: Option<Instant>,
+        last_measured_pulse: Option<Instant>,
         pulse_period_us: u64,
         next_slot_b: bool,
         resync_countdown: u32,
+        missed_windows: u32,
+        stats: PollStats,
         active_touch: bool,
         is_hw_uart: bool,
         last_slot: Instant,
@@ -602,16 +656,19 @@ pub mod linux {
                 rx_enabled: false,
                 mmio,
                 pulse_anchor: None,
+                last_measured_pulse: None,
                 pulse_period_us: DEFAULT_DISPLAY_PERIOD_US,
                 next_slot_b: false,
-                resync_countdown: 25,
+                resync_countdown: RESYNC_COUNTDOWN,
+                missed_windows: 0,
+                stats: PollStats::default(),
                 active_touch: false,
                 is_hw_uart,
                 last_slot: Instant::now(),
                 tcsetattr_err_logged: false,
             };
             if !this.mmio.gpio5_page.is_null() {
-                let _ = this.detect_display_pulse(Duration::from_millis(24));
+                let _ = this.detect_display_pulse(Duration::from_millis(24), PULSE1_MIN_HIGH_US);
             }
             Ok(this)
         }
@@ -677,43 +734,70 @@ pub mod linux {
         /// Observe `GPIO5_IO29` (while `MUX=5` & `CREAD=0`) for the Mazda display's periodic
         /// `~262 us` LOW reverse-channel pulse (`49.94 Hz` / `20.025 ms`), locking our touch
         /// polling phase cleanly outside the `1.7 ms` noisy pulse window.
-        fn detect_display_pulse(&mut self, timeout: Duration) -> bool {
+        ///
+        /// Always requires a real HIGH->LOW falling edge (never timestamps an in-progress LOW).
+        /// On full-period scans (`min_high_us = PULSE1_MIN_HIGH_US`), requires `>= 2 ms` of
+        /// continuous HIGH lead-in so pulse 2 of a `~1.4 ms`-spaced doublet cannot be mistaken
+        /// for pulse 1 or alias `recovery_period_us()`.
+        fn detect_display_pulse(&mut self, timeout: Duration, min_high_us: u64) -> bool {
             if self.mmio.gpio5_page.is_null() {
                 return false;
             }
             self.set_rx_enable(false);
             self.set_rx_mux(5);
             let deadline = Instant::now() + timeout;
+            let mut required_high_us = min_high_us;
+            let mut high_start: Option<Instant> = None;
+            let mut armed = false;
             let mut low_start: Option<Instant> = None;
             while Instant::now() < deadline {
                 let high = self.read_rx_pin();
                 let now = Instant::now();
-                if !high {
-                    low_start.get_or_insert(now);
-                } else if let Some(ls) = low_start.take() {
-                    let dur_us = now.saturating_duration_since(ls).as_micros();
-                    if dur_us >= 150 {
-                        if let Some(prev) = self.pulse_anchor {
-                            let elapsed_us = ls.saturating_duration_since(prev).as_micros() as u64;
-                            if elapsed_us >= 18_000 {
-                                let cycles =
-                                    (elapsed_us + self.pulse_period_us / 2) / self.pulse_period_us;
-                                if cycles >= 1 {
-                                    let est = elapsed_us / cycles;
-                                    if (19_800..=20_250).contains(&est) {
-                                        self.pulse_period_us = (self.pulse_period_us * 3 + est) / 4;
-                                    }
+                if high {
+                    if let Some(ls) = low_start.take() {
+                        let dur_us = now.saturating_duration_since(ls).as_micros();
+                        if dur_us >= 150 {
+                            // Keep the existing cadence while phase lock is healthy.
+                            // A prediction made just before this edge cannot measure its period.
+                            if self.missed_windows >= 2 {
+                                if let Some(prev) = self.last_measured_pulse {
+                                    self.pulse_period_us = recovery_period_us(
+                                        ls.saturating_duration_since(prev).as_micros() as u64,
+                                        self.pulse_period_us,
+                                    );
                                 }
                             }
+                            self.last_measured_pulse = Some(ls);
+                            self.stats.sync_hits = self.stats.sync_hits.saturating_add(1);
+                            self.missed_windows = 0;
+                            self.pulse_anchor = Some(ls);
+                            self.next_slot_b = false;
+                            self.resync_countdown = RESYNC_COUNTDOWN;
+                            return true;
                         }
-                        self.pulse_anchor = Some(ls);
-                        self.next_slot_b = false;
-                        self.resync_countdown = 25;
-                        return true;
+                        // Rejecting a short/clipped LOW must re-require the quiet lead-in
+                        // so pulse 2 of a doublet cannot slip through after a clipped pulse 1.
+                        armed = false;
+                    }
+                    let hs = *high_start.get_or_insert(now);
+                    if !armed
+                        && now.saturating_duration_since(hs).as_micros() as u64 >= required_high_us
+                    {
+                        armed = true;
+                    }
+                } else {
+                    high_start = None;
+                    if armed {
+                        low_start.get_or_insert(now);
+                    } else {
+                        // Entered mid-pulse (pin already LOW before arming): require quiet lead-in
+                        // so pulse 2 (~1.4 ms later) cannot alias pulse 1 on a late normal resync.
+                        required_high_us = required_high_us.max(PULSE1_MIN_HIGH_US);
                     }
                 }
                 thread::sleep(Duration::from_micros(30));
             }
+            self.stats.sync_misses = self.stats.sync_misses.saturating_add(1);
             false
         }
 
@@ -725,9 +809,9 @@ pub mod linux {
             }
         }
 
-        /// Pace polls cleanly to 100 Hz (`10.012 ms` half-cycle of the `49.94 Hz` LVDS frame).
+        /// Pace polls at two per display cycle (nominally 100 Hz).
         /// When GPIO5 MMIO is available on Mazda Gen-1 silicon, phase-locks strictly into the
-        /// quiet `[+4.5 ms, +13.0 ms]` slots between the display's 49.94 Hz sync pulses.
+        /// quiet `[+4.5 ms, +13.0 ms]` slots between the display's sync pulses.
         pub fn wait_next_poll_slot(&mut self) {
             if self.mmio.gpio5_page.is_null() {
                 let target = Duration::from_micros(10_012);
@@ -739,16 +823,22 @@ pub mod linux {
                 return;
             }
 
-            let period = Duration::from_micros(self.pulse_period_us);
-            let Some(mut anchor) = self.pulse_anchor else {
+            if self.pulse_anchor.is_none() {
                 thread::sleep(Duration::from_micros(if self.active_touch {
                     8_333
                 } else {
                     10_000
                 }));
-                if !self.active_touch {
-                    let _ = self.detect_display_pulse(Duration::from_millis(22));
+                if self.active_touch
+                    || !self.detect_display_pulse(Duration::from_millis(24), PULSE1_MIN_HIGH_US)
+                {
+                    return;
                 }
+                // Rejoin at slot A, never poll immediately after the first low
+                // pulse of a doublet while the second pulse may still be pending.
+            }
+            let period = Duration::from_micros(self.pulse_period_us);
+            let Some(mut anchor) = self.pulse_anchor else {
                 return;
             };
 
@@ -773,16 +863,32 @@ pub mod linux {
                 self.pulse_anchor = Some(anchor);
                 if !self.active_touch {
                     if self.resync_countdown == 0 {
+                        // Retry a miss on the next idle cycle. After two misses,
+                        // search a full period (requiring quiet lead-in for pulse 1)
+                        // instead of free-running out of phase.
+                        let recovering = self.missed_windows >= 2;
+                        let early_us = if recovering { 3_000 } else { 700 };
+                        let timeout_us = if recovering { 24_000 } else { 3_500 };
+                        let min_high_us = if recovering { PULSE1_MIN_HIGH_US } else { 0 };
                         let watch_at = anchor
-                            .checked_sub(Duration::from_micros(700))
+                            .checked_sub(Duration::from_micros(early_us))
                             .unwrap_or(now);
                         if let Some(rem) = watch_at.checked_duration_since(Instant::now()) {
                             thread::sleep(rem);
                         }
-                        if self.detect_display_pulse(Duration::from_micros(3_500)) {
+                        if self.detect_display_pulse(Duration::from_micros(timeout_us), min_high_us)
+                        {
                             anchor = self.pulse_anchor.unwrap_or(anchor);
+                        } else if recovering {
+                            // No trustworthy edge. Drop the stale phase and use
+                            // the original cold acquisition path next time.
+                            self.pulse_anchor = None;
+                            self.last_measured_pulse = None;
+                            self.pulse_period_us = DEFAULT_DISPLAY_PERIOD_US;
+                            self.missed_windows = 0;
+                            return;
                         } else {
-                            self.resync_countdown = 25;
+                            self.missed_windows += 1;
                         }
                     } else {
                         self.resync_countdown -= 1;
@@ -890,6 +996,35 @@ pub mod linux {
             Ok(())
         }
 
+        // Emit one aggregate outside the RX/turnaround window, never per packet.
+        fn report_poll_stats(&mut self, ts_ms: u32) {
+            if !self.is_hw_uart {
+                return;
+            }
+            let s = &mut self.stats;
+            let since_ms = *s.since_ms.get_or_insert(ts_ms);
+            if ts_ms.wrapping_sub(since_ms) >= 30_000 {
+                eprintln!(
+                    "mzd-lvds: gpio={} anchored={} period_us={} sync_hits={} sync_misses={} \
+                     valid={} timeouts={} invalid={} bus_busy={} tx_errors={}",
+                    !self.mmio.gpio5_page.is_null(),
+                    self.pulse_anchor.is_some(),
+                    self.pulse_period_us,
+                    s.sync_hits,
+                    s.sync_misses,
+                    s.valid,
+                    s.timeouts,
+                    s.invalid,
+                    s.bus_busy,
+                    s.tx_errors,
+                );
+                *s = PollStats {
+                    since_ms: Some(ts_ms),
+                    ..PollStats::default()
+                };
+            }
+        }
+
         /// Poll multi-touch coordinates with half-duplex `CREAD` RX gating:
         /// - Keeps `CREAD=0` (`UCR2_RXEN=0`) during TX shift (`525 us` @ 230400 8E1)
         /// - Enables `CREAD=1` + `tcflush(TCIFLUSH)` strictly for the bounded `4.5 ms` reply window
@@ -899,14 +1034,34 @@ pub mod linux {
             ts_ms: u32,
             seq_counter: &mut u32,
         ) -> Option<TouchFrameBatch> {
+            let batch = self.exchange_touch_frame(ts_ms, seq_counter);
+            // A skipped poll (line held low) must not leave the scheduler
+            // suppressing resync indefinitely after the last contact.
+            self.active_touch = batch
+                .as_ref()
+                .is_some_and(|b| b.as_slice().iter().any(|e| e.phase != InputPhase::Up as u8));
+            self.report_poll_stats(ts_ms);
+            batch
+        }
+
+        fn exchange_touch_frame(
+            &mut self,
+            ts_ms: u32,
+            seq_counter: &mut u32,
+        ) -> Option<TouchFrameBatch> {
             let fd = self.file.as_raw_fd();
             self.set_rx_enable(false);
             self.set_rx_mux(5);
             if !self.read_rx_pin() {
+                self.stats.bus_busy = self.stats.bus_busy.saturating_add(1);
                 return None;
             }
             let tx_start = Instant::now();
-            if self.file.write_all(&LVDS_TOUCH_POLL_CMD).is_err() {
+            if let Err(e) = self.file.write_all(&LVDS_TOUCH_POLL_CMD) {
+                if self.stats.tx_errors == 0 {
+                    eprintln!("mzd-lvds: touch poll write failed: {e}");
+                }
+                self.stats.tx_errors = self.stats.tx_errors.saturating_add(1);
                 return None;
             }
 
@@ -943,15 +1098,12 @@ pub mod linux {
             }
             self.set_rx_enable(true);
 
-            let (batch, _) = read_touch_frame_polled(fd, ts_ms, seq_counter, LVDS_POLL_DEADLINE);
+            let (batch, _) =
+                read_touch_reply(fd, ts_ms, seq_counter, LVDS_POLL_DEADLINE, &mut self.stats);
 
             // Disable UCR2_RXEN (`CREAD=0`) FIRST so parking CSI0_DAT11 at ALT5 never glitches RXD!
             self.set_rx_enable(false);
             self.set_rx_mux(5);
-
-            self.active_touch = batch
-                .as_ref()
-                .is_some_and(|b| b.as_slice().iter().any(|e| e.phase != InputPhase::Up as u8));
             batch
         }
     }
