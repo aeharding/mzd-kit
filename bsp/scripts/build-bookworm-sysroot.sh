@@ -8,7 +8,7 @@
 #   - `<out>/arm-tools/rootfs/`  (glibc 2.36, libstdc++6, alsa-utils, v4l-utils, iw, dbus, bluez, hostapd)
 #   - `<out>/initramfs.cpio.gz`  (deterministic `busybox-static:armhf` base CPIO)
 #   - `<out>/wl128x-fw5/wl128x-fw-5-sr.bin`                 (Debian `firmware-ti-connectivity`)
-#   - `<out>/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin` (Debian `firmware-ti-connectivity`)
+#   - `<out>/cmu-bins/lib/firmware/ti-connectivity/{wl1271,wl128x}-nvs.bin` (Debian test NVS)
 #   - `<out>/sdma-imx6q.bin`                                (Debian `firmware-misc-nonfree`)
 #   - `<out>/regulatory.db` + `<out>/regulatory.db.p7s`     (Debian `wireless-regdb`)
 #
@@ -33,7 +33,8 @@ Usage: $(basename "$0") [OPTIONS]
 Options:
   --out DIR        Destination sysroot directory (default: ./work/sysroot)
   --image IMAGE    Debian Bookworm Docker image (default: debian:bookworm-slim)
-  --blobs-dir DIR  Optional host dir containing TI128x_INIT.bts (copied into cmu-bins/lib/firmware/)
+  --blobs-dir DIR  Optional TI128x_INIT.bts and board-calibrated wl128x-nvs.bin
+                   (otherwise use the generic Debian WL128x NVS for testing)
   --print-config   Print resolved configuration without running Docker
   -h, --help       Show this help
 EOF
@@ -330,7 +331,10 @@ for deb in *.deb; do
   dpkg-deb -x "$deb" /tmp/fw-extract
 done
 cp -f /tmp/fw-extract/lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin /out/wl128x-fw5/wl128x-fw-5-sr.bin
-cp -f /tmp/fw-extract/lib/firmware/ti-connectivity/wl1271-nvs.bin /out/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin
+# Debian wl1271-nvs.bin resolves to the WL127x layout. WL1285 needs its own NVS.
+for nvs in wl1271-nvs.bin wl128x-nvs.bin; do
+  cp --remove-destination -L "/tmp/fw-extract/lib/firmware/ti-connectivity/$nvs" "/out/cmu-bins/lib/firmware/ti-connectivity/$nvs"
+done
 cp -f /tmp/fw-extract/lib/firmware/imx/sdma/sdma-imx6q.bin /out/sdma-imx6q.bin
 if [ -f /tmp/fw-extract/lib/firmware/regulatory.db-upstream ]; then
   cp -f /tmp/fw-extract/lib/firmware/regulatory.db-upstream /out/regulatory.db
@@ -485,6 +489,15 @@ chown -R "${HOST_UID}:${HOST_GID}" \
 '
 
 if [ -n "$BLOBS_DIR" ]; then
+  nvs="$BLOBS_DIR/wl128x-nvs.bin"
+  if [ -e "$nvs" ] || [ -L "$nvs" ]; then
+    if [ ! -f "$nvs" ] || [ -L "$nvs" ] || [ "$(wc -c < "$nvs")" -ne 1113 ]; then
+      echo "ERROR: expected a regular 1113-byte WL128x NVS at $nvs" >&2
+      exit 1
+    fi
+    cp -f "$nvs" "$OUT_DIR/cmu-bins/lib/firmware/ti-connectivity/wl128x-nvs.bin"
+    echo "Staged wl128x-nvs.bin from --blobs-dir"
+  fi
   if [ -f "$BLOBS_DIR/TI128x_INIT.bts" ] && [ ! -L "$BLOBS_DIR/TI128x_INIT.bts" ]; then
     cp -f "$BLOBS_DIR/TI128x_INIT.bts" "$OUT_DIR/cmu-bins/lib/firmware/TI128x_INIT.bts"
     echo "Staged TI128x_INIT.bts from --blobs-dir"

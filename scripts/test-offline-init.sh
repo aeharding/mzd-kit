@@ -4441,7 +4441,7 @@ struct.pack_into("<8I", elf, 52, 1, 0, 0x10000, 0x10000, len(elf), len(elf), 5, 
 with open(sys.argv[1], "wb") as fh:
     fh.write(elf)
 PYEOF
-printf 'NVS_DATA' > "${SI_EMIT}/fw/ti-connectivity/wl1271-nvs.bin"
+printf '%01113d' 0 > "${SI_EMIT}/fw/ti-connectivity/wl128x-nvs.bin"
 printf 'SR_FW_DATA' > "${SI_EMIT}/fw/ti-connectivity/wl128x-fw-5-sr.bin"
 printf 'BT_INIT_DATA' > "${SI_EMIT}/fw/ti-connectivity/TI128x_INIT.bts"
 printf 'VPU_FW_DATA' > "${SI_EMIT}/fw/vpu_fw_imx6q.bin"
