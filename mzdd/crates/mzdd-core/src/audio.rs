@@ -217,6 +217,14 @@ impl AccWakeWindow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrevMediaState {
+    media_change: Option<MediaInput>,
+    route_confirmed: bool,
+    source_select_sent: bool,
+    media_select_ms: Option<u64>,
+}
+
 /// Observe-only boot & post-ACC closed-loop wake gate for external amp `CMUMEDIA` routing:
 /// - Normal `acc=true` cold boot: waits for `0x0242` (or `600 ms` fallback) and any explicit
 ///   `0x0195` `Standby`/`Disconnected` readiness transition.
@@ -246,6 +254,7 @@ pub struct TauRouteGate {
     // None retains the original boot and post-wake CMU routing policy.
     media_change: Option<MediaInput>,
     media_select_ms: Option<u64>,
+    prev_media_state: Option<PrevMediaState>,
     first_attempt_started_ms: Option<u64>,
     active_meta: Option<ActiveRouteMeta>,
     pending_tx: VecDeque<ScheduledTauTx>,
@@ -402,6 +411,7 @@ impl TauRouteGate {
     pub fn on_acc_wake(&mut self, now_ms: u64, bose_expected: bool) {
         self.media_change = None;
         self.media_select_ms = None;
+        self.prev_media_state = None;
         self.routed = false;
         self.routed_at_ms = None;
         self.reroute_at_ms = None;
@@ -432,6 +442,7 @@ impl TauRouteGate {
         self.source_select_sent = false;
         self.media_change = None;
         self.media_select_ms = None;
+        self.prev_media_state = None;
         self.reroute_at_ms = None;
         self.pending_tx.clear();
         self.active_meta = None;
@@ -728,6 +739,7 @@ impl TauRouteGate {
             if matches!(item.cmd, HwBusCommand::TauSourceSelect { .. }) {
                 self.source_select_sent = true;
                 self.media_select_ms = Some(now_ms);
+                self.prev_media_state = None;
             }
             cmds.push(item.cmd);
             // Never collapse a delayed explicit source switch and its EventMute OFF
@@ -784,7 +796,14 @@ impl TauRouteGate {
             // No FM switch has been requested since startup, or the guest
             // cancelled the initial mute bracket before any mux command.
             None => true,
-            Some(MediaInput::Fm) => !self.source_select_sent && self.has_pending_tx(),
+            Some(MediaInput::Fm) => {
+                !self.source_select_sent
+                    && self.has_pending_tx()
+                    && self.prev_media_state.is_some_and(|prev| {
+                        prev.media_change.is_none()
+                            || (prev.media_change == Some(MediaInput::Cmu) && prev.route_confirmed)
+                    })
+            }
             Some(MediaInput::Cmu) => self.route_confirmed && !self.has_pending_tx(),
         }
     }
@@ -818,6 +837,7 @@ impl TauRouteGate {
         if let Some(input) = self.media_change {
             for command in commands {
                 if let HwBusCommand::TauSourceSelect { new_src, .. } = command {
+                    self.prev_media_state = None;
                     self.route_confirmed = false;
                     self.next_retry_at_ms = None;
                     self.source_select_sent = *new_src == input.source();
@@ -853,7 +873,14 @@ impl TauRouteGate {
             {
                 self.pending_tx.pop_front();
                 if !self.source_select_sent {
-                    self.media_change = Some(self.media_input().other());
+                    if let Some(prev) = self.prev_media_state.take() {
+                        self.media_change = prev.media_change;
+                        self.route_confirmed = prev.route_confirmed;
+                        self.source_select_sent = prev.source_select_sent;
+                        self.media_select_ms = prev.media_select_ms;
+                    } else {
+                        self.media_change = Some(self.media_input().other());
+                    }
                 }
             }
             // Keep the closing mute release, even in Reverse or during a prompt.
@@ -875,6 +902,12 @@ impl TauRouteGate {
             {
                 return None;
             }
+            self.prev_media_state = Some(PrevMediaState {
+                media_change: self.media_change,
+                route_confirmed: self.route_confirmed,
+                source_select_sent: self.source_select_sent,
+                media_select_ms: self.media_select_ms,
+            });
             self.media_change = Some(target);
             self.reroute_at_ms = None;
             self.late_bose_reroute_used = true;
@@ -1472,6 +1505,7 @@ impl AudioController {
             TauActiveMode::Call | TauActiveMode::Voice
         ) && self.tau_gate.media_input() == MediaInput::Fm
         {
+            self.tau_gate.prev_media_state = None;
             self.tau_gate.media_change = Some(MediaInput::Cmu);
         }
     }

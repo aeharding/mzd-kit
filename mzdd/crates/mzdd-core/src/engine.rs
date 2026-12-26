@@ -2208,6 +2208,10 @@ impl MzdCoreEngine {
             self.drm_yield_deadline_ms = None;
             self.boot_prompt_yield_deadline_ms = None;
             self.guest_last_heartbeat_ms = None;
+            self.cmu_return_deadline_ms = None;
+            if self.fm_selected() {
+                self.release_fm();
+            }
             if self.backlight.reset_transient_scale() {
                 let eff_pwm = self.effective_lvds_pwm();
                 out.desired_pwm = Some(eff_pwm);
@@ -2286,7 +2290,7 @@ impl MzdCoreEngine {
             );
         }
 
-        if is_primary {
+        if is_primary || remaining_clients == 0 {
             self.cmu_return_deadline_ms = None;
             if self.fm_selected() {
                 self.release_fm();
