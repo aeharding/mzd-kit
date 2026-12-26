@@ -476,6 +476,11 @@ pub enum HwBusEvent {
     TauStatus(TauStatusSnapshot),
     /// Decoded `0x019D` (`SoundSelect_Status`, CAN0 `0x419`) active source confirmation.
     SoundSelectStatus(SoundSelectStatusSnapshot),
+    /// Active source only, on boards whose short report omits full interrupt/ducking data.
+    SoundSource(u8),
+    /// Stable FM tuner channel (one-based step, interpreted on the configured regional grid).
+    FmChannel(u16),
+    RadioStereo(bool),
     AmpTrim {
         bose_amp: bool,
     },

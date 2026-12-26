@@ -72,28 +72,41 @@ impl TunerController {
         if !band.is_valid_frequency(self.region, freq_khz) {
             return Err(AckStatus::InvalidValue);
         }
+        if self.bus_tx_enabled {
+            if self.region != VehicleRegion::NorthAmerica || band != RadioBand::Fm {
+                return Err(AckStatus::Unsupported);
+            }
+            return Ok(Some(HwBusCommand::RadioDirectTune { band, freq_khz }));
+        }
         self.band = band;
         self.freq_khz = freq_khz;
-        self.station = None;
-        self.radio_text = None;
-        self.pty = None;
-        self.hd_subchannel = None;
-        self.rds_decoder.reset();
-        Ok(self
-            .bus_tx_enabled
-            .then_some(HwBusCommand::RadioDirectTune { band, freq_khz }))
+        self.reset_metadata();
+        Ok(None)
     }
 
     #[must_use = "forward outbound radio seek command to VIP bus"]
     pub fn seek(&mut self, up: bool) -> Option<HwBusCommand> {
+        if self.bus_tx_enabled {
+            return Some(HwBusCommand::RadioSeek { up });
+        }
         self.freq_khz = self.band.step_frequency(self.region, self.freq_khz, up);
+        self.reset_metadata();
+        None
+    }
+
+    pub(crate) fn clear_hardware_station(&mut self) {
+        self.freq_khz = 0;
+        self.signal = 0;
+        self.stereo = false;
+        self.reset_metadata();
+    }
+
+    fn reset_metadata(&mut self) {
         self.station = None;
         self.radio_text = None;
         self.pty = None;
         self.hd_subchannel = None;
         self.rds_decoder.reset();
-        self.bus_tx_enabled
-            .then_some(HwBusCommand::RadioSeek { up })
     }
 
     /// Feed a raw IEC 62106 / NRSC-4-B 4-block RDS/RBDS group (e.g. from UART5 SDLP `0x01`)

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unified board-agnostic `MzdCoreEngine` shared 1:1 by `mzdd` (hardware) and `mzdd-sim` (simulator).
 
+mod radio;
+
 use crate::audio::{
     AmpTrimDecision, AudioController, AudioHwTarget, CachedLastMode, TauRouteReason,
 };
@@ -889,6 +891,8 @@ pub struct MzdCoreEngine {
     pub backlight: BacklightController,
     pub audio: AudioController,
     pub tuner: TunerController,
+    fm_request: Option<radio::FmRequest>,
+    cmu_return_deadline_ms: Option<u64>,
     pub oem: OemControls,
     pub hud_tx: HudTxController,
     pub power: PowerSupervisor,
@@ -1077,7 +1081,10 @@ impl MzdCoreEngine {
             );
         }
         let power = PowerSupervisor::new(cfg.power);
-        let tuner = TunerController::with_region(cfg.region);
+        let mut tuner = TunerController::with_region(cfg.region);
+        if !cfg.allow_sim_inject {
+            tuner.clear_hardware_station();
+        }
         let early_boot_back = EarlyBootBackTrigger::new(cfg.boot_menu_already_ran);
         let bt_adapter_name = {
             let trimmed = cfg.bt_adapter_name.trim();
@@ -1109,6 +1116,8 @@ impl MzdCoreEngine {
             backlight,
             audio,
             tuner,
+            fm_request: None,
+            cmu_return_deadline_ms: None,
             oem,
             hud_tx: HudTxController::default(),
             power,
@@ -2153,6 +2162,8 @@ impl MzdCoreEngine {
             self.bt_pairing_pending_deadline_ms,
             self.early_boot_back.hold_deadline_ms(),
             self.audio.tau_gate.next_deadline_ms(audio_allowed),
+            self.fm_request.map(|p| p.next_deadline_ms(now_ms)),
+            self.cmu_return_deadline_ms,
             self.vehicle_dynamics_flush_deadline_ms(),
         ]
         .into_iter()
@@ -2197,6 +2208,10 @@ impl MzdCoreEngine {
             self.drm_yield_deadline_ms = None;
             self.boot_prompt_yield_deadline_ms = None;
             self.guest_last_heartbeat_ms = None;
+            self.cmu_return_deadline_ms = None;
+            if self.fm_selected() {
+                self.release_fm();
+            }
             if self.backlight.reset_transient_scale() {
                 let eff_pwm = self.effective_lvds_pwm();
                 out.desired_pwm = Some(eff_pwm);
@@ -2275,6 +2290,12 @@ impl MzdCoreEngine {
             );
         }
 
+        if is_primary || remaining_clients == 0 {
+            self.cmu_return_deadline_ms = None;
+            if self.fm_selected() {
+                self.release_fm();
+            }
+        }
         if is_primary || remaining_clients == 0 || self.backlight_scale_owner_id == Some(client_id)
         {
             self.backlight_scale_owner_id = None;
@@ -2324,7 +2345,7 @@ impl MzdCoreEngine {
             display: [800, 480],
             has_backup_camera: self.cfg.has_backup_camera,
             has_carplay: true,
-            has_tuner: true,
+            has_tuner: self.cfg.allow_sim_inject || self.tuner.bus_tx_enabled,
             has_hud: self.has_hud_hello(),
             hud_support: self.oem.policy.hud_support,
             hud_live_tx_enabled: self.oem.policy.hud_live_tx,
@@ -3526,7 +3547,8 @@ impl MzdCoreEngine {
                         {
                             self.sync_prompt_volumes_to_bus(now_ms, &mut out);
                         }
-                        if self.audio.tau_gate.on_amp_status2_ack(*st) {
+                        if !self.tuner.bus_tx_enabled && self.audio.tau_gate.on_amp_status2_ack(*st)
+                        {
                             self.flight.record(
                                 now_ms,
                                 "audio",
@@ -3599,8 +3621,29 @@ impl MzdCoreEngine {
                         );
                     }
                 }
+                HwBusEvent::FmChannel(step) => self.on_fm_channel(*step, now_ms, &mut out),
+                HwBusEvent::RadioStereo(stereo) => {
+                    if self.fm_selected()
+                        && self.fm_confirmed()
+                        && self.fm_request.is_none()
+                        && self.tuner.stereo != *stereo
+                    {
+                        self.tuner.stereo = *stereo;
+                        out.hal_events.push(self.tuner.to_hal_event());
+                    }
+                }
+                HwBusEvent::SoundSource(src) => {
+                    if self.audio.tau_gate.confirm_source(*src, now_ms) {
+                        self.flight.record(
+                            now_ms,
+                            "audio",
+                            &format!("short sound_select active_src=0x{src:02x} confirmed=true"),
+                        );
+                    }
+                }
                 HwBusEvent::SoundSelectStatus(snap) => {
-                    let (changed, confirmed) = self.audio.tau_gate.on_sound_select_status(*snap);
+                    let (changed, confirmed) =
+                        self.audio.tau_gate.on_sound_select_status_at(*snap, now_ms);
                     if changed || confirmed {
                         let raw_suffix = if snap.raw_len > 0 {
                             format!(" raw={}", crate::bus::format_hex_bytes(snap.raw_slice()))
@@ -4363,6 +4406,11 @@ impl MzdCoreEngine {
     }
 
     pub fn on_rds_groups(&mut self, groups: &[crate::rds::RdsRawGroup]) -> Option<HalEvent> {
+        if self.tuner.bus_tx_enabled
+            && (!self.fm_confirmed() || self.tuner.freq_khz == 0 || self.fm_request.is_some())
+        {
+            return None;
+        }
         let mut changed = false;
         for &group in groups {
             if self.tuner.push_rds_group(group) {
@@ -4373,6 +4421,11 @@ impl MzdCoreEngine {
     }
 
     pub fn on_rds_update(&mut self, update: &crate::rds::RdsMetadataUpdate) -> Option<HalEvent> {
+        if self.tuner.bus_tx_enabled
+            && (!self.fm_confirmed() || self.tuner.freq_khz == 0 || self.fm_request.is_some())
+        {
+            return None;
+        }
         self.tuner
             .apply_rds_update(update)
             .then(|| self.tuner.to_hal_event())
@@ -4485,11 +4538,7 @@ impl MzdCoreEngine {
         }
 
         let had_last_mode = self.audio.tau_gate.has_last_mode();
-        if let Some(em) = self
-            .audio
-            .tau_gate
-            .poll_route_detailed(now_ms, audio_allowed)
-        {
+        if let Some(em) = self.poll_audio_route(now_ms, &mut out) {
             let tx_suffix = match self.cfg.bus_tx_wire_fmt {
                 Some(fmt_fn) if !em.cmds.is_empty() => {
                     let joined = em
@@ -4505,6 +4554,7 @@ impl MzdCoreEngine {
             if em.seq_started {
                 let reason_suffix = match em.reason {
                     TauRouteReason::ColdBoot => String::new(),
+                    TauRouteReason::MediaChange => " media_change=true".to_string(),
                     TauRouteReason::PrewakeAccWake { bose_confirmed } => {
                         format!(" prewake_acc_wake=true bose_confirmed={bose_confirmed}")
                     }
@@ -4517,7 +4567,8 @@ impl MzdCoreEngine {
                     now_ms,
                     "audio",
                     &format!(
-                        "tau_routed cmumedia off_src=0x{:02x} timeout={} soft_unmute={}{reason_suffix}{tx_suffix}",
+                        "tau_routed {} off_src=0x{:02x} timeout={} soft_unmute={}{reason_suffix}{tx_suffix}",
+                        if self.audio.tau_gate.media_input() == crate::audio::MediaInput::Fm { "fm" } else { "cmumedia" },
                         em.off_src, !had_last_mode, em.soft_unmute
                     ),
                 );
@@ -4842,6 +4893,11 @@ impl MzdCoreEngine {
                 ok_ack("mute updated", true)
             }
             HalCommand::SetAudioFocus { stream, active } => {
+                if active && stream == AudioStream::Media && self.tuner.bus_tx_enabled {
+                    if let Err(ack) = self.request_cmu(now_ms, &mut out) {
+                        return (ack, out);
+                    }
+                }
                 let focus_tx = self.audio.set_focus(stream, active, now_ms);
                 self.record_tau_stream_tx(now_ms, &focus_tx);
                 out.bus_tx.extend(focus_tx);
@@ -5017,22 +5073,11 @@ impl MzdCoreEngine {
                     ok_ack("drm yield acknowledged", false)
                 }
             }
-            HalCommand::TuneRadio { band, freq_khz } => match self.tuner.tune(band, freq_khz) {
-                Ok(cmd_tx) => {
-                    if let Some(m) = cmd_tx {
-                        out.bus_tx.push(m);
-                    }
-                    out.hal_events.push(self.tuner.to_hal_event());
-                    ok_ack("tuned", true)
-                }
-                Err(status) => err_ack(status, "invalid radio frequency"),
-            },
+            HalCommand::TuneRadio { band, freq_khz } => {
+                self.radio_command(radio::Request::Tune { band, freq_khz }, now_ms, &mut out)
+            }
             HalCommand::SeekRadio { up } => {
-                if let Some(m) = self.tuner.seek(up) {
-                    out.bus_tx.push(m);
-                }
-                out.hal_events.push(self.tuner.to_hal_event());
-                ok_ack("seek issued", false)
+                self.radio_command(radio::Request::Seek { up }, now_ms, &mut out)
             }
             HalCommand::SetHudNav {
                 source,

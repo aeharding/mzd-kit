@@ -703,8 +703,8 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             title: "FM & AM radio tuning",
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "Tune the car's built-in FM and AM tuner directly to any station frequency or seek to the next strong station, with automatic North America, Europe, and Japan channel spacing.",
-            tech_note: "VIP `0x01A1`/`0x0192` (`CmdTuneRadio`/`CmdSeekRadio`) using `RadioBand::region_grid` keyed by `EvtHello.region`; live bus TX currently opt-in (`bus_tx_enabled`).",
+            notes: "The simulator supports regional FM and AM grids. Experimental hardware tuning is opt-in for North American FM in Live USB Try mode. In-car station reception still needs verification.",
+            tech_note: "VIP `0x01A1`/`0x0192` codecs are bench-verified. Check `EvtHello.has_tuner` before requesting a station. Hardware confirmation requires both source and channel feedback. See PROTOCOL_V1 §6.5.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.5",
                 protocol_anchor: "65-fmam-radio-units-band-bounds-and-commands",
