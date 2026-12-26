@@ -25,7 +25,9 @@ typedef unsigned long (*copy_from_user_fn)(void *to, const void *from, unsigned 
 typedef void (*void_fn)(void);
 typedef void (*setup_mm_fn)(char mode);
 
-#define KSYM_PRINTK                 ((printk_fn)0x80350534u)
+#define KSYM_PRINTK_V74             ((printk_fn)0x80350534u)
+#define KSYM_PRINTK_KSYMTAB_ENTRY   0x80420ca4u
+#define KSYM_PRINTK_KSYMTAB_NAME    0x804273a5u
 #define KSYM_ARM_IOREMAP            ((arm_ioremap_fn)0x8004f3e4u)
 #define KSYM_IOUNMAP                ((iounmap_fn)0x8004f174u)
 #define KSYM_COPY_FROM_USER         ((copy_from_user_fn)0x801adf10u)
@@ -97,6 +99,27 @@ static inline uint32_t current_cpu_id(void) {
     __asm__ volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(mpidr));
     return mpidr & 0x3u;
 }
+
+static printk_fn resolve_printk(void) {
+    /* Both Stock 70.00.367A EU (printk @ 0x8035020c) and 74.00.324A (printk @ 0x80350534)
+     * export printk at __ksymtab entry 0x80420ca4 with name string "printk\0" @ 0x804273a5.
+     * Validate the symbol name and text bounds before using the resolved address; fall back
+     * to 74.00.324A's printk if unmatched. */
+    const uint32_t *ksym = (const uint32_t *)(uintptr_t)KSYM_PRINTK_KSYMTAB_ENTRY;
+    if (ksym[1] == KSYM_PRINTK_KSYMTAB_NAME) {
+        const char *name = (const char *)(uintptr_t)ksym[1];
+        if (name[0] == 'p' && name[1] == 'r' && name[2] == 'i' &&
+            name[3] == 'n' && name[4] == 't' && name[5] == 'k' && name[6] == '\0') {
+            uint32_t fn = ksym[0];
+            if (fn >= 0x80008000u && fn < 0x80400000u && (fn & 3u) == 0u) {
+                return (printk_fn)(uintptr_t)fn;
+            }
+        }
+    }
+    return KSYM_PRINTK_V74;
+}
+
+#define KSYM_PRINTK (resolve_printk())
 
 int init_module(void) {
     size_t tramp_sz = (size_t)(oc_kexec_tramp_end - oc_kexec_tramp_start);
