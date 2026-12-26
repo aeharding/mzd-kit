@@ -341,31 +341,34 @@ pub mod linux {
     const SLOT_A_OFFSET_US: u64 = 4_500;
     const SLOT_B_OFFSET_US: u64 = 13_000;
     const RESYNC_COUNTDOWN: u32 = 25;
+    const PULSE1_MIN_HIGH_US: u64 = 2_000;
 
     #[derive(Default)]
     struct PollStats {
-        since_ms: u32,
+        since_ms: Option<u32>,
         sync_hits: u32,
         sync_misses: u32,
         valid: u32,
         timeouts: u32,
         invalid: u32,
+        bus_busy: u32,
         tx_errors: u32,
     }
 
     // Measure across roughly one resync interval (26 cycles). A short sample is
     // dominated by GPIO sampling jitter. After a long touch the number of cycles
-    // is ambiguous, so reacquire at the known-good Mazda3 period instead.
+    // is ambiguous, so preserve the current validated period rather than resetting
+    // a converged non-default display back to DEFAULT_DISPLAY_PERIOD_US.
     fn recovery_period_us(elapsed_us: u64, period_us: u64) -> u64 {
         let cycles = (elapsed_us + period_us / 2) / period_us;
         if !(20..=40).contains(&cycles) {
-            return DEFAULT_DISPLAY_PERIOD_US;
+            return period_us;
         }
         let measured_us = (elapsed_us + cycles / 2) / cycles;
         if (19_800..=20_250).contains(&measured_us) {
             measured_us
         } else {
-            DEFAULT_DISPLAY_PERIOD_US
+            period_us
         }
     }
 
@@ -661,7 +664,7 @@ pub mod linux {
                 tcsetattr_err_logged: false,
             };
             if !this.mmio.gpio5_page.is_null() {
-                let _ = this.detect_display_pulse(Duration::from_millis(24));
+                let _ = this.detect_display_pulse(Duration::from_millis(24), PULSE1_MIN_HIGH_US);
             }
             Ok(this)
         }
@@ -727,39 +730,56 @@ pub mod linux {
         /// Observe `GPIO5_IO29` (while `MUX=5` & `CREAD=0`) for the Mazda display's periodic
         /// `~262 us` LOW reverse-channel pulse (`49.94 Hz` / `20.025 ms`), locking our touch
         /// polling phase cleanly outside the `1.7 ms` noisy pulse window.
-        fn detect_display_pulse(&mut self, timeout: Duration) -> bool {
+        ///
+        /// Always requires a real HIGH->LOW falling edge (never timestamps an in-progress LOW).
+        /// On full-period scans (`min_high_us = PULSE1_MIN_HIGH_US`), requires `>= 2 ms` of
+        /// continuous HIGH lead-in so pulse 2 of a `~1.4 ms`-spaced doublet cannot be mistaken
+        /// for pulse 1 or alias `recovery_period_us()`.
+        fn detect_display_pulse(&mut self, timeout: Duration, min_high_us: u64) -> bool {
             if self.mmio.gpio5_page.is_null() {
                 return false;
             }
             self.set_rx_enable(false);
             self.set_rx_mux(5);
             let deadline = Instant::now() + timeout;
+            let mut high_start: Option<Instant> = None;
+            let mut armed = false;
             let mut low_start: Option<Instant> = None;
             while Instant::now() < deadline {
                 let high = self.read_rx_pin();
                 let now = Instant::now();
-                if !high {
-                    low_start.get_or_insert(now);
-                } else if let Some(ls) = low_start.take() {
-                    let dur_us = now.saturating_duration_since(ls).as_micros();
-                    if dur_us >= 150 {
-                        // Keep the existing cadence while phase lock is healthy.
-                        // A prediction made just before this edge cannot measure its period.
-                        if self.missed_windows >= 2 {
-                            if let Some(prev) = self.last_measured_pulse {
-                                self.pulse_period_us = recovery_period_us(
-                                    ls.saturating_duration_since(prev).as_micros() as u64,
-                                    self.pulse_period_us,
-                                );
+                if high {
+                    if let Some(ls) = low_start.take() {
+                        let dur_us = now.saturating_duration_since(ls).as_micros();
+                        if dur_us >= 150 {
+                            // Keep the existing cadence while phase lock is healthy.
+                            // A prediction made just before this edge cannot measure its period.
+                            if self.missed_windows >= 2 {
+                                if let Some(prev) = self.last_measured_pulse {
+                                    self.pulse_period_us = recovery_period_us(
+                                        ls.saturating_duration_since(prev).as_micros() as u64,
+                                        self.pulse_period_us,
+                                    );
+                                }
                             }
+                            self.last_measured_pulse = Some(ls);
+                            self.stats.sync_hits += 1;
+                            self.missed_windows = 0;
+                            self.pulse_anchor = Some(ls);
+                            self.next_slot_b = false;
+                            self.resync_countdown = RESYNC_COUNTDOWN;
+                            return true;
                         }
-                        self.last_measured_pulse = Some(ls);
-                        self.stats.sync_hits += 1;
-                        self.missed_windows = 0;
-                        self.pulse_anchor = Some(ls);
-                        self.next_slot_b = false;
-                        self.resync_countdown = RESYNC_COUNTDOWN;
-                        return true;
+                    }
+                    let hs = *high_start.get_or_insert(now);
+                    if !armed && now.saturating_duration_since(hs).as_micros() as u64 >= min_high_us
+                    {
+                        armed = true;
+                    }
+                } else {
+                    high_start = None;
+                    if armed {
+                        low_start.get_or_insert(now);
                     }
                 }
                 thread::sleep(Duration::from_micros(30));
@@ -796,7 +816,9 @@ pub mod linux {
                 } else {
                     10_000
                 }));
-                if self.active_touch || !self.detect_display_pulse(Duration::from_millis(22)) {
+                if self.active_touch
+                    || !self.detect_display_pulse(Duration::from_millis(24), PULSE1_MIN_HIGH_US)
+                {
                     return;
                 }
                 // Rejoin at slot A, never poll immediately after the first low
@@ -829,17 +851,20 @@ pub mod linux {
                 if !self.active_touch {
                     if self.resync_countdown == 0 {
                         // Retry a miss on the next idle cycle. After two misses,
-                        // search a full period instead of free-running out of phase.
+                        // search a full period (requiring quiet lead-in for pulse 1)
+                        // instead of free-running out of phase.
                         let recovering = self.missed_windows >= 2;
-                        let early_us = if recovering { 2_500 } else { 700 };
-                        let timeout_us = if recovering { 22_000 } else { 3_500 };
+                        let early_us = if recovering { 3_000 } else { 700 };
+                        let timeout_us = if recovering { 24_000 } else { 3_500 };
+                        let min_high_us = if recovering { PULSE1_MIN_HIGH_US } else { 0 };
                         let watch_at = anchor
                             .checked_sub(Duration::from_micros(early_us))
                             .unwrap_or(now);
                         if let Some(rem) = watch_at.checked_duration_since(Instant::now()) {
                             thread::sleep(rem);
                         }
-                        if self.detect_display_pulse(Duration::from_micros(timeout_us)) {
+                        if self.detect_display_pulse(Duration::from_micros(timeout_us), min_high_us)
+                        {
                             anchor = self.pulse_anchor.unwrap_or(anchor);
                         } else if recovering {
                             // No trustworthy edge. Drop the stale phase and use
@@ -960,11 +985,15 @@ pub mod linux {
 
         // Emit one aggregate outside the RX/turnaround window, never per packet.
         fn report_poll_stats(&mut self, ts_ms: u32) {
+            if !self.is_hw_uart {
+                return;
+            }
             let s = &mut self.stats;
-            if self.is_hw_uart && ts_ms.wrapping_sub(s.since_ms) >= 30_000 {
+            let since_ms = *s.since_ms.get_or_insert(ts_ms);
+            if ts_ms.wrapping_sub(since_ms) >= 30_000 {
                 eprintln!(
                     "mzd-lvds: gpio={} anchored={} period_us={} sync_hits={} sync_misses={} \
-                     valid={} timeouts={} invalid={} tx_errors={}",
+                     valid={} timeouts={} invalid={} bus_busy={} tx_errors={}",
                     !self.mmio.gpio5_page.is_null(),
                     self.pulse_anchor.is_some(),
                     self.pulse_period_us,
@@ -973,10 +1002,11 @@ pub mod linux {
                     s.valid,
                     s.timeouts,
                     s.invalid,
+                    s.bus_busy,
                     s.tx_errors,
                 );
                 *s = PollStats {
-                    since_ms: ts_ms,
+                    since_ms: Some(ts_ms),
                     ..PollStats::default()
                 };
             }
@@ -1010,6 +1040,7 @@ pub mod linux {
             self.set_rx_enable(false);
             self.set_rx_mux(5);
             if !self.read_rx_pin() {
+                self.stats.bus_busy += 1;
                 return None;
             }
             let tx_start = Instant::now();
