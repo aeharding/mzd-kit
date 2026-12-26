@@ -72,9 +72,11 @@ Cross-regional analysis of factory `.up` firmware archives verified that Mazda C
 
 | Partition | Size | Verified SHA-256 (0xFF-padded to MTD size) | Regions Verified |
 | --- | --- | --- | --- |
-| `mtd0` (`bootstrap`, IBS `1.68.10`) | `65,536 B` | `0357368a245908440cdb509d4500bfaac4d3557a7df401ed35b0fbbe4a44304e` | NA `74.00.324A`, 4A ADR `74.00.333A` *(EU `74.00.324A` compressed entry byte-length matches identically)* |
-| `mtd2` (`ibc1`, IBC `1.68.21`) | `131,072 B` | `ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc` | NA `74.00.324A`, 4A ADR `74.00.333A` *(EU `74.00.324A` compressed entry byte-length matches identically)* |
-| `mtd3` (`ibc2`, IBC `1.68.21`) | `131,072 B` | `ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc` | NA `74.00.324A`, 4A ADR `74.00.333A` *(EU `74.00.324A` compressed entry byte-length matches identically)* |
+| `mtd0` (`bootstrap`, IBS `1.68.10`) | `65,536 B` | `0357368a245908440cdb509d4500bfaac4d3557a7df401ed35b0fbbe4a44304e` | NA `74.00.324A`, 4A ADR `74.00.333A`, EU `74.00.324A`, EU `70.00.367A` |
+| `mtd2` (`ibc1`, IBC `1.68.21`) | `131,072 B` | `ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc` | NA `74.00.324A`, 4A ADR `74.00.333A`, EU `74.00.324A` |
+| `mtd3` (`ibc2`, IBC `1.68.21`) | `131,072 B` | `ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc` | NA `74.00.324A`, 4A ADR `74.00.333A`, EU `74.00.324A` |
+| `mtd2` (`ibc1`, IBC `1.68.17`) | `131,072 B` | `9e0e81da300587ea151f7e445d6bc7f3b582bd8179fbe545c1fcfa44f9b61c22` | EU `70.00.367A` *(disassembly-verified identical FlashFX reader, TOOB parser, ATAGS & `0x10008000` Linux jump to IBC `1.68.21`)* |
+| `mtd3` (`ibc2`, IBC `1.68.17`) | `131,072 B` | `9e0e81da300587ea151f7e445d6bc7f3b582bd8179fbe545c1fcfa44f9b61c22` | EU `70.00.367A` |
 
 `mtd7` (`fail-safe`) differs across regions and is intentionally excluded from the bootloader allowlist.
 

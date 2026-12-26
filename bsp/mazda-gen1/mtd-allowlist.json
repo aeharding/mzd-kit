@@ -18,6 +18,16 @@
       "mtd3_sha256": "ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc",
       "verified_regions": ["NA", "4A-ADR"],
       "verified_firmware": ["74.00.324A", "74.00.333A"]
+    },
+    {
+      "id": "ibs-1.68.10-ibc-1.68.17",
+      "ibs_version": "1.68.10",
+      "ibc_version": "1.68.17",
+      "mtd0_sha256": "0357368a245908440cdb509d4500bfaac4d3557a7df401ed35b0fbbe4a44304e",
+      "mtd2_sha256": "9e0e81da300587ea151f7e445d6bc7f3b582bd8179fbe545c1fcfa44f9b61c22",
+      "mtd3_sha256": "9e0e81da300587ea151f7e445d6bc7f3b582bd8179fbe545c1fcfa44f9b61c22",
+      "verified_regions": ["EU"],
+      "verified_firmware": ["70.00.367A"]
     }
   ],
   "trims": [
