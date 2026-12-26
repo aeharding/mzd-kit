@@ -9,7 +9,7 @@
  * (~70-100 ms for 24 MiB), flushed cleanly to DDR3 via v7_flush_kern_cache_all + l2x0_flush_all.
  * Supports GLKX_FLAG_INPLACE_BOOT (bit 0) for 0 ms trampoline copy at 0x38000000.
  *
- * Target carrier: Stock Mazda Connect Gen-1 (74.00.324A NA, Linux 3.0.35, i.MX6Q rev 1.2,
+ * Target carrier: Stock Mazda Connect Gen-1 (70.00.367A / 74.00.324A, Linux 3.0.35, i.MX6Q rev 1.2,
  * VMSPLIT_2G, CONFIG_MODVERSIONS=n).
  */
 #include <stdint.h>
@@ -26,6 +26,7 @@ typedef void (*void_fn)(void);
 typedef void (*setup_mm_fn)(char mode);
 
 #define KSYM_PRINTK_V74             ((printk_fn)0x80350534u)
+#define KSYM_PRINTK_V70             ((printk_fn)0x8035020cu)
 #define KSYM_PRINTK_KSYMTAB_ENTRY   0x80420ca4u
 #define KSYM_PRINTK_KSYMTAB_NAME    0x804273a5u
 #define KSYM_ARM_IOREMAP            ((arm_ioremap_fn)0x8004f3e4u)
@@ -101,37 +102,41 @@ static inline uint32_t current_cpu_id(void) {
 }
 
 static printk_fn resolve_printk(void) {
-    /* Both Stock 70.00.367A EU (printk @ 0x8035020c) and 74.00.324A (printk @ 0x80350534)
-     * export printk at __ksymtab entry 0x80420ca4 with name string "printk\0" @ 0x804273a5.
-     * Validate the symbol name and text bounds before using the resolved address; fall back
-     * to 74.00.324A's printk if unmatched. */
+    /* oc_kexec_jump.ko is linked freestanding with zero UND relocations.
+     * Both Stock 70.00.367A EU (printk @ 0x8035020c) and 74.00.324A (printk @ 0x80350534)
+     * share identical addresses for the other 8 KSYM_* symbols and mem_types[], and export
+     * printk at __ksymtab entry 0x80420ca4 with name string "printk\0" @ 0x804273a5.
+     * Validate the entry and only accept statically verified printk addresses; fall back
+     * to 74.00.324A's printk if unmatched to preserve existing 74.00.324A NA behavior. */
     const uint32_t *ksym = (const uint32_t *)(uintptr_t)KSYM_PRINTK_KSYMTAB_ENTRY;
     if (ksym[1] == KSYM_PRINTK_KSYMTAB_NAME) {
         const char *name = (const char *)(uintptr_t)ksym[1];
         if (name[0] == 'p' && name[1] == 'r' && name[2] == 'i' &&
             name[3] == 'n' && name[4] == 't' && name[5] == 'k' && name[6] == '\0') {
             uint32_t fn = ksym[0];
-            if (fn >= 0x80008000u && fn < 0x80400000u && (fn & 3u) == 0u) {
-                return (printk_fn)(uintptr_t)fn;
+            if (fn == (uint32_t)(uintptr_t)KSYM_PRINTK_V70) {
+                return KSYM_PRINTK_V70;
+            }
+            if (fn == (uint32_t)(uintptr_t)KSYM_PRINTK_V74) {
+                return KSYM_PRINTK_V74;
             }
         }
     }
     return KSYM_PRINTK_V74;
 }
 
-#define KSYM_PRINTK (resolve_printk())
-
 int init_module(void) {
+    const printk_fn kprintk = resolve_printk();
     size_t tramp_sz = (size_t)(oc_kexec_tramp_end - oc_kexec_tramp_start);
     if (tramp_sz == 0 || tramp_sz > 4096u || (tramp_sz & 3u) != 0u) {
-        KSYM_PRINTK("oc_kexec_jump: invalid tramp_sz=%u\n", (unsigned)tramp_sz);
+        kprintk("oc_kexec_jump: invalid tramp_sz=%u\n", (unsigned)tramp_sz);
         return -22;
     }
 
     /* Map 0x37ff0000..0x37ffffff (trampoline + 0x37ff1000 handoff header) */
     volatile uint32_t *tramp_page = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_TRAMP, 0x10000u, MT_DEVICE);
     if (!tramp_page) {
-        KSYM_PRINTK("oc_kexec_jump: ioremap(tramp) failed\n");
+        kprintk("oc_kexec_jump: ioremap(tramp) failed\n");
         return -12;
     }
     volatile uint32_t *hdr = tramp_page + (0x1000u / 4u);
@@ -140,8 +145,8 @@ int init_module(void) {
      * clearing SRC_SCR.CORE1_ENABLE (bit 22) would immediately hardware-reset ourselves! */
     uint32_t cpu_id = current_cpu_id();
     if (cpu_id != 0u) {
-        KSYM_PRINTK("oc_kexec_jump: refusing kexec on non-CPU0 (cpu=%u); pin to CPU0 first\n",
-                    cpu_id);
+        kprintk("oc_kexec_jump: refusing kexec on non-CPU0 (cpu=%u); pin to CPU0 first\n",
+                cpu_id);
         hdr[0] = 0u;
         __asm__ volatile("dsb" ::: "memory");
         KSYM_IOUNMAP(tramp_page);
@@ -161,7 +166,7 @@ int init_module(void) {
 
     if (magic != GLK2_MAGIC || zmagic_hdr != ZIMAGE_MAGIC ||
         pay_sz < 4096u || pay_sz > MAX_PAYLOAD) {
-        KSYM_PRINTK("oc_kexec_jump: bad hdr magic=0x%08x sz=%u zm=0x%08x\n", magic, pay_sz, zmagic_hdr);
+        kprintk("oc_kexec_jump: bad hdr magic=0x%08x sz=%u zm=0x%08x\n", magic, pay_sz, zmagic_hdr);
         hdr[0] = 0u;
         __asm__ volatile("dsb" ::: "memory");
         KSYM_IOUNMAP(tramp_page);
@@ -184,7 +189,7 @@ int init_module(void) {
     if (hdr_check != expect_check || bad_flags || bad_ibc_size || bad_sp1_size ||
         user_vaddr == 0u || (user_vaddr & 3u) != 0u || user_vaddr >= USER_VADDR_LIMIT ||
         pay_aligned > (USER_VADDR_LIMIT - user_vaddr)) {
-        KSYM_PRINTK(
+        kprintk(
             "oc_kexec_jump: bad GLK2 hdr vaddr=0x%08x flags=0x%08x pay=%u chk=0x%08x exp=0x%08x\n",
             user_vaddr, flags, pay_aligned, hdr_check, expect_check);
         hdr[0] = 0u;
@@ -199,7 +204,7 @@ int init_module(void) {
     uint8_t *stage_cached =
         (uint8_t *)KSYM_ARM_IOREMAP(PHYS_STAGING, pay_aligned, MT_DEVICE_CACHED);
     if (!stage_cached) {
-        KSYM_PRINTK("oc_kexec_jump: ioremap_cached(staging, %u) failed\n", pay_aligned);
+        kprintk("oc_kexec_jump: ioremap_cached(staging, %u) failed\n", pay_aligned);
         hdr[0] = 0u;
         __asm__ volatile("dsb" ::: "memory");
         KSYM_IOUNMAP(tramp_page);
@@ -215,7 +220,7 @@ int init_module(void) {
             (const void *)(uintptr_t)(user_vaddr + off),
             (unsigned long)chunk);
         if (uncopied != 0ul) {
-            KSYM_PRINTK("oc_kexec_jump: copy_from_user fault off=%u rem=%lu\n", off, uncopied);
+            kprintk("oc_kexec_jump: copy_from_user fault off=%u rem=%lu\n", off, uncopied);
             hdr[0] = 0u;
             __asm__ volatile("dsb" ::: "memory");
             KSYM_IOUNMAP(stage_cached);
@@ -243,7 +248,7 @@ int init_module(void) {
     }
 
     if (hash != expect_hash) {
-        KSYM_PRINTK("oc_kexec_jump: cached DDR3 checksum mismatch got=0x%08x exp=0x%08x\n",
+        kprintk("oc_kexec_jump: cached DDR3 checksum mismatch got=0x%08x exp=0x%08x\n",
                     hash, expect_hash);
         hdr[0] = 0u;
         __asm__ volatile("dsb" ::: "memory");
@@ -293,7 +298,7 @@ int init_module(void) {
             }
         }
         if (bad_sp1) {
-            KSYM_PRINTK(
+            kprintk(
                 "oc_kexec_jump: bad SP1H hdr magic=0x%08x zoff=0x%x zlen=%u ioff=0x%x ilen=%u alen=%u mach=0x%x\n",
                 sp_magic, sp_zoff, sp_zlen, sp_ioff, sp_ilen, sp_alen, sp_mach);
             hdr[0] = 0u;
@@ -305,7 +310,7 @@ int init_module(void) {
     } else {
         uint32_t staged_zmagic = stage_words[0x24u / 4u];
         if (staged_zmagic != ZIMAGE_MAGIC) {
-            KSYM_PRINTK("oc_kexec_jump: cached DDR3 zImage magic mismatch 0x%08x\n", staged_zmagic);
+            kprintk("oc_kexec_jump: cached DDR3 zImage magic mismatch 0x%08x\n", staged_zmagic);
             hdr[0] = 0u;
             __asm__ volatile("dsb" ::: "memory");
             KSYM_IOUNMAP(stage_cached);
@@ -340,7 +345,7 @@ int init_module(void) {
         : NULL;
     if (!uart2 || !src || !gpc || !ccm || !anatop || !wdog1 || !sdma || !usb || !gpio4 ||
         (want_cold_gpio && (!gpio1 || !gpio3 || !gpio5))) {
-        KSYM_PRINTK("oc_kexec_jump: critical MMIO ioremap failed, aborting safely\n");
+        kprintk("oc_kexec_jump: critical MMIO ioremap failed, aborting safely\n");
         hdr[0] = 0u;
         __asm__ volatile("dsb" ::: "memory");
         if (gpio5) KSYM_IOUNMAP(gpio5);
@@ -363,7 +368,7 @@ int init_module(void) {
      * preemption migration window during FNV-1a verification if caller failed to pin CPU 0). */
     cpu_id = current_cpu_id();
     if (cpu_id != 0u) {
-        KSYM_PRINTK("oc_kexec_jump: migrated off CPU0 (cpu=%u) before jump, aborting safely\n",
+        kprintk("oc_kexec_jump: migrated off CPU0 (cpu=%u) before jump, aborting safely\n",
                     cpu_id);
         hdr[0] = 0u;
         __asm__ volatile("dsb" ::: "memory");
@@ -391,7 +396,7 @@ int init_module(void) {
     hdr[0] = 0u;
     __asm__ volatile("dsb" ::: "memory");
 
-    KSYM_PRINTK("oc_kexec_jump: verified %u bytes in DDR3 (GLK2 fnv=0x%08x flags=0x%x), jumping to %s!\n",
+    kprintk("oc_kexec_jump: verified %u bytes in DDR3 (GLK2 fnv=0x%08x flags=0x%x), jumping to %s!\n",
                 pay_sz, hash, flags, want_stock_pid1 ? "Stock 3.0.35 PID-1" : "Linux 7");
     uart2_putc_mapped(uart2, '\r');
     uart2_putc_mapped(uart2, '\n');
