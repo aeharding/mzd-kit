@@ -840,8 +840,6 @@ elif has_entry("lib/firmware/v4l-coda960-imx6q.bin") and not has_entry("lib/firm
     symlinks["lib/firmware/vpu_fw_imx6q.bin"] = "v4l-coda960-imx6q.bin"
 if has_entry("lib/firmware/vpu_fw_imx6q.bin") and not has_entry("lib/firmware/vpu/vpu_fw_imx6q.bin"):
     symlinks["lib/firmware/vpu/vpu_fw_imx6q.bin"] = "../vpu_fw_imx6q.bin"
-if has_entry("lib/firmware/ti-connectivity/wl1271-nvs.bin") and not has_entry("lib/firmware/ti-connectivity/wl128x-nvs.bin"):
-    symlinks["lib/firmware/ti-connectivity/wl128x-nvs.bin"] = "wl1271-nvs.bin"
 if has_entry("lib/firmware/ti-connectivity/TI128x_INIT.bts") and not has_entry("lib/firmware/ti-connectivity/TIInit_10.6.15.bts"):
     symlinks["lib/firmware/ti-connectivity/TIInit_10.6.15.bts"] = "TI128x_INIT.bts"
 
@@ -877,8 +875,9 @@ for sym_rel, sym_tgt in sorted(symlinks.items()):
             f"ERROR: slot-initramfs firmware symlink escapes lib/firmware/: {sym_rel} -> {sym_tgt}"
         )
 
+WL128X_NVS = "lib/firmware/ti-connectivity/wl128x-nvs.bin"
 REQUIRED_FW = (
-    "lib/firmware/ti-connectivity/wl128x-nvs.bin",
+    WL128X_NVS,
     "lib/firmware/ti-connectivity/TIInit_10.6.15.bts",
     "lib/firmware/v4l-coda960-imx6q.bin",
     "lib/firmware/regulatory.db",
@@ -890,6 +889,8 @@ for req in REQUIRED_FW:
     tgt, blob = resolve_in_archive(req, required_prefix="lib/firmware/")
     if tgt is None or not blob:
         missing_fw.append(req)
+    elif req == WL128X_NVS and len(blob) != 1113:
+        raise SystemExit(f"ERROR: slot-initramfs {req} resolves to {tgt} ({len(blob)} bytes, expected 1113)")
 if missing_fw:
     raise SystemExit(
         "ERROR: slot-initramfs missing required early-probe firmware blob(s): "
@@ -1602,6 +1603,7 @@ A2_ELF_PYEOF
     "initramfs.cpio.gz"
     "wl128x-fw5/wl128x-fw-5-sr.bin"
     "cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin"
+    "cmu-bins/lib/firmware/ti-connectivity/wl128x-nvs.bin"
     "sdma-imx6q.bin"
     "regulatory.db"
     "regulatory.db.p7s"
@@ -2920,8 +2922,15 @@ fi
 # Note: Linux wlcore/main.c selects wl128x-fw-5-sr.bin for all single-VIF (last_vif_count <= 1) AP & STA modes;
 # multi-role (-mr) firmware is only requested for concurrent multi-VIF (> 1) and is omitted to save 361 KiB.
 cp -f /scratch/wl128x-fw5/wl128x-fw-5-sr.bin "$STAGE/lib/firmware/ti-connectivity/"
-cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl1271-nvs.bin"
-ln -sf wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl128x-nvs.bin"
+ti_fw="$STAGE/lib/firmware/ti-connectivity"
+cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/{wl1271,wl128x}-nvs.bin "$ti_fw/"
+ln -sf wl1271-nvs.bin "$ti_fw/wl127x-nvs.bin"
+# wlcore rejects the 912-byte WL127x layout even if it is named wl128x-nvs.bin.
+nvs_bytes=$(wc -c < "$ti_fw/wl128x-nvs.bin")
+if [ "$nvs_bytes" -ne 1113 ]; then
+  echo "ERROR: wl128x-nvs.bin is $nvs_bytes bytes, expected 1113. Rebuild the Bookworm sysroot." >&2
+  exit 1
+fi
 if [ -f /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts ]; then
   cp -f /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/TI128x_INIT.bts"
   # Use Mazda 2017 automotive TI128x_INIT.bts (TI_P6_15.113) for hci_ll TIInit_10.6.15.bts as well (#41 P0-1)

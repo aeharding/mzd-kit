@@ -1013,8 +1013,8 @@ bad_s2_ov_no_bin = gzip.compress(
 good_slot_ir_entries = [
     ("init", 0o100755, b"#!/bin/sh\nexit 0\n"),
     ("etc/mzd/slot-marker", 0o100644, b"ok\n"),
-    ("lib/firmware/ti-connectivity/wl1271-nvs.bin", 0o100644, b"NVS_BLOB"),
-    ("lib/firmware/ti-connectivity/wl128x-nvs.bin", 0o120777, b"wl1271-nvs.bin"),
+    ("lib/firmware/ti-connectivity/board-nvs.bin", 0o100644, bytes(1113)),
+    ("lib/firmware/ti-connectivity/wl128x-nvs.bin", 0o120777, b"board-nvs.bin"),
     ("lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin", 0o100644, b"WL128X_FW"),
     ("lib/firmware/ti-connectivity/TI128x_INIT.bts", 0o100644, b"BTS_BLOB"),
     ("lib/firmware/ti-connectivity/TIInit_10.6.15.bts", 0o120777, b"TI128x_INIT.bts"),
@@ -1033,7 +1033,7 @@ def slot_ir_without(drop_path):
 bad_slot_ir_dangling_nvs = gzip.compress(
     build_newc_cpio([
         e for e in good_slot_ir_entries
-        if e[0] != "lib/firmware/ti-connectivity/wl1271-nvs.bin"
+        if e[0] != "lib/firmware/ti-connectivity/board-nvs.bin"
     ]),
     mtime=0,
 )
@@ -1101,8 +1101,7 @@ def encode_lz4_legacy_literal_block(payload):
 good_slot_ir_lz4_entries = [
     ("init", 0o100755, good_s2_static_elf),
     ("lib/firmware/imx/sdma/sdma-imx6q.bin", 0o100644, b"SDMA_BLOB"),
-    ("lib/firmware/ti-connectivity/wl1271-nvs.bin", 0o100644, b"NVS_BLOB"),
-    ("lib/firmware/ti-connectivity/wl128x-nvs.bin", 0o120777, b"wl1271-nvs.bin"),
+    ("lib/firmware/ti-connectivity/wl128x-nvs.bin", 0o100644, bytes(1113)),
     ("lib/firmware/ti-connectivity/TI128x_INIT.bts", 0o100644, b"BTS_BLOB"),
     ("lib/firmware/ti-connectivity/TIInit_10.6.15.bts", 0o120777, b"TI128x_INIT.bts"),
     ("lib/firmware/vpu_fw_imx6q.bin", 0o100644, b"VPU_FW_BLOB"),

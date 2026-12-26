@@ -607,15 +607,21 @@ HEOF
                 if [ "$_wap_nice" != "0" ] && [ -f /run/mzd-init/guest-warmed-done ] && [ ! -L /run/mzd-init/guest-warmed-done ]; then
                     _wap_nice=0
                 fi
+                set -- /usr/sbin/hostapd -B -P /run/mzd-init/hostapd.pid
                 if [ "$MZD_VERBOSE" = "1" ]; then
-                    run_at_nice "$_wap_nice" /usr/sbin/hostapd -B -P /run/mzd-init/hostapd.pid -t /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
-                else
-                    run_at_nice "$_wap_nice" /usr/sbin/hostapd -B -P /run/mzd-init/hostapd.pid /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+                    set -- "$@" -t
                 fi
+                run_at_nice "$_wap_nice" "$@" /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || {
+                    init_log "WIFI_AP_FAILED: hostapd exit=$? (see /tmp/hostapd.log)"
+                    return 1
+                }
                 if [ "$_wap_nice" != "0" ] && [ -f /run/mzd-init/guest-warmed-done ] && [ ! -L /run/mzd-init/guest-warmed-done ]; then
                     _wap_nice=0
                     promote_early_radio_nice0
                 fi
+            else
+                init_log "WIFI_AP_FAILED: invalid shared PSK"
+                return 1
             fi
             ip addr replace 192.168.100.1/24 dev wlan0 2>/dev/null || ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
             if [ "$_wap_nice" != "0" ] && [ -f /run/mzd-init/guest-warmed-done ] && [ ! -L /run/mzd-init/guest-warmed-done ]; then
@@ -648,8 +654,20 @@ HEOF
             write_sysctl /proc/sys/net/ipv4/tcp_wmem "4096 65536 770048"
             write_sysctl /proc/sys/net/core/rmem_max 4194304
             write_sysctl /proc/sys/net/core/wmem_max 4194304
-            boot_stage "wifi_ap_ready"
             apply_irq_affinity
+            # mac80211 raises carrier when beaconing starts. An address or AP
+            # interface type alone can survive a failed wlcore firmware boot.
+            i=0
+            while [ "$i" -lt 100 ]; do
+                if read -r _wap_carrier < /sys/class/net/wlan0/carrier 2>/dev/null && [ "$_wap_carrier" = 1 ]; then
+                    boot_stage "wifi_ap_ready"
+                    return 0
+                fi
+                usleep 10000
+                i=$((i + 1))
+            done
+            init_log "WIFI_AP_FAILED: no wlan0 carrier after hostapd startup (see /tmp/hostapd.log)"
+            return 1
         fi
     fi
 }

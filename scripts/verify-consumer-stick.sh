@@ -27,6 +27,7 @@
 #      and zstd is not installed, unless --allow-missing-zstd is passed). If cprxd is
 #      present, FAILS CLOSED unless it is an ARMv7 LE ELF with DT_NEEDED libdbus-1.so.3
 #      AND embeds BOTH ec884348-cd41-40a2-9727-575d50bf1fd3 AND bluez_profiles_ready.
+#      Check the resolved WL128x NVS length in radio images and the early slot archive.
 #   6. Payload caps & retired-bloat guard: Two-Stage Stage 1 MZD1 <= 256 KiB +
 #      stage2-overlay <= 12 MiB (or Live-USB kernel+DTB <= 16 MiB, initramfs <= 64 MiB),
 #      and ZERO retired `mzd_boot_initramfs` manifest keys or `mzd-boot-*.cpio*` files.
@@ -1034,6 +1035,10 @@ def is_mesa_driver_path(norm):
     return base == "etnaviv_dri.so" or (base.startswith("libgallium-") and base.endswith(".so"))
 
 
+WL128X_NVS = "lib/firmware/ti-connectivity/wl128x-nvs.bin"
+WL128X_FW = "lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin"
+
+
 def parse_newc_cpio_member(
     data,
     start,
@@ -1090,6 +1095,7 @@ def parse_newc_cpio_member(
         else:
             wanted = (
                 norm in CPRXD_CANONICAL_PATHS
+                or norm in (WL128X_NVS, WL128X_FW)
                 or norm == CPRXD_HOOK_PATH
                 or norm in MESA_PROFILE_PATH_SET
                 or posixpath.basename(norm) == "cprxd"
@@ -1516,6 +1522,7 @@ def inspect_rootfs_tar(tar_path, rel_label):
                 else:
                     wanted = (
                         norm in CPRXD_CANONICAL_PATHS
+                        or norm in (WL128X_NVS, WL128X_FW)
                         or norm == CPRXD_HOOK_PATH
                         or norm in MESA_PROFILE_PATH_SET
                         or posixpath.basename(norm) == "cprxd"
@@ -1565,6 +1572,7 @@ def inspect_rootfs_tar(tar_path, rel_label):
         else:
             fail(f"{rel_label}:/{hpath} hardlink target `/{tgt}` missing in archive")
 
+    verify_radio_nvs(files_map, symlinks_map, rel_label)
     validate_cprxd_hook_script(files_map, symlinks_map, rel_label)
     validate_mesa_shader_cache(files_map, symlinks_map, mesa_drivers, rel_label)
     candidates = resolve_archive_cprxd_candidates(files_map, symlinks_map, rel_label)
@@ -1573,7 +1581,7 @@ def inspect_rootfs_tar(tar_path, rel_label):
     return len(candidates)
 
 
-def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, allow_missing_zstd):
+def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, allow_missing_zstd, *, is_slot):
     try:
         with open(ir_path, "rb") as fh:
             raw = fh.read()
@@ -1622,6 +1630,8 @@ def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, allow_missing_zstd):
                 f"{skipped} zstd frame(s) (install zstd or pass --allow-missing-zstd)"
             )
 
+    if not is_slot and not skipped:  # slot firmware was checked during manifest verification
+        verify_radio_nvs(files_map, symlinks_map, rel_label)
     validate_cprxd_hook_script(files_map, symlinks_map, rel_label)
     validate_mesa_shader_cache(files_map, symlinks_map, mesa_drivers, rel_label)
     candidates = resolve_archive_cprxd_candidates(files_map, symlinks_map, rel_label)
@@ -1753,7 +1763,7 @@ def verify_stage2_overlay_file(path, label):
 
 
 SLOT_INITRAMFS_REQUIRED_FIRMWARE = (
-    "lib/firmware/ti-connectivity/wl128x-nvs.bin",
+    WL128X_NVS,
     "lib/firmware/ti-connectivity/TIInit_10.6.15.bts",
     "lib/firmware/v4l-coda960-imx6q.bin",
     "lib/firmware/regulatory.db",
@@ -1827,8 +1837,31 @@ def verify_slot_initramfs_file(path, label, zstd_cmd, allow_missing_zstd):
         if not verify_static_musl_arm_elf_bytes(files_map["init"], f"{label}:/init"):
             return
 
+    missing_or_bad = firmware_errors(files_map, symlinks_map, SLOT_INITRAMFS_REQUIRED_FIRMWARE)
+    if missing_or_bad:
+        fail(
+            f"{label}: slot_initramfs missing/invalid required early-probe firmware "
+            + ", ".join(missing_or_bad)
+        )
+        return
+
+    ok(
+        f"{label}: verified Stage 1 slot_initramfs ({sz} B, valid archive + "
+        f"{len(SLOT_INITRAMFS_REQUIRED_FIRMWARE)}/{len(SLOT_INITRAMFS_REQUIRED_FIRMWARE)} "
+        f"required early-probe /lib/firmware/ blobs)"
+    )
+
+
+def verify_radio_nvs(files_map, symlinks_map, label):
+    # Minimal guests without Wi-Fi are valid. Check layout, not calibration.
+    if any(p in files_map or p in symlinks_map for p in (WL128X_NVS, WL128X_FW)):
+        for error in firmware_errors(files_map, symlinks_map, (WL128X_NVS,)):
+            fail(f"{label}: {error}")
+
+
+def firmware_errors(files_map, symlinks_map, required):
     missing_or_bad = []
-    for req in SLOT_INITRAMFS_REQUIRED_FIRMWARE:
+    for req in required:
         cur = req
         hops = 0
         seen = set()
@@ -1858,20 +1891,11 @@ def verify_slot_initramfs_file(path, label, zstd_cmd, allow_missing_zstd):
                 missing_or_bad.append(f"/{req} (missing)")
         elif len(files_map[cur]) == 0:
             missing_or_bad.append(f"/{req} (empty 0-byte firmware blob)")
-
-    if missing_or_bad:
-        fail(
-            f"{label}: slot_initramfs missing/invalid required early-probe firmware "
-            f"(wl12xx/hci-ti/coda960/cfg80211 fail -ENOENT before switch_root!): "
-            + ", ".join(missing_or_bad)
-        )
-        return
-
-    ok(
-        f"{label}: verified Stage 1 slot_initramfs ({sz} B, valid archive + "
-        f"{len(SLOT_INITRAMFS_REQUIRED_FIRMWARE)}/{len(SLOT_INITRAMFS_REQUIRED_FIRMWARE)} "
-        f"required early-probe /lib/firmware/ blobs)"
-    )
+        elif req == WL128X_NVS and len(files_map[cur]) != 1113:
+            missing_or_bad.append(
+                f"/{req} resolves to /{cur} ({len(files_map[cur])} bytes, expected 1113)"
+            )
+    return missing_or_bad
 
 
 def main():
@@ -2223,7 +2247,9 @@ def main():
         if irerr is not None:
             fail(f"initramfs `{ir_rel}`: {irerr}")
             continue
-        checked_n, skipped_n = inspect_initramfs_file(ir_path, ir_rel, zstd_cmd, allow_missing_zstd)
+        checked_n, skipped_n = inspect_initramfs_file(
+            ir_path, ir_rel, zstd_cmd, allow_missing_zstd, is_slot=ir_rel == root_kv.get("slot_initramfs")
+        )
         cprxd_checked += checked_n
         total_skipped_zstd_frames += skipped_n
 
