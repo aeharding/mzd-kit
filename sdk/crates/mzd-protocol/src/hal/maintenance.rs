@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Maintenance oil-life/wrench (`0x0021`) event and typed `CmdMaintenanceAction` (`0x0127`) builders.
+//! Maintenance oil-life and schedule (`0x0021`) event and typed `CmdMaintenanceAction` (`0x0142`) builders.
 
 /// Presence bitmask bits for [`MaintenanceEvent`] (`MZD_MAINT_VALID_*` in `sdk/include/mzd.h`).
 pub const MAINT_VALID_OIL_DTR_PCT: u32 = 1 << 0;
@@ -8,20 +8,31 @@ pub const MAINT_VALID_OIL_DTR_ACTIVE: u32 = 1 << 2;
 pub const MAINT_VALID_OIL_DTR_RESET_ECHO: u32 = 1 << 3;
 pub const MAINT_VALID_OIL_LEVEL_MONITOR: u32 = 1 << 4;
 pub const MAINT_VALID_OIL_LEVEL_SENS_WARN: u32 = 1 << 5;
+/// Legacy v0.6.0 bitmask name for `0x0143` slot 1 (`MntSwtch_B_Actl`): HEC fixed-schedule /
+/// Canada flexible-oil inhibit flag (NOT a live dash maintenance wrench telltale).
+/// Prefer [`MAINT_VALID_FIXED_SCHED_INHIBIT`] in new code.
 pub const MAINT_VALID_MAINT_WRENCH: u32 = 1 << 6;
+/// Accurate alias for [`MAINT_VALID_MAINT_WRENCH`] (`1 << 6`, wire-compatible with v0.6.0):
+/// presence bit for `0x0143` slot 1 (`MntSwtch_B_Actl`, HEC fixed-schedule / Canada flexible-oil
+/// inhibit flag; `1` = flexible oil monitor inhibited / fixed-schedule market).
+pub const MAINT_VALID_FIXED_SCHED_INHIBIT: u32 = MAINT_VALID_MAINT_WRENCH;
 pub const MAINT_VALID_FUEL_TYPE: u32 = 1 << 7;
 pub const MAINT_VALID_OLS_VARIANT: u32 = 1 << 8;
 
-/// Normalized vehicle oil-life, oil-level monitor, and maintenance wrench snapshot
+/// Normalized vehicle oil-life, oil-level monitor, and maintenance schedule inhibit snapshot
 /// (`EvtMaintenance`, `0x0021`, fixed 24 B C-ABI `struct mzd_evt_maintenance`).
 ///
 /// Delivered strictly to clients that opt in via `CmdGuestReady { caps }` with
 /// [`GUEST_CAP_EXTENDED_TELEMETRY`] set.
 ///
-/// **Important semantics:** `oil_deterioration_pct` reports **oil life remaining** (`100` = fresh
-/// oil right after reset, `0` = oil change due, `0xFF` = SNA). Prefer [`Self::oil_life_pct`],
-/// [`Self::is_oil_warning_active`], and [`Self::is_wrench_active`] instead of inspecting raw
-/// `valid_mask` bits directly.
+/// **Important semantics:**
+/// - `oil_deterioration_pct` reports **oil life remaining** (`100` = fresh oil right after reset,
+///   `0` = oil change due, `0xFF` = SNA).
+/// - `maint_wrench_active` (wire field name kept for `v0.6.0` ABI compatibility) carries `0x0143`
+///   slot 1 (`MntSwtch_B_Actl`), which is the HEC **fixed-schedule / Canada flexible-oil inhibit**
+///   flag — **not** a live dashboard maintenance wrench telltale.
+/// - Prefer [`Self::oil_life_pct`], [`Self::is_oil_warning_active`], and
+///   [`Self::is_fixed_schedule_inhibit`] instead of inspecting raw `valid_mask` bits directly.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MaintenanceEvent {
     pub valid_mask: u32,
@@ -32,6 +43,9 @@ pub struct MaintenanceEvent {
     pub oil_deterioration_reset_echo: u8,
     pub oil_level_monitor: u8,
     pub oil_level_sens_warn: u8,
+    /// Raw `0x0143` slot 1 (`MntSwtch_B_Actl`): HEC fixed-schedule / Canada flexible-oil inhibit
+    /// flag (`0` = flexible allowed, non-zero = fixed-schedule / flexible inhibited; NOT a live
+    /// dash maintenance wrench indicator). Field name preserved for `v0.6.0` wire/source ABI.
     pub maint_wrench_active: u8,
     pub fuel_type: u8,
     pub ols_variant: u8,
@@ -60,10 +74,21 @@ impl MaintenanceEvent {
         (self.valid_mask & MAINT_VALID_OIL_DTR_WARN) != 0 && self.oil_deterioration_warn != 0
     }
 
-    /// True when the cluster maintenance wrench indicator (`MAINT_VALID_MAINT_WRENCH`) is valid and active.
+    /// True when `0x0143` slot 1 (`MntSwtch_B_Actl`, [`MAINT_VALID_FIXED_SCHED_INHIBIT`]) is valid
+    /// and non-zero, indicating the cluster enforces fixed-schedule maintenance (e.g. Canada
+    /// market flexible-oil inhibit) rather than flexible oil-life monitoring.
+    #[inline]
+    pub const fn is_fixed_schedule_inhibit(&self) -> bool {
+        (self.valid_mask & MAINT_VALID_FIXED_SCHED_INHIBIT) != 0 && self.maint_wrench_active != 0
+    }
+
+    /// Wire-compatible `v0.6.0` alias for [`Self::is_fixed_schedule_inhibit`].
+    ///
+    /// Note: `0x0143` slot 1 (`MntSwtch_B_Actl`) is the HEC fixed-schedule / Canada flexible-oil
+    /// inhibit flag, NOT a live dashboard maintenance wrench telltale.
     #[inline]
     pub const fn is_wrench_active(&self) -> bool {
-        (self.valid_mask & MAINT_VALID_MAINT_WRENCH) != 0 && self.maint_wrench_active != 0
+        self.is_fixed_schedule_inhibit()
     }
 
     /// Merge all fields covered by `delta.valid_mask` into `self` without wiping unrelated fields.

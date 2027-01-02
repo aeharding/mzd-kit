@@ -313,12 +313,23 @@ fn replay_real_car_drive8_bose_vbs_tau_handshake_routing_mute_sync_and_flight_lo
     }
     assert!(eng.audio.is_bose());
 
-    let out_m = eng.on_bus_events(
+    // `0x019b` `sw_mute=1` (transient crank/boot flag) MUST NOT flip UI mute (#52).
+    let _ = eng.on_bus_events(
         &link.handle_rx(roundtrip_wire(MSG_AMP_STATUS_2, &bose_vol_muted), 1_012),
         1_012,
     );
+    assert!(!eng.audio.is_music_muted());
+
+    // Authoritative `0x01aa` (`EntertainmentMuteStatus`) drives music mute & unmute.
+    let out_m = eng.on_bus_events(
+        &link.handle_rx(
+            roundtrip_wire(MSG_ENTERTAINMENT_MUTE_STATUS, &[0x02]),
+            74_000,
+        ),
+        74_000,
+    );
     assert!(eng.audio.is_music_muted());
-    assert!(eng.snapshot(1_012).has_flag(MzdFlags::MUTED));
+    assert!(eng.snapshot(74_000).has_flag(MzdFlags::MUTED));
     let hw_m = out_m
         .audio_hw
         .expect("mute transition must emit audio_hw sync");

@@ -89,12 +89,3 @@ pub const fn eq_param_bounds(param: AudioEqParam) -> (i8, i8, bool) {
     let (min, max) = param.bounds();
     (min, max, param.is_bose_only())
 }
-
-/// Map hardware volume step (`0..=max`) onto TI TLV320AIC310x ALSA `PCM` range (`0..=127`).
-pub const fn volume_to_tlv320_pcm(step: u8, max_vol: u8) -> u8 {
-    if max_vol == 0 {
-        return 0;
-    }
-    let clamped = if step > max_vol { max_vol } else { step };
-    ((clamped as u32 * 127 + (max_vol as u32 / 2)) / max_vol as u32) as u8
-}

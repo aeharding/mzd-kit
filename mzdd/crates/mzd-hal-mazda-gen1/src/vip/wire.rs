@@ -3,8 +3,9 @@
 //! calibrated ATOD battery decoder, door-unlock matcher, and ACK/retry `VipSpiFramer`.
 
 use super::constants::{
-    FRAME_ACK, FRAME_IDLE, FRAME_NACK, MSG_ATOD_RESPONSE_1, MSG_HB_RESP, MSG_MAP_NORMAL_MODE,
-    MSG_MAP_POWERDOWN_READY, MSG_POWER_HOLD, MSG_SPI_COMM_READY, MSG_SYS_HELLO, VIP_FRAME_LEN,
+    FRAME_ACK, FRAME_IDLE, FRAME_NACK, MSG_ATOD_REQUEST_1, MSG_ATOD_RESPONSE_1, MSG_HB_RESP,
+    MSG_MAP_NORMAL_MODE, MSG_MAP_POWERDOWN_READY, MSG_POWER_HOLD, MSG_SPI_COMM_READY,
+    MSG_SYS_HELLO, VIP_FRAME_LEN,
 };
 use mzd_protocol::MAX_PLAUSIBLE_BATTERY_MV;
 use std::collections::VecDeque;
@@ -229,11 +230,18 @@ enum TxCtrlKind {
     Nack,
 }
 
+/// Minimum monotonic SPI wire spacing (`100 ms`) between `0x0051='1'` (`MAP_Powerdown_Ready`)
+/// and `0x0043='0'` (`PowerHold` release), matching Stock `PoweringDown -> MAP_Sleep` timing.
+pub const VIP_POWERDOWN_HOLD_RELEASE_DELAY_MS: u64 = 100;
+
 /// Per-IRQ Renesas VIP SPI wire framer:
 /// - Exactly one 20-byte full-duplex transfer per `GPIO42` falling-edge IRQ
 /// - Sends `FRAME_ACK` / `FRAME_NACK` on the NEXT IRQ after RX `Data` / `InvalidChecksum`
 /// - Retries unacknowledged TX data once before advancing `in_flight`
-/// - Tracks `vip_link_ready` once VIP returns `Ack` or `Data`.
+/// - Tracks `vip_link_ready` once VIP returns `Ack` or `Data`
+/// - Spaces `0x0051='1'` -> `100 ms` -> `0x0043='0'` on the SPI wire (interruptible by `0x0043='1'`
+///   or `0x0051='0'`), and suppresses `0x0030` VIP heartbeats / `0x0080` ATOD polls immediately
+///   once `0x0043='0'` is requested, resuming immediately if `0x0043='1'` is re-asserted.
 #[derive(Debug, Default)]
 pub struct VipSpiFramer {
     tx_ctrl_kind: TxCtrlKind,
@@ -242,6 +250,9 @@ pub struct VipSpiFramer {
     send_count: u8,
     tx_queue: VecDeque<VipMessage>,
     vip_link_ready: bool,
+    heartbeats_suppressed: bool,
+    pending_power_hold_release: bool,
+    powerdown_sent_at_ms: Option<u64>,
 }
 
 impl VipSpiFramer {
@@ -252,7 +263,48 @@ impl VipSpiFramer {
         }
     }
 
+    #[inline]
+    fn is_powerdown_ready(msg: VipMessage) -> bool {
+        msg.msg_id == MSG_MAP_POWERDOWN_READY && msg.payload_slice() == b"1"
+    }
+
     pub fn enqueue(&mut self, msg: VipMessage) {
+        if msg.msg_id == MSG_POWER_HOLD {
+            match msg.payload_slice() {
+                b"0" => {
+                    self.heartbeats_suppressed = true;
+                    self.tx_queue
+                        .retain(|m| !matches!(m.msg_id, MSG_HB_RESP | MSG_ATOD_REQUEST_1));
+                    let powerdown_pending_or_sent = self.powerdown_sent_at_ms.is_some()
+                        || self.in_flight.is_some_and(Self::is_powerdown_ready)
+                        || self.tx_queue.iter().copied().any(Self::is_powerdown_ready);
+                    if powerdown_pending_or_sent {
+                        self.pending_power_hold_release = true;
+                        return;
+                    }
+                }
+                b"1" => {
+                    self.heartbeats_suppressed = false;
+                    self.pending_power_hold_release = false;
+                    self.powerdown_sent_at_ms = None;
+                    self.tx_queue.retain(|&m| {
+                        !Self::is_powerdown_ready(m)
+                            && !(m.msg_id == MSG_POWER_HOLD && m.payload_slice() == b"0")
+                    });
+                }
+                _ => {}
+            }
+        } else if msg.msg_id == MSG_MAP_POWERDOWN_READY && msg.payload_slice() == b"0" {
+            self.pending_power_hold_release = false;
+            self.powerdown_sent_at_ms = None;
+            self.tx_queue.retain(|&m| !Self::is_powerdown_ready(m));
+        } else if Self::is_powerdown_ready(msg) {
+            self.powerdown_sent_at_ms = None;
+        } else if self.heartbeats_suppressed
+            && matches!(msg.msg_id, MSG_HB_RESP | MSG_ATOD_REQUEST_1)
+        {
+            return;
+        }
         if self.tx_queue.len() < 64 {
             self.tx_queue.push_back(msg);
         }
@@ -265,15 +317,39 @@ impl VipSpiFramer {
     }
 
     pub fn tx_queue_len(&self) -> usize {
-        self.tx_queue.len() + usize::from(self.in_flight.is_some())
+        self.tx_queue.len()
+            + usize::from(self.in_flight.is_some())
+            + usize::from(self.pending_power_hold_release)
     }
 
     pub const fn is_link_ready(&self) -> bool {
         self.vip_link_ready
     }
 
-    /// Build the 20-byte TX buffer for the next VIP `GPIO42` IRQ transfer.
+    /// True once `0x0043 = '0'` (`MSG_POWER_HOLD` release) has been requested for sleep and
+    /// `0x0030` VIP heartbeats / `0x0080` ATOD polls must cease until `0x0043 = '1'` resumes.
+    pub const fn heartbeats_suppressed(&self) -> bool {
+        self.heartbeats_suppressed
+    }
+
+    /// True while `0x0043 = '0'` is held waiting for the `100 ms` post-`0x0051 = '1'` SPI wire gap.
+    pub const fn has_pending_power_hold_release(&self) -> bool {
+        self.pending_power_hold_release
+    }
+
+    /// Build the 20-byte TX buffer for the next VIP `GPIO42` IRQ transfer without wire-delay pacing.
     pub fn next_tx_frame(&mut self) -> ([u8; VIP_FRAME_LEN], bool) {
+        let now_ms = self.powerdown_sent_at_ms.map_or(0, |t0| {
+            t0.saturating_add(VIP_POWERDOWN_HOLD_RELEASE_DELAY_MS)
+        });
+        self.next_tx_frame_at(now_ms)
+    }
+
+    /// Build the 20-byte TX buffer for the next VIP `GPIO42` IRQ transfer at monotonic `now_ms`.
+    ///
+    /// Enforces `VIP_POWERDOWN_HOLD_RELEASE_DELAY_MS` (`100 ms`) on SPI between transmitting
+    /// `0x0051 = '1'` and releasing `0x0043 = '0'`.
+    pub fn next_tx_frame_at(&mut self, now_ms: u64) -> ([u8; VIP_FRAME_LEN], bool) {
         match self.tx_ctrl_kind {
             TxCtrlKind::Ack => return (FRAME_ACK, false),
             TxCtrlKind::Nack => return (FRAME_NACK, false),
@@ -284,9 +360,25 @@ impl VipSpiFramer {
                 if let Some(msg) = self.tx_queue.pop_front() {
                     self.in_flight = Some(msg);
                     self.send_count = 0;
+                } else if self.pending_power_hold_release
+                    && self.powerdown_sent_at_ms.is_some_and(|t0| {
+                        now_ms.saturating_sub(t0) >= VIP_POWERDOWN_HOLD_RELEASE_DELAY_MS
+                    })
+                {
+                    self.pending_power_hold_release = false;
+                    self.powerdown_sent_at_ms = None;
+                    self.in_flight = Some(VipMessage::ascii_bool(MSG_POWER_HOLD, false));
+                    self.send_count = 0;
                 }
             }
             if let Some(ref msg) = self.in_flight {
+                if Self::is_powerdown_ready(*msg) {
+                    self.powerdown_sent_at_ms = Some(now_ms);
+                } else if (msg.msg_id == MSG_MAP_POWERDOWN_READY && msg.payload_slice() == b"0")
+                    || (msg.msg_id == MSG_POWER_HOLD && msg.payload_slice() == b"1")
+                {
+                    self.powerdown_sent_at_ms = None;
+                }
                 return (msg.encode(), true);
             }
         }

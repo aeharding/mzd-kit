@@ -781,7 +781,10 @@ pub const MAINT_VALID_OIL_DTR_ACTIVE: u32 = 1 << 2;
 pub const MAINT_VALID_OIL_DTR_RESET_ECHO: u32 = 1 << 3;
 pub const MAINT_VALID_OIL_LEVEL_MONITOR: u32 = 1 << 4;
 pub const MAINT_VALID_OIL_LEVEL_SENS_WARN: u32 = 1 << 5;
+/// Legacy v0.6.0 bitmask name for `0x0143` slot 1 (`MntSwtch_B_Actl`): HEC fixed-schedule /
 pub const MAINT_VALID_MAINT_WRENCH: u32 = 1 << 6;
+/// Accurate alias for [`MAINT_VALID_MAINT_WRENCH`] (`1 << 6`, wire-compatible with v0.6.0):
+pub const MAINT_VALID_FIXED_SCHED_INHIBIT: u32 = MAINT_VALID_MAINT_WRENCH;
 pub const MAINT_VALID_FUEL_TYPE: u32 = 1 << 7;
 pub const MAINT_VALID_OLS_VARIANT: u32 = 1 << 8;
 /// Action codes for [`MaintenanceAction`] (`MZD_MAINT_ACTION_*` in `sdk/include/mzd.h`).
@@ -2048,7 +2051,7 @@ impl VehicleWarningsEvent {
 #### `MaintenanceEvent` (struct)
 
 ```rust
-/// Normalized vehicle oil-life, oil-level monitor, and maintenance wrench snapshot
+/// Normalized vehicle oil-life, oil-level monitor, and maintenance schedule inhibit snapshot
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MaintenanceEvent {
     pub valid_mask: u32,
@@ -2059,6 +2062,7 @@ pub struct MaintenanceEvent {
     pub oil_deterioration_reset_echo: u8,
     pub oil_level_monitor: u8,
     pub oil_level_sens_warn: u8,
+    /// Raw `0x0143` slot 1 (`MntSwtch_B_Actl`): HEC fixed-schedule / Canada flexible-oil inhibit
     pub maint_wrench_active: u8,
     pub fuel_type: u8,
     pub ols_variant: u8,
@@ -2070,7 +2074,9 @@ impl MaintenanceEvent {
     pub const fn oil_life_pct(&self) -> Option<u8>;
     /// True when the flexible oil-life warning (`MAINT_VALID_OIL_DTR_WARN`) is valid and active.
     pub const fn is_oil_warning_active(&self) -> bool;
-    /// True when the cluster maintenance wrench indicator (`MAINT_VALID_MAINT_WRENCH`) is valid and active.
+    /// True when `0x0143` slot 1 (`MntSwtch_B_Actl`, [`MAINT_VALID_FIXED_SCHED_INHIBIT`]) is valid
+    pub const fn is_fixed_schedule_inhibit(&self) -> bool;
+    /// Wire-compatible `v0.6.0` alias for [`Self::is_fixed_schedule_inhibit`].
     pub const fn is_wrench_active(&self) -> bool;
     /// Merge all fields covered by `delta.valid_mask` into `self` without wiping unrelated fields.
     pub fn merge_from(&mut self, delta: &Self);

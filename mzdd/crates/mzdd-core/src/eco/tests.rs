@@ -502,3 +502,84 @@ fn battery_soc_hires_015e_precedence_and_bf00_fallback() {
         s4.eco_flight_log
     );
 }
+
+#[test]
+fn maintenance_release_pulses_fire_at_exact_monotonic_deadlines_and_flush_on_shutdown() {
+    use crate::bus::MaintenanceReleaseKind;
+    use mzd_protocol::{MaintenanceActionKind, MAINT_VALID_FIXED_SCHED_INHIBIT};
+
+    let mut st = EcoMaintenanceState::new();
+    assert_eq!(st.next_release_deadline_ms(), None);
+
+    // 1. Oil reset (`0x0131 [DD 4A 03]`) schedules exact +2,000 ms release pulse (`0x00`),
+    //    even while `self.eco` is completely empty!
+    st.arm_maint_release(MaintenanceActionKind::ResetOilDeterioration, 0, 10_000);
+    assert_eq!(
+        st.next_release_deadline_ms(),
+        Some(10_000 + MAINT_OIL_RELEASE_PULSE_MS)
+    );
+    assert!(st
+        .tick(10_000 + MAINT_OIL_RELEASE_PULSE_MS - 1)
+        .maint_releases
+        .is_empty());
+    let oil_rel = st.tick(10_000 + MAINT_OIL_RELEASE_PULSE_MS);
+    assert_eq!(
+        oil_rel.maint_releases,
+        vec![MaintenanceReleaseKind::OilMonitor]
+    );
+    assert_eq!(st.next_release_deadline_ms(), None);
+
+    // 2. Oil monitor mode (`0x0131 [DD 4A 01|02]`) also schedules +2,000 ms release, while
+    //    AvgFuel (`0x0131 [DD 4F 01]`) schedules +1,000 ms release (earliest deadline wins).
+    st.arm_maint_release(MaintenanceActionKind::SetOilMonitorMode, 2, 20_000);
+    st.arm_maint_release(MaintenanceActionKind::ResetAvgFuel, 1, 20_200);
+    assert_eq!(
+        st.next_release_deadline_ms(),
+        Some(20_200 + MAINT_FUEL_RELEASE_PULSE_MS)
+    );
+    assert!(st
+        .tick(20_200 + MAINT_FUEL_RELEASE_PULSE_MS - 1)
+        .maint_releases
+        .is_empty());
+    assert_eq!(
+        st.tick(20_200 + MAINT_FUEL_RELEASE_PULSE_MS).maint_releases,
+        vec![MaintenanceReleaseKind::AvgFuel]
+    );
+    assert_eq!(
+        st.next_release_deadline_ms(),
+        Some(20_000 + MAINT_OIL_RELEASE_PULSE_MS)
+    );
+    assert_eq!(
+        st.tick(20_000 + MAINT_OIL_RELEASE_PULSE_MS).maint_releases,
+        vec![MaintenanceReleaseKind::OilMonitor]
+    );
+
+    // 3. Explicit `ResetAvgFuel(0)` cancels a pending AvgFuel release; shutdown flushes both.
+    st.arm_maint_release(MaintenanceActionKind::ResetAvgFuel, 1, 30_000);
+    st.arm_maint_release(MaintenanceActionKind::ResetAvgFuel, 0, 30_100);
+    assert_eq!(st.next_release_deadline_ms(), None);
+
+    st.arm_maint_release(MaintenanceActionKind::ResetOilDeterioration, 0, 40_000);
+    st.arm_maint_release(MaintenanceActionKind::ResetAvgFuel, 1, 40_000);
+    assert_eq!(
+        st.flush_pending_releases(),
+        vec![
+            MaintenanceReleaseKind::OilMonitor,
+            MaintenanceReleaseKind::AvgFuel
+        ]
+    );
+    assert_eq!(st.next_release_deadline_ms(), None);
+
+    // 4. `0x0143` slot 1 (`MntSwtch_B_Actl`) populates `MAINT_VALID_FIXED_SCHED_INHIBIT` /
+    //    `is_fixed_schedule_inhibit()` accurately while preserving wire-compatible `is_wrench_active()`.
+    let m = st
+        .on_maint_delta(&MaintBusDelta {
+            maint_wrench_active: Some(1),
+            ..MaintBusDelta::default()
+        })
+        .emit_maint
+        .expect("0x0143 slot 1 emits EvtMaintenance");
+    assert_ne!(m.valid_mask & MAINT_VALID_FIXED_SCHED_INHIBIT, 0);
+    assert!(m.is_fixed_schedule_inhibit());
+    assert!(m.is_wrench_active());
+}

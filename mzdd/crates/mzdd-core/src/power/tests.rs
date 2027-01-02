@@ -42,8 +42,12 @@ fn stealth_prewake_honors_45s_ceiling_and_quiesce_deadline() {
         }
     );
     assert!(p.is_stealth_dark());
+    // At +250 ms guest quiesce timeout, transitions into AwaitingCanSleep (holding 0x0051='1'
+    // until Public CAN Sleep 0x0041==2 or bounded safety deadline).
+    assert!(p.tick(45_250, false).is_empty());
+    assert!(p.is_awaiting_can_sleep());
     assert_eq!(
-        p.tick(45_250, false),
+        p.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, false),
         vec![
             PowerAction::SignalPowerdownReady,
             PowerAction::SetPowerHold(false),
@@ -521,6 +525,16 @@ fn safe_shutdown_fails_closed_without_fresh_healthy_battery_and_tracks_ignition(
     assert_eq!(p_ign.ignition, IgnitionState::Run);
 }
 
+fn complete_can_sleep_powerdown(p: &mut PowerSupervisor) {
+    assert_eq!(
+        p.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, false),
+        vec![
+            PowerAction::SignalPowerdownReady,
+            PowerAction::SetPowerHold(false),
+        ]
+    );
+}
+
 #[test]
 fn power_lifecycle_preserves_stealth_dark_across_reverse_pause_and_guest_ack() {
     // Stealth PreWake -> Quiescing -> Reverse pause preserves stealth_dark -> Reverse release -> PoweringDown.
@@ -532,13 +546,11 @@ fn power_lifecycle_preserves_stealth_dark_across_reverse_pause_and_guest_ack() {
     assert_eq!(p.tick(45_000, false).len(), 1);
     assert!(p.is_stealth_dark());
     assert!(p.on_reverse_changed(true, 45_050).is_empty());
-    assert!(!p.is_quiescing());
-    assert!(p.is_stealth_dark());
-    assert!(p.has_deferred_shutdown());
+    assert!(!p.is_quiescing() && p.is_stealth_dark() && p.has_deferred_shutdown());
 
     // Guest powerdown-ready in Reverse fails closed with InhibitedByReverse.
     assert_eq!(
-        p.on_guest_powerdown_ready_checked(true),
+        p.on_guest_powerdown_ready_checked(45_070, true),
         Err(AckStatus::InhibitedByReverse)
     );
     assert_eq!(
@@ -546,24 +558,20 @@ fn power_lifecycle_preserves_stealth_dark_across_reverse_pause_and_guest_ack() {
         Err(AckStatus::InhibitedByReverse)
     );
 
-    // Reverse release re-enters Quiescing with stealth_dark still true; guest ack completes PoweringDown.
-    let resume = p.on_reverse_changed(false, 45_100);
+    // Reverse release re-enters Quiescing with stealth_dark still true; guest ack + CAN sleep completes PoweringDown.
     assert_eq!(
-        resume,
+        p.on_reverse_changed(false, 45_100),
         vec![PowerAction::EmitShutdown {
             reason: ShutdownReason::AccOff,
             deadline_ms: GUEST_QUIESCE_BUDGET_MS,
         }]
     );
     assert!(p.is_stealth_dark());
-    let done = p.on_guest_powerdown_ready_checked(false).unwrap();
-    assert_eq!(
-        done,
-        vec![
-            PowerAction::SignalPowerdownReady,
-            PowerAction::SetPowerHold(false),
-        ]
-    );
+    assert!(p
+        .on_guest_powerdown_ready_checked(45_110, false)
+        .unwrap()
+        .is_empty());
+    complete_can_sleep_powerdown(&mut p);
     assert_eq!(
         p.lifecycle(),
         PowerLifecycle::PoweringDown {
@@ -579,20 +587,19 @@ fn power_lifecycle_preserves_stealth_dark_across_reverse_pause_and_guest_ack() {
     let _ = rev_ok.on_battery_sample(14_100, 1_000, true);
     assert!(rev_ok.on_safe_shutdown_with_reverse(2_000, true).is_empty());
     assert!(rev_ok.on_reverse_changed(false, 5_000).is_empty());
-    assert_eq!(rev_ok.safe_shutdown(), SafeShutdownLatch::None);
-    assert_eq!(rev_ok.lifecycle(), PowerLifecycle::Running);
+    assert_eq!(
+        (rev_ok.safe_shutdown(), rev_ok.lifecycle()),
+        (SafeShutdownLatch::None, PowerLifecycle::Running)
+    );
 
     // Dying-alternator Quiescing while acc_on == true never regresses to AccOffDebounce on ACC OFF.
     let mut alt = PowerSupervisor::new(PowerConfig::default());
     let _ = alt.on_battery_sample(11_200, 1_000, false);
     assert!(alt.on_safe_shutdown(2_000).is_empty());
     assert_eq!(alt.tick(5_000, false).len(), 1);
-    assert!(alt.acc_on());
-    assert!(alt.is_quiescing());
+    assert!(alt.acc_on() && alt.is_quiescing());
     assert!(alt.on_gpio106_acc(false, 5_050, false).is_empty());
-    assert!(!alt.acc_on());
-    assert!(alt.is_quiescing());
-    assert_eq!(alt.power_phase(), PowerPhase::Quiescing);
+    assert!(!alt.acc_on() && alt.is_quiescing() && alt.power_phase() == PowerPhase::Quiescing);
 }
 
 #[test]
@@ -604,18 +611,19 @@ fn door_unlock_blocked_in_prewake_power_hold_quiescing_powering_down_and_safe_sh
         init_acc_on: false,
     });
     assert!(pw.on_door_unlock(30_000).is_empty());
-    assert_eq!(pw.lifecycle(), PowerLifecycle::PreWake { started_ms: 0 });
-    assert_eq!(pw.prewake_elapsed_ms(30_000), Some(30_000));
-    assert!(!pw.tick(45_000, false).is_empty());
-    assert!(pw.is_quiescing());
+    assert_eq!(
+        (pw.lifecycle(), pw.prewake_elapsed_ms(30_000)),
+        (PowerLifecycle::PreWake { started_ms: 0 }, Some(30_000))
+    );
+    assert!(!pw.tick(45_000, false).is_empty() && pw.is_quiescing());
 
-    // 2. Quiescing & PoweringDown: door unlock cannot cancel shutdown.
-    assert!(pw.on_door_unlock(45_050).is_empty());
-    assert_eq!(pw.power_phase(), PowerPhase::Quiescing);
-    assert!(!pw.tick(45_250, false).is_empty());
+    // 2. Quiescing, AwaitingCanSleep & PoweringDown: door unlock cannot cancel shutdown.
+    assert!(pw.on_door_unlock(45_050).is_empty() && pw.power_phase() == PowerPhase::Quiescing);
+    assert!(pw.tick(45_250, false).is_empty() && pw.is_awaiting_can_sleep());
+    assert!(pw.on_door_unlock(45_255).is_empty());
+    complete_can_sleep_powerdown(&mut pw);
     assert_eq!(pw.power_phase(), PowerPhase::PoweringDown);
-    assert!(pw.on_door_unlock(45_300).is_empty());
-    assert_eq!(pw.power_phase(), PowerPhase::PoweringDown);
+    assert!(pw.on_door_unlock(45_400).is_empty() && pw.power_phase() == PowerPhase::PoweringDown);
 
     // 3. Post-drive PowerHold: door unlock cannot supersede AccOffDebounce (when armed) or PowerHold.
     let mut ph = PowerSupervisor::new(PowerConfig {
@@ -625,15 +633,15 @@ fn door_unlock_blocked_in_prewake_power_hold_quiescing_powering_down_and_safe_sh
     });
     let _ = ph.set_client_power_hold(true, 1_000);
     let _ = ph.on_gpio106_acc(false, 2_000, false);
-    assert_eq!(ph.power_phase(), PowerPhase::AccOffDebounce);
-    assert!(ph.on_door_unlock(2_500).is_empty());
+    assert!(ph.on_door_unlock(2_500).is_empty() && ph.power_phase() == PowerPhase::AccOffDebounce);
     assert!(ph.tick(2_000 + ACC_OFF_DEBOUNCE_MS, false).is_empty());
-    assert_eq!(ph.power_phase(), PowerPhase::PowerHold);
     assert!(ph.on_door_unlock(6_000).is_empty());
-    assert_eq!(ph.power_phase(), PowerPhase::PowerHold);
-    assert!(!ph.is_stealth_dark());
+    assert_eq!(
+        (ph.power_phase(), ph.is_stealth_dark()),
+        (PowerPhase::PowerHold, false)
+    );
 
-    // 4. Pending SafeShutdown or deferred shutdown blocks door unlock in AccOffDebounce.
+    // 4. Pending SafeShutdown blocks door unlock in AccOffDebounce; clean AccOffDebounce permits PreWake.
     let mut ss = PowerSupervisor::new(PowerConfig {
         prewake_enabled: true,
         prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
@@ -641,18 +649,15 @@ fn door_unlock_blocked_in_prewake_power_hold_quiescing_powering_down_and_safe_sh
     });
     let _ = ss.on_safe_shutdown(1_000);
     let _ = ss.on_gpio106_acc(false, 1_500, false);
-    assert!(ss.on_door_unlock(1_600).is_empty());
-    assert_eq!(ss.power_phase(), PowerPhase::AccOffDebounce);
+    assert!(ss.on_door_unlock(1_600).is_empty() && ss.power_phase() == PowerPhase::AccOffDebounce);
 
-    // 5. Clean AccOffDebounce (no safe shutdown / deferred / client hold) permits PreWake.
     let mut clean = PowerSupervisor::new(PowerConfig {
         prewake_enabled: true,
         prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
         init_acc_on: true,
     });
     let _ = clean.on_gpio106_acc(false, 5_000, false);
-    let wake = clean.on_door_unlock(5_200);
-    assert!(!wake.is_empty());
+    assert!(!clean.on_door_unlock(5_200).is_empty());
     assert_eq!(
         clean.lifecycle(),
         PowerLifecycle::PreWake { started_ms: 5_200 }
@@ -672,7 +677,7 @@ fn quiesce_flush_only_arms_on_acc_off_and_retract_preserves_original_deadline() 
         Some(1_000 + ACC_OFF_DEBOUNCE_MS + u64::from(GUEST_QUIESCE_BUDGET_MS))
     );
     assert!(p
-        .on_guest_powerdown_ready_checked(false)
+        .on_guest_powerdown_ready_checked(1_000 + ACC_OFF_DEBOUNCE_MS + 10, false)
         .unwrap()
         .is_empty());
     assert!(p.awaiting_quiesce_flush());
@@ -681,7 +686,9 @@ fn quiesce_flush_only_arms_on_acc_off_and_retract_preserves_original_deadline() 
 
     p.poll_quiesce_flush(true);
     assert!(!p.awaiting_quiesce_flush());
-    let rel = p.tick(1_000 + ACC_OFF_DEBOUNCE_MS + 105, false);
+    let _ = p.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, false);
+    let t_sig = 1_000 + ACC_OFF_DEBOUNCE_MS + 105;
+    let rel = p.tick(t_sig, false);
     assert_eq!(
         rel,
         vec![
@@ -710,7 +717,7 @@ fn quiesce_flush_only_arms_on_acc_off_and_retract_preserves_original_deadline() 
     });
     assert!(!lv.on_safe_shutdown(1_000).is_empty());
     lv.begin_quiesce_flush();
-    let lv_rel = lv.on_guest_powerdown_ready_checked(false).unwrap();
+    let lv_rel = lv.on_guest_powerdown_ready_checked(1_010, false).unwrap();
     assert_eq!(
         lv_rel,
         vec![
@@ -755,8 +762,9 @@ fn sim_door_unlock_allows_acc_off_quiescing_and_powering_down() {
     // 2. PoweringDown(AccOff) (power hold already released): on_sim_door_unlock re-asserts
     //    SetPowerHold(true) and enters PreWake, while real-hardware on_door_unlock rejects.
     let mut pd = PowerSupervisor::new(sim_cfg);
+    pd.set_can_sleep_gate(false);
     let _ = pd.on_sim_acc_changed(false, IgnitionState::Off, 1_000, false, true);
-    let _ = pd.on_guest_powerdown_ready();
+    let _ = pd.on_guest_powerdown_ready(1_010);
     assert_eq!(pd.power_phase(), PowerPhase::PoweringDown);
     assert!(!pd.is_power_hold_active());
     assert!(pd.on_door_unlock(1_200).is_empty());
@@ -918,12 +926,16 @@ fn quiesce_fade_gating_honors_250ms_ceiling_and_never_delays_low_voltage_or_ther
     let _ = p.tick(1_000 + ACC_OFF_DEBOUNCE_MS, false);
     p.set_quiesce_fade_pending(true);
     assert!(p.awaiting_quiesce_fade());
-    assert!(p.on_guest_powerdown_ready().is_empty());
+    assert!(p
+        .on_guest_powerdown_ready(1_000 + ACC_OFF_DEBOUNCE_MS + 10)
+        .is_empty());
     assert!(p.tick(1_000 + ACC_OFF_DEBOUNCE_MS + 200, false).is_empty());
     p.poll_quiesce_fade(true);
     assert!(!p.awaiting_quiesce_fade());
+    let _ = p.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, false);
+    let t_sig = 1_000 + ACC_OFF_DEBOUNCE_MS + 210;
     assert_eq!(
-        p.tick(1_000 + ACC_OFF_DEBOUNCE_MS + 210, false),
+        p.tick(t_sig, false),
         vec![
             PowerAction::SignalPowerdownReady,
             PowerAction::SetPowerHold(false),
@@ -933,13 +945,14 @@ fn quiesce_fade_gating_honors_250ms_ceiling_and_never_delays_low_voltage_or_ther
     let mut p_cap = PowerSupervisor::new(PowerConfig::default());
     let _ = p_cap.on_gpio106_acc(false, 1_000, false);
     let _ = p_cap.tick(1_000 + ACC_OFF_DEBOUNCE_MS, false);
+    let _ = p_cap.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, false);
     p_cap.set_quiesce_fade_pending(true);
-    assert!(p_cap.on_guest_powerdown_ready().is_empty());
+    assert!(p_cap
+        .on_guest_powerdown_ready(1_000 + ACC_OFF_DEBOUNCE_MS + 20)
+        .is_empty());
+    let t_cap = 1_000 + ACC_OFF_DEBOUNCE_MS + u64::from(GUEST_QUIESCE_BUDGET_MS);
     assert_eq!(
-        p_cap.tick(
-            1_000 + ACC_OFF_DEBOUNCE_MS + u64::from(GUEST_QUIESCE_BUDGET_MS),
-            false
-        ),
+        p_cap.tick(t_cap, false),
         vec![
             PowerAction::SignalPowerdownReady,
             PowerAction::SetPowerHold(false),
@@ -956,7 +969,7 @@ fn quiesce_fade_gating_honors_250ms_ceiling_and_never_delays_low_voltage_or_ther
             "{reason:?} must never arm fade_pending"
         );
         assert_eq!(
-            em.on_guest_powerdown_ready(),
+            em.on_guest_powerdown_ready(5_010),
             vec![
                 PowerAction::SignalPowerdownReady,
                 PowerAction::SetPowerHold(false),
@@ -980,7 +993,8 @@ fn acc_ever_on_stays_false_across_idle_prewake_and_latches_on_real_acc() {
     let _ = idle_pw.on_reverse_changed(true, 2_000);
     let _ = idle_pw.on_reverse_changed(false, 3_000);
     let _ = idle_pw.tick(PREWAKE_DEFAULT_HOLD_MS, false);
-    let _ = idle_pw.on_guest_powerdown_ready();
+    let _ = idle_pw.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, false);
+    let _ = idle_pw.on_guest_powerdown_ready_checked(PREWAKE_DEFAULT_HOLD_MS + 10, false);
     assert_eq!(idle_pw.power_phase(), PowerPhase::PoweringDown);
     assert!(!idle_pw.acc_ever_on());
 
@@ -996,7 +1010,8 @@ fn acc_ever_on_stays_false_across_idle_prewake_and_latches_on_real_acc() {
     assert!(driven_pw.acc_ever_on());
     let _ = driven_pw.on_gpio106_acc(false, 10_000, false);
     let _ = driven_pw.tick(10_000 + ACC_OFF_DEBOUNCE_MS, false);
-    let _ = driven_pw.on_guest_powerdown_ready();
+    let _ = driven_pw.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, false);
+    let _ = driven_pw.on_guest_powerdown_ready_checked(10_000 + ACC_OFF_DEBOUNCE_MS + 10, false);
     assert_eq!(driven_pw.power_phase(), PowerPhase::PoweringDown);
     assert!(driven_pw.acc_ever_on());
 
@@ -1072,4 +1087,163 @@ fn verify_stock_backup_accepts_dynamic_74_324a_and_4a_adr_74_333a_toob_geometrie
     assert!(!verify_stock_backup(&zeros));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn can_sleep_gated_shutdown_handshake_and_safety_timeouts() {
+    // 1. Public CAN Active (0x0041 == 1): holds AwaitingCanSleep past T+3.25 s until 60 s safety
+    //    timeout (or earlier 0x0041 == 2), then emits ONE atomic [0x0051='1', 0x0043='0'] transition.
+    let mut p = PowerSupervisor::new(PowerConfig::default());
+    assert!(p
+        .on_public_can_status(PUBLIC_CAN_STATE_ACTIVE, false)
+        .is_empty());
+    let _ = p.on_gpio106_acc(false, 1_000, false);
+    let q0 = 1_000 + ACC_OFF_DEBOUNCE_MS;
+    assert_eq!(p.tick(q0, false).len(), 1);
+    assert!(p
+        .on_guest_powerdown_ready_checked(q0 + 50, false)
+        .unwrap()
+        .is_empty());
+    assert!(p.is_awaiting_can_sleep());
+    let dl = q0 + 50 + CAN_SLEEP_WAIT_TIMEOUT_MS;
+    assert_eq!(p.quiesce_deadline_ms(), Some(dl));
+    assert!(p.tick(dl - 1, false).is_empty());
+    assert_eq!(
+        p.tick(dl, false),
+        vec![
+            PowerAction::SignalPowerdownReady,
+            PowerAction::SetPowerHold(false),
+        ]
+    );
+    assert_eq!(p.power_phase(), PowerPhase::PoweringDown);
+
+    // 2. Rising ACC-ON clears stale PublicCanStatus == Sleep(2) & emits ClearPowerdownReady!
+    let wake = p.on_gpio106_acc(true, 100_000, false);
+    assert!(wake.contains(&PowerAction::ClearPowerdownReady));
+    assert!(wake.contains(&PowerAction::SetPowerHold(true)));
+    assert_eq!(p.public_can_state(), None);
+
+    // 3. Unknown CAN (0x0041 never seen): bounded by 10 s safety timeout (and clamped inside 52 s
+    //    of acc_off_anchor after a 45 s PreWake!).
+    let mut unk = PowerSupervisor::new(PowerConfig::default());
+    let _ = unk.on_gpio106_acc(false, 2_000, false);
+    let uq0 = 2_000 + ACC_OFF_DEBOUNCE_MS;
+    let _ = unk.tick(uq0, false);
+    assert!(unk
+        .on_guest_powerdown_ready_checked(uq0 + 20, false)
+        .unwrap()
+        .is_empty());
+    let udl = uq0 + 20 + CAN_SLEEP_UNKNOWN_TIMEOUT_MS;
+    assert_eq!(unk.quiesce_deadline_ms(), Some(udl));
+    assert!(unk.tick(udl - 1, false).is_empty());
+    assert_eq!(
+        unk.tick(udl, false),
+        vec![
+            PowerAction::SignalPowerdownReady,
+            PowerAction::SetPowerHold(false),
+        ]
+    );
+
+    let mut pw_clamp = PowerSupervisor::new(PowerConfig {
+        prewake_enabled: true,
+        prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+        init_acc_on: false,
+    });
+    let _ = pw_clamp.tick(PREWAKE_DEFAULT_HOLD_MS, false);
+    assert!(pw_clamp
+        .on_guest_powerdown_ready_checked(PREWAKE_DEFAULT_HOLD_MS + 50, false)
+        .unwrap()
+        .is_empty());
+    assert_eq!(pw_clamp.quiesce_deadline_ms(), Some(52_000));
+}
+
+#[test]
+fn can_sleep_recovery_and_emergency_bypass() {
+    let q0 = 1_000 + ACC_OFF_DEBOUNCE_MS;
+
+    // 1. Reverse during AwaitingCanSleep pauses cleanly without emitting ClearPowerdownReady.
+    let mut rev_wait = PowerSupervisor::new(PowerConfig::default());
+    let _ = rev_wait.on_public_can_status(PUBLIC_CAN_STATE_ACTIVE, false);
+    let _ = rev_wait.on_gpio106_acc(false, 1_000, false);
+    let _ = rev_wait.tick(q0, false);
+    assert!(rev_wait
+        .on_guest_powerdown_ready_checked(q0 + 20, false)
+        .unwrap()
+        .is_empty());
+    assert!(rev_wait.is_awaiting_can_sleep());
+    assert!(rev_wait.on_reverse_changed(true, q0 + 50).is_empty());
+    assert!(rev_wait.has_deferred_shutdown());
+
+    // 2. Emergency SafeShutdown (0x00E1) preempts AwaitingCanSleep immediately (0 ms delay).
+    let mut em = PowerSupervisor::new(PowerConfig::default());
+    let _ = em.on_public_can_status(PUBLIC_CAN_STATE_ACTIVE, false);
+    let _ = em.on_gpio106_acc(false, 1_000, false);
+    let _ = em.tick(q0, false);
+    assert!(em
+        .on_guest_powerdown_ready_checked(q0 + 20, false)
+        .unwrap()
+        .is_empty());
+    assert!(em.is_awaiting_can_sleep());
+    assert_eq!(
+        em.on_safe_shutdown(q0 + 30),
+        vec![
+            PowerAction::SignalPowerdownReady,
+            PowerAction::SetPowerHold(false),
+        ]
+    );
+    assert_eq!(
+        (em.power_phase(), em.quiesce_reason()),
+        (PowerPhase::PoweringDown, Some(ShutdownReason::LowVoltage))
+    );
+}
+
+#[test]
+fn reverse_during_powering_down_clears_powerdown_ready_reasserts_hold_and_resumes_shutdown() {
+    let q0 = 1_000 + ACC_OFF_DEBOUNCE_MS;
+    let mut p = PowerSupervisor::new(PowerConfig::default());
+    let _ = p.on_gpio106_acc(false, 1_000, false);
+    let _ = p.tick(q0, false);
+    let _ = p.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, false);
+    assert_eq!(
+        p.on_guest_powerdown_ready_checked(q0 + 20, false).unwrap(),
+        vec![
+            PowerAction::SignalPowerdownReady,
+            PowerAction::SetPowerHold(false),
+        ]
+    );
+    assert_eq!(p.power_phase(), PowerPhase::PoweringDown);
+    assert!(!p.is_power_hold_active());
+
+    // Engaging Reverse during PoweringDown (FMVSS 111) cancels 0x0051, reasserts 0x0043='1'
+    // (re-enabling VIP heartbeats), exits PoweringDown so p3 RW can resume, and arms deferral.
+    let rev_on = p.on_reverse_changed(true, q0 + 150);
+    assert_eq!(
+        rev_on,
+        vec![
+            PowerAction::ClearPowerdownReady,
+            PowerAction::SetPowerHold(true),
+        ]
+    );
+    assert!(!p.is_quiescing());
+    assert_eq!(p.power_phase(), PowerPhase::AccOffDebounce);
+    assert!(p.is_power_hold_active());
+    assert!(p.has_deferred_shutdown());
+
+    // Exiting Reverse re-enters Quiescing and cleanly completes shutdown again.
+    let rev_off = p.on_reverse_changed(false, q0 + 500);
+    assert_eq!(
+        rev_off,
+        vec![PowerAction::EmitShutdown {
+            reason: ShutdownReason::AccOff,
+            deadline_ms: GUEST_QUIESCE_BUDGET_MS,
+        }]
+    );
+    assert_eq!(
+        p.on_guest_powerdown_ready_checked(q0 + 520, false).unwrap(),
+        vec![
+            PowerAction::SignalPowerdownReady,
+            PowerAction::SetPowerHold(false),
+        ]
+    );
+    assert_eq!(p.power_phase(), PowerPhase::PoweringDown);
 }

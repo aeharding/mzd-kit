@@ -19,16 +19,16 @@ use mzd_protocol::{
     EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS,
     HUD_OWNER_NONE, HUD_TYPE_MONO_COMBINER, HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER,
     HUD_VALID_TYPE, ISTOP_FLAG_HEC_AVG_RESET, KEYLESS_START_KEY_UNSEEN, KEYLESS_VALID_STATUS,
-    MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
-    MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN,
-    MAINT_VALID_OLS_VARIANT, PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, SAFETY_VALID_BSM,
-    SAFETY_VALID_CCM, SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS,
-    SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS, VEHICLE_CLOCK_FLAG_HAS_GRT,
-    VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF05,
-    VEH_CAP_BLK_BF07, VEH_CAP_BLK_BF10, VEH_CAP_BLK_C103, VEH_CAP_BLK_C104, VEH_CAP_BLK_HEC_0134,
-    VEH_CAP_BLK_WIPER_0101, VEH_CAP_FEAT_AUTO_LIGHT_OFF, VEH_CAP_FEAT_BOSE, VEH_CAP_FEAT_BSM,
-    VEH_CAP_FEAT_HUD_ACTIVE, VEH_CAP_FEAT_IELOOP, VEH_CAP_FEAT_LHD, VEH_CAP_FEAT_MRCC_PCS,
-    WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157, WARN_SRC_0158,
+    MAINT_VALID_FUEL_TYPE, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+    MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OLS_VARIANT,
+    PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, SAFETY_VALID_BSM, SAFETY_VALID_CCM,
+    SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE,
+    SAFETY_VALID_TPMS, VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+    VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF05, VEH_CAP_BLK_BF07, VEH_CAP_BLK_BF10,
+    VEH_CAP_BLK_C103, VEH_CAP_BLK_C104, VEH_CAP_BLK_HEC_0134, VEH_CAP_BLK_WIPER_0101,
+    VEH_CAP_FEAT_AUTO_LIGHT_OFF, VEH_CAP_FEAT_BOSE, VEH_CAP_FEAT_BSM, VEH_CAP_FEAT_HUD_ACTIVE,
+    VEH_CAP_FEAT_IELOOP, VEH_CAP_FEAT_LHD, VEH_CAP_FEAT_MRCC_PCS, WARN_SRC_0102, WARN_SRC_0106,
+    WARN_SRC_0143, WARN_SRC_0157, WARN_SRC_0158,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -332,13 +332,12 @@ impl MzdCoreEngine {
             }
             MaintenanceActionKind::ResetScheduledMaint
             | MaintenanceActionKind::ResetTireRotation
-            | MaintenanceActionKind::ResetOilChange => {
-                let merged = self.eco.set_sim_maint(MaintenanceEvent {
-                    valid_mask: MAINT_VALID_MAINT_WRENCH,
-                    maint_wrench_active: value_u8,
-                    ..MaintenanceEvent::default()
-                });
-                out.hal_events.push(HalEvent::Maintenance(merged));
+            | MaintenanceActionKind::ResetOilChange
+            | MaintenanceActionKind::SetScheduledDist
+            | MaintenanceActionKind::SetScheduledPeriod => {
+                // One-way cluster TX (`0x0131 [DD 52/53/54]` and `0x0145 [D9 30/31]`):
+                // `0x0143` slot 1 (`MntSwtch_B_Actl`) is the HEC fixed-schedule / Canada
+                // flexible-oil inhibit flag, NOT a live dash wrench readback.
             }
             MaintenanceActionKind::ResetAvgFuel => {
                 if value_u8 == 1 {
@@ -358,8 +357,6 @@ impl MzdCoreEngine {
                     ..MaintenanceEvent::default()
                 });
                 out.hal_events.push(HalEvent::Maintenance(merged));
-            }
-            MaintenanceActionKind::SetScheduledDist | MaintenanceActionKind::SetScheduledPeriod => {
             }
         }
     }

@@ -342,8 +342,10 @@ impl MzdCoreEngine {
         now_ms: u64,
         out: &mut EngineStepOutput,
     ) -> HalAck {
-        match self.power.on_guest_powerdown_ready_checked(rev) {
+        let was_awaiting_can = self.power.is_awaiting_can_sleep();
+        match self.power.on_guest_powerdown_ready_checked(now_ms, rev) {
             Ok(acts) => {
+                self.record_awaiting_can_sleep_if_entered(was_awaiting_can, now_ms, out);
                 self.apply_power_actions(acts, now_ms, out);
                 out.hal_events.push(self.power.to_hal_event(now_ms));
                 self.flight.record(now_ms, "power", "guest PowerdownReady");

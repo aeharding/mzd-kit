@@ -35,6 +35,64 @@ impl MzdCoreEngine {
         self.sync_audio_output_ready(now_ms, out);
     }
 
+    fn handle_emit_shutdown_action(
+        &mut self,
+        reason: ShutdownReason,
+        deadline_ms: u32,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        out.persistence.guest_storage_sync = true;
+        let rev = self.dual_rev.is_effective_reverse();
+        let graceful = matches!(reason, ShutdownReason::AccOff | ShutdownReason::User);
+        if graceful && !rev && self.is_display_modeset_ready() {
+            let fade_armed = self.backlight.begin_power_sleep_fade(now_ms);
+            self.power.set_quiesce_fade_pending(fade_armed);
+        } else {
+            self.backlight.snap_power_sleep_dark();
+            self.power.set_quiesce_fade_pending(false);
+        }
+        out.desired_pwm = Some(self.effective_lvds_pwm());
+        self.on_audio_acc_off();
+        self.clear_hud_for_safety("shutdown", now_ms, out);
+        self.hud_tx.on_power_sleep();
+        for kind in self.eco.flush_pending_releases() {
+            let cmd = HwBusCommand::MaintenanceRelease(kind);
+            let tx_suffix = self.format_bus_tx_suffix(cmd);
+            self.flight.record(
+                now_ms,
+                "maint",
+                &format!("maint_release reason=shutdown kind={kind:?}{tx_suffix}"),
+            );
+            out.bus_tx.push(cmd);
+        }
+        if !rev {
+            self.audio.set_stealth_muted(true);
+            out.audio_hw = Some(self.audio.hw_target());
+            out.bus_tx.push(HwBusCommand::TauMute {
+                muted: true,
+                mute_type: crate::audio::MUTE_TYPE_EVENT,
+            });
+        }
+        out.hal_events.push(HalEvent::ShutdownRequested {
+            reason,
+            deadline_ms,
+        });
+        self.record_power_diag(
+            now_ms,
+            format!(
+                "shutdown_requested reason={reason:?} deadline_ms={deadline_ms} acc={} safe_shutdown={} batt_mv={:?} batt_fresh={}",
+                self.power.acc_on(),
+                self.power.is_safe_shutdown_seen(),
+                self.power.battery_mv(),
+                self.power.is_battery_fresh(now_ms),
+            ),
+            out,
+        );
+        self.warnings
+            .on_shutdown_requested(now_ms, &mut self.flight, out);
+    }
+
     pub(super) fn apply_power_actions(
         &mut self,
         actions: Vec<PowerAction>,
@@ -47,49 +105,7 @@ impl MzdCoreEngine {
                 PowerAction::EmitShutdown {
                     reason,
                     deadline_ms,
-                } => {
-                    out.persistence.guest_storage_sync = true;
-                    let rev = self.dual_rev.is_effective_reverse();
-                    let graceful = matches!(reason, ShutdownReason::AccOff | ShutdownReason::User);
-                    if graceful && !rev && self.is_display_modeset_ready() {
-                        let fade_armed = self.backlight.begin_power_sleep_fade(now_ms);
-                        self.power.set_quiesce_fade_pending(fade_armed);
-                    } else {
-                        self.backlight.snap_power_sleep_dark();
-                        self.power.set_quiesce_fade_pending(false);
-                    }
-                    out.desired_pwm = Some(self.effective_lvds_pwm());
-                    self.on_audio_acc_off();
-                    self.clear_hud_for_safety("shutdown", now_ms, out);
-                    self.hud_tx.on_power_sleep();
-                    if !rev {
-                        self.audio.set_stealth_muted(true);
-                        out.audio_hw = Some(self.audio.hw_target());
-                        if self.audio.is_bose() {
-                            out.bus_tx.push(HwBusCommand::TauMute {
-                                muted: true,
-                                mute_type: crate::audio::MUTE_TYPE_EVENT,
-                            });
-                        }
-                    }
-                    out.hal_events.push(HalEvent::ShutdownRequested {
-                        reason,
-                        deadline_ms,
-                    });
-                    self.record_power_diag(
-                        now_ms,
-                        format!(
-                            "shutdown_requested reason={reason:?} deadline_ms={deadline_ms} acc={} safe_shutdown={} batt_mv={:?} batt_fresh={}",
-                            self.power.acc_on(),
-                            self.power.is_safe_shutdown_seen(),
-                            self.power.battery_mv(),
-                            self.power.is_battery_fresh(now_ms),
-                        ),
-                        out,
-                    );
-                    self.warnings
-                        .on_shutdown_requested(now_ms, &mut self.flight, out);
-                }
+                } => self.handle_emit_shutdown_action(reason, deadline_ms, now_ms, out),
                 PowerAction::SignalPowerdownReady => {
                     self.backlight.snap_power_sleep_dark();
                     out.desired_pwm = Some(self.effective_lvds_pwm());
@@ -98,9 +114,20 @@ impl MzdCoreEngine {
                     self.record_power_diag(
                         now_ms,
                         format!(
-                            "powerdown_ready vip_tx=0x0051:1,0x0043:{} guest_ack={} batt_mv={:?}",
-                            u8::from(self.power.is_power_hold_active()),
+                            "powerdown_ready vip_tx=0x0051:1,0x0043:0 stop_hb=true public_can={:?} guest_ack={} batt_mv={:?}",
+                            self.power.public_can_state(),
                             self.power.guest_powerdown_acked(),
+                            self.power.battery_mv()
+                        ),
+                        out,
+                    );
+                }
+                PowerAction::ClearPowerdownReady => {
+                    out.bus_tx.push(HwBusCommand::ClearPowerdownReady);
+                    self.record_power_diag(
+                        now_ms,
+                        format!(
+                            "powerdown_ready_cleared vip_tx=0x0051:0 batt_mv={:?}",
                             self.power.battery_mv()
                         ),
                         out,
@@ -418,16 +445,34 @@ impl MzdCoreEngine {
         self.try_sync_persisted_hud_settings(now_ms, out);
     }
 
+    pub(super) fn handle_bus_public_can_status(
+        &mut self,
+        state: u8,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        let rev = self.dual_rev.is_effective_reverse();
+        let acts = self.power.on_public_can_status(state, rev);
+        if !acts.is_empty() {
+            self.apply_power_actions(acts, now_ms, out);
+            out.hal_events.push(self.power.to_hal_event(now_ms));
+        }
+    }
+
     pub(super) fn handle_bus_safe_shutdown(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
         let rev = self.dual_rev.is_effective_reverse();
         let prev_phase = self.power.power_phase();
         let was_pending = self.power.is_safe_shutdown_pending();
         let was_deferred = self.power.has_deferred_shutdown();
         let acts = self.power.on_safe_shutdown_with_reverse(now_ms, rev);
-        let fired = acts
-            .iter()
-            .any(|a| matches!(a, PowerAction::EmitShutdown { .. }))
-            || (!was_deferred && self.power.has_deferred_shutdown());
+        let fired = acts.iter().any(|a| {
+            matches!(
+                a,
+                PowerAction::EmitShutdown { .. }
+                    | PowerAction::SignalPowerdownReady
+                    | PowerAction::SetPowerHold(false)
+            )
+        }) || (!was_deferred && self.power.has_deferred_shutdown());
         if self.power.is_safe_shutdown_pending() && !was_pending {
             self.record_power_diag(
                 now_ms,
@@ -477,6 +522,7 @@ impl MzdCoreEngine {
                         reason: ShutdownReason::LowVoltage,
                         ..
                     } | PowerAction::SignalPowerdownReady
+                        | PowerAction::SetPowerHold(false)
                 )
             }) || (!was_deferred && self.power.has_deferred_shutdown());
             if tripped {
@@ -495,15 +541,37 @@ impl MzdCoreEngine {
         }
     }
 
+    pub(super) fn record_awaiting_can_sleep_if_entered(
+        &mut self,
+        was_awaiting_can: bool,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        if !was_awaiting_can && self.power.is_awaiting_can_sleep() {
+            self.record_power_diag(
+                now_ms,
+                format!(
+                    "awaiting_can_sleep public_can={:?} deadline_ms={:?} batt_mv={:?}",
+                    self.power.public_can_state(),
+                    self.power.quiesce_deadline_ms(),
+                    self.power.battery_mv(),
+                ),
+                out,
+            );
+        }
+    }
+
     pub(super) fn tick_power(&mut self, now_ms: u64, rev: bool, out: &mut EngineStepOutput) {
         let prev_phase = self.power.power_phase();
         let prev_display_mode = self.power.display_power_mode();
         let was_quiescing = self.power.is_quiescing();
+        let was_awaiting_can = self.power.is_awaiting_can_sleep();
         let was_ss_pending = self.power.is_safe_shutdown_pending();
         let was_ss_seen = self.power.is_safe_shutdown_seen();
         let was_deferred = self.power.has_deferred_shutdown();
         let p_acts = self.power.tick(now_ms, rev);
         let new_phase = self.power.power_phase();
+        self.record_awaiting_can_sleep_if_entered(was_awaiting_can, now_ms, out);
         let emit_shutdown_reason = p_acts.iter().find_map(|a| match a {
             PowerAction::EmitShutdown { reason, .. } => Some(*reason),
             _ => None,

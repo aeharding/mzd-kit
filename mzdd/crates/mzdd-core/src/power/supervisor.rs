@@ -4,9 +4,24 @@
 use super::battery::BatteryMonitor;
 use super::{
     DisplayPowerMode, PowerAction, PowerConfig, PowerLifecycle, PowerPhase, SafeShutdownLatch,
-    CRITICAL_BATTERY_MV,
+    CAN_SLEEP_UNKNOWN_TIMEOUT_MS, CAN_SLEEP_WAIT_TIMEOUT_MS, CRITICAL_BATTERY_MV,
+    PUBLIC_CAN_STATE_ACTIVE,
 };
-use mzd_protocol::{HalEvent, IgnitionState, ShutdownReason, GUEST_QUIESCE_BUDGET_MS};
+use mzd_protocol::{
+    HalEvent, IgnitionState, ShutdownReason, GUEST_QUIESCE_BUDGET_MS, VIP_POWER_CUT_CEILING_MS,
+};
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CanSleepGate {
+    /// When `true` (default for real hardware), graceful `AccOff`/`User` shutdowns wait for
+    /// VIP `0x0041 == 2` (`PublicCanStatus == Sleep`, bounded by a `CLOCK_MONOTONIC` safety
+    /// timeout) before transitioning to `PoweringDown`. Disabled strictly for virtual-CMU
+    /// (`mzd-vm`) simulation where no physical CAN bus exists.
+    pub(super) enabled: bool,
+    /// Last observed VIP `0x0041` (`PublicCanStatus`) state byte (`0=Idle, 1=Active, 2=Sleep, 3=Error`).
+    /// Cleared on rising `ACC OFF -> ON` edges so stale Sleep from a prior park never leaks forward.
+    pub(super) public_can_state: Option<u8>,
+}
 
 #[derive(Debug, Clone)]
 pub struct PowerSupervisor {
@@ -28,6 +43,10 @@ pub struct PowerSupervisor {
     pub(super) deferred_shutdown_reason: Option<ShutdownReason>,
     pub(super) client_hold_requested: bool,
     pub(super) hw_power_hold: bool,
+    pub(super) can_sleep: CanSleepGate,
+    /// Monotonic timestamp (ms) when the current ACC-OFF cycle began (`PreWake`, `AccOffDebounce`,
+    /// or `PowerHold`), anchoring unknown-CAN safety timeouts strictly inside VIP's `53 s` ceiling.
+    pub(super) acc_off_anchor_ms: u64,
 }
 
 impl PowerSupervisor {
@@ -59,6 +78,43 @@ impl PowerSupervisor {
             deferred_shutdown_reason: None,
             client_hold_requested: false,
             hw_power_hold: prewake_boot || cfg.init_acc_on,
+            can_sleep: CanSleepGate {
+                enabled: true,
+                public_can_state: None,
+            },
+            acc_off_anchor_ms: 0,
+        }
+    }
+
+    /// Enable or disable the real-hardware Public HS-CAN Sleep (`0x0041 == 2`) shutdown gate.
+    /// Defaults to `true`; disabled strictly by `mzd-vm`'s virtual-CMU profile.
+    pub fn set_can_sleep_gate(&mut self, enabled: bool) {
+        self.can_sleep.enabled = enabled;
+    }
+
+    #[inline]
+    pub const fn public_can_state(&self) -> Option<u8> {
+        self.can_sleep.public_can_state
+    }
+
+    #[inline]
+    pub const fn is_awaiting_can_sleep(&self) -> bool {
+        self.lifecycle.is_awaiting_can_sleep()
+    }
+
+    /// Compute the bounded `CLOCK_MONOTONIC` deadline (ms) for `AwaitingCanSleep` before
+    /// releasing `0x0051 = '1'` without `0x0041 == 2`.
+    pub fn can_sleep_deadline_ms(&self, entered_ms: u64) -> u64 {
+        if self.can_sleep.public_can_state == Some(PUBLIC_CAN_STATE_ACTIVE) {
+            entered_ms.saturating_add(CAN_SLEEP_WAIT_TIMEOUT_MS)
+        } else {
+            let hard_cap = self
+                .acc_off_anchor_ms
+                .saturating_add(u64::from(VIP_POWER_CUT_CEILING_MS).saturating_sub(1_000));
+            entered_ms
+                .saturating_add(CAN_SLEEP_UNKNOWN_TIMEOUT_MS)
+                .min(hard_cap)
+                .max(entered_ms)
         }
     }
 
@@ -166,6 +222,7 @@ impl PowerSupervisor {
     pub const fn quiesce_reason(&self) -> Option<ShutdownReason> {
         match self.lifecycle {
             PowerLifecycle::Quiescing { reason, .. }
+            | PowerLifecycle::AwaitingCanSleep { reason, .. }
             | PowerLifecycle::PoweringDown { reason, .. } => Some(reason),
             PowerLifecycle::PreWake { .. }
             | PowerLifecycle::Running
@@ -178,6 +235,7 @@ impl PowerSupervisor {
     pub const fn guest_powerdown_acked(&self) -> bool {
         match self.lifecycle {
             PowerLifecycle::Quiescing { guest_acked, .. }
+            | PowerLifecycle::AwaitingCanSleep { guest_acked, .. }
             | PowerLifecycle::PoweringDown { guest_acked, .. } => guest_acked,
             PowerLifecycle::PreWake { .. }
             | PowerLifecycle::Running
@@ -210,10 +268,13 @@ impl PowerSupervisor {
     }
 
     #[inline]
-    pub const fn quiesce_deadline_ms(&self) -> Option<u64> {
+    pub fn quiesce_deadline_ms(&self) -> Option<u64> {
         match self.lifecycle {
             PowerLifecycle::Quiescing { started_ms, .. } => {
                 Some(started_ms.saturating_add(GUEST_QUIESCE_BUDGET_MS as u64))
+            }
+            PowerLifecycle::AwaitingCanSleep { entered_ms, .. } => {
+                Some(self.can_sleep_deadline_ms(entered_ms))
             }
             PowerLifecycle::PreWake { .. }
             | PowerLifecycle::Running
@@ -231,6 +292,7 @@ impl PowerSupervisor {
             | PowerLifecycle::AccOffDebounce { .. }
             | PowerLifecycle::PowerHold { .. }
             | PowerLifecycle::Quiescing { .. }
+            | PowerLifecycle::AwaitingCanSleep { .. }
             | PowerLifecycle::PoweringDown { .. } => None,
         }
     }
@@ -243,6 +305,7 @@ impl PowerSupervisor {
             PowerLifecycle::PreWake { .. }
             | PowerLifecycle::Running
             | PowerLifecycle::Quiescing { .. }
+            | PowerLifecycle::AwaitingCanSleep { .. }
             | PowerLifecycle::PoweringDown { .. } => None,
         }
     }
@@ -334,10 +397,15 @@ impl PowerSupervisor {
                         actions.extend(self.begin_quiesce(ShutdownReason::LowVoltage, now_ms));
                     }
                 }
-                PowerLifecycle::Quiescing { .. } => {
+                PowerLifecycle::Quiescing { .. } | PowerLifecycle::AwaitingCanSleep { .. } => {
                     if reverse_active {
                         self.deferred_shutdown_reason = Some(ShutdownReason::LowVoltage);
                     } else {
+                        if let PowerLifecycle::AwaitingCanSleep { ref mut reason, .. } =
+                            self.lifecycle
+                        {
+                            *reason = ShutdownReason::LowVoltage;
+                        }
                         actions.extend(self.finish_powerdown());
                     }
                 }
@@ -415,6 +483,12 @@ impl PowerSupervisor {
         self.acc_on = on;
         let mut actions = Vec::new();
         if on {
+            let was_powering_down = self.lifecycle.is_powering_down();
+            if !was_acc_on {
+                // Rising ACC-ON edge wakes Public HS-CAN; clear any prior Sleep(2) latch so
+                // the next park must observe a fresh Public CAN Sleep edge.
+                self.can_sleep.public_can_state = None;
+            }
             self.acc_ever_on = true;
             self.battery.reset_low_voltage_streak();
             self.deferred_shutdown_reason = None;
@@ -425,6 +499,9 @@ impl PowerSupervisor {
                     stealth_dark: false,
                     stealth_muted: false,
                 });
+            }
+            if was_powering_down {
+                actions.push(PowerAction::ClearPowerdownReady);
             }
             if !self.hw_power_hold || !was_acc_on || was_quiescing {
                 self.hw_power_hold = true;
@@ -439,6 +516,7 @@ impl PowerSupervisor {
             return actions;
         }
         let started_ms = self.acc_off_since_ms().unwrap_or(now_ms);
+        self.acc_off_anchor_ms = started_ms;
         self.lifecycle = PowerLifecycle::AccOffDebounce {
             started_ms,
             stealth_dark: was_stealth,
@@ -455,6 +533,7 @@ impl PowerSupervisor {
     }
 
     fn enter_prewake(&mut self, now_ms: u64) -> Vec<PowerAction> {
+        self.acc_off_anchor_ms = now_ms;
         self.lifecycle = PowerLifecycle::PreWake { started_ms: now_ms };
         let mut actions = vec![PowerAction::SyncStealth {
             stealth_dark: true,
@@ -502,6 +581,10 @@ impl PowerSupervisor {
             self.lifecycle,
             PowerLifecycle::AccOffDebounce { .. }
                 | PowerLifecycle::Quiescing {
+                    reason: ShutdownReason::AccOff,
+                    ..
+                }
+                | PowerLifecycle::AwaitingCanSleep {
                     reason: ShutdownReason::AccOff,
                     ..
                 }

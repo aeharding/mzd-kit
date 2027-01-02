@@ -357,6 +357,7 @@ impl MzdCoreEngine {
             &format!("maint_tx action={kind:?} wire={wire}"),
         );
         out.bus_tx.push(bus_cmd);
+        self.eco.arm_maint_release(kind, act.value_u8, now_ms);
         if self.cfg.virtual_cmu_profile {
             self.apply_virtual_cmu_maintenance_action(kind, act.value_u8, out);
         }

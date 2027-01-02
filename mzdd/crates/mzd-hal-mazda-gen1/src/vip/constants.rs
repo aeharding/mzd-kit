@@ -25,7 +25,7 @@ pub const FRAME_NACK: [u8; VIP_FRAME_LEN] = [
 pub const MSG_SYS_HELLO: u16 = 0x0002;
 pub const MSG_HB_RESP: u16 = 0x0030;
 pub const MSG_HB_REQ: u16 = 0x0031;
-/// 2 B `u16 LE` VIP self-imposed reset / watchdog diagnostic reason word (read-only telemetry).
+/// 1-2 B (`u8` / `u16 LE`) VIP self-imposed reset / watchdog diagnostic reason (read-only telemetry).
 pub const MSG_VIP_SELF_RESET: u16 = 0x0037;
 /// Stock `74.00.324A` Public CAN bus status notification (NOT ACC power state; retained name
 /// for API compatibility — never decode as `AccChanged`).

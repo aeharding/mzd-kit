@@ -14,7 +14,7 @@ use mzd_protocol::{
 };
 use std::collections::BTreeMap;
 
-/// Hardware audio target update pushed to the coalescing ALSA worker (non-Bose) or bus (Bose).
+/// Hardware audio target update pushed to the coalescing TLV320 ALSA worker (Line switch + unity PCM).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioHwTarget {
     pub step: u8,
@@ -29,7 +29,6 @@ pub struct AmpStatus2Outcome {
     pub resolved_stream: AudioStream,
     pub resolved_volume: u8,
     pub vol_changed: bool,
-    pub mute_changed: bool,
     pub stream_switched: bool,
     pub in_boot_burst: bool,
     pub ui_event: VolumeUiEvent,
@@ -286,6 +285,7 @@ impl AudioController {
         let unmuted_media =
             if target == AudioStream::Media && self.volumes.music_muted && unmute_media {
                 self.volumes.music_muted = false;
+                self.tau_gate.clear_cached_ent_muted();
                 true
             } else {
                 false
@@ -300,7 +300,7 @@ impl AudioController {
             self.focus.last_focus_switch_ms = None;
         }
         let mut tx = Vec::new();
-        if self.bose_amp && !self.volumes.stealth_muted {
+        if !self.volumes.stealth_muted {
             if target_on_bus {
                 if unmuted_media && target == AudioStream::Media {
                     self.amp.bose_soft_mute_pending = false;
@@ -338,6 +338,7 @@ impl AudioController {
     #[must_use = "forward outbound mute commands to VIP bus"]
     pub fn set_mute(&mut self, muted: bool) -> Vec<HwBusCommand> {
         self.volumes.music_muted = muted;
+        self.tau_gate.clear_cached_ent_muted();
         let mut restored_vol = None;
         if !muted && self.volumes.media == 0 && self.volumes.remembered_media > 0 {
             self.volumes.media = self.volumes.remembered_media;
@@ -346,7 +347,7 @@ impl AudioController {
             self.volumes.remembered_media = self.volumes.media;
         }
         let mut tx = Vec::new();
-        if self.bose_amp && !self.volumes.stealth_muted {
+        if !self.volumes.stealth_muted {
             let on_media_bus = self.active_stream() == AudioStream::Media
                 && (!self.tau_gate.is_routed()
                     || self.tau_router.matches_stream(AudioStream::Media));
@@ -377,10 +378,10 @@ impl AudioController {
         let prev = self.active_stream();
         self.focus.set_active(stream, active);
         let next = self.active_stream();
-        // On routed Bose hardware, `sync_tau_router_and_flush_mute` stamps `last_focus_switch_ms`
+        // On routed TAU hardware, `sync_tau_router_and_flush_mute` stamps `last_focus_switch_ms`
         // only when `tau_router` actually emits a bus switch (avoiding a false 600 ms grace window
-        // when `volume_hud_hold` keeps Bose pinned on Voice/Nav after focus ends).
-        if next != prev && !(self.bose_amp && self.tau_gate.is_routed()) {
+        // when `volume_hud_hold` keeps TAU pinned on Voice/Nav after focus ends).
+        if next != prev && !self.tau_gate.is_routed() {
             self.focus.last_focus_switch_ms = Some(now_ms);
         }
         if prev != AudioStream::Media && next == AudioStream::Media {
@@ -442,15 +443,10 @@ impl AudioController {
 
     pub fn hw_target(&self) -> AudioHwTarget {
         let active = self.active_stream();
-        let tlv_muted = if self.bose_amp {
-            self.volumes.stealth_muted
-        } else {
-            self.is_muted_for_state()
-        };
         AudioHwTarget {
             step: self.stream_volume(active),
             max_volume: self.max_volume(),
-            muted: tlv_muted,
+            muted: self.volumes.stealth_muted,
             bose_amp: self.bose_amp,
         }
     }

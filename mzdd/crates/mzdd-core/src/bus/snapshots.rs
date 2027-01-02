@@ -49,10 +49,11 @@ impl AmpStatus2Snapshot {
             || self.volume.is_some()
     }
 
-    /// Returns `true` if any volume, `sw_mute`, or active-group flag is present.
+    /// Returns `true` if any volume or active-group flag is present (`0x019b` `sw_mute` /
+    /// `system_mute` / `event_mute` never drive UI entertainment mute, which comes strictly
+    /// from `0x01aa` / `0x0242`).
     pub const fn has_audio_state(&self) -> bool {
-        self.sw_mute.is_some()
-            || self.bthf_vol_active.is_some()
+        self.bthf_vol_active.is_some()
             || self.ringtone_vol_active.is_some()
             || self.navi_vol_active.is_some()
             || self.volume.is_some()
@@ -282,8 +283,8 @@ impl EcoBusDelta {
     }
 }
 
-/// Normalized partial delta for Mazda Maintenance / Oil Life / Wrench telemetry
-/// (`EvtMaintenance`, `0x0021`).
+/// Normalized partial delta for Mazda Maintenance / Oil Life / HEC Fixed-Schedule Inhibit
+/// telemetry (`EvtMaintenance`, `0x0021`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MaintBusDelta {
     /// Raw `0x011E b1+5` `EEM_OIL_DETERIORATE_LEVEL` (`1..=11 -> 10*(raw-1)%`, else SNA `0xFF`).
@@ -293,6 +294,8 @@ pub struct MaintBusDelta {
     pub oil_deterioration_reset_echo: Option<u8>,
     pub oil_level_monitor: Option<u8>,
     pub oil_level_sens_warn: Option<u8>,
+    /// `0x0143` slot 1 (`MntSwtch_B_Actl`): HEC fixed-schedule / Canada flexible-oil inhibit flag
+    /// (NOT a live dash wrench telltale; wire field name retained for `v0.6.0` ABI compatibility).
     pub maint_wrench_active: Option<u8>,
     pub fuel_type: Option<u8>,
     pub ols_variant: Option<u8>,
@@ -500,10 +503,11 @@ impl VipGpioStatusSnapshot {
 /// Strictly read-only VIP power, reset, CAN bus, and discrete GPIO telemetry events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VipPowerDiagEvent {
-    /// `0x0037` (`VipSelfResetReason`, `2 B` `u16 LE`): VIP self-imposed reset / watchdog reason.
+    /// `0x0037` (`VipSelfResetReason`, `1-2 B` `u8`/`u16 LE`): VIP self-imposed reset / watchdog reason.
     SelfResetReason(u16),
     /// `0x0041` (`PublicCanStatus`, `[state, aux]`): Public HS-CAN bus state
-    /// (`0=Idle, 1=Active, 2=Sleep, 3=Error`; NEVER drives `acc_on` or shutdown).
+    /// (`0=Idle, 1=Active, 2=Sleep, 3=Error`; NEVER drops `acc_on` or initiates shutdown;
+    /// `2=Sleep` gates final `0x0051='1'` -> `0x0043='0'` powerdown release after ACC-OFF quiesce).
     PublicCanStatus { state: u8, aux: u8 },
     /// `0x0044` (`PrivateCanStatus`, `[state, aux]`): Private MS-CAN bus state
     /// (`0=Idle, 1=Active, 2=Sleep, 3=Error`; NEVER drives `acc_on` or shutdown).

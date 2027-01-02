@@ -99,7 +99,10 @@ impl MzdCoreEngine {
                 &format!("eco_hw hydrated persisted ieloop_equipped={eq}"),
             );
         }
-        let power = PowerSupervisor::new(cfg.power);
+        let mut power = PowerSupervisor::new(cfg.power);
+        if cfg.virtual_cmu_profile {
+            power.set_can_sleep_gate(false);
+        }
         let mut tuner = TunerController::with_region(cfg.region);
         if !cfg.allow_sim_inject {
             tuner.clear_hardware_station();
@@ -368,6 +371,7 @@ impl MzdCoreEngine {
             self.audio.tau_gate.next_deadline_ms(audio_allowed),
             self.fm_next_deadline_ms(now_ms),
             self.telem.dynamics_flush_deadline_ms(),
+            self.eco.next_release_deadline_ms(),
         ]
         .into_iter()
         .flatten()

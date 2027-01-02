@@ -71,7 +71,7 @@ pub use warnings::{
 };
 pub use wire::{
     parse_continuation_pid_mask, startup_handshake_messages, AtodCalibration, DoorUnlockRule,
-    VipFrame, VipMessage, VipSpiFramer,
+    VipFrame, VipMessage, VipSpiFramer, VIP_POWERDOWN_HOLD_RELEASE_DELAY_MS,
 };
 
 #[cfg(target_os = "linux")]

@@ -696,15 +696,17 @@ fn virtual_cmu_maintenance_amp_and_bt_loopback() {
                 && m.oil_deterioration_reset_echo == 1
     )));
 
-    let (_, step_due) = eng.handle_command(
+    let (ack_due, step_due) = eng.handle_command(
         HalCommand::MaintenanceAction(MaintenanceAction::set_scheduled_maint_due()),
         145,
     );
+    assert_eq!(ack_due.status, AckStatus::Ok);
     assert!(
-        step_due
+        !step_due
             .hal_events
             .iter()
-            .any(|e| matches!(e, HalEvent::Maintenance(m) if m.is_wrench_active()))
+            .any(|e| matches!(e, HalEvent::Maintenance(m) if m.is_fixed_schedule_inhibit())),
+        "0x0131 [DD 52] must not falsely mutate 0x0143 slot 1 MntSwtch_B_Actl (fixed-schedule inhibit)"
     );
 
     let (_, step_avg) = eng.handle_command(

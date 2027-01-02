@@ -2,7 +2,7 @@
 //! Pure-`libc` direct `/dev/snd/controlC0` ALSA control client and coalescing async worker
 //! for the TI TLV320AIC310x codec (`SNDRV_CTL_IOCTL_ELEM_{INFO,WRITE}`).
 
-use mzdd_core::audio::{volume_to_tlv320_pcm, AudioHwTarget};
+use mzdd_core::audio::AudioHwTarget;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
@@ -14,6 +14,8 @@ use std::thread;
 pub const ALSA_CONTROL_DEV: &str = "/dev/snd/controlC0";
 pub const ALSA_CTL_LINE_PLAYBACK_SWITCH: &str = "Line Playback Switch";
 pub const ALSA_CTL_PCM_PLAYBACK_VOLUME: &str = "PCM Playback Volume";
+/// Stock Mazda Connect unity DAC gain (`0.0 dB`) for TI TLV320AIC310x on BOTH Bose and non-Bose trims.
+pub const TLV320_PCM_UNITY: u8 = 127;
 
 pub(super) const SNDRV_CTL_ELEM_IFACE_MIXER: i32 = 2;
 const SNDRV_CTL_ELEM_TYPE_BOOLEAN: i32 = 1;
@@ -297,24 +299,14 @@ pub struct AsyncAlsaWorker {
 
 /// Pure ALSA control-delta calculation for TI TLV320AIC310x card 0.
 ///
-/// - On Bose-amplified vehicles (`bose_amp == true`), `PCM Playback Volume` stays at unity
-///   (`127`) and is only written when transitioning dynamically from non-Bose -> Bose.
-/// - On standard (non-Bose) vehicles, `PCM Playback Volume` tracks `volume_to_tlv320_pcm`.
+/// Matches Stock Mazda Connect behavior: `PCM Playback Volume` stays at unity (`127`, `0.0 dB`)
+/// unconditionally on BOTH Bose and non-Bose trims (master speaker attenuation is owned by TAU/amp).
+/// Written once on initial apply to guarantee unity gain; subsequent updates touch only
+/// `Line Playback Switch` when `muted` changes.
 pub(super) fn compute_alsa_ops(t: AudioHwTarget, prev: Option<AudioHwTarget>) -> (bool, bool, u8) {
-    let pcm = if t.bose_amp {
-        127
-    } else {
-        volume_to_tlv320_pcm(t.step, t.max_volume)
-    };
     let mute_changed = prev.map_or(true, |p| p.muted != t.muted);
-    let vol_changed = if t.bose_amp {
-        prev.is_some_and(|p| !p.bose_amp)
-    } else {
-        prev.map_or(true, |p| {
-            p.bose_amp || p.step != t.step || p.max_volume != t.max_volume
-        })
-    };
-    (mute_changed, vol_changed, pcm)
+    let vol_changed = prev.is_none();
+    (mute_changed, vol_changed, TLV320_PCM_UNITY)
 }
 
 impl AsyncAlsaWorker {

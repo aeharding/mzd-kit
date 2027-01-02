@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::alsa::{
     clamp_alsa_integer, compute_alsa_ops, make_mixer_elem_id, SNDRV_CTL_ELEM_ID_NAME_MAXLEN,
-    SNDRV_CTL_ELEM_IFACE_MIXER,
+    SNDRV_CTL_ELEM_IFACE_MIXER, TLV320_PCM_UNITY,
 };
 use super::*;
 use crate::vip::HW_ACC_SENSE_GPIO;
 use mzd_protocol::{TimeObservation, TimeSource};
-use mzdd_core::audio::{volume_to_tlv320_pcm, AudioHwTarget};
+use mzdd_core::audio::AudioHwTarget;
 use mzdd_core::rds::RdsRawGroup;
 use mzdd_core::time::civil_to_utc_ms;
 use std::fs::{self, File};
@@ -549,35 +549,44 @@ fn bt_mgmt_audio_service_class_wire_layout_and_state_machine() {
 }
 
 #[test]
-fn compute_alsa_ops_handles_bose_steady_and_dynamic_trim_transitions() {
+fn compute_alsa_ops_keeps_tlv320_pcm_unity_across_bose_and_standard_trims() {
     let bose_hot = AudioHwTarget {
         step: 24,
         max_volume: 63,
         muted: false,
         bose_amp: true,
     };
-    // Initial Bose ACC-ON: sets Line Playback Switch unmute, leaves PCM unity untouched.
-    assert_eq!(compute_alsa_ops(bose_hot, None), (true, false, 127));
-    // Repeated identical Bose target: zero ioctls.
+    // Initial cold boot (Bose or Standard): configures Line Playback Switch AND pins TLV320 PCM = 127.
+    assert_eq!(
+        compute_alsa_ops(bose_hot, None),
+        (true, true, TLV320_PCM_UNITY)
+    );
+    // Repeated identical target: zero ioctls.
     assert_eq!(
         compute_alsa_ops(bose_hot, Some(bose_hot)),
-        (false, false, 127)
+        (false, false, TLV320_PCM_UNITY)
     );
-    // Dynamic Bose -> Standard trim change: writes scaled TLV320 PCM volume.
+    // Dynamic Bose -> Standard trim change & volume step change: NEVER slashes TLV320 PCM (#52);
+    // hardware attenuation lives strictly in the TAU while TLV320 PCM remains pinned at unity 127!
     let std_target = AudioHwTarget {
         step: 20,
-        max_volume: 40,
+        max_volume: 63,
         muted: false,
         bose_amp: false,
     };
-    let (m_changed, v_changed, pcm) = compute_alsa_ops(std_target, Some(bose_hot));
-    assert!(!m_changed);
-    assert!(v_changed);
-    assert_eq!(pcm, volume_to_tlv320_pcm(20, 40));
-    // Dynamic Standard -> Bose trim change: restores PCM = 127 unity gain.
+    assert_eq!(
+        compute_alsa_ops(std_target, Some(bose_hot)),
+        (false, false, TLV320_PCM_UNITY)
+    );
+    // Cold boot directly on non-Bose Standard trim also pins PCM = 127 unity gain.
+    assert_eq!(
+        compute_alsa_ops(std_target, None),
+        (true, true, TLV320_PCM_UNITY)
+    );
+    // Dynamic Standard -> Bose trim change: stays at PCM = 127 with zero redundant ioctls.
     assert_eq!(
         compute_alsa_ops(bose_hot, Some(std_target)),
-        (false, true, 127)
+        (false, false, TLV320_PCM_UNITY)
     );
 }
 

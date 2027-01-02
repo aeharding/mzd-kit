@@ -42,6 +42,15 @@ impl TauRouteGate {
         self.cached_last_mode = Some(lm);
     }
 
+    /// Clear the one-shot boot soft-unmute flag in `cached_last_mode` once initial routing
+    /// confirms or mute is explicitly changed, so subsequent retries, `LateBoseReroute`, or
+    /// post-ACC wake never silently unmute an explicit user mute.
+    pub fn clear_cached_ent_muted(&mut self) {
+        if let Some(lm) = self.cached_last_mode.as_mut() {
+            lm.ent_muted = false;
+        }
+    }
+
     #[inline]
     pub const fn phase(&self) -> &TauRoutePhase {
         &self.phase
@@ -243,6 +252,9 @@ impl TauRouteGate {
         self.last_sound_select = Some(snap);
 
         let newly_confirmed = self.confirm_source(snap.active_src, now_ms);
+        if newly_confirmed {
+            self.clear_cached_ent_muted();
+        }
         if audio_allowed && !self.is_explicitly_disconnected() {
             let cold_boot_active = self.acc_wake.is_none()
                 && !self.last_tau_status.is_some_and(|s| s.is_not_ready())
@@ -264,6 +276,9 @@ impl TauRouteGate {
         } else {
             false
         };
+        if confirmed {
+            self.clear_cached_ent_muted();
+        }
         if audio_allowed && !self.is_explicitly_disconnected() {
             let cold_boot_vol = self.acc_wake.is_none()
                 && !self.last_tau_status.is_some_and(|s| s.is_not_ready())
@@ -278,6 +293,13 @@ impl TauRouteGate {
     /// Arm a post-PreWake / post-Quiesce ACC-ON wake window where TAU and the Bose external amp
     /// may have been powered off and are now cold-booting on MS-CAN.
     pub fn on_acc_wake(&mut self, now_ms: u64, bose_expected: bool) {
+        // Only preserve `cached_last_mode.ent_muted` across ACC when we have not yet executed
+        // the initial boot route (e.g. Door-Open Stealth Pre-Wake receiving 0x0242 before ACC).
+        // Once a boot route has already run, clear `ent_muted` so a post-ACC wake never replays
+        // a stale boot soft-unmute over an explicit user mute.
+        if !matches!(self.phase, TauRoutePhase::AwaitingReady) {
+            self.clear_cached_ent_muted();
+        }
         self.phase = TauRoutePhase::AwaitingReady;
         // A pre-shutdown source or connection snapshot does not describe the newly powered
         // radio. Keep `cached_last_mode` and `wait_started_ms` (VBS readiness) across ACC.

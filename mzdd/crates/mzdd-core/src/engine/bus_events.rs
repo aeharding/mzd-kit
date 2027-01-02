@@ -6,7 +6,8 @@ use super::state::MzdCoreEngine;
 use super::types::EngineStepOutput;
 use crate::audio::CachedLastMode;
 use crate::bus::{
-    AmpStatus1Snapshot, EcoBusDelta, HwBusEvent, MaintBusDelta, VehicleSettingsBusDelta,
+    AmpStatus1Snapshot, EcoBusDelta, HwBusCommand, HwBusEvent, MaintBusDelta,
+    VehicleSettingsBusDelta, VipPowerDiagEvent,
 };
 use crate::eco::EcoStepOutput;
 use mzd_protocol::{
@@ -48,6 +49,16 @@ impl MzdCoreEngine {
         }
         if let Some(line) = eco_step.maint_flight_log {
             self.flight.record(now_ms, "maint", &line);
+        }
+        for kind in eco_step.maint_releases {
+            let cmd = HwBusCommand::MaintenanceRelease(kind);
+            let tx_suffix = self.format_bus_tx_suffix(cmd);
+            self.flight.record(
+                now_ms,
+                "maint",
+                &format!("maint_release kind={kind:?}{tx_suffix}"),
+            );
+            out.bus_tx.push(cmd);
         }
     }
 
@@ -330,6 +341,18 @@ impl MzdCoreEngine {
         self.try_sync_persisted_hud_settings(now_ms, out);
     }
 
+    fn handle_bus_vip_power_diag(
+        &mut self,
+        diag: VipPowerDiagEvent,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        self.vip_diag.observe(diag, now_ms, &mut self.flight, out);
+        if let VipPowerDiagEvent::PublicCanStatus { state, .. } = diag {
+            self.handle_bus_public_can_status(state, now_ms, out);
+        }
+    }
+
     fn dispatch_bus_event(
         &mut self,
         ev: &HwBusEvent,
@@ -353,7 +376,7 @@ impl MzdCoreEngine {
                 self.handle_bus_vip_switch(*m, *k, *p, t);
             }
             E::ReverseRaw(raw) => self.handle_bus_reverse_raw(*raw, t, o),
-            E::VipPowerDiag(d) => self.vip_diag.observe(*d, t, f, o),
+            E::VipPowerDiag(d) => self.handle_bus_vip_power_diag(*d, t, o),
             E::AccChanged(on) => self.handle_bus_acc(*on, t, o, nl),
             E::IgnitionChanged(ign) => self.handle_bus_ignition_changed(*ign, t, o, nl),
             E::IgnitionCtrlRaw(raw) => self.warnings.on_ignition_ctrl_raw(*raw, t, f, o),
@@ -403,6 +426,7 @@ impl MzdCoreEngine {
                         current_src: *c,
                     },
                     t,
+                    o,
                 );
             }
             E::PromptVolumes {

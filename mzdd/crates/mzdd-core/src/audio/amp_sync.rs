@@ -9,13 +9,6 @@ use super::{
 use crate::bus::{AmpStatus1Snapshot, AmpStatus2Snapshot, HwBusCommand};
 use mzd_protocol::{AudioEqParam, AudioStream, VolumeEventOrigin, VolumeUiEvent};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AmpDelta {
-    Unchanged,
-    MuteOnly,
-    VolumeChanged,
-}
-
 impl AudioController {
     pub fn set_bose_amp(&mut self, bose: bool) {
         if self.bose_amp == bose {
@@ -145,7 +138,7 @@ impl AudioController {
     }
 
     pub(super) fn sync_tau_router_and_flush_mute(&mut self, now_ms: u64) -> Vec<HwBusCommand> {
-        if !self.bose_amp || self.volumes.stealth_muted || self.tau_gate.changing_input() {
+        if self.volumes.stealth_muted || self.tau_gate.changing_input() {
             return Vec::new();
         }
         self.tau_router.media_input = self.tau_gate.media_input();
@@ -198,21 +191,10 @@ impl AudioController {
         let stream = self.amp.groups.resolve_stream();
         let stream_switched = self.amp.last_external_amp_stream != Some(stream);
         let prev_vol = self.stream_volume(stream);
-        let prev_mute = self.volumes.music_muted;
 
-        // Apply `sw_mute` ONLY on Media frames while the bus is on Media (and BEFORE `volume` so
-        // `Media vol=0, sw_mute=true` preserves remembered vol). Non-Media (`Nav`/`Voice`/`Call`)
-        // `0x019b` frames report active-prompt channel mute (`false`), not entertainment mute
-        // (which arrives authoritatively on `0x01aa` `EntertainmentMuteStatus`), and stale
-        // in-flight `Media` frames after a prompt bus switch must not clobber a deferred SwcMute.
-        if stream == AudioStream::Media
-            && (!self.tau_gate.is_routed() || self.tau_router.matches_stream(AudioStream::Media))
-        {
-            if let Some(m) = st.sw_mute {
-                self.volumes.music_muted = m;
-                self.amp.bose_soft_mute_pending = false;
-            }
-        }
+        // Stock Mazda Connect drives UI entertainment mute strictly from `0x01aa`
+        // (`EntertainmentMuteStatus`) and `0x0242` (`LastMode`), NEVER `0x019b` `sw_mute`
+        // (which flashes transiently during engine cranking and focus switches).
         if let Some(v) = st.volume {
             if !(stream != AudioStream::Media
                 && v == 0
@@ -224,27 +206,25 @@ impl AudioController {
         }
         let cur_vol = self.stream_volume(stream);
         let vol_changed = cur_vol != prev_vol;
-        let mute_changed = self.volumes.music_muted != prev_mute;
 
         if stream != AudioStream::Media {
             self.focus.sticky_stream = Some((stream, now_ms.saturating_add(STICKY_LATCH_MS)));
         }
         self.amp.last_external_amp_stream = Some(stream);
 
-        let delta = match (vol_changed, mute_changed) {
-            (true, _) => AmpDelta::VolumeChanged,
-            (false, true) => AmpDelta::MuteOnly,
-            (false, false) => AmpDelta::Unchanged,
-        };
-        let (display_stream, user_initiated, origin) =
-            self.classify_amp_status2_ui(stream, delta, in_boot_burst, stream_switched, now_ms);
+        let (display_stream, user_initiated, origin) = self.classify_amp_status2_ui(
+            stream,
+            vol_changed,
+            in_boot_burst,
+            stream_switched,
+            now_ms,
+        );
 
         let ui_event = self.volume_ui_event(display_stream, now_ms, user_initiated, origin);
         Some(AmpStatus2Outcome {
             resolved_stream: stream,
             resolved_volume: cur_vol,
             vol_changed,
-            mute_changed,
             stream_switched,
             in_boot_burst,
             ui_event,
@@ -254,7 +234,7 @@ impl AudioController {
     fn classify_amp_status2_ui(
         &mut self,
         stream: AudioStream,
-        delta: AmpDelta,
+        vol_changed: bool,
         in_boot_burst: bool,
         stream_switched: bool,
         now_ms: u64,
@@ -264,22 +244,6 @@ impl AudioController {
             .last_focus_switch_ms
             .is_some_and(|t0| now_ms.saturating_sub(t0) <= FOCUS_SWITCH_AMP_GRACE_MS);
 
-        if delta == AmpDelta::MuteOnly {
-            let ui_pop = !in_boot_burst && !stream_switched && !in_focus_switch_grace;
-            if ui_pop {
-                self.touch_sticky_latch(now_ms);
-                return (AudioStream::Media, true, VolumeEventOrigin::UserMute);
-            }
-            let latched = self.latched_stream(now_ms);
-            let disp = if latched != AudioStream::Media {
-                latched
-            } else {
-                AudioStream::Media
-            };
-            return (disp, false, VolumeEventOrigin::HardwareSync);
-        }
-
-        let vol_changed = delta == AmpDelta::VolumeChanged;
         let ui_pop = !in_boot_burst && !stream_switched && !in_focus_switch_grace && vol_changed;
         if ui_pop && stream == AudioStream::Media {
             self.focus.sticky_stream = None;
@@ -293,11 +257,33 @@ impl AudioController {
         (disp, ui_pop, VolumeEventOrigin::HardwareSync)
     }
 
-    /// Ingest a hardware Bose TAU `0x01aa` (`EntertainmentMuteStatus`) update and return
+    /// Reconcile entertainment mute silently from VIP `0x0242` (`LastMode.ent_muted`),
+    /// returning `true` iff `music_muted` changed (never pops a `UserMute` HUD).
+    pub fn on_last_mode_mute(&mut self, ent_muted: bool) -> bool {
+        if self.amp.bose_soft_mute_pending || self.volumes.music_muted == ent_muted {
+            return false;
+        }
+        self.volumes.music_muted = ent_muted;
+        if !ent_muted && self.volumes.media == 0 && self.volumes.remembered_media > 0 {
+            self.volumes.media = self.volumes.remembered_media;
+        } else if self.volumes.media > 0 {
+            self.volumes.remembered_media = self.volumes.media;
+        }
+        true
+    }
+
+    /// Ingest a hardware TAU `0x01aa` (`EntertainmentMuteStatus`) update and return
     /// `(changed, VolumeUiEvent)`.
     pub fn on_entertainment_mute(&mut self, muted: bool, now_ms: u64) -> (bool, VolumeUiEvent) {
         let prev_muted = self.volumes.music_muted;
         self.volumes.music_muted = muted;
+        // Preserve `cached_last_mode.ent_muted` across pre-route `0x01aa` `muted=true` boot echoes
+        // while `TauRouteGate` is still `AwaitingReady`, so cold-boot / Pre-Wake soft-unmute still
+        // fires on Attempt #1. Once routing has started (or TAU reports unmuted), clear it so
+        // retries, `LateBoseReroute`, or post-ACC wake never override an explicit user mute.
+        if !muted || !matches!(self.tau_gate.phase(), super::TauRoutePhase::AwaitingReady) {
+            self.tau_gate.clear_cached_ent_muted();
+        }
         if !muted && self.volumes.media == 0 && self.volumes.remembered_media > 0 {
             self.volumes.media = self.volumes.remembered_media;
         } else if self.volumes.media > 0 {

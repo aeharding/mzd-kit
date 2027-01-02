@@ -167,6 +167,42 @@ fn spawn_vip_worker(
     });
 }
 
+fn drain_vip_tx_and_periodic_polls(
+    framer: &mut VipSpiFramer,
+    vip_tx_queue: &Mutex<VecDeque<VipMessage>>,
+    last_hb: &mut Instant,
+    last_atod: &mut Option<Instant>,
+) {
+    let was_suppressed = framer.heartbeats_suppressed();
+    if let Ok(mut q) = vip_tx_queue.lock() {
+        while let Some(msg) = q.pop_front() {
+            framer.enqueue(msg);
+        }
+    }
+    let suppressed = framer.heartbeats_suppressed();
+    if was_suppressed && !suppressed {
+        // ACC-ON / Reverse re-asserted `0x0043='1'`: kick an immediate heartbeat so VIP
+        // watchdog monitoring resumes cleanly.
+        *last_hb = Instant::now();
+        framer.enqueue(VipMessage::empty(MSG_HB_RESP));
+    }
+    if suppressed {
+        return;
+    }
+    if last_hb.elapsed() >= Duration::from_millis(900) && framer.tx_queue_len() < 8 {
+        *last_hb = Instant::now();
+        framer.enqueue(VipMessage::empty(MSG_HB_RESP));
+    }
+    if framer.is_link_ready()
+        && framer.tx_queue_len() < 8
+        && last_atod.map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
+    {
+        *last_atod = Some(Instant::now());
+        // Bench-verified Mazda Gen-1 12 V battery ADC channel poll: `0x0080 [0x03]`.
+        framer.enqueue(VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]));
+    }
+}
+
 fn run_vip_worker(
     ctx: WorkerBusCtx,
     vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
@@ -224,24 +260,7 @@ fn run_vip_worker(
             continue;
         };
 
-        if let Ok(mut q) = vip_tx_queue.lock() {
-            while let Some(msg) = q.pop_front() {
-                framer.enqueue(msg);
-            }
-        }
-
-        if last_hb.elapsed() >= Duration::from_millis(900) && framer.tx_queue_len() < 8 {
-            last_hb = Instant::now();
-            framer.enqueue(VipMessage::empty(MSG_HB_RESP));
-        }
-        if framer.is_link_ready()
-            && framer.tx_queue_len() < 8
-            && last_atod.map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
-        {
-            last_atod = Some(Instant::now());
-            // Bench-verified Mazda Gen-1 12 V battery ADC channel poll: `0x0080 [0x03]`.
-            framer.enqueue(VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]));
-        }
+        drain_vip_tx_and_periodic_polls(&mut framer, &vip_tx_queue, &mut last_hb, &mut last_atod);
 
         let got_irq = if initial_pending {
             initial_pending = false;
@@ -253,7 +272,8 @@ fn run_vip_worker(
         if !got_irq {
             continue;
         }
-        let (wire, sent_data) = framer.next_tx_frame();
+        let tx_ms = vip_started.elapsed().as_millis() as u64;
+        let (wire, sent_data) = framer.next_tx_frame_at(tx_ms);
         match spi.transfer(&wire) {
             Ok(rx) => {
                 let ts_ms = vip_started.elapsed().as_millis() as u64;

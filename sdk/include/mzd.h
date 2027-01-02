@@ -842,20 +842,21 @@ struct mzd_input_event {
 #define MZD_MAINT_VALID_OIL_DTR_RESET_ECHO  (1u << 3)
 #define MZD_MAINT_VALID_OIL_LEVEL_MONITOR   (1u << 4)
 #define MZD_MAINT_VALID_OIL_LEVEL_SENS_WARN (1u << 5)
-#define MZD_MAINT_VALID_MAINT_WRENCH        (1u << 6)
+#define MZD_MAINT_VALID_MAINT_WRENCH        (1u << 6) /* Legacy v0.6.0 alias for MZD_MAINT_VALID_FIXED_SCHED_INHIBIT */
+#define MZD_MAINT_VALID_FIXED_SCHED_INHIBIT MZD_MAINT_VALID_MAINT_WRENCH /* 0x0143 slot 1 MntSwtch_B_Actl (fixed-schedule / Canada inhibit) */
 #define MZD_MAINT_VALID_FUEL_TYPE           (1u << 7)
 #define MZD_MAINT_VALID_OLS_VARIANT         (1u << 8)
 
 /* CmdMaintenanceAction (0x0142) action codes (`action: uint8_t`) */
 #define MZD_MAINT_ACTION_POLL_ENGINE_CONF        0u /* 0x01D5 [21 01] (read-only poll) */
-#define MZD_MAINT_ACTION_RESET_OIL_DETERIORATION 1u /* 0x0131 [DD 4A 03] (NEVER 0x01!) */
+#define MZD_MAINT_ACTION_RESET_OIL_DETERIORATION 1u /* 0x0131 [DD 4A 03] + 2000 ms release [DD 4A 00] (NEVER 0x01!) */
 #define MZD_MAINT_ACTION_SET_SCHEDULED_DIST      2u /* 0x0145 [D9 30 u32 LE] (0x0001FFFF sentinel) */
 #define MZD_MAINT_ACTION_SET_SCHEDULED_PERIOD    3u /* 0x0145 [D9 31 u8] (<= 67 && != 31) */
 #define MZD_MAINT_ACTION_RESET_SCHEDULED_MAINT   4u /* 0x0131 [DD 52 value_u8] */
 #define MZD_MAINT_ACTION_RESET_TIRE_ROTATION     5u /* 0x0131 [DD 53 value_u8] */
 #define MZD_MAINT_ACTION_RESET_OIL_CHANGE        6u /* 0x0131 [DD 54 value_u8] */
-#define MZD_MAINT_ACTION_RESET_AVG_FUEL          7u /* 0x0131 [DD 4F value_u8] */
-#define MZD_MAINT_ACTION_SET_OIL_MONITOR_MODE    8u /* 0x0131 [DD 4A 01=Fixed | 02=Flexible] */
+#define MZD_MAINT_ACTION_RESET_AVG_FUEL          7u /* 0x0131 [DD 4F value_u8] (+ 1000 ms release [DD 4F 00] when 1) */
+#define MZD_MAINT_ACTION_SET_OIL_MONITOR_MODE    8u /* 0x0131 [DD 4A 01=Fixed | 02=Flexible] + 2000 ms release [DD 4A 00] */
 #define MZD_MAINT_SCHED_DIST_MAX                 0x0001FFFFu /* max 17-bit distance / inactive sentinel */
 #define MZD_MAINT_SCHED_PERIOD_INACTIVE          67u         /* inactive sentinel for SetScheduledPeriod */
 
@@ -1286,7 +1287,7 @@ struct mzd_evt_maintenance {
     uint8_t  oil_deterioration_reset_echo;/*  7     0x0157 payload[8] OilDtrWrn_Init_B_Eco */
     uint8_t  oil_level_monitor;           /*  8     0x011E b1+8 OilLevelStatusMonitor */
     uint8_t  oil_level_sens_warn;         /*  9     0x011E b1+9 OilLevelSensWarn_B_Rq */
-    uint8_t  maint_wrench_active;         /* 10     0x0143 payload[3] MntSwtch_B_Actl */
+    uint8_t  maint_wrench_active;         /* 10     0x0143 slot 1 MntSwtch_B_Actl (HEC fixed-schedule / Canada flexible-oil inhibit; NOT a dash wrench telltale; wire name preserved for v0.6.0 ABI) */
     uint8_t  fuel_type;                   /* 11     0x0121 b0 FuelType_Delivery */
     uint8_t  ols_variant;                 /* 12     0x0121 b1 OLS_Monitor_Variants */
     uint8_t  _reserved[11];               /* 13..24 zero-filled */

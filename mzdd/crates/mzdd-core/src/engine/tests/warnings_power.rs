@@ -1316,7 +1316,8 @@ fn acc_off_graceful_fade_out_bounds_powerdown_under_250ms_and_blocks_guest_scale
         prev_pwm = cur;
     }
 
-    // +180 ms reaches PWM=0 and enters 30 ms SettlingSleep; +210 ms emits VIP PowerdownReady.
+    // +180 ms reaches PWM=0 and enters 30 ms SettlingSleep; +210 ms enters AwaitingCanSleep,
+    // then Public CAN Sleep (`0x0041 == 2`) emits 0x0051='1' -> +100 ms -> 0x0043='0' (#59).
     let at_zero = eng.tick(q_t0 + POWER_SLEEP_FADE_MS);
     assert_eq!(
         (at_zero.desired_pwm, eng.effective_lvds_pwm()),
@@ -1327,8 +1328,19 @@ fn acc_off_graceful_fade_out_bounds_powerdown_under_250ms_and_blocks_guest_scale
     let total_fade_ms = POWER_SLEEP_FADE_MS + POWER_SLEEP_SETTLE_MS;
     assert!(total_fade_ms < u64::from(GUEST_QUIESCE_BUDGET_MS));
     let done = eng.tick(q_t0 + total_fade_ms);
-    assert!(done.bus_tx.contains(&HwBusCommand::PowerdownReady));
-    assert!(done.bus_tx.contains(&HwBusCommand::PowerHold(false)));
+    assert!(eng.power.is_awaiting_can_sleep());
+    assert!(!done.bus_tx.contains(&HwBusCommand::PowerdownReady));
+    let can_sleep = eng.on_bus_events(
+        &[HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::PublicCanStatus {
+                state: crate::power::PUBLIC_CAN_STATE_SLEEP,
+                aux: 0,
+            },
+        )],
+        q_t0 + total_fade_ms + 10,
+    );
+    assert!(can_sleep.bus_tx.contains(&HwBusCommand::PowerdownReady));
+    assert!(can_sleep.bus_tx.contains(&HwBusCommand::PowerHold(false)));
 }
 
 #[test]
@@ -1336,6 +1348,15 @@ fn already_dark_prewake_timeout_skips_fade_with_zero_delay() {
     let mut pw = make_guest_ready_engine(true);
     let _ = pw.tick(crate::power::PREWAKE_DEFAULT_HOLD_MS);
     assert!(!pw.backlight.is_power_sleep_fading_out() && !pw.power.awaiting_quiesce_fade());
+    let _ = pw.on_bus_events(
+        &[HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::PublicCanStatus {
+                state: crate::power::PUBLIC_CAN_STATE_SLEEP,
+                aux: 0,
+            },
+        )],
+        crate::power::PREWAKE_DEFAULT_HOLD_MS + 5,
+    );
     let (pw_ack, pw_pd) = pw.handle_command(
         HalCommand::PowerdownReady,
         crate::power::PREWAKE_DEFAULT_HOLD_MS + 10,
@@ -1493,6 +1514,20 @@ fn reverse_preempting_acc_off_quiesce_resumes_graceful_fade_on_reverse_exit() {
 
     let _ = eng.handle_command(HalCommand::PowerdownReady, rev_exit_t0 + 20);
     assert_monotonic_power_fade_to_sleep(&mut eng, rev_exit_t0, 5_000);
+    assert!(eng.power.is_awaiting_can_sleep());
+    let t_sleep = rev_exit_t0
+        + crate::backlight::POWER_SLEEP_FADE_MS
+        + crate::backlight::POWER_SLEEP_SETTLE_MS
+        + 10;
+    let _ = eng.on_bus_events(
+        &[HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::PublicCanStatus {
+                state: crate::power::PUBLIC_CAN_STATE_SLEEP,
+                aux: 0,
+            },
+        )],
+        t_sleep,
+    );
     assert_eq!(
         eng.power.power_phase(),
         crate::power::PowerPhase::PoweringDown
@@ -1703,4 +1738,125 @@ fn vip_power_and_can_diag_telemetry_logs_edges_without_mutating_power_state() {
     ] {
         assert!(flight.contains(expected), "flight missing: {expected}");
     }
+}
+
+#[test]
+fn maintenance_action_engine_arms_monotonic_release_pulses_and_flushes_on_shutdown() {
+    use crate::bus::MaintenanceReleaseKind;
+    use crate::eco::{MAINT_FUEL_RELEASE_PULSE_MS, MAINT_OIL_RELEASE_PULSE_MS};
+
+    let mut eng = MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+    let _ = eng.on_bus_events(&[HwBusEvent::IgnitionChanged(IgnitionState::Run)], 500);
+
+    // 1. ResetOilDeterioration sends `0x0131 [DD 4A 03]` and schedules `[DD 4A 00]` at +2,000 ms.
+    let (ack_oil, out_oil) = eng.handle_command(
+        HalCommand::MaintenanceAction(MaintenanceAction::reset_oil_deterioration()),
+        1_000,
+    );
+    assert_eq!(ack_oil.status, AckStatus::Ok);
+    assert_eq!(
+        out_oil.bus_tx,
+        vec![HwBusCommand::MaintenanceAction(
+            MaintenanceAction::reset_oil_deterioration()
+        )]
+    );
+    // Reactor poll timeout wakes cleanly before/at the +2,000 ms deadline (non-blocking!).
+    assert!(eng.next_poll_timeout_ms(2_990) <= 10);
+    assert!(!eng
+        .tick(1_000 + MAINT_OIL_RELEASE_PULSE_MS - 1)
+        .bus_tx
+        .iter()
+        .any(|c| matches!(c, HwBusCommand::MaintenanceRelease(_))));
+    let rel_oil = eng.tick(1_000 + MAINT_OIL_RELEASE_PULSE_MS);
+    assert!(rel_oil.bus_tx.contains(&HwBusCommand::MaintenanceRelease(
+        MaintenanceReleaseKind::OilMonitor
+    )));
+
+    // 2. ResetAvgFuel(1) sends `0x0131 [DD 4F 01]` and schedules `[DD 4F 00]` at +1,000 ms.
+    let (ack_fuel, out_fuel) = eng.handle_command(
+        HalCommand::MaintenanceAction(MaintenanceAction::reset_avg_fuel()),
+        5_000,
+    );
+    assert_eq!(ack_fuel.status, AckStatus::Ok);
+    assert_eq!(
+        out_fuel.bus_tx,
+        vec![HwBusCommand::MaintenanceAction(
+            MaintenanceAction::reset_avg_fuel()
+        )]
+    );
+    assert!(eng.next_poll_timeout_ms(5_995) <= 5);
+    assert!(!eng
+        .tick(5_000 + MAINT_FUEL_RELEASE_PULSE_MS - 1)
+        .bus_tx
+        .iter()
+        .any(|c| matches!(c, HwBusCommand::MaintenanceRelease(_))));
+    let rel_fuel = eng.tick(5_000 + MAINT_FUEL_RELEASE_PULSE_MS);
+    assert!(rel_fuel.bus_tx.contains(&HwBusCommand::MaintenanceRelease(
+        MaintenanceReleaseKind::AvgFuel
+    )));
+
+    // 3. Shutdown flushes any armed release pulse immediately so no non-zero latch leaks across sleep.
+    let (ack_mode, _) = eng.handle_command(
+        HalCommand::MaintenanceAction(MaintenanceAction::set_oil_monitor_flexible()),
+        10_000,
+    );
+    assert_eq!(ack_mode.status, AckStatus::Ok);
+    let _ = eng.on_gpio106_acc(false, 10_100);
+    let shut = eng.tick(10_100 + ACC_OFF_DEBOUNCE_MS);
+    assert!(shut.bus_tx.contains(&HwBusCommand::MaintenanceRelease(
+        MaintenanceReleaseKind::OilMonitor
+    )));
+}
+
+#[test]
+fn emergency_preemption_during_awaiting_can_sleep_logs_fired_and_low_voltage_trip() {
+    use crate::bus::VipPowerDiagEvent;
+    use crate::power::{ACC_OFF_DEBOUNCE_MS, CRITICAL_BATTERY_MV, PUBLIC_CAN_STATE_ACTIVE};
+
+    let enter_awaiting_can_sleep = || {
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VipPowerDiag(
+                VipPowerDiagEvent::PublicCanStatus {
+                    state: PUBLIC_CAN_STATE_ACTIVE,
+                    aux: 0,
+                },
+            )],
+            500,
+        );
+        let _ = eng.on_gpio106_acc(false, 1_000);
+        let q0 = 1_000 + ACC_OFF_DEBOUNCE_MS;
+        let _ = eng.tick(q0);
+        let (_, pd) = eng.handle_command(HalCommand::PowerdownReady, q0 + 20);
+        assert!(pd.bus_tx.is_empty());
+        assert!(eng.power.is_awaiting_can_sleep());
+        (eng, q0 + 50)
+    };
+
+    // 1. SafeShutdown (0x00E1) during AwaitingCanSleep emits atomic [PowerdownReady, PowerHold(false)]
+    //    and records safe_shutdown_fired.
+    let (mut ss_eng, t_preempt) = enter_awaiting_can_sleep();
+    let ss_out = ss_eng.on_bus_events(&[HwBusEvent::SafeShutdown], t_preempt);
+    assert_eq!(
+        ss_out.bus_tx,
+        vec![HwBusCommand::PowerdownReady, HwBusCommand::PowerHold(false)]
+    );
+    assert!(ss_out
+        .power_logs
+        .iter()
+        .any(|l| l.contains("safe_shutdown_fired")));
+
+    // 2. CRITICAL_BATTERY_MV during AwaitingCanSleep emits atomic [PowerdownReady, PowerHold(false)]
+    //    and records low_voltage_trip.
+    let (mut lv_eng, t_preempt_lv) = enter_awaiting_can_sleep();
+    let lv_out = lv_eng.on_bus_events(&[HwBusEvent::BatteryMv(CRITICAL_BATTERY_MV)], t_preempt_lv);
+    assert_eq!(
+        lv_out.bus_tx,
+        vec![HwBusCommand::PowerdownReady, HwBusCommand::PowerHold(false)]
+    );
+    assert!(lv_out
+        .power_logs
+        .iter()
+        .any(|l| l.contains("low_voltage_trip")));
 }

@@ -138,7 +138,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "VipSelfResetReason",
-        summary: "2 B u16 LE VIP self-imposed reset / watchdog diagnostic status word",
+        summary: "1-2 B VIP self-imposed reset / watchdog diagnostic status (1 B u8 or 2 B u16 LE)",
     },
     VipMsgEntry {
         msg_id: 0x0038,
@@ -238,7 +238,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "PowerHold",
-        summary: "1 B ASCII power-hold control: '0' releases hold / signals shutdown ready; '1' leaves hold asserted (~60 s post-CAN-sleep VIP ceiling)",
+        summary: "1 B ASCII power-hold control: '0' releases hold (must follow 0x0041==2 CAN sleep + 0x0051='1' and immediately cease 0x0030 heartbeats); '1' asserts hold",
     },
     VipMsgEntry {
         msg_id: 0x0044,
@@ -1219,7 +1219,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "CmuControlCmdAndResp",
-        summary: "TX: driver ID (0xDD49 0..=5), oil mode/reset (0xDD4A: 1=Fixed, 2=Flex, 3=Reset!), maint/fuel resets (0xDD4F/52/53/54), units/SCBS; RX: 3 B [00 04 val] (sole bit7=0 2B mask; echoes 0xDD59 HFL only, never reset ACKs)",
+        summary: "TX: driver ID (0xDD49 0..=5), oil mode/reset (0xDD4A: 1=Fixed, 2=Flex, 3=Reset + 2 s 0x00 release), avg fuel reset (0xDD4F: 1 + 1 s 0x00 release), maint flags (0xDD52..54), units/SCBS; RX: 3 B [00 04 val] (HFL only, never reset ACKs)",
     },
     VipMsgEntry {
         msg_id: 0x0132,
@@ -1399,7 +1399,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "ParkingAssistAndMaintGroup2",
-        summary: "13 B (2B cont mask ff 0f, PID 0xFE57) p[3]=MntSwtch_B_Actl wrench (EvtMaintenance), p[4..=10]=coolant/ice/fuel/TPMS/AWD warns (EvtVehicleWarnings 0x0022), p[11]=i-DM avg score (0.1/LSB)",
+        summary: "13 B (2B cont mask ff 0f, PID 0xFE57) p[3]=MntSwtch_B_Actl fixed-schedule/Canada flexible-oil inhibit (EvtMaintenance; NOT a live dash wrench telltale), p[4..=10]=coolant/ice/fuel/TPMS/AWD warns (EvtVehicleWarnings 0x0022), p[11]=i-DM avg score (0.1/LSB)",
     },
     VipMsgEntry {
         msg_id: 0x0144,
@@ -2210,7 +2210,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::VerifiedOnCar,
         car_observed: true,
         name: "AmpStatus2",
-        summary: "4-14 B, slot 0..=2=Event/Soft/SysMute, slot 3..=9=active-group booleans (TA/AUX/BTHF/Ring/Nav/TV/DVD). Standard 12-PID ff 1f: slot 10=DABTA_VOL, slot 11=shared active volume (0..=63). Pre-v70 11-PID 13 B ff 0f: slot 10=shared active volume (auto-detected until slot 11 is observed).",
+        summary: "4-14 B, slot 0..=2=Event/Soft/SysMute (transient crank/focus flags; UI mute is strictly 0x01AA/0x0242), slot 3..=9=active-group booleans (TA/AUX/BTHF/Ring/Nav/TV/DVD). Standard 12-PID ff 1f: slot 10=DABTA_VOL, slot 11=shared active volume (0..=63). Pre-v70 11-PID 13 B ff 0f: slot 10=shared active volume (auto-detected until slot 11 is observed).",
     },
     VipMsgEntry {
         msg_id: 0x019c,

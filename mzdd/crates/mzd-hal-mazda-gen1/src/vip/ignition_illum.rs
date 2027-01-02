@@ -180,11 +180,16 @@ pub(super) fn rx_ignition_timer_5sec(p: &[u8], out: &mut Vec<HwBusEvent>) {
 }
 
 pub(super) fn rx_vip_self_reset(p: &[u8], out: &mut Vec<HwBusEvent>) {
-    if p.len() >= 2 {
-        out.push(HwBusEvent::VipPowerDiag(
-            VipPowerDiagEvent::SelfResetReason(u16::from_le_bytes([p[0], p[1]])),
-        ));
-    }
+    // Gen-1 VIP emits 1-byte or 2-byte `u16 LE` reset reason frames; accept both while failing
+    // closed on empty payloads.
+    let reason = match *p {
+        [lo, hi, ..] => u16::from_le_bytes([lo, hi]),
+        [lo] => u16::from(lo),
+        [] => return,
+    };
+    out.push(HwBusEvent::VipPowerDiag(
+        VipPowerDiagEvent::SelfResetReason(reason),
+    ));
 }
 
 pub(super) fn rx_public_can_status(p: &[u8], out: &mut Vec<HwBusEvent>) {

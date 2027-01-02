@@ -5,7 +5,7 @@
 use super::supervisor::PowerSupervisor;
 use super::{
     PowerAction, PowerLifecycle, SafeShutdownLatch, ACC_OFF_DEBOUNCE_MS, BATTERY_MAX_AGE_MS,
-    SAFE_SHUTDOWN_CRANK_DEBOUNCE_MS, UNCALIBRATED_POWER_HOLD_MS,
+    PUBLIC_CAN_STATE_SLEEP, SAFE_SHUTDOWN_CRANK_DEBOUNCE_MS, UNCALIBRATED_POWER_HOLD_MS,
 };
 use mzd_protocol::{
     AckStatus, ShutdownReason, GUEST_QUIESCE_BUDGET_MS, MAX_POWER_HOLD_MS, VIP_POWER_CUT_CEILING_MS,
@@ -30,6 +30,7 @@ impl PowerSupervisor {
                 PowerLifecycle::PreWake { .. }
                 | PowerLifecycle::PowerHold { .. }
                 | PowerLifecycle::Quiescing { .. }
+                | PowerLifecycle::AwaitingCanSleep { .. }
                 | PowerLifecycle::PoweringDown { .. } => true,
                 PowerLifecycle::AccOffDebounce { started_ms, .. } => {
                     now_ms.saturating_sub(started_ms) >= ACC_OFF_DEBOUNCE_MS
@@ -50,6 +51,11 @@ impl PowerSupervisor {
             return self.ensure_hw_power_hold_if(true);
         }
         self.release_client_hold_state();
+        if let PowerLifecycle::AwaitingCanSleep { ref mut reason, .. } = self.lifecycle {
+            // Emergency LowVoltage preempts any pending CAN-sleep wait.
+            *reason = ShutdownReason::LowVoltage;
+            return self.finish_powerdown();
+        }
         if let PowerLifecycle::Quiescing {
             ref mut reason,
             guest_acked,
@@ -68,6 +74,22 @@ impl PowerSupervisor {
             return Vec::new();
         }
         self.begin_quiesce(ShutdownReason::LowVoltage, now_ms)
+    }
+
+    /// Observe VIP `0x0041` (`PublicCanStatus`) state (`0=Idle, 1=Active, 2=Sleep, 3=Error`).
+    ///
+    /// Strictly updates CAN bus sleep state without ever dropping `acc_on` or initiating
+    /// shutdown. When already waiting in `AwaitingCanSleep` (guest flush & fade done, outside
+    /// Reverse), `state == 2` (`PUBLIC_CAN_STATE_SLEEP`) immediately finishes powerdown.
+    pub fn on_public_can_status(&mut self, state: u8, reverse_active: bool) -> Vec<PowerAction> {
+        self.can_sleep.public_can_state = Some(state);
+        if state == PUBLIC_CAN_STATE_SLEEP
+            && !reverse_active
+            && self.lifecycle.is_awaiting_can_sleep()
+        {
+            return self.finish_powerdown();
+        }
+        Vec::new()
     }
 
     pub fn set_client_power_hold(&mut self, hold: bool, now_ms: u64) -> Vec<PowerAction> {
@@ -205,14 +227,15 @@ impl PowerSupervisor {
         }
     }
 
-    pub fn on_guest_powerdown_ready(&mut self) -> Vec<PowerAction> {
-        self.on_guest_powerdown_ready_checked(false)
+    pub fn on_guest_powerdown_ready(&mut self, now_ms: u64) -> Vec<PowerAction> {
+        self.on_guest_powerdown_ready_checked(now_ms, false)
             .unwrap_or_default()
     }
 
-    /// Guest confirmed `$MZD_GUEST_DIR` flush complete (`CmdPowerdownReady`).
+    /// Guest confirmed `$MZD_GUEST_DIR` flush complete (`CmdPowerdownReady`) at monotonic `now_ms`.
     pub fn on_guest_powerdown_ready_checked(
         &mut self,
+        now_ms: u64,
         reverse_active: bool,
     ) -> Result<Vec<PowerAction>, AckStatus> {
         if reverse_active {
@@ -227,7 +250,7 @@ impl PowerSupervisor {
         {
             *guest_acked = true;
             if !flush_pending && !fade_pending {
-                return Ok(self.finish_powerdown());
+                return Ok(self.complete_quiesce(now_ms));
             }
         }
         Ok(Vec::new())
@@ -236,8 +259,9 @@ impl PowerSupervisor {
     /// Synchronize power safety state on hardware Reverse engage / release transitions.
     pub fn on_reverse_changed(&mut self, engaged: bool, now_ms: u64) -> Vec<PowerAction> {
         if engaged {
-            self.pause_quiescing_for_reverse(now_ms);
-            return self.ensure_hw_power_hold_if(true);
+            let mut actions = self.pause_quiescing_for_reverse(now_ms);
+            actions.extend(self.ensure_hw_power_hold_if(true));
+            return actions;
         }
         if let Some(reason) = self.deferred_shutdown_reason.take() {
             self.safe_shutdown.confirm_if_pending();
@@ -286,6 +310,7 @@ impl PowerSupervisor {
             }
             PowerLifecycle::Running
             | PowerLifecycle::Quiescing { .. }
+            | PowerLifecycle::AwaitingCanSleep { .. }
             | PowerLifecycle::PoweringDown { .. } => {}
         }
 
@@ -299,6 +324,12 @@ impl PowerSupervisor {
         {
             let timed_out = now_ms.saturating_sub(started_ms) >= u64::from(GUEST_QUIESCE_BUDGET_MS);
             if (guest_acked && !flush_pending && !fade_pending) || timed_out {
+                actions.extend(self.complete_quiesce(now_ms));
+            }
+        } else if let PowerLifecycle::AwaitingCanSleep { entered_ms, .. } = self.lifecycle {
+            if self.can_sleep.public_can_state == Some(PUBLIC_CAN_STATE_SLEEP)
+                || now_ms >= self.can_sleep_deadline_ms(entered_ms)
+            {
                 actions.extend(self.finish_powerdown());
             }
         }
@@ -307,9 +338,10 @@ impl PowerSupervisor {
     }
 
     fn tick_reverse(&mut self, now_ms: u64) -> Vec<PowerAction> {
-        self.pause_quiescing_for_reverse(now_ms);
+        let mut actions = self.pause_quiescing_for_reverse(now_ms);
         let _ = self.resolve_pending_safe_shutdown(now_ms, true);
-        self.ensure_hw_power_hold_if(true)
+        actions.extend(self.ensure_hw_power_hold_if(true));
+        actions
     }
 
     fn tick_power_hold(
@@ -388,6 +420,7 @@ impl PowerSupervisor {
         now_ms: u64,
         acc_off_started_ms: u64,
     ) -> Vec<PowerAction> {
+        self.acc_off_anchor_ms = acc_off_started_ms;
         if self.safe_shutdown.confirm_if_pending() || self.battery.is_fresh_critical(now_ms) {
             self.release_client_hold_state();
             return self.begin_quiesce(ShutdownReason::LowVoltage, now_ms);
@@ -433,22 +466,38 @@ impl PowerSupervisor {
         }
     }
 
-    fn pause_quiescing_for_reverse(&mut self, now_ms: u64) {
-        if let PowerLifecycle::Quiescing {
-            reason,
-            stealth_dark,
-            ..
-        } = self.lifecycle
-        {
-            self.deferred_shutdown_reason.get_or_insert(reason);
-            self.lifecycle = if self.acc_on {
-                PowerLifecycle::Running
-            } else {
-                PowerLifecycle::AccOffDebounce {
-                    started_ms: now_ms,
-                    stealth_dark,
-                }
-            };
+    fn pause_quiescing_for_reverse(&mut self, now_ms: u64) -> Vec<PowerAction> {
+        let (reason, stealth_dark, clear_pd) = match self.lifecycle {
+            PowerLifecycle::Quiescing {
+                reason,
+                stealth_dark,
+                ..
+            }
+            | PowerLifecycle::AwaitingCanSleep {
+                reason,
+                stealth_dark,
+                ..
+            } => (reason, stealth_dark, false),
+            PowerLifecycle::PoweringDown {
+                reason,
+                stealth_dark,
+                ..
+            } => (reason, stealth_dark, true),
+            _ => return Vec::new(),
+        };
+        self.deferred_shutdown_reason.get_or_insert(reason);
+        self.lifecycle = if self.acc_on {
+            PowerLifecycle::Running
+        } else {
+            PowerLifecycle::AccOffDebounce {
+                started_ms: now_ms,
+                stealth_dark,
+            }
+        };
+        if clear_pd {
+            vec![PowerAction::ClearPowerdownReady]
+        } else {
+            Vec::new()
         }
     }
 
@@ -474,6 +523,9 @@ impl PowerSupervisor {
         if self.lifecycle.is_quiescing() {
             return Vec::new();
         }
+        if matches!(self.lifecycle, PowerLifecycle::Running) {
+            self.acc_off_anchor_ms = now_ms;
+        }
         let stealth_dark = self.lifecycle.is_stealth_dark();
         self.lifecycle = PowerLifecycle::Quiescing {
             reason,
@@ -489,7 +541,40 @@ impl PowerSupervisor {
         }]
     }
 
+    fn complete_quiesce(&mut self, now_ms: u64) -> Vec<PowerAction> {
+        let PowerLifecycle::Quiescing {
+            reason,
+            started_ms,
+            guest_acked,
+            stealth_dark,
+            ..
+        } = self.lifecycle
+        else {
+            return self.finish_powerdown();
+        };
+        let graceful = matches!(reason, ShutdownReason::AccOff | ShutdownReason::User);
+        if !graceful
+            || !self.can_sleep.enabled
+            || self.can_sleep.public_can_state == Some(PUBLIC_CAN_STATE_SLEEP)
+            || now_ms >= self.can_sleep_deadline_ms(now_ms)
+        {
+            return self.finish_powerdown();
+        }
+        self.release_client_hold_state();
+        self.lifecycle = PowerLifecycle::AwaitingCanSleep {
+            reason,
+            started_ms,
+            entered_ms: now_ms,
+            guest_acked,
+            stealth_dark,
+        };
+        Vec::new()
+    }
+
     pub(super) fn finish_powerdown(&mut self) -> Vec<PowerAction> {
+        if self.lifecycle.is_powering_down() {
+            return Vec::new();
+        }
         let (reason, started_ms, guest_acked, stealth_dark) = match self.lifecycle {
             PowerLifecycle::Quiescing {
                 reason,
@@ -497,12 +582,13 @@ impl PowerSupervisor {
                 guest_acked,
                 stealth_dark,
                 ..
-            } => (reason, started_ms, guest_acked, stealth_dark),
-            PowerLifecycle::PoweringDown {
+            }
+            | PowerLifecycle::AwaitingCanSleep {
                 reason,
                 started_ms,
                 guest_acked,
                 stealth_dark,
+                ..
             } => (reason, started_ms, guest_acked, stealth_dark),
             other => (ShutdownReason::AccOff, 0, false, other.is_stealth_dark()),
         };
@@ -513,11 +599,10 @@ impl PowerSupervisor {
             stealth_dark,
         };
         self.release_client_hold_state();
-        let mut actions = vec![PowerAction::SignalPowerdownReady];
-        if self.hw_power_hold {
-            self.hw_power_hold = false;
-            actions.push(PowerAction::SetPowerHold(false));
-        }
-        actions
+        self.hw_power_hold = false;
+        vec![
+            PowerAction::SignalPowerdownReady,
+            PowerAction::SetPowerHold(false),
+        ]
     }
 }

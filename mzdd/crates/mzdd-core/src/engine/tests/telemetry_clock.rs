@@ -1481,7 +1481,8 @@ fn assert_flight_recorder_gnss_and_park_powerdown(eng: &mut MzdCoreEngine) {
     assert!(dump_gnss.contains("[gnss] locked=false quality=Invalid sats=0"));
     assert!(dump_gnss.contains("[gnss] locked=true quality=Gps sats=8"));
 
-    // 5. Genuine park -> ShutdownRequested + PowerdownReady logged in BOTH power_logs & flight!
+    // 5. Genuine park -> ShutdownRequested, AwaitingCanSleep, PowerdownReady (0x0051='1'), and
+    //    PowerHold release (0x0043='0', stop_hb=true) logged in BOTH power_logs & flight!
     let _ = eng.on_bus_events(&[HwBusEvent::BatteryMv(12_600)], 9_500);
     let _ = eng.on_gpio106_acc(false, 10_000);
     let shut = eng.tick(10_000 + ACC_OFF_DEBOUNCE_MS);
@@ -1493,9 +1494,22 @@ fn assert_flight_recorder_gnss_and_park_powerdown(eng: &mut MzdCoreEngine) {
         .power_logs
         .iter()
         .any(|l| l.contains("shutdown_requested")));
-    let pd = eng.tick(10_000 + ACC_OFF_DEBOUNCE_MS + 300);
+    let wait = eng.tick(10_000 + ACC_OFF_DEBOUNCE_MS + 300);
+    assert!(wait
+        .power_logs
+        .iter()
+        .any(|l| l.contains("awaiting_can_sleep")));
+    let pd = eng.on_bus_events(
+        &[HwBusEvent::VipPowerDiag(
+            crate::bus::VipPowerDiagEvent::PublicCanStatus {
+                state: crate::power::PUBLIC_CAN_STATE_SLEEP,
+                aux: 0,
+            },
+        )],
+        10_000 + ACC_OFF_DEBOUNCE_MS + 350,
+    );
     assert!(pd
         .power_logs
         .iter()
-        .any(|l| l.contains("powerdown_ready vip_tx=0x0051:1,0x0043:0")));
+        .any(|l| l.contains("powerdown_ready vip_tx=0x0051:1,0x0043:0 stop_hb=true")));
 }

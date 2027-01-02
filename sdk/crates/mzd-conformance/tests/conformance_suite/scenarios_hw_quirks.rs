@@ -4,7 +4,9 @@
 use super::backend_mzdd::{RealMzddBackend, TraceHwStim};
 use super::client_helpers::{connect_hal, recv_event_matching, send_cmd_expect};
 use super::ConformanceBackend;
-use mzd_hal_mazda_gen1::vip::{VipMessage, MSG_POWER_MODE, MSG_SYS_POWER_STATE};
+use mzd_hal_mazda_gen1::vip::{
+    VipMessage, MSG_ENTERTAINMENT_MUTE_STATUS, MSG_POWER_MODE, MSG_SYS_POWER_STATE,
+};
 use mzd_protocol::{
     endpoint_path, AckStatus, GnssFixQuality, HalClient, HalCommand, HalEvent, HalFrame, MzdFlags,
     ReverseSource, SimInject, StateShmReader, TimeSource, VolumeEventOrigin, STATE_SHM_FILE,
@@ -107,13 +109,24 @@ pub fn run_mzdd_absorbs_mazda_hardware_quirks_below_api() {
     assert_eq!(u1.level, 9);
 
     b.advance_ms(48);
+    // Transient `0x019b` `sw_mute=1` (e.g. boot burst / engine cranking) MUST NOT drive UI mute (#52).
     b.inject_vip_hex("9b0104821001090000000000000000000000003c");
     let u2 = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
         HalEvent::VolumeUi(u) => Some(*u),
         _ => None,
     });
     assert!(!u2.user_initiated);
-    assert!(u2.music_muted);
+    assert!(!u2.music_muted);
+
+    // Authoritative `0x01aa` (`EntertainmentMuteStatus = 0x02`) sets `music_muted` cleanly.
+    b.push_stim(TraceHwStim::VipWire(
+        VipMessage::new(MSG_ENTERTAINMENT_MUTE_STATUS, &[0x02]).encode(),
+    ));
+    let u3 = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::VolumeUi(u) if u.music_muted => Some(*u),
+        _ => None,
+    });
+    assert!(u3.music_muted);
 
     // 3. Transient VIP Reverse glitch (120 ms < 180 ms entry debounce) NEVER leaks to state.shm!
     b.inject_vip_hex("c0000801000100010001000000000000000000cc"); // byte[3]=1

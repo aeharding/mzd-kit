@@ -48,6 +48,17 @@ pub const LOW_BATTERY_DEBOUNCE_SAMPLES: u8 = 2;
 /// Conservative ACC-OFF power-hold ceiling (`45 s`) when calibrated ATOD telemetry has not been
 /// observed (strictly inside Mazda Gen-1's `53 s` VIP hardware power-cut ceiling).
 pub const UNCALIBRATED_POWER_HOLD_MS: u64 = PROTO_UNCALIBRATED_POWER_HOLD_MS as u64;
+/// Renesas VIP `0x0041` (`PublicCanStatus`) state value reporting Public HS-CAN Active.
+pub const PUBLIC_CAN_STATE_ACTIVE: u8 = 1;
+/// Renesas VIP `0x0041` (`PublicCanStatus`) state value reporting Public HS-CAN Sleep.
+pub const PUBLIC_CAN_STATE_SLEEP: u8 = 2;
+/// Stock `CanInactiveTimeout` (`60 s`) bounding the `AwaitingCanSleep` wait when Public HS-CAN
+/// is confirmed Active (`0x0041 == 1`, e.g. doors open after parking).
+pub const CAN_SLEEP_WAIT_TIMEOUT_MS: u64 = 60_000;
+/// Bounded `CLOCK_MONOTONIC` safety timeout (`10 s`) when `0x0041` has never reported Active
+/// or Sleep (e.g. bench CMU or car whose CAN never reports Sleep), further clamped strictly
+/// inside `VIP_POWER_CUT_CEILING_MS` so `p3` RO remount always completes before PMIC power cut.
+pub const CAN_SLEEP_UNKNOWN_TIMEOUT_MS: u64 = 10_000;
 pub const VIP_ALIVE_MAX_AGE_MS: u64 = 5_000;
 pub const BATTERY_MAX_AGE_MS: u64 = BATTERY_FRESH_TTL_MS as u64;
 
@@ -65,6 +76,7 @@ pub enum PowerAction {
         deadline_ms: u32,
     },
     SignalPowerdownReady,
+    ClearPowerdownReady,
     SyncStealth {
         stealth_dark: bool,
         stealth_muted: bool,
@@ -107,13 +119,23 @@ pub enum PowerLifecycle {
         started_ms: u64,
         battery_anchor_ms: u64,
     },
-    /// Clean guest storage flush (`<= GUEST_QUIESCE_BUDGET_MS`) before VIP `PowerdownReady`.
+    /// Clean guest storage flush (`<= GUEST_QUIESCE_BUDGET_MS`) before VIP CAN-sleep gate.
     Quiescing {
         reason: ShutdownReason,
         started_ms: u64,
         guest_acked: bool,
         flush_pending: bool,
         fade_pending: bool,
+        stealth_dark: bool,
+    },
+    /// Guest quiesce & LVDS fade complete; holding `0x0043='1'` and `0x0030` heartbeats until
+    /// Public HS-CAN reports Sleep (`0x0041 == 2`) or the `CLOCK_MONOTONIC` safety timeout fires,
+    /// then transitioning atomically to `PoweringDown` (`0x0051='1'` + `0x0043='0'`).
+    AwaitingCanSleep {
+        reason: ShutdownReason,
+        started_ms: u64,
+        entered_ms: u64,
+        guest_acked: bool,
         stealth_dark: bool,
     },
     /// `PowerdownReady` already sent to VIP and hardware power hold released.
@@ -135,7 +157,7 @@ impl PowerLifecycle {
             Self::Running => PowerPhase::Running,
             Self::AccOffDebounce { .. } => PowerPhase::AccOffDebounce,
             Self::PowerHold { .. } => PowerPhase::PowerHold,
-            Self::Quiescing { .. } => PowerPhase::Quiescing,
+            Self::Quiescing { .. } | Self::AwaitingCanSleep { .. } => PowerPhase::Quiescing,
             Self::PoweringDown { .. } => PowerPhase::PoweringDown,
         }
     }
@@ -144,7 +166,7 @@ impl PowerLifecycle {
     ///
     /// Absorbs `< 3 s` starter-crank `AccOffDebounce { stealth_dark: false }` dips as `Awake`
     /// while mapping `PreWake` (and stealth-paused `AccOffDebounce { stealth_dark: true }`) to
-    /// `StealthDark`, and `PowerHold | Quiescing | PoweringDown` to `Quiescing`.
+    /// `StealthDark`, and `PowerHold | Quiescing | AwaitingCanSleep | PoweringDown` to `Quiescing`.
     #[inline]
     pub const fn display_power_mode(self) -> DisplayPowerMode {
         match self {
@@ -157,9 +179,10 @@ impl PowerLifecycle {
             | Self::AccOffDebounce {
                 stealth_dark: true, ..
             } => DisplayPowerMode::StealthDark,
-            Self::PowerHold { .. } | Self::Quiescing { .. } | Self::PoweringDown { .. } => {
-                DisplayPowerMode::Quiescing
-            }
+            Self::PowerHold { .. }
+            | Self::Quiescing { .. }
+            | Self::AwaitingCanSleep { .. }
+            | Self::PoweringDown { .. } => DisplayPowerMode::Quiescing,
         }
     }
 
@@ -175,14 +198,23 @@ impl PowerLifecycle {
             Self::Running | Self::PowerHold { .. } => false,
             Self::AccOffDebounce { stealth_dark, .. }
             | Self::Quiescing { stealth_dark, .. }
+            | Self::AwaitingCanSleep { stealth_dark, .. }
             | Self::PoweringDown { stealth_dark, .. } => stealth_dark,
         }
     }
 
-    /// True once clean shutdown quiescing has started, including final `PoweringDown`.
+    /// True once clean shutdown quiescing has started, including `AwaitingCanSleep` and `PoweringDown`.
     #[inline]
     pub const fn is_quiescing(self) -> bool {
-        matches!(self, Self::Quiescing { .. } | Self::PoweringDown { .. })
+        matches!(
+            self,
+            Self::Quiescing { .. } | Self::AwaitingCanSleep { .. } | Self::PoweringDown { .. }
+        )
+    }
+
+    #[inline]
+    pub const fn is_awaiting_can_sleep(self) -> bool {
+        matches!(self, Self::AwaitingCanSleep { .. })
     }
 
     #[inline]

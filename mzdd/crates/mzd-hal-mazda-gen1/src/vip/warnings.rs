@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Mazda Gen-1 Public CAN vehicle warning telltales (`0x0102`, `0x0106`, `0x0143`, `0x0157`,
-//! `0x0158`), TSR status (`0x014F`), and `0x0143` washer-level equipment / maintenance wrench.
+//! `0x0158`), TSR status (`0x014F`), and `0x0143` washer-level equipment / fixed-schedule inhibit.
 
 use super::parking_dynamics::decode_parking_assistance;
 use super::powertrain::PcmWarningStatus2Frame;
@@ -46,9 +46,12 @@ fn unpack_cluster_warning_slots(payload: &[u8]) -> Option<[Option<u8>; 11]> {
 }
 
 /// Decoded Mazda Gen-1 Public CAN `0x0143` (`MSG_CLUSTER_WARNINGS`, 2B cont mask `ff 0f`, 13 B)
-/// maintenance wrench flag (`MntSwtch_B_Actl`, slot 1).
+/// slot 1 (`MntSwtch_B_Actl`): HEC fixed-schedule / Canada flexible-oil inhibit flag
+/// (`0` = flexible oil allowed, non-zero = fixed-schedule / flexible inhibited; NOT a live dash
+/// maintenance wrench telltale).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClusterWarningsFrame {
+    /// Raw `0x0143` slot 1 (`MntSwtch_B_Actl`) byte (field name preserved for wire compatibility).
     pub maint_wrench_active: u8,
 }
 
@@ -59,6 +62,12 @@ impl ClusterWarningsFrame {
         (v != 0xff).then_some(Self {
             maint_wrench_active: v,
         })
+    }
+
+    /// True when HEC reports fixed-schedule / Canada flexible-oil inhibit (`MntSwtch_B_Actl != 0`).
+    #[inline]
+    pub const fn fixed_schedule_inhibit(&self) -> bool {
+        self.maint_wrench_active != 0
     }
 }
 

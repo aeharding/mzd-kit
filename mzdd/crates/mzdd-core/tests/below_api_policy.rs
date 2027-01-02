@@ -471,17 +471,33 @@ fn bose_audio_auto_unmute_and_remembered_media_volume_over_mzd_api() {
     assert!(!ui_cw.music_muted);
     assert_eq!(ui_cw.level, 21);
 
-    // 2. Hardware 0x019b reporting Media vol=0 with sw_mute=true preserves remembered_media_vol (21),
-    //    so SwcMute unmute restores 21 instead of stranding driver at 0!
+    // 2. Transient `0x019b` `sw_mute=true` alone MUST NOT mute Media (#52); authoritative `0x01aa`
+    //    mute + `0x019b` vol=0 preserves remembered_media_vol (21), so SwcMute unmute restores 21!
     b.send_bus(
         &[HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
             sw_mute: Some(true),
             bthf_vol_active: Some(false),
             ringtone_vol_active: Some(false),
             navi_vol_active: Some(false),
-            volume: Some(0),
+            volume: Some(21),
             ..AmpStatus2Snapshot::default()
         })],
+        t_media + 150,
+    );
+    assert!(!b.server.engine.audio.is_music_muted());
+
+    b.send_bus(
+        &[
+            HwBusEvent::EntertainmentMute(true),
+            HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
+                sw_mute: Some(true),
+                bthf_vol_active: Some(false),
+                ringtone_vol_active: Some(false),
+                navi_vol_active: Some(false),
+                volume: Some(0),
+                ..AmpStatus2Snapshot::default()
+            }),
+        ],
         t_media + 200,
     );
     let _ = b.drain_hal_events();
@@ -582,6 +598,31 @@ fn bose_audio_voice_and_call_focus_priority_and_mic_power_over_mzd_api() {
 // 2. Post-Drive Power-Hold & 12 V Battery Safety Policy
 // ============================================================================
 
+fn complete_can_sleep_powerdown_over_api(b: &mut FakeHwBench, t_pd: u64) {
+    let (ack_pd, pd_step) = b.send_cmd(HalCommand::PowerdownReady, t_pd);
+    assert_eq!(ack_pd.status, AckStatus::Ok);
+    assert!(!pd_step.bus_tx.contains(&HwBusCommand::PowerdownReady));
+    assert!(b.server.engine.power.is_awaiting_can_sleep());
+
+    let can_sleep = b.send_bus(
+        &[HwBusEvent::VipPowerDiag(
+            mzdd_core::bus::VipPowerDiagEvent::PublicCanStatus {
+                state: mzdd_core::power::PUBLIC_CAN_STATE_SLEEP,
+                aux: 0,
+            },
+        )],
+        t_pd + 10,
+    );
+    assert!(can_sleep.bus_tx.contains(&HwBusCommand::PowerdownReady));
+    assert!(can_sleep.bus_tx.contains(&HwBusCommand::PowerHold(false)));
+    assert_eq!(
+        b.server.engine.power.power_phase(),
+        PowerPhase::PoweringDown
+    );
+    assert_eq!(b.snap().power_phase, PowerPhase::PoweringDown as u8);
+    assert!(!b.snap().is_power_hold_active());
+}
+
 #[test]
 fn post_drive_power_hold_driving_guard_and_uncalibrated_cap_over_mzd_api() {
     // Driving Guard: CmdPowerHold(true) while ACC ON MUST NEVER shut down while driving!
@@ -622,20 +663,9 @@ fn post_drive_power_hold_driving_guard_and_uncalibrated_cap_over_mzd_api() {
     assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Quiescing);
     assert!(has_shutdown(&b.drain_hal_events(), ShutdownReason::AccOff));
 
-    // Guest finishes flush & sends CmdPowerdownReady -> PowerdownReady + PowerHold(false) on VIP!
-    let (ack_pd, pd_step) = b.send_cmd(
-        HalCommand::PowerdownReady,
-        125_000 + UNCALIBRATED_POWER_HOLD_MS + 40,
-    );
-    assert_eq!(ack_pd.status, AckStatus::Ok);
-    assert!(pd_step.bus_tx.contains(&HwBusCommand::PowerdownReady));
-    assert!(pd_step.bus_tx.contains(&HwBusCommand::PowerHold(false)));
-    assert_eq!(
-        b.server.engine.power.power_phase(),
-        PowerPhase::PoweringDown
-    );
-    assert_eq!(b.snap().power_phase, PowerPhase::PoweringDown as u8);
-    assert!(!b.snap().is_power_hold_active());
+    // Guest finishes flush & sends CmdPowerdownReady -> waits for Public CAN Sleep (`0x0041 == 2`),
+    // then spaces `0x0051 = '1'` -> 100 ms -> `0x0043 = '0'` (#59)!
+    complete_can_sleep_powerdown_over_api(&mut b, 125_000 + UNCALIBRATED_POWER_HOLD_MS + 40);
 }
 
 #[test]

@@ -7,13 +7,13 @@ mod delta;
 #[cfg(test)]
 mod tests;
 
-use crate::bus::{EcoBusDelta, MaintBusDelta};
+use crate::bus::{EcoBusDelta, MaintBusDelta, MaintenanceReleaseKind};
 use mzd_protocol::{
-    EnergyEconomyEvent, MaintenanceEvent, EEM_VALID_EQUIP_FLAGS, EEM_VALID_IELOOP_WARN,
-    EEM_VALID_PULSES, EEM_VALID_REGEN_EQUIP, MAINT_VALID_FUEL_TYPE, MAINT_VALID_MAINT_WRENCH,
-    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_RESET_ECHO,
-    MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN,
-    MAINT_VALID_OLS_VARIANT,
+    EnergyEconomyEvent, MaintenanceActionKind, MaintenanceEvent, EEM_VALID_EQUIP_FLAGS,
+    EEM_VALID_IELOOP_WARN, EEM_VALID_PULSES, EEM_VALID_REGEN_EQUIP, MAINT_VALID_FUEL_TYPE,
+    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+    MAINT_VALID_OIL_DTR_RESET_ECHO, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
+    MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT,
 };
 
 /// Minimum interval between continuous `0x0107`/`0x0149`/`0x0153`-driven `EvtEnergyEconomy`
@@ -31,6 +31,14 @@ pub const BATT_SOC_HIRES_HOLD_MS: u64 = 15_000;
 
 /// Mazda `0x0179 payload[2]` (`CAP_SocLevel`) keep-prior sentinel (`8`).
 pub const CAP_SOC_LEVEL_KEEP_PRIOR: u8 = 8;
+
+/// Stock `CLOCK_MONOTONIC` momentary hold (`2,000 ms`) before transmitting `0x0131 [DD 4A 00]`
+/// after `ResetOilDeterioration` (`0x03`) or `SetOilMonitorMode` (`0x01 | 0x02`).
+pub const MAINT_OIL_RELEASE_PULSE_MS: u64 = 2_000;
+
+/// Stock `CLOCK_MONOTONIC` momentary hold (`1,000 ms`) before transmitting `0x0131 [DD 4F 00]`
+/// after `ResetAvgFuel` (`0x01`).
+pub const MAINT_FUEL_RELEASE_PULSE_MS: u64 = 1_000;
 
 /// Unwrap one mod-`255` rolling pulse counter (`0..=254`, `0xFF` = SNA).
 ///
@@ -71,6 +79,8 @@ pub struct EcoStepOutput {
     /// Emitted once per change when passive live i-ELOOP hardware proof or an explicit
     /// `0x0123 BF10` `regen_type == 0` proof updates the persisted `ieloop_equipped` state.
     pub persist_ieloop_equipped: Option<bool>,
+    /// Due momentary `0x00` maintenance/fuel release pulses (`0x0131 [DD 4A 00]` / `[DD 4F 00]`).
+    pub maint_releases: Vec<MaintenanceReleaseKind>,
 }
 
 /// Minimum-interval emission throttle with deferred dirty flushing.
@@ -127,6 +137,8 @@ pub struct EcoMaintenanceState {
     eco_ipc: EmitGate,
     eco_flight: EmitGate,
     maint_flight_logged: bool,
+    oil_release_due_ms: Option<u64>,
+    fuel_release_due_ms: Option<u64>,
 }
 
 impl Default for EcoMaintenanceState {
@@ -153,7 +165,50 @@ impl EcoMaintenanceState {
             eco_ipc: EmitGate::default(),
             eco_flight: EmitGate::default(),
             maint_flight_logged: false,
+            oil_release_due_ms: None,
+            fuel_release_due_ms: None,
         }
+    }
+
+    /// Arm (or cancel on explicit `0x00` avg-fuel release) the Stock `CLOCK_MONOTONIC` momentary
+    /// `0x00` release pulse for `0x0131 [DD 4A]` (`2,000 ms`) or `0x0131 [DD 4F]` (`1,000 ms`).
+    pub fn arm_maint_release(&mut self, kind: MaintenanceActionKind, value_u8: u8, now_ms: u64) {
+        match kind {
+            MaintenanceActionKind::ResetOilDeterioration
+            | MaintenanceActionKind::SetOilMonitorMode => {
+                self.oil_release_due_ms = Some(now_ms.saturating_add(MAINT_OIL_RELEASE_PULSE_MS));
+            }
+            MaintenanceActionKind::ResetAvgFuel => {
+                self.fuel_release_due_ms = if value_u8 == 1 {
+                    Some(now_ms.saturating_add(MAINT_FUEL_RELEASE_PULSE_MS))
+                } else {
+                    None
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// Earliest monotonic deadline (ms) for a pending maintenance/fuel release pulse.
+    pub fn next_release_deadline_ms(&self) -> Option<u64> {
+        match (self.oil_release_due_ms, self.fuel_release_due_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    /// Immediately drain any armed maintenance/fuel release pulses (e.g. on shutdown so no
+    /// non-zero `0x0131 [DD 4A/4F]` latch is left asserted across powerdown).
+    pub fn flush_pending_releases(&mut self) -> Vec<MaintenanceReleaseKind> {
+        let mut out = Vec::new();
+        if self.oil_release_due_ms.take().is_some() {
+            out.push(MaintenanceReleaseKind::OilMonitor);
+        }
+        if self.fuel_release_due_ms.take().is_some() {
+            out.push(MaintenanceReleaseKind::AvgFuel);
+        }
+        out
     }
 
     /// Hydrate persisted `ieloop_equipped` from `hw-prefs.cfg` on cold boot so Frame-1
@@ -319,10 +374,18 @@ impl EcoMaintenanceState {
         out
     }
 
-    /// Flush any deferred continuous `EvtEnergyEconomy` update or periodic `[eco]` flight-recorder
-    /// summary once its interval has elapsed.
+    /// Flush any deferred continuous `EvtEnergyEconomy` update, periodic `[eco]` flight-recorder
+    /// summary, or due `CLOCK_MONOTONIC` maintenance/fuel `0x00` release pulse once elapsed.
     pub fn tick(&mut self, now_ms: u64) -> EcoStepOutput {
         let mut out = EcoStepOutput::default();
+        if self.oil_release_due_ms.is_some_and(|due| now_ms >= due) {
+            self.oil_release_due_ms = None;
+            out.maint_releases.push(MaintenanceReleaseKind::OilMonitor);
+        }
+        if self.fuel_release_due_ms.is_some_and(|due| now_ms >= due) {
+            self.fuel_release_due_ms = None;
+            out.maint_releases.push(MaintenanceReleaseKind::AvgFuel);
+        }
         if self.eco.is_empty() {
             return out;
         }

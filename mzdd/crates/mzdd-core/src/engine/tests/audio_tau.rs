@@ -1666,7 +1666,7 @@ fn reverse_paused_quiesce_acc_on_unmutes_stealth_and_logs_wake_probe_and_final_t
 
     // Arm quiesce flush & verify next_poll_timeout_ms drops to 5 ms while awaiting flush.
     eng.power.begin_quiesce_flush();
-    let _ = eng.power.on_guest_powerdown_ready_checked(false);
+    let _ = eng.power.on_guest_powerdown_ready_checked(4_010, false);
     assert_eq!(eng.next_poll_timeout_ms(4_050), 5);
 
     // 2. Reverse pauses Quiescing back to AccOffDebounce (`is_quiescing()` becomes false while
@@ -2473,4 +2473,90 @@ fn audio_output_ready_partial_0195_delta_preserves_connect_standby_state() {
         Some(1)
     );
     assert!(audio_ready_edges(&delta).is_empty());
+}
+
+#[test]
+fn boot_soft_unmute_emits_silent_volume_ui_and_non_bose_emits_shutdown_tau_mute() {
+    let mut eng = MzdCoreEngine::new(
+        EngineConfig {
+            bose_amp: false,
+            ..EngineConfig::default()
+        },
+        Arc::new(DualSourceReverse::new()),
+    );
+    let _ = eng.on_bus_events(&[HwBusEvent::VbsReady], 100);
+    let lm_out = eng.on_bus_events(
+        &[HwBusEvent::LastMode {
+            ent_muted: true,
+            active_src: 0x03,
+            prev_src: 0x03,
+            broadcast_src: 0x03,
+            current_src: 0x03,
+        }],
+        110,
+    );
+    assert!(eng.audio.is_music_muted());
+    assert!(lm_out.hal_events.iter().any(|e| matches!(
+        e,
+        HalEvent::VolumeUi(ui)
+            if ui.display_stream == AudioStream::Media
+                && ui.music_muted
+                && !ui.user_initiated
+                && ui.event_origin == VolumeEventOrigin::HardwareSync
+    )));
+
+    // Drain spaced boot route: t+0 EventMute ON, t+60 SourceSelect, t+120 EventMute OFF, t+180 SoftMute OFF.
+    let _ = eng.tick(120);
+    let _ = eng.tick(180);
+    let _ = eng.tick(240);
+    let unmute_step = eng.tick(300);
+    assert!(!eng.audio.is_music_muted());
+    assert!(unmute_step.hal_events.iter().any(|e| matches!(
+        e,
+        HalEvent::VolumeUi(ui)
+            if ui.display_stream == AudioStream::Media
+                && !ui.music_muted
+                && !ui.user_initiated
+                && ui.event_origin == VolumeEventOrigin::HardwareSync
+    )));
+
+    // Non-Bose engine emits TAU volume, mute, and shutdown EventMute ON identically to Bose (#52).
+    let (_, vol_out) = eng.handle_command(
+        HalCommand::SetVolume {
+            level: 25,
+            stream: None,
+        },
+        500,
+    );
+    assert_eq!(vol_out.bus_tx, vec![HwBusCommand::TauVolume(25)]);
+    let (_, mute_out) = eng.handle_command(HalCommand::SetMute { muted: true }, 600);
+    assert_eq!(
+        mute_out.bus_tx,
+        vec![HwBusCommand::TauMute {
+            muted: true,
+            mute_type: crate::audio::MUTE_TYPE_SOFT,
+        }]
+    );
+    assert!(eng.audio.is_music_muted());
+
+    // Subsequent ClosedLoopRetry never silently unmutes the explicit user mute!
+    for t in [720u64, 780, 840, 900] {
+        let step = eng.tick(t);
+        assert!(step.bus_tx.iter().all(|c| !matches!(
+            c,
+            HwBusCommand::TauMute {
+                muted: false,
+                mute_type: crate::audio::MUTE_TYPE_SOFT,
+            }
+        )));
+    }
+    assert!(eng.audio.is_music_muted());
+
+    // ACC-OFF shutdown emits TAU EventMute ON on non-Bose too.
+    let _ = eng.on_gpio106_acc(false, 2_000);
+    let shut = eng.tick(2_000 + crate::power::ACC_OFF_DEBOUNCE_MS);
+    assert!(shut.bus_tx.contains(&HwBusCommand::TauMute {
+        muted: true,
+        mute_type: crate::audio::MUTE_TYPE_EVENT,
+    }));
 }

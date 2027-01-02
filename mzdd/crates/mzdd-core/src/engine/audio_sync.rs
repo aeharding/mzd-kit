@@ -9,7 +9,7 @@ use crate::bus::{
     TauStatusSnapshot,
 };
 use crate::power::PowerPhase;
-use mzd_protocol::{HalEvent, VolumeEventOrigin};
+use mzd_protocol::{AudioStream, HalEvent, VolumeEventOrigin};
 
 /// Owns TAU/Amp pre-wake defer state, one-shot trim logging latch, simulated TAU presence,
 /// and edge-tracked `audio_output_ready` event publication.
@@ -264,12 +264,10 @@ impl MzdCoreEngine {
     ) {
         let first_amp = !self.audio.has_seen_amp_status();
         let prev_hw = self.audio.hw_target();
-        let prev_mute = self.audio.is_music_muted();
         let audio_allowed = self.is_tau_audio_allowed();
         if let Some(outcome) = self.audio.on_amp_status2(st, now_ms) {
             let new_hw = self.audio.hw_target();
-            let cur_mute = self.audio.is_music_muted();
-            if new_hw != prev_hw || cur_mute != prev_mute {
+            if new_hw != prev_hw {
                 out.audio_hw = Some(new_hw);
             }
             if !outcome.in_boot_burst && !self.audio.tau_gate.in_post_acc_settle(now_ms) {
@@ -285,7 +283,7 @@ impl MzdCoreEngine {
                     ),
                 );
             }
-            if first_amp || outcome.vol_changed || outcome.mute_changed || outcome.stream_switched {
+            if first_amp || outcome.vol_changed || outcome.stream_switched {
                 let (nav_f, bthf_f, ring_f) = self.audio.amp_flags();
                 let raw_suffix = if st.raw_len > 0 {
                     format!(" raw={}", crate::bus::format_hex_bytes(st.raw_slice()))
@@ -415,7 +413,30 @@ impl MzdCoreEngine {
         out.hal_events.push(HalEvent::VolumeUi(ui));
     }
 
-    pub(super) fn handle_bus_last_mode(&mut self, lm: CachedLastMode, now_ms: u64) {
+    fn sync_silent_media_mute(&mut self, muted: bool, now_ms: u64, out: &mut EngineStepOutput) {
+        let prev_hw = self.audio.hw_target();
+        if self.audio.on_last_mode_mute(muted) {
+            let new_hw = self.audio.hw_target();
+            if new_hw != prev_hw {
+                out.audio_hw = Some(new_hw);
+            }
+            out.hal_events.push(self.audio_event(now_ms));
+            out.hal_events
+                .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
+                    AudioStream::Media,
+                    now_ms,
+                    false,
+                    VolumeEventOrigin::HardwareSync,
+                )));
+        }
+    }
+
+    pub(super) fn handle_bus_last_mode(
+        &mut self,
+        lm: CachedLastMode,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
         if self.audio.tau_gate.cached_last_mode() != Some(lm) {
             self.flight.record(
                 now_ms,
@@ -427,6 +448,7 @@ impl MzdCoreEngine {
             );
         }
         self.audio.tau_gate.on_last_mode(lm);
+        self.sync_silent_media_mute(lm.ent_muted, now_ms, out);
     }
 
     pub(super) fn handle_bus_prompt_volumes(
@@ -471,6 +493,63 @@ impl MzdCoreEngine {
                 false,
                 VolumeEventOrigin::HardwareSync,
             )));
+    }
+
+    fn record_tau_route_emission(
+        &mut self,
+        now_ms: u64,
+        had_last_mode: bool,
+        em: &crate::audio::TauRouteEmission,
+    ) {
+        let tx_suffix = match self.cfg.bus_tx_wire_fmt {
+            Some(fmt_fn) if !em.cmds.is_empty() => {
+                let joined = em
+                    .cmds
+                    .iter()
+                    .map(|&c| fmt_fn(c))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(" tx={joined}")
+            }
+            _ => String::new(),
+        };
+        if em.seq_started {
+            let reason_suffix = match em.reason {
+                TauRouteReason::ColdBoot => String::new(),
+                TauRouteReason::MediaChange => " media_change=true".to_string(),
+                TauRouteReason::PrewakeAccWake { bose_confirmed } => {
+                    format!(" prewake_acc_wake=true bose_confirmed={bose_confirmed}")
+                }
+                TauRouteReason::LateBoseReroute => " reroute_on_bose_wake=true".to_string(),
+                TauRouteReason::ClosedLoopRetry { attempt } => {
+                    format!(" retry=true attempt={attempt}")
+                }
+            };
+            self.flight.record(
+                now_ms,
+                "audio",
+                &format!(
+                    "tau_routed {} off_src=0x{:02x} timeout={} soft_unmute={}{reason_suffix}{tx_suffix}",
+                    if self.audio.tau_gate.media_input() == crate::audio::MediaInput::Fm {
+                        "fm"
+                    } else {
+                        "cmumedia"
+                    },
+                    em.off_src,
+                    !had_last_mode,
+                    em.soft_unmute
+                ),
+            );
+        } else {
+            self.flight.record(
+                now_ms,
+                "audio",
+                &format!(
+                    "tau_route_step attempt={} done={}{tx_suffix}",
+                    em.attempt, em.seq_completed
+                ),
+            );
+        }
     }
 
     pub(super) fn tick_tau_audio(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
@@ -519,50 +598,20 @@ impl MzdCoreEngine {
 
         let had_last_mode = self.audio.tau_gate.has_last_mode();
         if let Some(em) = self.poll_audio_route(now_ms, out) {
-            let tx_suffix = match self.cfg.bus_tx_wire_fmt {
-                Some(fmt_fn) if !em.cmds.is_empty() => {
-                    let joined = em
-                        .cmds
-                        .iter()
-                        .map(|&c| fmt_fn(c))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    format!(" tx={joined}")
-                }
-                _ => String::new(),
-            };
-            if em.seq_started {
-                let reason_suffix = match em.reason {
-                    TauRouteReason::ColdBoot => String::new(),
-                    TauRouteReason::MediaChange => " media_change=true".to_string(),
-                    TauRouteReason::PrewakeAccWake { bose_confirmed } => {
-                        format!(" prewake_acc_wake=true bose_confirmed={bose_confirmed}")
+            self.record_tau_route_emission(now_ms, had_last_mode, &em);
+            let sent_boot_soft_unmute = em.cmds.iter().any(|c| {
+                matches!(
+                    c,
+                    HwBusCommand::TauMute {
+                        muted: false,
+                        mute_type: crate::audio::MUTE_TYPE_SOFT,
                     }
-                    TauRouteReason::LateBoseReroute => " reroute_on_bose_wake=true".to_string(),
-                    TauRouteReason::ClosedLoopRetry { attempt } => {
-                        format!(" retry=true attempt={attempt}")
-                    }
-                };
-                self.flight.record(
-                    now_ms,
-                    "audio",
-                    &format!(
-                        "tau_routed {} off_src=0x{:02x} timeout={} soft_unmute={}{reason_suffix}{tx_suffix}",
-                        if self.audio.tau_gate.media_input() == crate::audio::MediaInput::Fm { "fm" } else { "cmumedia" },
-                        em.off_src, !had_last_mode, em.soft_unmute
-                    ),
-                );
-            } else {
-                self.flight.record(
-                    now_ms,
-                    "audio",
-                    &format!(
-                        "tau_route_step attempt={} done={}{tx_suffix}",
-                        em.attempt, em.seq_completed
-                    ),
-                );
-            }
+                )
+            });
             out.bus_tx.extend(em.cmds);
+            if sent_boot_soft_unmute {
+                self.sync_silent_media_mute(false, now_ms, out);
+            }
             if em.seq_completed {
                 if matches!(em.reason, TauRouteReason::ClosedLoopRetry { .. })
                     && usize::from(em.attempt) == 1 + crate::audio::TAU_ROUTE_RETRY_OFFSETS_MS.len()

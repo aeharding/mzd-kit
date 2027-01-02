@@ -11,7 +11,7 @@ use super::constants::{
 use super::wire::VipMessage;
 use mzd_protocol::{AudioEqParam, MaintenanceAction, MaintenanceActionKind, RadioBand};
 use mzdd_core::audio::AMP_MAX_VOLUME;
-use mzdd_core::bus::HwBusCommand;
+use mzdd_core::bus::{HwBusCommand, MaintenanceReleaseKind};
 use mzdd_core::tuner::{AM_MIN_KHZ, AM_STEP_KHZ, FM_MIN_KHZ, FM_STEP_KHZ};
 
 fn encode_tau_eq(param: AudioEqParam, value: i8) -> VipMessage {
@@ -136,6 +136,7 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
         HwBusCommand::CameraPower(en) => VipMessage::ascii_bool(MSG_CAM_PWR_EN, en),
         HwBusCommand::NormalMode => VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, true),
         HwBusCommand::PowerdownReady => VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, true),
+        HwBusCommand::ClearPowerdownReady => VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, false),
         HwBusCommand::TauMute { muted, mute_type } => VipMessage::new(
             MSG_AM_VOLUME_MUTE,
             &[
@@ -213,6 +214,14 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
             VipMessage::new(MSG_HUD_LANE_TSR, &[0xfe, 0x62, 0, 0, 0, 0, 0, 0, 0, 0])
         }
         HwBusCommand::MaintenanceAction(act) => encode_maintenance_action(act),
+        HwBusCommand::MaintenanceRelease(kind) => match kind {
+            MaintenanceReleaseKind::OilMonitor => {
+                VipMessage::new(MSG_CMU_CONTROL, &[0xdd, 0x4a, 0x00])
+            }
+            MaintenanceReleaseKind::AvgFuel => {
+                VipMessage::new(MSG_CMU_CONTROL, &[0xdd, 0x4f, 0x00])
+            }
+        },
         HwBusCommand::SetVehicleSetting {
             msg_id,
             len,

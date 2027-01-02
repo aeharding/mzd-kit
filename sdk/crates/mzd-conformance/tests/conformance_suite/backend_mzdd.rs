@@ -11,8 +11,8 @@ use mzd_hal_mazda_gen1::vip::{
     MSG_KEYLESS_CONTROL_STATUS, MSG_PARKING_ASSISTANCE, MSG_PARKING_SENSOR_INFO,
     MSG_PCM_WARNING_STATUS_1, MSG_PCM_WARNING_STATUS_2, MSG_POWERTRAIN_DATA,
     MSG_POWERTRAIN_WARNINGS, MSG_PT_BMS_INFO, MSG_RCM_AIRBAG_SEATBELT_STATUS,
-    MSG_SMART_KEYLESS_KEY_ID, MSG_SYS_HELLO, MSG_TPMS_LAMP_CONTROL, MSG_TSR_CONTROL,
-    MSG_VOLUME_ROTARY_CCW, MSG_VOLUME_ROTARY_CW, MSG_WIPER_LIGHTS_TURN_STATUS,
+    MSG_SMART_KEYLESS_KEY_ID, MSG_SYS_HELLO, MSG_SYS_POWER_STATE, MSG_TPMS_LAMP_CONTROL,
+    MSG_TSR_CONTROL, MSG_VOLUME_ROTARY_CCW, MSG_VOLUME_ROTARY_CW, MSG_WIPER_LIGHTS_TURN_STATUS,
     MSG_YAW_RATE_BRAKE_CONTROL, STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
 };
 use mzd_protocol::{
@@ -584,10 +584,11 @@ impl ConformanceBackend for RealMzddBackend {
                 self.push_stim(TraceHwStim::GpioReverse(engaged));
             }
             CarStimulus::AccOffGenuine => {
-                // Real Mazda3 hardware `GPIO106` (`DI_ACC_SENSE`) ACC-OFF + advance past 6 s
-                // crank-sag debounce (VIP `0x0041`/`0x0044` are Public/Private CAN status, NOT ACC).
+                // Real Mazda3 hardware `GPIO106` (`DI_ACC_SENSE`) ACC-OFF + advance past 3 s
+                // crank-sag debounce + real-car `T+3.7 s` Public HS-CAN Sleep (`0x0041 = [2, 0]`).
                 self.push_stim(TraceHwStim::GpioAcc(false));
                 self.push_stim(TraceHwStim::AdvanceAndTick(ACC_OFF_DEBOUNCE_MS));
+                self.push_vip(MSG_SYS_POWER_STATE, &[0x02, 0x00]);
             }
             CarStimulus::AccOn => {
                 self.push_stim(TraceHwStim::GpioAcc(true));

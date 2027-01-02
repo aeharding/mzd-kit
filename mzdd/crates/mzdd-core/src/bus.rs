@@ -175,6 +175,15 @@ pub enum HwBusEvent {
     VehicleSettingsRx(VehicleSettingsBusDelta),
 }
 
+/// Momentary `0x00` release-pulse target for Mazda maintenance / fuel-reset latches (`0x0131`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceReleaseKind {
+    /// Release `0x0131 [0xDD, 0x4A, 0x00]` after `2,000 ms` hold for oil mode / flexible reset.
+    OilMonitor,
+    /// Release `0x0131 [0xDD, 0x4F, 0x00]` after `1,000 ms` hold for average fuel economy reset.
+    AvgFuel,
+}
+
 /// Board-neutral outbound hardware bus command translated by the board HAL into wire frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HwBusCommand {
@@ -183,6 +192,9 @@ pub enum HwBusCommand {
     CameraPower(bool),
     NormalMode,
     PowerdownReady,
+    /// Clear `MAP_Powerdown_Ready` (`0x0051 = '0'`) when ACC-ON or Reverse cancels a pending
+    /// post-`0x0051:'1'` shutdown before VIP drops power.
+    ClearPowerdownReady,
     TauMute {
         muted: bool,
         mute_type: u8,
@@ -244,6 +256,9 @@ pub enum HwBusCommand {
     /// Interlock-guarded maintenance poll or write action (`CmdMaintenanceAction`, `0x0142` ->
     /// `0x01D5` / `0x0131` / `0x0145`).
     MaintenanceAction(MaintenanceAction),
+    /// Event-driven `CLOCK_MONOTONIC` momentary release pulse (`0x00`) following `0x0131 [DD 4A]`
+    /// (`2,000 ms`) or `0x0131 [DD 4F]` (`1,000 ms`) so Guests never manage Mazda's latch quirk.
+    MaintenanceRelease(MaintenanceReleaseKind),
     /// Verbatim VIP vehicle-customization / HUD / cluster-unit write command
     /// (`0x0129` RBCM, `0x0135` SSU, `0x012F` HEC, `0x0127` FSC2, `0x0133` HUD, `0x0131` Units).
     SetVehicleSetting {
