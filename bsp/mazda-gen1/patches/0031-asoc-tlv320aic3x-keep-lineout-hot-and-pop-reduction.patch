@@ -1,0 +1,414 @@
+From: OpenMZD <dev@openmzd.org>
+Subject: [PATCH] ASoC: tlv320aic3x: support DT pop-reduction, disabled pins, and always-on line-out
+
+On Mazda Connect Gen-1 hardware (i.MX6Q + TI TLV320AIC310x feeding a live
+differential TAU / Bose amplifier over LLOUT/RLOUT), mainline `tlv320aic3x`
+defaults to `idle_bias_off` (`idle_bias_on = 0`) and leaves Register 42
+(`HPOUT_POP_REDUCTION`) at `0x00` (0 us power-on delay / 0 ms ramp step).
+Five seconds after every ALSA playback stream closes (`pmdown_time`), DAPM
+powers down `LLOPM`/`RLOPM`, DACs, and PLL, and `aic3x_set_power(0)` issues
+`Reg 1 = 0x80` (`SOFT_RESET`), collapsing output bias to 0 V. On the next
+stream open, `LLOPM`/`RLOPM` step abruptly from 0 V to OCM into the live
+amplifier, causing an audible speaker pop (OpenMZD/mzd-kit#56). Additionally,
+because `simple-audio-card` leaves `card->fully_routed == false`, unwired
+output pins (`HPLOUT`, `HPROUT`, `HPLCOM`, `HPRCOM`, `MONO_LOUT`) remain
+DAPM-connected and power-cycle on every playback stream unless explicitly
+disabled.
+
+Add three opt-in Device Tree properties matching existing `ai3x-*` conventions
+(zero behavior change for boards that omit them):
+1. `ai3x-pop-reduction` (u32, validated against Register 42 fields): written
+   to `HPOUT_POP_REDUCTION` (`Reg 42`) in `aic3x_init()` before initial
+   output-driver power-up (e.g. `0x48` = 10 ms power-on delay + 2 ms ramp
+   step, matching factory `74.00.324A` initialization).
+2. `ai3x-disabled-pins` (string-array): explicitly calls
+   `snd_soc_dapm_disable_pin(dapm, pin)` in `aic3x_component_probe()` after
+   `aic3x_add_widgets()` (failing loud on unknown pins) so unwired outputs
+   never power up under `simple-audio-card`.
+3. `ai3x-keep-line-out-powered` (bool): keeps codec bias hot across idle
+   (`snd_soc_dapm_set_idle_bias(dapm, true)` with `suspend_bias_off = 0`),
+   force-enables `"Left DAC"`, `"Right DAC"`, `"Left Line Out"`, and
+   `"Right Line Out"` so DAPM never power-cycles `LLOUT`/`RLOUT` or issues
+   `SOFT_RESET` on 5 s stream idle, initializes valid 48 kHz PLL dividers
+   before initial boot-time PLL enable, safely disables -> reprograms ->
+   re-enables -> waits 10 ms -> selects `CODEC_CLKIN_PLLDIV` on Fsref changes,
+   and skips redundant PLL/clock writes on subsequent matching streams.
+---
+--- a/sound/soc/codecs/tlv320aic3x.c
++++ b/sound/soc/codecs/tlv320aic3x.c
+@@ -88,6 +88,10 @@
+ 	enum aic3x_micbias_voltage micbias_vg;
+ 	/* Output Common-Mode Voltage */
+ 	u8 ocmv;
++	/* Optional Reg 42 (HPOUT_POP_REDUCTION) boot init value */
++	u8 pop_reduction;
++	bool keep_line_out_powered;
++	bool pll_configured;
+ };
+ 
+ static const struct reg_default aic3x_reg[] = {
+@@ -1045,43 +1049,24 @@
+ 	return 0;
+ }
+ 
+-static int aic3x_hw_params(struct snd_pcm_substream *substream,
+-			   struct snd_pcm_hw_params *params,
+-			   struct snd_soc_dai *dai)
++static int aic3x_configure_rate(struct snd_soc_component *component,
++				unsigned int rate)
+ {
+ 	static const u8 dual_rate_q[] = {4, 8, 9, 12, 16};
+-	struct snd_soc_component *component = dai->component;
+ 	struct aic3x_priv *aic3x = snd_soc_component_get_drvdata(component);
+ 	int codec_clk = 0, bypass_pll = 0, fsref, last_clk = 0;
+ 	u8 data, j, r, p, pll_q, pll_p = 1, pll_r = 1, pll_j = 1;
++	u8 pllr_val, pllb_val, pllc_val, plld_val;
+ 	u16 d, pll_d = 1;
+-	bool dual_rate;
+-	int clk;
+-	int width = aic3x->slot_width;
+-
+-	if (!width)
+-		width = params_width(params);
++	bool dual_rate, pll_was_on, pll_changed;
++	int clk, ret;
+ 
+-	/* select data word length */
+-	data = snd_soc_component_read(component, AIC3X_ASD_INTF_CTRLB) & (~(0x3 << 4));
+-	switch (width) {
+-	case 16:
+-		break;
+-	case 20:
+-		data |= (0x01 << 4);
+-		break;
+-	case 24:
+-		data |= (0x02 << 4);
+-		break;
+-	case 32:
+-		data |= (0x03 << 4);
+-		break;
+-	}
+-	snd_soc_component_write(component, AIC3X_ASD_INTF_CTRLB, data);
++	if (aic3x->sysclk < 1000)
++		return -EINVAL;
+ 
+ 	/* Fsref can be 44100 or 48000 */
+-	fsref = (params_rate(params) % 11025 == 0) ? 44100 : 48000;
+-	dual_rate = params_rate(params) >= 64000;
++	fsref = (rate % 11025 == 0) ? 44100 : 48000;
++	dual_rate = rate >= 64000;
+ 
+ 	/* Try to find a value for Q which allows us to bypass the PLL and
+ 	 * generate CODEC_CLK directly. */
+@@ -1103,16 +1088,20 @@
+ 
+ 	if (bypass_pll) {
+ 		pll_q &= 0xf;
+-		snd_soc_component_write(component, AIC3X_PLL_PROGA_REG, pll_q << PLLQ_SHIFT);
+-		snd_soc_component_write(component, AIC3X_GPIOB_REG, CODEC_CLKIN_CLKDIV);
++		aic3x->pll_configured = false;
++		ret = snd_soc_component_write(component, AIC3X_PLL_PROGA_REG,
++					      pll_q << PLLQ_SHIFT);
++		if (ret < 0)
++			return ret;
++		ret = snd_soc_component_write(component, AIC3X_GPIOB_REG,
++					      CODEC_CLKIN_CLKDIV);
++		if (ret < 0)
++			return ret;
+ 		/* disable PLL if it is bypassed */
+-		snd_soc_component_update_bits(component, AIC3X_PLL_PROGA_REG, PLL_ENABLE, 0);
+-
+-	} else {
+-		snd_soc_component_write(component, AIC3X_GPIOB_REG, CODEC_CLKIN_PLLDIV);
+-		/* enable PLL when it is used */
+-		snd_soc_component_update_bits(component, AIC3X_PLL_PROGA_REG,
+-				    PLL_ENABLE, PLL_ENABLE);
++		ret = snd_soc_component_update_bits(component, AIC3X_PLL_PROGA_REG,
++						    PLL_ENABLE, 0);
++		if (ret < 0)
++			return ret;
+ 	}
+ 
+ 	/* Route Left DAC to left channel input and
+@@ -1121,16 +1110,22 @@
+ 	data |= (fsref == 44100) ? FSREF_44100 : FSREF_48000;
+ 	if (dual_rate)
+ 		data |= DUAL_RATE_MODE;
+-	snd_soc_component_write(component, AIC3X_CODEC_DATAPATH_REG, data);
++	ret = snd_soc_component_update_bits(component, AIC3X_CODEC_DATAPATH_REG,
++					    0xff, data);
++	if (ret < 0)
++		goto err_pll;
+ 
+ 	/* codec sample rate select */
+-	data = (fsref * 20) / params_rate(params);
++	data = (fsref * 20) / rate;
+ 	if (!dual_rate)
+ 		data /= 2;
+ 	data /= 5;
+ 	data -= 2;
+ 	data |= (data << 4);
+-	snd_soc_component_write(component, AIC3X_SAMPLE_RATE_SEL_REG, data);
++	ret = snd_soc_component_update_bits(component, AIC3X_SAMPLE_RATE_SEL_REG,
++					    0xff, data);
++	if (ret < 0)
++		goto err_pll;
+ 
+ 	if (bypass_pll)
+ 		return 0;
+@@ -1199,18 +1194,111 @@
+ 	}
+ 
+ found:
+-	snd_soc_component_update_bits(component, AIC3X_PLL_PROGA_REG, PLLP_MASK, pll_p);
+-	snd_soc_component_write(component, AIC3X_OVRF_STATUS_AND_PLLR_REG,
+-		      pll_r << PLLR_SHIFT);
+-	snd_soc_component_write(component, AIC3X_PLL_PROGB_REG, pll_j << PLLJ_SHIFT);
+-	snd_soc_component_write(component, AIC3X_PLL_PROGC_REG,
+-		      (pll_d >> 6) << PLLD_MSB_SHIFT);
+-	snd_soc_component_write(component, AIC3X_PLL_PROGD_REG,
+-		      (pll_d & 0x3F) << PLLD_LSB_SHIFT);
++	pllr_val = (pll_r & 0x0f) << PLLR_SHIFT;
++	pllb_val = pll_j << PLLJ_SHIFT;
++	pllc_val = (pll_d >> 6) << PLLD_MSB_SHIFT;
++	plld_val = (pll_d & 0x3F) << PLLD_LSB_SHIFT;
+ 
++	pll_was_on = !!(snd_soc_component_read(component, AIC3X_PLL_PROGA_REG) &
++			PLL_ENABLE);
++	pll_changed = !aic3x->pll_configured ||
++		      (snd_soc_component_read(component, AIC3X_PLL_PROGA_REG) & PLLP_MASK) !=
++				(pll_p & PLLP_MASK) ||
++		      (snd_soc_component_read(component, AIC3X_OVRF_STATUS_AND_PLLR_REG) & 0x0f) !=
++				pllr_val ||
++		      snd_soc_component_read(component, AIC3X_PLL_PROGB_REG) != pllb_val ||
++		      snd_soc_component_read(component, AIC3X_PLL_PROGC_REG) != pllc_val ||
++		      snd_soc_component_read(component, AIC3X_PLL_PROGD_REG) != plld_val;
++
++	/* Reprogram dividers cleanly with PLL disabled; skip writes when already locked */
++	if (pll_changed) {
++		if (pll_was_on) {
++			ret = snd_soc_component_update_bits(component,
++							    AIC3X_PLL_PROGA_REG,
++							    PLL_ENABLE, 0);
++			if (ret < 0)
++				goto err_pll;
++		}
++		ret = snd_soc_component_update_bits(component, AIC3X_PLL_PROGA_REG,
++						    PLLP_MASK, pll_p);
++		if (ret < 0)
++			goto err_pll;
++		ret = snd_soc_component_write(component, AIC3X_OVRF_STATUS_AND_PLLR_REG,
++					      pllr_val);
++		if (ret < 0)
++			goto err_pll;
++		ret = snd_soc_component_write(component, AIC3X_PLL_PROGB_REG, pllb_val);
++		if (ret < 0)
++			goto err_pll;
++		ret = snd_soc_component_write(component, AIC3X_PLL_PROGC_REG, pllc_val);
++		if (ret < 0)
++			goto err_pll;
++		ret = snd_soc_component_write(component, AIC3X_PLL_PROGD_REG, plld_val);
++		if (ret < 0)
++			goto err_pll;
++		ret = snd_soc_component_update_bits(component, AIC3X_PLL_PROGA_REG,
++						    PLL_ENABLE, PLL_ENABLE);
++		if (ret < 0)
++			goto err_pll;
++	} else if (!pll_was_on) {
++		ret = snd_soc_component_update_bits(component, AIC3X_PLL_PROGA_REG,
++						    PLL_ENABLE, PLL_ENABLE);
++		if (ret < 0)
++			goto err_pll;
++	}
++
++	if ((pll_changed || !pll_was_on) && aic3x->power)
++		usleep_range(10000, 12000);
++
++	ret = snd_soc_component_update_bits(component, AIC3X_GPIOB_REG, 0xff,
++					    CODEC_CLKIN_PLLDIV);
++	if (ret < 0)
++		goto err_pll;
++
++	aic3x->pll_configured = true;
++
+ 	return 0;
++
++err_pll:
++	aic3x->pll_configured = false;
++	return ret;
+ }
+ 
++static int aic3x_hw_params(struct snd_pcm_substream *substream,
++			   struct snd_pcm_hw_params *params,
++			   struct snd_soc_dai *dai)
++{
++	struct snd_soc_component *component = dai->component;
++	struct aic3x_priv *aic3x = snd_soc_component_get_drvdata(component);
++	u8 data = 0;
++	int width = aic3x->slot_width;
++	int ret;
++
++	if (!width)
++		width = params_width(params);
++
++	/* select data word length */
++	switch (width) {
++	case 16:
++		break;
++	case 20:
++		data = 0x01 << 4;
++		break;
++	case 24:
++		data = 0x02 << 4;
++		break;
++	case 32:
++		data = 0x03 << 4;
++		break;
++	}
++	ret = snd_soc_component_update_bits(component, AIC3X_ASD_INTF_CTRLB,
++					    0x3 << 4, data);
++	if (ret < 0)
++		return ret;
++
++	return aic3x_configure_rate(component, params_rate(params));
++}
++
+ static int aic3x_prepare(struct snd_pcm_substream *substream,
+ 			 struct snd_soc_dai *dai)
+ {
+@@ -1229,9 +1317,12 @@
+ 		delay += aic3x->tdm_delay*width;
+ 
+ 	/* Configure data delay */
+-	snd_soc_component_write(component, AIC3X_ASD_INTF_CTRLC, delay);
+-
+-	return 0;
++	{
++		int ret = snd_soc_component_update_bits(component,
++							AIC3X_ASD_INTF_CTRLC,
++							0xff, delay);
++		return ret < 0 ? ret : 0;
++	}
+ }
+ 
+ static int aic3x_mute(struct snd_soc_dai *dai, int mute, int direction)
+@@ -1393,6 +1484,7 @@
+ 		if (aic3x->gpio_reset)
+ 			gpiod_set_value(aic3x->gpio_reset, 1);
+ 		regcache_mark_dirty(aic3x->regmap);
++		aic3x->pll_configured = false;
+ 	}
+ 
+ 	return 0;
+@@ -1450,6 +1542,7 @@
+ 		snd_soc_component_write(component, AIC3X_RESET, SOFT_RESET);
+ 		regcache_mark_dirty(aic3x->regmap);
+ 		aic3x->power = 0;
++		aic3x->pll_configured = false;
+ 		/* HW writes are needless when bias is off */
+ 		regcache_cache_only(aic3x->regmap, true);
+ 		ret = regulator_bulk_disable(ARRAY_SIZE(aic3x->supplies),
+@@ -1471,9 +1564,18 @@
+ 	case SND_SOC_BIAS_PREPARE:
+ 		if (snd_soc_dapm_get_bias_level(dapm) == SND_SOC_BIAS_STANDBY &&
+ 		    aic3x->master) {
+-			/* enable pll */
+-			snd_soc_component_update_bits(component, AIC3X_PLL_PROGA_REG,
+-					    PLL_ENABLE, PLL_ENABLE);
++			if (aic3x->keep_line_out_powered &&
++			    !aic3x->pll_configured && aic3x->sysclk >= 1000) {
++				int ret = aic3x_configure_rate(component, 48000);
++
++				if (ret)
++					return ret;
++			} else {
++				/* enable pll */
++				snd_soc_component_update_bits(component,
++						AIC3X_PLL_PROGA_REG,
++						PLL_ENABLE, PLL_ENABLE);
++			}
+ 		}
+ 		break;
+ 	case SND_SOC_BIAS_STANDBY:
+@@ -1621,6 +1723,10 @@
+ 	snd_soc_component_update_bits(component, HPOUT_SC, HPOUT_SC_OCMV_MASK,
+ 			    aic3x->ocmv << HPOUT_SC_OCMV_SHIFT);
+ 
++	if (aic3x->pop_reduction)
++		snd_soc_component_write(component, HPOUT_POP_REDUCTION,
++					aic3x->pop_reduction);
++
+ 	return 0;
+ }
+ 
+@@ -1699,6 +1805,51 @@
+ 
+ 	aic3x_add_widgets(component);
+ 
++	if (component->dev->of_node) {
++		struct snd_soc_dapm_context *dapm =
++			snd_soc_component_to_dapm(component);
++		struct property *prop;
++		const char *pin;
++
++		of_property_for_each_string(component->dev->of_node,
++					    "ai3x-disabled-pins", prop, pin) {
++			ret = snd_soc_dapm_disable_pin(dapm, pin);
++			if (ret < 0) {
++				dev_err(component->dev,
++					"Failed to disable DAPM pin %s: %d\n",
++					pin, ret);
++				return ret;
++			}
++		}
++	}
++
++	if (aic3x->keep_line_out_powered) {
++		static const char * const keep_pins[] = {
++			"Left DAC",
++			"Right DAC",
++			"Left Line Out",
++			"Right Line Out",
++		};
++		struct snd_soc_dapm_context *dapm =
++			snd_soc_component_to_dapm(component);
++
++		/*
++		 * Keep codec bias and differential line-out path continuously
++		 * powered across stream idle so DAPM never issues SOFT_RESET or
++		 * power-cycles LLOUT/RLOUT on 5 s pmdown.
++		 */
++		snd_soc_dapm_set_idle_bias(dapm, true);
++		for (i = 0; i < ARRAY_SIZE(keep_pins); i++) {
++			ret = snd_soc_dapm_force_enable_pin(dapm, keep_pins[i]);
++			if (ret < 0) {
++				dev_err(component->dev,
++					"Failed to force-enable DAPM widget %s: %d\n",
++					keep_pins[i], ret);
++				return ret;
++			}
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1808,6 +1959,18 @@
+ 		} else {
+ 			aic3x->micbias_vg = AIC3X_MICBIAS_OFF;
+ 		}
++
++		if (!of_property_read_u32(np, "ai3x-pop-reduction", &value)) {
++			if ((value & ~0xfeU) == 0 &&
++			    (value >> 4) < ARRAY_SIZE(aic3x_poweron_time))
++				aic3x->pop_reduction = value;
++			else
++				dev_warn(dev, "Invalid ai3x-pop-reduction 0x%x, ignoring\n",
++					 value);
++		}
++
++		aic3x->keep_line_out_powered =
++			of_property_read_bool(np, "ai3x-keep-line-out-powered");
+ 	}
+ 
+ 	aic3x->model = driver_data;

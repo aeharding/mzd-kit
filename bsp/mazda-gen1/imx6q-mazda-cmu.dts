@@ -128,8 +128,6 @@
 		simple-audio-card,routing =
 			"Line Out", "LLOUT",
 			"Line Out", "RLOUT",
-			"Line Out", "HPLOUT",
-			"Line Out", "HPROUT",
 			"LINE1L", "Mic Jack",
 			"LINE1R", "Mic Jack";
 
@@ -338,6 +336,14 @@
 		DRVDD-supply = <&reg_audio_3v3>;
 		IOVDD-supply = <&reg_audio_1v8>;
 		DVDD-supply = <&reg_audio_1v8>;
+		/* Match Stock 74.00.324A pop-free analog bias (OpenMZD/mzd-kit#56):
+		 * 1.65 V OCM (Reg 40 = 0x80), 10 ms power-on / 2 ms ramp (Reg 42 = 0x48),
+		 * disable unwired HP/mono output pins, and keep bias/PLL/DAC/LLOUT/RLOUT
+		 * hot across stream idle. */
+		ai3x-ocmv = <2>;
+		ai3x-pop-reduction = <0x48>;
+		ai3x-disabled-pins = "HPLOUT", "HPROUT", "HPLCOM", "HPRCOM", "MONO_LOUT";
+		ai3x-keep-line-out-powered;
 	};
 };
 
